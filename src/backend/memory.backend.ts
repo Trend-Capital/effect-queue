@@ -1,0 +1,552 @@
+import { Clock, Effect, Layer, Option, Queue, Stream } from 'effect';
+import { stalledReason } from './backend.util.ts';
+import { LockLostError, QueueBackend } from './queue-backend.service.ts';
+import type {
+  AddResult,
+  ClaimResult,
+  Limiter,
+  Lock,
+  NewJob,
+  QueueBackendShape,
+  RemoveResult,
+  StalledResult,
+} from './queue-backend.service.ts';
+import type { JobCounts, JobRecord, QueueEvent, Retention } from '../job/job.type.ts';
+import { JobState, QueueEventType } from '../job/job.type.ts';
+
+const PRIORITY_SHIFT = 2 ** 32;
+const MAX_EVENTS = 10_000;
+
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+
+type StoredJob = Mutable<JobRecord> & {
+  score: number;
+  lockToken: string | undefined;
+  lockExpiresAt: number;
+};
+
+type EventListener = (event: QueueEvent) => void;
+
+type MemoryQueue = {
+  readonly jobs: Map<string, StoredJob>;
+  /** Ready jobs, sorted by score. */
+  ready: Array<StoredJob>;
+  /** Delayed jobs, sorted by due time, then score. */
+  delayed: Array<StoredJob>;
+  readonly active: Set<string>;
+  /** Finished job ids, oldest first. */
+  completed: Array<string>;
+  failed: Array<string>;
+  isPaused: boolean;
+  sequence: number;
+  limiterWindowEndsAt: number;
+  limiterCount: number;
+  nextStalledSweepAt: number;
+  /** Holds at most one wake-up token, like the Redis marker list. */
+  readonly marker: Queue.Queue<void>;
+  readonly events: Array<QueueEvent>;
+  nextEventId: number;
+  readonly listeners: Set<EventListener>;
+};
+
+/**
+ * Process-local `QueueBackend`. State lives in the layer, and timestamps come from `Clock`. Use it for tests and
+ * single-process apps; nothing survives a restart.
+ */
+export const layer: Layer.Layer<QueueBackend> = Layer.effect(QueueBackend, Effect.sync(makeMemoryBackend));
+
+function makeMemoryBackend(): QueueBackendShape {
+  const queues = new Map<string, MemoryQueue>();
+
+  function queueState(name: string): Effect.Effect<MemoryQueue> {
+    const existing = queues.get(name);
+    if (existing !== undefined) {
+      return Effect.succeed(existing);
+    }
+    return Effect.map(Queue.make<void>({ capacity: 1, strategy: 'dropping' }), (marker) => {
+      // Queue.make completes synchronously, so no other fiber can have created the state in between.
+      const state: MemoryQueue = queues.get(name) ?? {
+        jobs: new Map(),
+        ready: [],
+        delayed: [],
+        active: new Set(),
+        completed: [],
+        failed: [],
+        isPaused: false,
+        sequence: 0,
+        limiterWindowEndsAt: 0,
+        limiterCount: 0,
+        nextStalledSweepAt: 0,
+        marker,
+        events: [],
+        nextEventId: 1,
+        listeners: new Set(),
+      };
+      queues.set(name, state);
+      return state;
+    });
+  }
+
+  /** Runs `f` with the queue's state and the current time, atomically: nothing else runs in between. */
+  function withQueue<A>(name: string, f: (state: MemoryQueue, now: number) => A): Effect.Effect<A> {
+    return Effect.flatMap(queueState(name), (state) => Effect.map(Clock.currentTimeMillis, (now) => f(state, now)));
+  }
+
+  function withLock<A>(
+    name: string,
+    lock: Lock,
+    f: (state: MemoryQueue, job: StoredJob, now: number) => A,
+  ): Effect.Effect<A, LockLostError> {
+    return Effect.flatMap(
+      withQueue(name, (state, now) => [state, now] as const),
+      ([state, now]) =>
+        Effect.suspend(() => {
+          const job = state.jobs.get(lock.id);
+          if (job === undefined || !isLockHeld(job, lock.token, now)) {
+            return Effect.fail(new LockLostError({ jobId: lock.id }));
+          }
+          return Effect.succeed(f(state, job, now));
+        }),
+    );
+  }
+
+  const backend: QueueBackendShape = {
+    time: () => Clock.currentTimeMillis,
+
+    add: (name, newJobs) =>
+      withQueue(name, (state, now): ReadonlyArray<AddResult> => {
+        const results = newJobs.map((newJob) => {
+          if (state.jobs.has(newJob.id)) {
+            return { id: newJob.id, isDuplicate: true };
+          }
+          const job = createJob(state, newJob, now);
+          state.jobs.set(job.id, job);
+          if (job.state === JobState.DELAYED) {
+            insertDelayed(state, job);
+            emit(state, QueueEventType.DELAYED, job.id, String(newJob.delayMs), now);
+            wake(state);
+          } else {
+            insertReady(state, job);
+            emit(state, QueueEventType.ADDED, job.id, undefined, now);
+          }
+          return { id: job.id, isDuplicate: false };
+        });
+        wakeIfReady(state);
+        return results;
+      }),
+
+    claim: (name, { limiter, lockMs, token }) =>
+      withQueue(name, (state, now): ClaimResult => {
+        if (state.isPaused) {
+          return { _tag: 'Paused' };
+        }
+        promoteDue(state, now);
+        const job = state.ready[0];
+        if (job === undefined) {
+          const next = state.delayed[0];
+          return { _tag: 'Empty', nextDelayedInMs: next?.processAt === undefined ? undefined : next.processAt - now };
+        }
+        if (limiter !== undefined && limiter.max > 0) {
+          const retryInMs = takeRateLimitSlot(state, limiter, now);
+          if (retryInMs > 0) {
+            return { _tag: 'RateLimited', retryInMs };
+          }
+        }
+        state.ready.shift();
+        job.state = JobState.ACTIVE;
+        job.attemptsStarted += 1;
+        job.processedAt = now;
+        job.lockToken = token;
+        job.lockExpiresAt = now + lockMs;
+        state.active.add(job.id);
+        emit(state, QueueEventType.ACTIVE, job.id, undefined, now);
+        wakeIfReady(state);
+        return { _tag: 'Claimed', job: toRecord(job) };
+      }),
+
+    waiter: (name) =>
+      Effect.map(queueState(name), ({ marker }) => {
+        return {
+          await: (timeoutMs) => Queue.take(marker).pipe(Effect.timeoutOption(timeoutMs), Effect.asVoid),
+        };
+      }),
+
+    complete: (name, lock) =>
+      withLock(name, lock, (state, job, now) => {
+        finish(state, job, now);
+        job.state = JobState.COMPLETED;
+        job.result = lock.result;
+        state.completed.push(job.id);
+        emit(state, QueueEventType.COMPLETED, job.id, undefined, now);
+        applyRetention(state, 'completed', lock.retention, now);
+      }),
+
+    retry: (name, lock) =>
+      withLock(name, lock, (state, job, now) => {
+        state.active.delete(job.id);
+        clearLock(job);
+        if (lock.isAttempt) {
+          job.attemptsMade += 1;
+        }
+        if (lock.reason !== undefined) {
+          job.failedReason = lock.reason;
+        }
+        emit(state, QueueEventType.RETRYING, job.id, lock.reason, now);
+        if (lock.delayMs > 0) {
+          job.state = JobState.DELAYED;
+          job.processAt = now + lock.delayMs;
+          insertDelayed(state, job);
+        } else {
+          job.state = JobState.WAITING;
+          insertReady(state, job);
+        }
+        wake(state);
+      }),
+
+    fail: (name, lock) =>
+      withLock(name, lock, (state, job, now) => {
+        failJob(state, job, lock.reason, lock.retention, now);
+      }),
+
+    extendLocks: (name, locks, lockMs) =>
+      withQueue(name, (state, now) => {
+        const lost: Array<string> = [];
+        for (const lock of locks) {
+          const job = state.jobs.get(lock.id);
+          if (job !== undefined && isLockHeld(job, lock.token, now)) {
+            job.lockExpiresAt = now + lockMs;
+          } else {
+            lost.push(lock.id);
+          }
+        }
+        return lost;
+      }),
+
+    updateProgress: (name, lock) =>
+      withLock(name, lock, (state, job, now) => {
+        job.progress = lock.progress;
+        emit(state, QueueEventType.PROGRESS, job.id, lock.progress, now);
+      }),
+
+    recoverStalled: (name, { intervalMs, maxStalledCount }) =>
+      withQueue(name, (state, now): StalledResult => {
+        if (now < state.nextStalledSweepAt) {
+          return { requeued: [], failed: [] };
+        }
+        state.nextStalledSweepAt = now + intervalMs;
+        const requeued: Array<string> = [];
+        const failed: Array<string> = [];
+        for (const id of [...state.active]) {
+          const job = state.jobs.get(id);
+          if (job === undefined || job.lockExpiresAt > now) {
+            continue;
+          }
+          state.active.delete(id);
+          clearLock(job);
+          job.stalledCount += 1;
+          emit(state, QueueEventType.STALLED, id, undefined, now);
+          if (job.stalledCount > maxStalledCount) {
+            failJob(state, job, stalledReason(maxStalledCount), job.options.removeOnFail, now);
+            failed.push(id);
+          } else {
+            job.state = JobState.WAITING;
+            insertReady(state, job);
+            requeued.push(id);
+          }
+        }
+        wakeIfReady(state);
+        return { requeued, failed };
+      }),
+
+    getJob: (name, id) => withQueue(name, (state) => Option.map(Option.fromUndefinedOr(state.jobs.get(id)), toRecord)),
+
+    getJobs: (name, jobState, { limit, offset }) =>
+      withQueue(name, (state) => {
+        const jobs = (ids: ReadonlyArray<string>) =>
+          ids.flatMap((id) => Option.toArray(Option.fromUndefinedOr(state.jobs.get(id))));
+        const ordered: ReadonlyArray<StoredJob> =
+          jobState === JobState.WAITING
+            ? state.ready
+            : jobState === JobState.DELAYED
+              ? state.delayed
+              : jobState === JobState.ACTIVE
+                ? jobs([...state.active])
+                : jobs((jobState === JobState.COMPLETED ? state.completed : state.failed).toReversed());
+        const start = Math.max(0, Math.floor(offset));
+        return ordered.slice(start, start + Math.max(0, Math.floor(limit))).map(toRecord);
+      }),
+
+    getCounts: (name) =>
+      withQueue(name, (state): JobCounts => ({
+        [JobState.WAITING]: state.ready.length,
+        [JobState.DELAYED]: state.delayed.length,
+        [JobState.ACTIVE]: state.active.size,
+        [JobState.COMPLETED]: state.completed.length,
+        [JobState.FAILED]: state.failed.length,
+      })),
+
+    pause: (name) =>
+      withQueue(name, (state, now) => {
+        state.isPaused = true;
+        emit(state, QueueEventType.PAUSED, undefined, undefined, now);
+      }),
+
+    resume: (name) =>
+      withQueue(name, (state, now) => {
+        state.isPaused = false;
+        emit(state, QueueEventType.RESUMED, undefined, undefined, now);
+        Queue.offerUnsafe(state.marker, undefined);
+      }),
+
+    isPaused: (name) => withQueue(name, (state) => state.isPaused),
+
+    remove: (name, id) =>
+      withQueue(name, (state, now): RemoveResult => {
+        const job = state.jobs.get(id);
+        if (job === undefined) {
+          return 'not-found';
+        }
+        if (job.state === JobState.ACTIVE) {
+          return 'active';
+        }
+        detach(state, job);
+        state.jobs.delete(id);
+        emit(state, QueueEventType.REMOVED, id, undefined, now);
+        return 'removed';
+      }),
+
+    retryJob: (name, id) =>
+      withQueue(name, (state, now) => {
+        const job = state.jobs.get(id);
+        if (job?.state !== JobState.FAILED) {
+          return false;
+        }
+        detach(state, job);
+        job.state = JobState.WAITING;
+        job.attemptsMade = 0;
+        job.stalledCount = 0;
+        job.finishedAt = undefined;
+        insertReady(state, job);
+        emit(state, QueueEventType.ADDED, id, undefined, now);
+        wakeIfReady(state);
+        return true;
+      }),
+
+    events: (name, options) =>
+      Stream.callback<QueueEvent>((output) =>
+        Effect.acquireRelease(
+          withQueue(name, (state) => {
+            const after = options?.after === undefined ? undefined : Number(options.after);
+            if (after !== undefined) {
+              for (const event of state.events) {
+                if (Number(event.id) > after) {
+                  Queue.offerUnsafe(output, event);
+                }
+              }
+            }
+            const listener: EventListener = (event) => {
+              Queue.offerUnsafe(output, event);
+            };
+            state.listeners.add(listener);
+            return () => state.listeners.delete(listener);
+          }),
+          (unsubscribe) => Effect.sync(unsubscribe),
+        ),
+      ),
+
+    obliterate: (name) =>
+      withQueue(name, (state) => {
+        state.jobs.clear();
+        state.ready = [];
+        state.delayed = [];
+        state.active.clear();
+        state.completed = [];
+        state.failed = [];
+        state.isPaused = false;
+        state.limiterCount = 0;
+        state.limiterWindowEndsAt = 0;
+        state.nextStalledSweepAt = 0;
+        state.events.length = 0;
+      }),
+  };
+  return backend;
+}
+
+function createJob(state: MemoryQueue, newJob: NewJob, now: number): StoredJob {
+  const sequence = state.sequence++;
+  const isDelayed = newJob.delayMs > 0;
+  return {
+    id: newJob.id,
+    data: newJob.data,
+    state: isDelayed ? JobState.DELAYED : JobState.WAITING,
+    priority: newJob.priority,
+    options: newJob.options,
+    attemptsMade: 0,
+    attemptsStarted: 0,
+    stalledCount: 0,
+    createdAt: now,
+    processAt: isDelayed ? now + newJob.delayMs : undefined,
+    processedAt: undefined,
+    finishedAt: undefined,
+    result: undefined,
+    failedReason: undefined,
+    progress: undefined,
+    traceContext: newJob.traceContext,
+    score: newJob.priority * PRIORITY_SHIFT + sequence,
+    lockToken: undefined,
+    lockExpiresAt: 0,
+  };
+}
+
+function toRecord(job: StoredJob): JobRecord {
+  const { score: _score, lockToken: _lockToken, lockExpiresAt: _lockExpiresAt, ...record } = job;
+  return { ...record };
+}
+
+function isLockHeld(job: StoredJob, token: string, now: number): boolean {
+  return job.state === JobState.ACTIVE && job.lockToken === token && job.lockExpiresAt > now;
+}
+
+function clearLock(job: StoredJob): void {
+  job.lockToken = undefined;
+  job.lockExpiresAt = 0;
+}
+
+function finish(state: MemoryQueue, job: StoredJob, now: number): void {
+  state.active.delete(job.id);
+  clearLock(job);
+  job.attemptsMade += 1;
+  job.finishedAt = now;
+}
+
+function failJob(state: MemoryQueue, job: StoredJob, reason: string, retention: Retention, now: number): void {
+  finish(state, job, now);
+  job.state = JobState.FAILED;
+  job.failedReason = reason;
+  state.failed.push(job.id);
+  emit(state, QueueEventType.FAILED, job.id, reason, now);
+  applyRetention(state, 'failed', retention, now);
+}
+
+function insertSorted(jobs: Array<StoredJob>, job: StoredJob, key: (job: StoredJob) => number): void {
+  let low = 0;
+  let high = jobs.length;
+  const value = key(job);
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    const other = jobs[middle];
+    if (other !== undefined && key(other) <= value) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  jobs.splice(low, 0, job);
+}
+
+function insertReady(state: MemoryQueue, job: StoredJob): void {
+  insertSorted(state.ready, job, (stored) => stored.score);
+}
+
+function insertDelayed(state: MemoryQueue, job: StoredJob): void {
+  // Due time first; the score only breaks ties, so it is scaled below a millisecond.
+  insertSorted(state.delayed, job, (stored) => (stored.processAt ?? 0) + stored.score / 2 ** 60);
+}
+
+function promoteDue(state: MemoryQueue, now: number): void {
+  while (state.delayed[0] !== undefined && (state.delayed[0].processAt ?? 0) <= now) {
+    const job = state.delayed.shift();
+    if (job !== undefined) {
+      job.state = JobState.WAITING;
+      insertReady(state, job);
+    }
+  }
+}
+
+/** Counts this claim against the limiter. Returns 0 when allowed, or the milliseconds until the window resets. */
+function takeRateLimitSlot(state: MemoryQueue, limiter: Limiter, now: number): number {
+  if (now >= state.limiterWindowEndsAt) {
+    state.limiterWindowEndsAt = now + limiter.durationMs;
+    state.limiterCount = 0;
+  }
+  if (state.limiterCount >= limiter.max) {
+    return state.limiterWindowEndsAt - now;
+  }
+  state.limiterCount += 1;
+  return 0;
+}
+
+function wakeIfReady(state: MemoryQueue): void {
+  if (state.ready.length > 0) {
+    wake(state);
+  }
+}
+
+function wake(state: MemoryQueue): void {
+  if (!state.isPaused) {
+    Queue.offerUnsafe(state.marker, undefined);
+  }
+}
+
+/** Removes a job from whichever collection holds it. */
+function detach(state: MemoryQueue, job: StoredJob): void {
+  state.ready = state.ready.filter((stored) => stored !== job);
+  state.delayed = state.delayed.filter((stored) => stored !== job);
+  state.active.delete(job.id);
+  state.completed = state.completed.filter((id) => id !== job.id);
+  state.failed = state.failed.filter((id) => id !== job.id);
+}
+
+function applyRetention(state: MemoryQueue, list: 'completed' | 'failed', retention: Retention, now: number): void {
+  if (retention === false) {
+    return;
+  }
+  const ids = state[list];
+  const removed = new Set<string>();
+  if (retention === true) {
+    const last = ids.at(-1);
+    if (last !== undefined) {
+      removed.add(last);
+    }
+  } else {
+    if (retention.age !== undefined) {
+      const cutoff = now - retention.age;
+      for (const id of ids) {
+        const finishedAt = state.jobs.get(id)?.finishedAt ?? 0;
+        if (finishedAt >= cutoff) {
+          break;
+        }
+        removed.add(id);
+      }
+    }
+    if (retention.count !== undefined) {
+      const keep = Math.max(0, Math.floor(retention.count));
+      for (const id of ids.slice(0, Math.max(0, ids.length - keep))) {
+        removed.add(id);
+      }
+    }
+  }
+  if (removed.size > 0) {
+    state[list] = ids.filter((id) => !removed.has(id));
+    for (const id of removed) {
+      state.jobs.delete(id);
+    }
+  }
+}
+
+function emit(
+  state: MemoryQueue,
+  type: QueueEventType,
+  jobId: string | undefined,
+  detail: string | undefined,
+  now: number,
+): void {
+  const event: QueueEvent = { id: String(state.nextEventId++), type, jobId, detail, timestamp: now };
+  state.events.push(event);
+  if (state.events.length > MAX_EVENTS) {
+    state.events.shift();
+  }
+  for (const listener of state.listeners) {
+    listener(event);
+  }
+}

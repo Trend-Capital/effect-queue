@@ -1,0 +1,340 @@
+import { Effect, Layer, Option, Stream } from 'effect';
+import { Redis } from 'effect/persistence';
+import { stalledReason } from './backend.util.ts';
+import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
+import type { ClaimResult, QueueBackendShape, RemoveResult } from './queue-backend.service.ts';
+import * as Lua from './redis.lua.ts';
+import type { RetentionArgs } from './redis.lua.ts';
+import type { JobRecord, QueueEvent, QueueEventType, Retention, StoredJobOptions } from '../job/job.type.ts';
+import { JobState } from '../job/job.type.ts';
+
+const EVENT_BLOCK_MS = 5_000;
+const EVENT_BATCH = 100;
+
+export type RedisBackendOptions = {
+  /** Prepended to every key. Defaults to `eq`. */
+  readonly prefix?: string | undefined;
+};
+
+/**
+ * `QueueBackend` on Effect's portable `Redis` service. Provide `BunRedis.layer` (from `@effect/platform-bun`) or
+ * `NodeRedis.layer` (from `@effect/platform-node`) to choose the client.
+ *
+ * Each worker's blocking wait and each event stream holds one connection from `Redis.reserve`, so size the client's
+ * `maxConnections` (default 10) to cover them.
+ */
+export function layer(options: RedisBackendOptions = {}): Layer.Layer<QueueBackend, never, Redis.Redis> {
+  return Layer.effect(
+    QueueBackend,
+    Effect.map(Effect.service(Redis.Redis), (redis) => makeRedisBackend(redis, options.prefix ?? 'eq')),
+  );
+}
+
+function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): QueueBackendShape {
+  // The braces form a hash tag, so a queue's keys would share a slot on a cluster.
+  const prefixOf = (queue: string) => `${rootPrefix}:{${queue}}:`;
+
+  function run<A, R>(
+    effect: Effect.Effect<A, Redis.RedisError, R>,
+    action: string,
+  ): Effect.Effect<A, QueueBackendError, R> {
+    return Effect.mapError(
+      effect,
+      (error) => new QueueBackendError({ message: `Redis backend failed to ${action}`, cause: error.cause }),
+    );
+  }
+
+  function settled(id: string) {
+    return (held: number): Effect.Effect<void, LockLostError> =>
+      held === 1 ? Effect.void : Effect.fail(new LockLostError({ jobId: id }));
+  }
+
+  const addScript = redis.eval(Lua.add);
+  const claimScript = redis.eval(Lua.claim);
+  const completeScript = redis.eval(Lua.complete);
+  const retryScript = redis.eval(Lua.retry);
+  const failScript = redis.eval(Lua.fail);
+  const extendLocksScript = redis.eval(Lua.extendLocks);
+  const updateProgressScript = redis.eval(Lua.updateProgress);
+  const recoverStalledScript = redis.eval(Lua.recoverStalled);
+  const getJobScript = redis.eval(Lua.getJob);
+  const getJobsScript = redis.eval(Lua.getJobs);
+  const getCountsScript = redis.eval(Lua.getCounts);
+  const setPausedScript = redis.eval(Lua.setPaused);
+  const removeScript = redis.eval(Lua.remove);
+  const retryJobScript = redis.eval(Lua.retryJob);
+  const obliterateScript = redis.eval(Lua.obliterate);
+
+  return {
+    time: () =>
+      run(redis.send<ReadonlyArray<string | number>>('TIME'), 'read the clock').pipe(
+        Effect.map(([seconds, micros]) => Number(seconds) * 1000 + Math.floor(Number(micros) / 1000)),
+      ),
+
+    add: (queue, jobs) => {
+      if (jobs.length === 0) {
+        return Effect.succeed([]);
+      }
+      const args = jobs.flatMap((job) => [
+        job.id,
+        job.data,
+        JSON.stringify(job.options),
+        Math.floor(job.priority),
+        whole(job.delayMs),
+        job.traceContext ?? '',
+      ]);
+      return run(addScript(prefixOf(queue), args), 'add jobs').pipe(
+        Effect.map((duplicates) => jobs.map((job, i) => ({ id: job.id, isDuplicate: Number(duplicates[i]) === 1 }))),
+      );
+    },
+
+    claim: (queue, { limiter, lockMs, token }) =>
+      run(
+        claimScript(
+          prefixOf(queue),
+          token,
+          Math.max(1, whole(lockMs)),
+          limiter === undefined ? 0 : Math.max(1, Math.floor(limiter.max)),
+          limiter === undefined ? 0 : Math.max(1, whole(limiter.durationMs)),
+        ),
+        'claim a job',
+      ).pipe(Effect.map(parseClaim)),
+
+    waiter: (queue) =>
+      Effect.map(run(redis.reserve, 'reserve a connection'), (connection) => ({
+        await: (timeoutMs) =>
+          run(
+            connection.send('BLPOP', `${prefixOf(queue)}marker`, (Math.max(timeoutMs, 10) / 1000).toFixed(3)),
+            'wait for work',
+          ).pipe(Effect.asVoid),
+      })),
+
+    complete: (queue, { id, result, retention, token }) =>
+      run(completeScript(prefixOf(queue), id, token, result, retentionArgs(retention)), 'complete a job').pipe(
+        Effect.flatMap(settled(id)),
+      ),
+
+    retry: (queue, { delayMs, id, isAttempt, reason, token }) =>
+      run(retryScript(prefixOf(queue), id, token, whole(delayMs), reason ?? '', isAttempt), 'retry a job').pipe(
+        Effect.flatMap(settled(id)),
+      ),
+
+    fail: (queue, { id, reason, retention, token }) =>
+      run(failScript(prefixOf(queue), id, token, reason, retentionArgs(retention)), 'fail a job').pipe(
+        Effect.flatMap(settled(id)),
+      ),
+
+    extendLocks: (queue, locks, lockMs) =>
+      locks.length === 0
+        ? Effect.succeed([])
+        : run(
+            extendLocksScript(
+              prefixOf(queue),
+              Math.max(1, whole(lockMs)),
+              locks.flatMap((lock) => [lock.id, lock.token]),
+            ),
+            'extend locks',
+          ).pipe(Effect.map((lost) => lost.map(String))),
+
+    updateProgress: (queue, { id, progress, token }) =>
+      run(updateProgressScript(prefixOf(queue), id, token, progress), 'update progress').pipe(
+        Effect.flatMap(settled(id)),
+      ),
+
+    recoverStalled: (queue, { intervalMs, maxStalledCount }) =>
+      run(
+        recoverStalledScript(
+          prefixOf(queue),
+          Math.max(0, Math.floor(maxStalledCount)),
+          Math.max(1, whole(intervalMs)),
+          stalledReason(maxStalledCount),
+        ),
+        'recover stalled jobs',
+      ).pipe(Effect.map(([requeued, failed]) => ({ requeued: requeued.map(String), failed: failed.map(String) }))),
+
+    getJob: (queue, id) =>
+      run(getJobScript(prefixOf(queue), id), 'read a job').pipe(
+        Effect.map((fields) => (fields.length === 0 ? Option.none() : Option.some(parseJob(fields)))),
+      ),
+
+    getJobs: (queue, state, { limit, offset }) =>
+      limit <= 0
+        ? Effect.succeed([])
+        : run(
+            getJobsScript(prefixOf(queue), state, Math.max(0, Math.floor(offset)), Math.floor(limit)),
+            'list jobs',
+          ).pipe(Effect.map((jobs) => jobs.map(parseJob))),
+
+    getCounts: (queue) =>
+      run(getCountsScript(prefixOf(queue)), 'count jobs').pipe(
+        Effect.map(([waiting, delayed, active, completed, failed]) => ({
+          [JobState.WAITING]: Number(waiting),
+          [JobState.DELAYED]: Number(delayed),
+          [JobState.ACTIVE]: Number(active),
+          [JobState.COMPLETED]: Number(completed),
+          [JobState.FAILED]: Number(failed),
+        })),
+      ),
+
+    pause: (queue) => run(setPausedScript(prefixOf(queue), true), 'pause the queue'),
+    resume: (queue) => run(setPausedScript(prefixOf(queue), false), 'resume the queue'),
+    isPaused: (queue) =>
+      run(redis.send<string | null>('HGET', `${prefixOf(queue)}meta`, 'paused'), 'read the paused flag').pipe(
+        Effect.map((paused) => paused === '1'),
+      ),
+
+    remove: (queue, id) =>
+      run(removeScript(prefixOf(queue), id), 'remove a job').pipe(Effect.map((result) => result as RemoveResult)),
+
+    retryJob: (queue, id) =>
+      run(retryJobScript(prefixOf(queue), id), 'retry a failed job').pipe(Effect.map((moved) => moved === 1)),
+
+    events: (queue, options) => {
+      const streamKey = `${prefixOf(queue)}events`;
+      return Stream.unwrap(
+        Effect.gen(function* () {
+          const connection = yield* run(redis.reserve, 'reserve a connection');
+          let lastId = options?.after ?? (yield* latestEventId(connection, streamKey));
+          // Suspended so each read sends the latest `lastId`.
+          const read = Effect.suspend(() =>
+            connection.send(
+              'XREAD',
+              'COUNT',
+              String(EVENT_BATCH),
+              'BLOCK',
+              String(EVENT_BLOCK_MS),
+              'STREAMS',
+              streamKey,
+              lastId,
+            ),
+          ).pipe(
+            (effect) => run(effect, 'read events'),
+            Effect.map((reply) => {
+              const events = parseStreamReply(reply);
+              const last = events.at(-1);
+              if (last !== undefined) {
+                lastId = last.id;
+              }
+              return events;
+            }),
+          );
+          return Stream.fromEffectRepeat(read).pipe(Stream.flatMap(Stream.fromIterable));
+        }),
+      );
+    },
+
+    obliterate: (queue) => run(obliterateScript(prefixOf(queue)), 'obliterate the queue'),
+  };
+
+  function latestEventId(connection: Redis.Connection, streamKey: string): Effect.Effect<string, QueueBackendError> {
+    return run(connection.send<unknown>('XREVRANGE', streamKey, '+', '-', 'COUNT', '1'), 'read the last event').pipe(
+      Effect.map((reply) => {
+        const [entry] = Array.isArray(reply) ? reply : [];
+        return Array.isArray(entry) && typeof entry[0] === 'string' ? entry[0] : '0-0';
+      }),
+    );
+  }
+}
+
+/**
+ * Scripts pass these values to Redis commands that only take integers, and a script that errors partway is not
+ * rolled back. So every number is made a whole, non-negative value before it reaches Lua.
+ */
+function whole(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.ceil(value)) : 0;
+}
+
+function retentionArgs(retention: Retention): RetentionArgs {
+  if (retention === true) {
+    return ['remove', -1, -1];
+  }
+  if (retention === false) {
+    return ['keep', -1, -1];
+  }
+  const count = retention.count === undefined ? -1 : Math.max(0, Math.floor(retention.count));
+  const age = retention.age === undefined ? -1 : whole(retention.age);
+  return ['limit', count, age];
+}
+
+function parseClaim(reply: ReadonlyArray<string | number>): ClaimResult {
+  const [tag, ...rest] = reply;
+  switch (tag) {
+    case 'paused':
+      return { _tag: 'Paused' };
+    case 'empty': {
+      const next = Number(rest[0]);
+      return { _tag: 'Empty', nextDelayedInMs: next < 0 ? undefined : next };
+    }
+    case 'limited':
+      return { _tag: 'RateLimited', retryInMs: Number(rest[0]) };
+    default:
+      return { _tag: 'Claimed', job: parseJob(rest) };
+  }
+}
+
+function toFieldMap(fields: ReadonlyArray<unknown>): Map<string, string> {
+  const map = new Map<string, string>();
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    map.set(String(fields[i]), String(fields[i + 1]));
+  }
+  return map;
+}
+
+function parseJob(fields: ReadonlyArray<string | number>): JobRecord {
+  const map = toFieldMap(fields);
+  const text = (field: string) => map.get(field);
+  const number = (field: string) => Number(map.get(field) ?? 0);
+  const optionalNumber = (field: string) => (map.has(field) ? Number(map.get(field)) : undefined);
+  return {
+    id: text('id') ?? '',
+    data: text('data') ?? 'null',
+    state: (text('state') ?? JobState.WAITING) as JobState,
+    priority: number('priority'),
+    options: JSON.parse(text('options') ?? '{}') as StoredJobOptions,
+    attemptsMade: number('attemptsMade'),
+    attemptsStarted: number('attemptsStarted'),
+    stalledCount: number('stalledCount'),
+    createdAt: number('createdAt'),
+    processAt: optionalNumber('processAt'),
+    processedAt: optionalNumber('processedAt'),
+    finishedAt: optionalNumber('finishedAt'),
+    result: text('result'),
+    failedReason: text('failedReason'),
+    progress: text('progress'),
+    traceContext: text('trace'),
+  };
+}
+
+/**
+ * Parses an XREAD reply. RESP2 clients return `[[key, entries]]`; Bun speaks RESP3 and returns `{ key: entries }`.
+ * Each entry is `[id, [field, value, ...]]` in both.
+ */
+function parseStreamReply(reply: unknown): ReadonlyArray<QueueEvent> {
+  if (reply == null || typeof reply !== 'object') {
+    return [];
+  }
+  const streams: ReadonlyArray<unknown> = Array.isArray(reply) ? reply : Object.entries(reply);
+  return streams.flatMap((stream) => {
+    const entries: unknown = Array.isArray(stream) ? stream[1] : undefined;
+    return Array.isArray(entries) ? entries.flatMap(parseStreamEntry) : [];
+  });
+}
+
+function parseStreamEntry(entry: unknown): ReadonlyArray<QueueEvent> {
+  if (!Array.isArray(entry) || typeof entry[0] !== 'string') {
+    return [];
+  }
+  const rawFields: unknown = entry[1];
+  const fields = Array.isArray(rawFields)
+    ? toFieldMap(rawFields)
+    : new Map(Object.entries((rawFields ?? {}) as Record<string, unknown>).map(([k, v]) => [k, String(v)]));
+  return [
+    {
+      id: entry[0],
+      type: fields.get('type') as QueueEventType,
+      jobId: fields.get('job'),
+      detail: fields.get('detail'),
+      timestamp: Number(fields.get('at') ?? 0),
+    },
+  ];
+}

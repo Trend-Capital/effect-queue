@@ -1,0 +1,55 @@
+# Coding standards
+
+Conventions that lint and the type checker do not enforce.
+
+## Files and naming
+
+- **File names are kebab-case with a `.role` suffix**: `job.worker.ts`, `queue-backend.service.ts`, `redis.lua.ts`,
+  `backoff.util.ts`. Roles in use: `service` (an Effect service tag and its contract), `backend` (a `QueueBackend`
+  implementation), `definition`, `worker`, `scheduler`, `sandbox`, `lua`, `type`, `error`, `metric`, `util`, and
+  `spec` / `conformance` / `fixture` / `entry` in tests.
+- **Types sit beside their module** in `x.type.ts`. An error class is defined in the file that throws it; errors that
+  user code throws (`UnrecoverableError`, `RetryLaterError`) live in `job/job.error.ts`.
+- **Data shapes are `type`s.** An `interface` is a contract with an `I` prefix and only lives in an `x.interface.ts`
+  file. Effect service shapes are `type`s passed to `Context.Service`.
+- **Pure helpers go in a co-located `<name>.util.ts`**, with a co-located `<name>.util.spec.ts`.
+- **Names are singular** throughout: files, folders, enums.
+- **Queue names are noun-first**: `email-send`.
+- **Enums are string-valued TS `enum`s** with a singular name and UPPER_CASE members (`JobState.WAITING`).
+- **Module-level literal constants are UPPER_SNAKE.**
+- **Booleans read as questions**: `isPaused`, `hasReady`, `canRetry`. This applies to variables and to fields we define.
+- **A `Schema` is PascalCase and shares its type's name**: `const Email = Schema.Struct(...)`,
+  `type Email = typeof Email.Type`.
+
+## Syntax and libraries
+
+- **Declare top-level functions with `function`**, not `const x = () =>`.
+- **`Effect.gen` for doing, `pipe` for building.**
+- **The library imports only `effect`.** Platform packages (`@effect/platform-bun`, `@effect/platform-node`) are for
+  tests and examples. Anything platform-specific reaches the library as a layer: `Redis.Redis`,
+  `Worker.WorkerPlatform`, `WorkerRunner.WorkerRunnerPlatform`.
+- **Bound every fan-out**: `Effect.forEach` with `concurrency` wherever a list has unknown length.
+- **Read the source of Effect for the installed version** before relying on an API (see `~/.claude/CLAUDE.md`).
+
+## Backends
+
+- **Every state transition is one atomic operation**: one Lua script in Redis, one synchronous block in memory.
+- **Time comes from the store** (`TIME` in Lua, `Clock` in memory), never from the caller.
+- **Settlements check the lock token** and fail with `LockLostError` when it no longer holds the job.
+- **Payloads are opaque strings in the store.** Never parse them in Lua.
+- **Numbers written from Lua go through `int()`**: Lua's default number format drops digits.
+- **A new backend passes `test/backend/backend.conformance.ts` unchanged.**
+
+## Errors and logging
+
+- **The worker never dies from a backend error.** It logs, backs off and carries on; the stalled sweep recovers
+  anything it could not settle.
+- **Log with `Effect.log*` and annotations** (`queue`, `workerId`, `jobId`), never `console`.
+
+## Tests
+
+- **Test against real infrastructure.** Backend and worker tests run on memory and on Redis through both BunRedis and
+  NodeRedis; sandbox tests run on BunWorker, Node worker_threads and Node child processes. Keep co-located `*.spec.ts`
+  unit tests for pure logic.
+- **Each test uses its own queue name** (`uniqueQueueName`), so tests can share a Redis.
+- **Test names are present tense**: `it('retries a failing handler, then completes', ...)`.

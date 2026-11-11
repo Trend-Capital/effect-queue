@@ -1,0 +1,84 @@
+import { Duration, Effect, Layer } from 'effect';
+import type { Schema } from 'effect';
+import { nextFireTime } from './job-schedule.util.ts';
+import type { JobSchedule } from './job-schedule.util.ts';
+import { QueueBackend } from '../backend/queue-backend.service.ts';
+import type { DispatchOptions } from '../job/job.type.ts';
+import type { JobQueue } from '../queue/job-queue.definition.ts';
+
+const ERROR_RETRY_DELAY = Duration.seconds(1);
+
+export type JobSchedulerOptions<Payload> = JobSchedule & {
+  /**
+   * Names the scheduler. Each run is dispatched with the job id `<id>:<fire time in epoch ms>`, so schedulers with
+   * the same id in any number of processes dispatch each run once.
+   */
+  readonly id: string;
+  /** The payload of every run, or a function from the run's fire time to its payload. */
+  readonly payload: Payload | ((firesAt: Date) => Payload);
+  /** Options for every run's job. The scheduler sets `jobId` and `delay`. */
+  readonly options?: Omit<DispatchOptions, 'jobId' | 'delay'> | undefined;
+};
+
+/**
+ * Dispatches a job for every fire time of a cron expression or interval, until interrupted. Each run is dispatched
+ * as a delayed job one fire time ahead, so workers pick it up on time and it survives the scheduler's process
+ * stopping.
+ *
+ * Run it in as many processes as you like (next to every worker, say): each run's job id is
+ * `<id>:<fire time in epoch ms>`, and dispatching an existing id is a no-op. Fire times are computed from the
+ * store's clock, so hosts with skewed clocks agree.
+ *
+ * A run becomes due at its fire time plus the round trip between reading the store clock and dispatching it,
+ * typically a few milliseconds. Fire times that pass while no scheduler is running are skipped, not caught up.
+ *
+ * With `removeOnComplete: true`, a scheduler that starts within a round trip of a run can dispatch that run again
+ * after it finished and was removed. Keep any other retention (the default keeps the newest 1000) when several
+ * processes run the scheduler.
+ *
+ * Throws a RangeError for an invalid schedule or id, before it starts.
+ */
+export function run<P extends Schema.Constraint, Res extends Schema.Constraint>(
+  queue: JobQueue<P, Res>,
+  options: JobSchedulerOptions<P['Type']>,
+): Effect.Effect<never, never, QueueBackend | P['EncodingServices']> {
+  const next = nextFireTime(options);
+  if (options.id.length === 0 || !options.id.isWellFormed()) {
+    throw new RangeError('JobScheduler: id must be a non-empty, well-formed string');
+  }
+  const payloadAt = (firesAt: number): P['Type'] =>
+    typeof options.payload === 'function'
+      ? (options.payload as (firesAt: Date) => P['Type'])(new Date(firesAt))
+      : options.payload;
+
+  return Effect.gen(function* () {
+    const backend = yield* QueueBackend;
+    // The latest fire time dispatched, so a store clock that reads slightly early never schedules a run twice.
+    let lastFiresAt = 0;
+
+    const scheduleNext = Effect.gen(function* () {
+      const now = yield* backend.time(queue.name);
+      const firesAt = next(Math.max(now, lastFiresAt));
+      const delay = Duration.millis(firesAt - now);
+      yield* queue.dispatch(payloadAt(firesAt), { ...options.options, jobId: `${options.id}:${firesAt}`, delay });
+      lastFiresAt = firesAt;
+      yield* Effect.logDebug('Scheduled the next run').pipe(Effect.annotateLogs({ firesAt }));
+      // Once this run fires, schedule the one after it.
+      yield* Effect.sleep(delay);
+    }).pipe(
+      Effect.catch((error) =>
+        Effect.logError('Failed to schedule the next run', error).pipe(Effect.andThen(Effect.sleep(ERROR_RETRY_DELAY))),
+      ),
+    );
+
+    return yield* Effect.forever(scheduleNext);
+  }).pipe(Effect.annotateLogs({ queue: queue.name, scheduler: options.id }));
+}
+
+/** `run` as a layer: the scheduler starts when the layer is built and stops when it is released. */
+export function layer<P extends Schema.Constraint, Res extends Schema.Constraint>(
+  queue: JobQueue<P, Res>,
+  options: JobSchedulerOptions<P['Type']>,
+): Layer.Layer<never, never, QueueBackend | P['EncodingServices']> {
+  return Layer.effectDiscard(Effect.forkScoped(run(queue, options)));
+}

@@ -1,0 +1,1055 @@
+import { Clock, Duration, Effect, Layer, Option, Queue, Stream } from 'effect';
+import type { Scope } from 'effect';
+import { SqlClient } from 'effect/sql';
+import type { SqlError, Statement } from 'effect/sql';
+import { stalledReason } from './backend.util.ts';
+import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
+import type { ClaimResult, QueueBackendShape, RemoveResult, StalledResult, Waiter } from './queue-backend.service.ts';
+import { toMillis } from '../job/job-options.util.ts';
+import type { JobRecord, QueueEvent, Retention, StoredJobOptions } from '../job/job.type.ts';
+import { JobState, QueueEventType } from '../job/job.type.ts';
+
+const MAX_EVENTS = 10_000;
+/** Events are trimmed when an inserted event id is a multiple of this, so trimming stays approximate and cheap. */
+const TRIM_EVERY = 500;
+const EVENT_BATCH = 100;
+/** Bounds the rows one transition touches, like the Redis scripts' `LIMIT 0 1000`. */
+const BATCH = 1_000;
+const DEFAULT_POLL_INTERVAL_MS = 500;
+
+/** The store clock in epoch milliseconds. `clock_timestamp()`, unlike `now()`, is not frozen at transaction start. */
+const NOW_MS = 'floor(extract(epoch from clock_timestamp()) * 1000)::bigint';
+
+const JOB_COLUMNS = [
+  'id',
+  'state',
+  'data',
+  'options',
+  'priority',
+  'attempts_made',
+  'attempts_started',
+  'stalled_count',
+  'created_at',
+  'process_at',
+  'processed_at',
+  'finished_at',
+  'result',
+  'failed_reason',
+  'progress',
+  'trace_context',
+];
+
+export type PostgresBackendOptions = {
+  /** Prepended to every table, index, sequence and notification channel. Defaults to `eq_`. */
+  readonly prefix?: string | undefined;
+  /**
+   * How often an event stream polls for new events, and how often a waiter polls for work when the client cannot
+   * `LISTEN`. Defaults to 500 milliseconds.
+   */
+  readonly pollInterval?: Duration.Input | undefined;
+};
+
+/** Postgres returns `int8` as `bigint` and `int4` as `number`. */
+type Int = bigint | number | string;
+
+type JobRow = {
+  readonly id: string;
+  readonly state: string;
+  readonly data: string;
+  readonly options: string;
+  readonly priority: Int;
+  readonly attempts_made: Int;
+  readonly attempts_started: Int;
+  readonly stalled_count: Int;
+  readonly created_at: Int;
+  readonly process_at: Int | null;
+  readonly processed_at: Int | null;
+  readonly finished_at: Int | null;
+  readonly result: string | null;
+  readonly failed_reason: string | null;
+  readonly progress: string | null;
+  readonly trace_context: string | null;
+};
+
+type EventRow = {
+  readonly xid: string;
+  readonly id: Int;
+  readonly type: string;
+  readonly job_id: string | null;
+  readonly detail: string | null;
+  readonly at: Int;
+};
+
+type NewEvent = {
+  readonly type: QueueEventType;
+  readonly jobId?: string | undefined;
+  readonly detail?: string | undefined;
+};
+
+/** Position in the event table: events are read in `(xid, id)` order. */
+type EventCursor = { readonly xid: string; readonly id: string };
+
+type Listen = (channel: string) => Effect.Effect<Queue.Dequeue<unknown, unknown>, unknown, Scope.Scope>;
+
+type Names = {
+  readonly prefix: string;
+  readonly sequence: string;
+  readonly queue: string;
+  readonly job: string;
+  readonly event: string;
+  readonly indexes: {
+    readonly jobWaiting: string;
+    readonly jobDelayed: string;
+    readonly jobActive: string;
+    readonly jobFinished: string;
+    readonly eventRead: string;
+    readonly eventTrim: string;
+  };
+};
+
+/**
+ * `QueueBackend` on Effect's portable `SqlClient`, for **Postgres only** (it uses `FOR UPDATE SKIP LOCKED`,
+ * `pg_notify`, `xid8` and `clock_timestamp()`). Provide `PgClient.layer` from `@effect/sql-pg`. Tables are created
+ * at layer build when missing.
+ *
+ * `add` runs on the `SqlClient` in context, so dispatching inside `sql.withTransaction` writes the job in that
+ * transaction: workers never see it, and are never woken for it, unless the transaction commits.
+ *
+ * Waiters `LISTEN` when the client has a `listen` method (`PgClient` does), holding one pooled connection each.
+ * Otherwise they poll every `pollInterval`. Event streams poll every `pollInterval`; an event becomes readable once
+ * every transaction that began writing before it has ended, so a long transaction delays events but never loses one.
+ */
+export function layer(
+  options: PostgresBackendOptions = {},
+): Layer.Layer<QueueBackend, QueueBackendError, SqlClient.SqlClient> {
+  const prefix = options.prefix ?? 'eq_';
+  const pollMs = options.pollInterval === undefined ? DEFAULT_POLL_INTERVAL_MS : toMillis(options.pollInterval);
+  if (pollMs === undefined || pollMs < 1) {
+    throw new RangeError(
+      `PostgresBackend: pollInterval must be a finite duration of at least 1ms, got ${String(options.pollInterval)}`,
+    );
+  }
+  const names = tableNames(prefix);
+  return Layer.effect(
+    QueueBackend,
+    Effect.gen(function* () {
+      const client = yield* SqlClient.SqlClient;
+      const sql = client.withoutTransforms();
+      yield* run(createSchema(sql, names), 'create its tables');
+      return makePostgresBackend(sql, names, listenOf(client), pollMs);
+    }),
+  );
+}
+
+function makePostgresBackend(
+  sql: SqlClient.SqlClient,
+  names: Names,
+  listen: Listen | undefined,
+  pollMs: number,
+): QueueBackendShape {
+  const jobTable = sql(names.job);
+  const queueTable = sql(names.queue);
+  const eventTable = sql(names.event);
+  const sequence = quoteIdentifier(names.sequence);
+  const now = sql.literal(NOW_MS);
+  const columns = (alias: string) => sql.literal(JOB_COLUMNS.map((column) => `${alias}.${column}`).join(', '));
+
+  const readNow = Effect.map(sql<{ readonly now: Int }>`SELECT ${now} AS now`, ([row]) => Number(row?.now ?? 0));
+
+  function held(token: string, at: number): Statement.Fragment {
+    return sql`state = 'active' AND lock_token = ${token} AND lock_expires_at > ${at}`;
+  }
+
+  function emit(queue: string, at: number, events: ReadonlyArray<NewEvent>): Effect.Effect<void, SqlError.SqlError> {
+    if (events.length === 0) {
+      return Effect.void;
+    }
+    const input = JSON.stringify(
+      events.map((event, ord) => ({
+        ord,
+        type: event.type,
+        job_id: event.jobId ?? null,
+        detail: event.detail ?? null,
+      })),
+    );
+    return sql<{ readonly id: Int }>`
+      INSERT INTO ${eventTable} (queue, type, job_id, detail, at)
+      SELECT ${queue}, e.type, e.job_id, e.detail, ${at}
+      FROM json_to_recordset(${input}::json) AS e(ord integer, type text, job_id text, detail text)
+      ORDER BY e.ord
+      RETURNING id
+    `.pipe(
+      Effect.flatMap((rows) =>
+        rows.some((row) => Number(row.id) % TRIM_EVERY === 0) ? trimEvents(queue) : Effect.void,
+      ),
+    );
+  }
+
+  function trimEvents(queue: string): Effect.Effect<void, SqlError.SqlError> {
+    return Effect.asVoid(sql`
+      DELETE FROM ${eventTable}
+      WHERE queue = ${queue}
+      AND id <= (SELECT id FROM ${eventTable} WHERE queue = ${queue} ORDER BY id DESC OFFSET ${MAX_EVENTS} LIMIT 1)
+    `);
+  }
+
+  /** Notifies the queue's waiters, on commit, unless the queue is paused. */
+  function wake(queue: string, condition?: Statement.Fragment): Effect.Effect<void, SqlError.SqlError> {
+    return Effect.asVoid(sql`
+      SELECT count(*) AS woken FROM (
+        SELECT pg_notify(${channelOf(names.prefix, queue)}, '')
+        WHERE NOT EXISTS (SELECT 1 FROM ${queueTable} WHERE name = ${queue} AND is_paused)
+        ${condition === undefined ? sql`` : sql`AND ${condition}`}
+      ) AS notified
+    `);
+  }
+
+  const hasReadyOrDelayed = (queue: string) =>
+    sql`EXISTS (SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND state IN ('waiting', 'delayed'))`;
+
+  function applyRetention(
+    queue: string,
+    state: JobState.COMPLETED | JobState.FAILED,
+    id: string,
+    retention: Retention,
+    at: number,
+  ): Effect.Effect<void, SqlError.SqlError> {
+    if (retention === false) {
+      return Effect.void;
+    }
+    if (retention === true) {
+      return Effect.asVoid(sql`DELETE FROM ${jobTable} WHERE queue = ${queue} AND id = ${id}`);
+    }
+    const byAge =
+      retention.age === undefined
+        ? Effect.void
+        : sql`
+            DELETE FROM ${jobTable} WHERE queue = ${queue} AND state = ${state} AND id IN (
+              SELECT id FROM ${jobTable}
+              WHERE queue = ${queue} AND state = ${state} AND finished_at < ${at - whole(retention.age)}
+              ORDER BY finish_sequence
+              LIMIT ${BATCH}
+            )
+          `;
+    const byCount =
+      retention.count === undefined
+        ? Effect.void
+        : sql`
+            DELETE FROM ${jobTable} WHERE queue = ${queue} AND state = ${state} AND id IN (
+              SELECT id FROM ${jobTable}
+              WHERE queue = ${queue} AND state = ${state}
+              ORDER BY finish_sequence DESC
+              OFFSET ${Math.max(0, Math.floor(retention.count))}
+              LIMIT ${BATCH}
+            )
+          `;
+    return Effect.asVoid(Effect.andThen(byAge, byCount));
+  }
+
+  /** Runs a settlement that returns whether the lock held, failing with `LockLostError` when it did not. */
+  function settle(
+    id: string,
+    action: string,
+    transition: Effect.Effect<boolean, SqlError.SqlError>,
+  ): Effect.Effect<void, QueueBackendError | LockLostError> {
+    return run(sql.withTransaction(transition), action).pipe(
+      Effect.flatMap((isHeld) => (isHeld ? Effect.void : Effect.fail(new LockLostError({ jobId: id })))),
+    );
+  }
+
+  function finishJob(
+    queue: string,
+    options: {
+      readonly id: string;
+      readonly token: string;
+      readonly state: JobState.COMPLETED | JobState.FAILED;
+      readonly result: string | null;
+      readonly reason: string | null;
+      readonly retention: Retention;
+    },
+  ): Effect.Effect<boolean, SqlError.SqlError> {
+    const { id, reason, result, retention, state, token } = options;
+    return Effect.gen(function* () {
+      const at = yield* readNow;
+      const finished = yield* sql`
+        UPDATE ${jobTable}
+        SET state = ${state}, result = COALESCE(${result}, result), failed_reason = COALESCE(${reason}, failed_reason),
+          lock_token = NULL, lock_expires_at = NULL, attempts_made = attempts_made + 1, finished_at = ${at},
+          finish_sequence = nextval(${sequence}::regclass)
+        WHERE queue = ${queue} AND id = ${id} AND ${held(token, at)}
+        RETURNING id
+      `;
+      if (finished.length === 0) {
+        return false;
+      }
+      yield* emit(queue, at, [
+        state === JobState.COMPLETED
+          ? { type: QueueEventType.COMPLETED, jobId: id }
+          : { type: QueueEventType.FAILED, jobId: id, detail: reason ?? undefined },
+      ]);
+      yield* applyRetention(queue, state, id, retention, at);
+      return true;
+    });
+  }
+
+  function readEvents(queue: string, cursor: EventCursor): Effect.Effect<ReadonlyArray<EventRow>, SqlError.SqlError> {
+    // Only events from transactions older than every running one: none older can still appear, so a cursor that
+    // moves in (xid, id) order never skips an event that commits late.
+    return sql<EventRow>`
+      SELECT xid::text AS xid, id, type, job_id, detail, at FROM ${eventTable}
+      WHERE queue = ${queue}
+      AND (xid, id) > (${cursor.xid}::xid8, ${cursor.id}::bigint)
+      AND xid < pg_snapshot_xmin(pg_current_snapshot())
+      ORDER BY xid, id
+      LIMIT ${EVENT_BATCH}
+    `;
+  }
+
+  function latestCursor(queue: string): Effect.Effect<EventCursor, SqlError.SqlError> {
+    return Effect.map(
+      sql<{ readonly xid: string; readonly id: Int }>`
+        SELECT xid::text AS xid, id FROM ${eventTable}
+        WHERE queue = ${queue} AND xid < pg_snapshot_xmin(pg_current_snapshot())
+        ORDER BY xid DESC, id DESC
+        LIMIT 1
+      `,
+      ([row]) => (row === undefined ? { xid: '0', id: '0' } : { xid: row.xid, id: String(row.id) }),
+    );
+  }
+
+  /** Whether the queue may have work for a waiter that just started listening: not paused, and jobs to claim or schedule. */
+  function hasWork(queue: string): Effect.Effect<boolean, SqlError.SqlError> {
+    return Effect.map(
+      sql<{ readonly has_work: boolean }>`
+        SELECT ${hasReadyOrDelayed(queue)}
+        AND NOT EXISTS (SELECT 1 FROM ${queueTable} WHERE name = ${queue} AND is_paused) AS has_work
+      `,
+      ([row]) => row?.has_work === true,
+    );
+  }
+
+  /**
+   * Polls every `pollInterval` until the queue has a job to claim, or a delayed job due sooner than any there was
+   * when the wait began (so the worker can shorten its wait), or the timeout passes.
+   */
+  function pollForWork(queue: string, timeoutMs: number): Effect.Effect<void, SqlError.SqlError> {
+    const readWork = Effect.map(
+      sql<{ readonly is_paused: boolean | null; readonly has_ready: boolean; readonly next_due: Int | null }>`
+        WITH clock AS (SELECT ${now} AS now)
+        SELECT
+          (SELECT is_paused FROM ${queueTable} WHERE name = ${queue}) AS is_paused,
+          EXISTS (
+            SELECT 1 FROM ${jobTable}, clock
+            WHERE queue = ${queue} AND (state = 'waiting' OR (state = 'delayed' AND process_at <= clock.now))
+          ) AS has_ready,
+          (SELECT min(process_at) FROM ${jobTable} WHERE queue = ${queue} AND state = 'delayed') AS next_due
+      `,
+      ([row]) => ({
+        isPaused: row?.is_paused === true,
+        hasReady: row?.has_ready === true,
+        nextDue: row?.next_due == null ? undefined : Number(row.next_due),
+      }),
+    );
+    return Effect.gen(function* () {
+      const endsAt = (yield* Clock.currentTimeMillis) + Math.max(10, timeoutMs);
+      const initial = yield* readWork;
+      if (!initial.isPaused && initial.hasReady) {
+        return;
+      }
+      for (;;) {
+        const remaining = endsAt - (yield* Clock.currentTimeMillis);
+        if (remaining <= 0) {
+          return;
+        }
+        yield* Effect.sleep(Duration.millis(Math.min(pollMs, remaining)));
+        const work = yield* readWork;
+        const hasSoonerDelayed =
+          work.nextDue !== undefined && (initial.nextDue === undefined || work.nextDue < initial.nextDue);
+        if (!work.isPaused && (work.hasReady || hasSoonerDelayed)) {
+          return;
+        }
+      }
+    });
+  }
+
+  return {
+    time: () => run(readNow, 'read the clock'),
+
+    add: (queue, jobs) => {
+      if (jobs.length === 0) {
+        return Effect.succeed([]);
+      }
+      const input = JSON.stringify(
+        jobs.map((job, ord) => ({
+          ord,
+          id: job.id,
+          data: job.data,
+          options: JSON.stringify(job.options),
+          priority: Math.floor(job.priority),
+          delay_ms: whole(job.delayMs),
+          trace_context: job.traceContext ?? null,
+        })),
+      );
+      // One statement, so `add` is atomic on its own and joins the caller's transaction without a savepoint. It never
+      // locks the queue row, so a long caller transaction does not hold up claims. pg_notify is delivered on commit.
+      return run(
+        sql<{ readonly id: string }>`
+          WITH clock AS (SELECT ${now} AS now),
+          input AS (
+            SELECT i.*, clock.now
+            FROM json_to_recordset(${input}::json)
+              AS i(ord integer, id text, data text, options text, priority integer, delay_ms bigint, trace_context text)
+            CROSS JOIN clock
+            ORDER BY i.ord
+          ),
+          inserted AS (
+            INSERT INTO ${jobTable} (queue, id, state, data, options, priority, sequence, created_at, process_at, trace_context)
+            SELECT ${queue}, id, CASE WHEN delay_ms > 0 THEN 'delayed' ELSE 'waiting' END, data, options, priority,
+              nextval(${sequence}::regclass), now, CASE WHEN delay_ms > 0 THEN now + delay_ms END, trace_context
+            FROM input
+            ON CONFLICT (queue, id) DO NOTHING
+            RETURNING id, state, sequence, created_at, process_at
+          ),
+          events AS (
+            INSERT INTO ${eventTable} (queue, type, job_id, detail, at)
+            SELECT ${queue}, CASE WHEN state = 'delayed' THEN 'delayed' ELSE 'added' END, id,
+              CASE WHEN state = 'delayed' THEN (process_at - created_at)::text END, created_at
+            FROM (SELECT * FROM inserted ORDER BY sequence) AS ordered
+          ),
+          woken AS (
+            SELECT pg_notify(${channelOf(names.prefix, queue)}, '')
+            FROM (SELECT 1 FROM inserted LIMIT 1) AS any_inserted
+            WHERE NOT EXISTS (SELECT 1 FROM ${queueTable} WHERE name = ${queue} AND is_paused)
+          )
+          SELECT id, (SELECT count(*) FROM woken) AS woken FROM inserted
+        `,
+        'add jobs',
+      ).pipe(
+        Effect.map((rows) => {
+          const inserted = new Set(rows.map((row) => row.id));
+          const seen = new Set<string>();
+          return jobs.map((job) => {
+            const isNew = inserted.has(job.id) && !seen.has(job.id);
+            seen.add(job.id);
+            return { id: job.id, isDuplicate: !isNew };
+          });
+        }),
+      );
+    },
+
+    claim: (queue, { limiter, lockMs, token }) =>
+      run(
+        sql.withTransaction(
+          Effect.gen(function* (): Effect.fn.Return<ClaimResult, SqlError.SqlError> {
+            const [meta] = yield* sql<{ readonly now: Int; readonly is_paused: boolean | null }>`
+              SELECT ${now} AS now, (SELECT is_paused FROM ${queueTable} WHERE name = ${queue}) AS is_paused
+            `;
+            const at = Number(meta?.now ?? 0);
+            if (meta?.is_paused === true) {
+              return { _tag: 'Paused' };
+            }
+            yield* sql`
+              UPDATE ${jobTable} AS j SET state = 'waiting'
+              FROM (
+                SELECT id FROM ${jobTable}
+                WHERE queue = ${queue} AND state = 'delayed' AND process_at <= ${at}
+                ORDER BY process_at
+                LIMIT ${BATCH}
+                FOR UPDATE SKIP LOCKED
+              ) AS due
+              WHERE j.queue = ${queue} AND j.id = due.id
+            `;
+            const [next] = yield* sql<{ readonly id: string }>`
+              SELECT id FROM ${jobTable}
+              WHERE queue = ${queue} AND state = 'waiting'
+              ORDER BY priority, sequence
+              LIMIT 1
+              FOR UPDATE SKIP LOCKED
+            `;
+            if (next === undefined) {
+              const [delayed] = yield* sql<{ readonly due: Int | null }>`
+                SELECT min(process_at) AS due FROM ${jobTable} WHERE queue = ${queue} AND state = 'delayed'
+              `;
+              return {
+                _tag: 'Empty',
+                nextDelayedInMs: delayed?.due == null ? undefined : Math.max(0, Number(delayed.due) - at),
+              };
+            }
+            if (limiter !== undefined) {
+              const max = Math.max(1, Math.floor(limiter.max));
+              const windowEndsAt = at + Math.max(1, whole(limiter.durationMs));
+              // Upserting locks the queue row, so limited claims on one queue take their slots one at a time.
+              const [window] = yield* sql<{ readonly ends_at: Int; readonly count: Int }>`
+                INSERT INTO ${queueTable} AS q (name, limiter_window_ends_at, limiter_count)
+                VALUES (${queue}, ${windowEndsAt}, 1)
+                ON CONFLICT (name) DO UPDATE SET
+                  limiter_window_ends_at = CASE WHEN q.limiter_window_ends_at <= ${at} THEN ${windowEndsAt}
+                    ELSE q.limiter_window_ends_at END,
+                  limiter_count = CASE WHEN q.limiter_window_ends_at <= ${at} THEN 1 ELSE q.limiter_count + 1 END
+                RETURNING limiter_window_ends_at AS ends_at, limiter_count AS count
+              `;
+              if (window !== undefined && Number(window.count) > max) {
+                return { _tag: 'RateLimited', retryInMs: Math.max(1, Number(window.ends_at) - at) };
+              }
+            }
+            const [claimed] = yield* sql<JobRow>`
+              UPDATE ${jobTable} AS j
+              SET state = 'active', attempts_started = j.attempts_started + 1, processed_at = ${at},
+                lock_token = ${token}, lock_expires_at = ${at + Math.max(1, whole(lockMs))}
+              WHERE j.queue = ${queue} AND j.id = ${next.id}
+              RETURNING ${columns('j')}
+            `;
+            if (claimed === undefined) {
+              return { _tag: 'Empty', nextDelayedInMs: 0 };
+            }
+            yield* emit(queue, at, [{ type: QueueEventType.ACTIVE, jobId: claimed.id }]);
+            yield* wake(queue, sql`EXISTS (SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND state = 'waiting')`);
+            return { _tag: 'Claimed', job: toRecord(claimed) };
+          }),
+        ),
+        'claim a job',
+      ),
+
+    waiter: (queue) => {
+      if (listen === undefined) {
+        return Effect.succeed<Waiter>({ await: (timeoutMs) => run(pollForWork(queue, timeoutMs), 'poll for work') });
+      }
+      return Effect.map(run(listen(channelOf(names.prefix, queue)), 'listen for work'), (notifications): Waiter => {
+        // A job added before LISTEN took effect sent its notification to nobody, so the first wait checks the table.
+        let hasProbed = false;
+        return {
+          await: (timeoutMs) =>
+            Effect.gen(function* () {
+              const buffered = yield* run(Queue.clear(notifications), 'wait for work');
+              if (buffered.length > 0) {
+                return;
+              }
+              if (!hasProbed) {
+                hasProbed = true;
+                if (yield* run(hasWork(queue), 'check for work')) {
+                  return;
+                }
+              }
+              yield* run(
+                Queue.take(notifications).pipe(Effect.timeoutOption(Duration.millis(Math.max(10, timeoutMs)))),
+                'wait for work',
+              );
+            }),
+        };
+      });
+    },
+
+    complete: (queue, { id, result, retention, token }) =>
+      settle(
+        id,
+        'complete a job',
+        finishJob(queue, { id, token, state: JobState.COMPLETED, result, reason: null, retention }),
+      ),
+
+    retry: (queue, { delayMs, id, isAttempt, reason, token }) =>
+      settle(
+        id,
+        'retry a job',
+        Effect.gen(function* () {
+          const at = yield* readNow;
+          const delay = whole(delayMs);
+          const placement = delay > 0 ? sql`state = 'delayed', process_at = ${at + delay}` : sql`state = 'waiting'`;
+          const released = yield* sql`
+            UPDATE ${jobTable}
+            SET ${placement}, lock_token = NULL, lock_expires_at = NULL,
+              attempts_made = attempts_made + ${isAttempt ? 1 : 0}, failed_reason = COALESCE(${reason ?? null}, failed_reason)
+            WHERE queue = ${queue} AND id = ${id} AND ${held(token, at)}
+            RETURNING id
+          `;
+          if (released.length === 0) {
+            return false;
+          }
+          yield* emit(queue, at, [{ type: QueueEventType.RETRYING, jobId: id, detail: reason }]);
+          yield* wake(queue);
+          return true;
+        }),
+      ),
+
+    fail: (queue, { id, reason, retention, token }) =>
+      settle(
+        id,
+        'fail a job',
+        finishJob(queue, { id, token, state: JobState.FAILED, result: null, reason, retention }),
+      ),
+
+    extendLocks: (queue, locks, lockMs) => {
+      if (locks.length === 0) {
+        return Effect.succeed([]);
+      }
+      const input = JSON.stringify(locks.map((lock) => ({ id: lock.id, token: lock.token })));
+      return run(
+        sql<{ readonly id: string; readonly token: string }>`
+          WITH clock AS (SELECT ${now} AS now)
+          UPDATE ${jobTable} AS j SET lock_expires_at = clock.now + ${Math.max(1, whole(lockMs))}
+          FROM json_to_recordset(${input}::json) AS l(id text, token text), clock
+          WHERE j.queue = ${queue} AND j.id = l.id AND j.state = 'active' AND j.lock_token = l.token
+          AND j.lock_expires_at > clock.now
+          RETURNING j.id, j.lock_token AS token
+        `,
+        'extend locks',
+      ).pipe(
+        Effect.map((rows) => {
+          const extended = new Set(rows.map((row) => lockKey(row.id, row.token)));
+          return locks.filter((lock) => !extended.has(lockKey(lock.id, lock.token))).map((lock) => lock.id);
+        }),
+      );
+    },
+
+    updateProgress: (queue, { id, progress, token }) =>
+      settle(
+        id,
+        'update progress',
+        Effect.gen(function* () {
+          const at = yield* readNow;
+          const updated = yield* sql`
+            UPDATE ${jobTable} SET progress = ${progress}
+            WHERE queue = ${queue} AND id = ${id} AND ${held(token, at)}
+            RETURNING id
+          `;
+          if (updated.length === 0) {
+            return false;
+          }
+          yield* emit(queue, at, [{ type: QueueEventType.PROGRESS, jobId: id, detail: progress }]);
+          return true;
+        }),
+      ),
+
+    recoverStalled: (queue, { intervalMs, maxStalledCount }) =>
+      run(
+        sql.withTransaction(
+          Effect.gen(function* (): Effect.fn.Return<StalledResult, SqlError.SqlError> {
+            const at = yield* readNow;
+            // Claims the sweep for this interval; another worker's sweep within it leaves no row to return.
+            const sweep = yield* sql`
+              INSERT INTO ${queueTable} AS q (name, next_stalled_sweep_at)
+              VALUES (${queue}, ${at + Math.max(1, whole(intervalMs))})
+              ON CONFLICT (name) DO UPDATE SET next_stalled_sweep_at = EXCLUDED.next_stalled_sweep_at
+              WHERE q.next_stalled_sweep_at <= ${at}
+              RETURNING name
+            `;
+            if (sweep.length === 0) {
+              return { requeued: [], failed: [] };
+            }
+            const max = Math.max(0, Math.floor(maxStalledCount));
+            const reason = stalledReason(maxStalledCount);
+            const isOverLimit = sql`j.stalled_count + 1 > ${max}`;
+            const stalled = yield* sql<{ readonly id: string; readonly state: string; readonly options: string }>`
+              UPDATE ${jobTable} AS j
+              SET stalled_count = j.stalled_count + 1, lock_token = NULL, lock_expires_at = NULL,
+                state = CASE WHEN ${isOverLimit} THEN 'failed' ELSE 'waiting' END,
+                attempts_made = CASE WHEN ${isOverLimit} THEN j.attempts_made + 1 ELSE j.attempts_made END,
+                finished_at = CASE WHEN ${isOverLimit} THEN ${at} ELSE j.finished_at END,
+                failed_reason = CASE WHEN ${isOverLimit} THEN ${reason} ELSE j.failed_reason END,
+                finish_sequence = CASE WHEN ${isOverLimit} THEN nextval(${sequence}::regclass) ELSE j.finish_sequence END
+              FROM (
+                SELECT id FROM ${jobTable}
+                WHERE queue = ${queue} AND state = 'active' AND lock_expires_at <= ${at}
+                ORDER BY lock_expires_at
+                LIMIT ${BATCH}
+                FOR UPDATE SKIP LOCKED
+              ) AS expired
+              WHERE j.queue = ${queue} AND j.id = expired.id
+              RETURNING j.id, j.state, j.options
+            `;
+            const failed = stalled.filter((job) => job.state === JobState.FAILED);
+            const requeued = stalled.filter((job) => job.state !== JobState.FAILED).map((job) => job.id);
+            yield* emit(
+              queue,
+              at,
+              stalled.flatMap((job): ReadonlyArray<NewEvent> => [
+                { type: QueueEventType.STALLED, jobId: job.id },
+                ...(job.state === JobState.FAILED
+                  ? [{ type: QueueEventType.FAILED, jobId: job.id, detail: reason }]
+                  : []),
+              ]),
+            );
+            yield* Effect.forEach(
+              failed,
+              (job) => {
+                const options = JSON.parse(job.options) as StoredJobOptions;
+                return applyRetention(queue, JobState.FAILED, job.id, options.removeOnFail, at);
+              },
+              { discard: true },
+            );
+            if (requeued.length > 0) {
+              yield* wake(queue);
+            }
+            return { requeued, failed: failed.map((job) => job.id) };
+          }),
+        ),
+        'recover stalled jobs',
+      ),
+
+    getJob: (queue, id) =>
+      run(
+        sql<JobRow>`SELECT ${columns('j')} FROM ${jobTable} AS j WHERE j.queue = ${queue} AND j.id = ${id}`,
+        'read a job',
+      ).pipe(Effect.map(([row]) => Option.map(Option.fromUndefinedOr(row), toRecord))),
+
+    getJobs: (queue, state, { limit, offset }) => {
+      if (limit <= 0) {
+        return Effect.succeed([]);
+      }
+      const order =
+        state === JobState.WAITING
+          ? sql.literal('j.priority, j.sequence')
+          : state === JobState.DELAYED
+            ? sql.literal('j.process_at, j.priority, j.sequence')
+            : state === JobState.ACTIVE
+              ? sql.literal('j.id')
+              : sql.literal('j.finish_sequence DESC');
+      return run(
+        sql<JobRow>`
+          SELECT ${columns('j')} FROM ${jobTable} AS j
+          WHERE j.queue = ${queue} AND j.state = ${state}
+          ORDER BY ${order}
+          OFFSET ${Math.max(0, Math.floor(offset))}
+          LIMIT ${Math.floor(limit)}
+        `,
+        'list jobs',
+      ).pipe(Effect.map((rows) => rows.map(toRecord)));
+    },
+
+    getCounts: (queue) =>
+      run(
+        sql<{ readonly state: string; readonly count: Int }>`
+          SELECT state, count(*) AS count FROM ${jobTable} WHERE queue = ${queue} GROUP BY state
+        `,
+        'count jobs',
+      ).pipe(
+        Effect.map((rows) => {
+          const count = (state: JobState) => Number(rows.find((row) => row.state === state)?.count ?? 0);
+          return {
+            [JobState.WAITING]: count(JobState.WAITING),
+            [JobState.DELAYED]: count(JobState.DELAYED),
+            [JobState.ACTIVE]: count(JobState.ACTIVE),
+            [JobState.COMPLETED]: count(JobState.COMPLETED),
+            [JobState.FAILED]: count(JobState.FAILED),
+          };
+        }),
+      ),
+
+    pause: (queue) =>
+      run(
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const at = yield* readNow;
+            yield* sql`
+              INSERT INTO ${queueTable} (name, is_paused) VALUES (${queue}, true)
+              ON CONFLICT (name) DO UPDATE SET is_paused = true
+            `;
+            yield* emit(queue, at, [{ type: QueueEventType.PAUSED }]);
+          }),
+        ),
+        'pause the queue',
+      ),
+
+    resume: (queue) =>
+      run(
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const at = yield* readNow;
+            yield* sql`
+              INSERT INTO ${queueTable} (name, is_paused) VALUES (${queue}, false)
+              ON CONFLICT (name) DO UPDATE SET is_paused = false
+            `;
+            yield* emit(queue, at, [{ type: QueueEventType.RESUMED }]);
+            yield* wake(queue, hasReadyOrDelayed(queue));
+          }),
+        ),
+        'resume the queue',
+      ),
+
+    isPaused: (queue) =>
+      run(
+        sql<{ readonly is_paused: boolean }>`SELECT is_paused FROM ${queueTable} WHERE name = ${queue}`,
+        'read the paused flag',
+      ).pipe(Effect.map(([row]) => row?.is_paused === true)),
+
+    remove: (queue, id) =>
+      run(
+        sql.withTransaction(
+          Effect.gen(function* (): Effect.fn.Return<RemoveResult, SqlError.SqlError> {
+            const [job] = yield* sql<{ readonly state: string }>`
+              SELECT state FROM ${jobTable} WHERE queue = ${queue} AND id = ${id} FOR UPDATE
+            `;
+            if (job === undefined) {
+              return 'not-found';
+            }
+            if (job.state === JobState.ACTIVE) {
+              return 'active';
+            }
+            const at = yield* readNow;
+            yield* sql`DELETE FROM ${jobTable} WHERE queue = ${queue} AND id = ${id}`;
+            yield* emit(queue, at, [{ type: QueueEventType.REMOVED, jobId: id }]);
+            return 'removed';
+          }),
+        ),
+        'remove a job',
+      ),
+
+    retryJob: (queue, id) =>
+      run(
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const at = yield* readNow;
+            const moved = yield* sql`
+              UPDATE ${jobTable}
+              SET state = 'waiting', attempts_made = 0, stalled_count = 0, finished_at = NULL, finish_sequence = NULL
+              WHERE queue = ${queue} AND id = ${id} AND state = 'failed'
+              RETURNING id
+            `;
+            if (moved.length === 0) {
+              return false;
+            }
+            yield* emit(queue, at, [{ type: QueueEventType.ADDED, jobId: id }]);
+            yield* wake(queue);
+            return true;
+          }),
+        ),
+        'retry a failed job',
+      ),
+
+    events: (queue, options) =>
+      Stream.unwrap(
+        Effect.gen(function* () {
+          let cursor =
+            options?.after === undefined
+              ? yield* run(latestCursor(queue), 'read the last event')
+              : yield* parseCursor(options.after);
+          // Suspended so each read sends the latest cursor.
+          const read = Effect.suspend(() => run(readEvents(queue, cursor), 'read events')).pipe(
+            Effect.flatMap((rows) => {
+              const last = rows.at(-1);
+              if (last === undefined) {
+                return Effect.as(Effect.sleep(Duration.millis(pollMs)), []);
+              }
+              cursor = { xid: last.xid, id: String(last.id) };
+              return Effect.succeed(rows.map(toEvent));
+            }),
+          );
+          return Stream.fromEffectRepeat(read).pipe(Stream.flatMap(Stream.fromIterable));
+        }),
+      ),
+
+    obliterate: (queue) =>
+      run(
+        sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`DELETE FROM ${jobTable} WHERE queue = ${queue}`;
+            yield* sql`DELETE FROM ${eventTable} WHERE queue = ${queue}`;
+            yield* sql`DELETE FROM ${queueTable} WHERE name = ${queue}`;
+          }),
+        ),
+        'obliterate the queue',
+      ),
+  };
+}
+
+/**
+ * Creates the tables, sequence and indexes that are missing. It only takes locks when something is missing:
+ * `CREATE INDEX IF NOT EXISTS` locks its table against writes even when the index exists, which would stall a
+ * running queue behind any long transaction.
+ */
+function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<void, SqlError.SqlError> {
+  const all = [names.sequence, names.queue, names.job, names.event, ...Object.values(names.indexes)];
+  const job = sql(names.job);
+  const event = sql(names.event);
+  const index = names.indexes;
+  return Effect.gen(function* () {
+    const missing = yield* sql<{ readonly name: string }>`
+      SELECT value AS name FROM json_array_elements_text(${JSON.stringify(all)}::json)
+      WHERE to_regclass(quote_ident(value)) IS NULL
+    `;
+    if (missing.length === 0) {
+      return;
+    }
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        // Serialises concurrent first starts, which would otherwise race on the catalog.
+        yield* sql`
+          SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext('effect-queue'), hashtext(${names.prefix}))) AS lock
+        `;
+        yield* sql`CREATE SEQUENCE IF NOT EXISTS ${sql(names.sequence)}`.unprepared;
+        yield* sql`
+          CREATE TABLE IF NOT EXISTS ${sql(names.queue)} (
+            name text PRIMARY KEY,
+            is_paused boolean NOT NULL DEFAULT false,
+            limiter_window_ends_at bigint NOT NULL DEFAULT 0,
+            limiter_count integer NOT NULL DEFAULT 0,
+            next_stalled_sweep_at bigint NOT NULL DEFAULT 0
+          )
+        `.unprepared;
+        yield* sql`
+          CREATE TABLE IF NOT EXISTS ${job} (
+            queue text NOT NULL,
+            id text NOT NULL,
+            state text NOT NULL CHECK (state IN ('waiting', 'delayed', 'active', 'completed', 'failed')),
+            data text NOT NULL,
+            options text NOT NULL,
+            priority integer NOT NULL,
+            sequence bigint NOT NULL,
+            attempts_made integer NOT NULL DEFAULT 0,
+            attempts_started integer NOT NULL DEFAULT 0,
+            stalled_count integer NOT NULL DEFAULT 0,
+            created_at bigint NOT NULL,
+            process_at bigint,
+            processed_at bigint,
+            finished_at bigint,
+            finish_sequence bigint,
+            result text,
+            failed_reason text,
+            progress text,
+            trace_context text,
+            lock_token text,
+            lock_expires_at bigint,
+            PRIMARY KEY (queue, id)
+          )
+        `.unprepared;
+        yield* sql`
+          CREATE TABLE IF NOT EXISTS ${event} (
+            id bigserial PRIMARY KEY,
+            queue text NOT NULL,
+            xid xid8 NOT NULL DEFAULT pg_current_xact_id(),
+            type text NOT NULL,
+            job_id text,
+            detail text,
+            at bigint NOT NULL
+          )
+        `.unprepared;
+        yield* sql`
+          CREATE INDEX IF NOT EXISTS ${sql(index.jobWaiting)} ON ${job} (queue, priority, sequence)
+          WHERE state = 'waiting'
+        `.unprepared;
+        yield* sql`
+          CREATE INDEX IF NOT EXISTS ${sql(index.jobDelayed)} ON ${job} (queue, process_at) WHERE state = 'delayed'
+        `.unprepared;
+        yield* sql`
+          CREATE INDEX IF NOT EXISTS ${sql(index.jobActive)} ON ${job} (queue, lock_expires_at) WHERE state = 'active'
+        `.unprepared;
+        yield* sql`
+          CREATE INDEX IF NOT EXISTS ${sql(index.jobFinished)} ON ${job} (queue, state, finish_sequence)
+          WHERE state IN ('completed', 'failed')
+        `.unprepared;
+        yield* sql`CREATE INDEX IF NOT EXISTS ${sql(index.eventRead)} ON ${event} (queue, xid, id)`.unprepared;
+        yield* sql`CREATE INDEX IF NOT EXISTS ${sql(index.eventTrim)} ON ${event} (queue, id)`.unprepared;
+      }),
+    );
+  });
+}
+
+function tableNames(prefix: string): Names {
+  return {
+    prefix,
+    sequence: `${prefix}sequence`,
+    queue: `${prefix}queue`,
+    job: `${prefix}job`,
+    event: `${prefix}event`,
+    indexes: {
+      jobWaiting: `${prefix}job_waiting`,
+      jobDelayed: `${prefix}job_delayed`,
+      jobActive: `${prefix}job_active`,
+      jobFinished: `${prefix}job_finished`,
+      eventRead: `${prefix}event_read`,
+      eventTrim: `${prefix}event_trim`,
+    },
+  };
+}
+
+/** `PgClient` has `listen`; the generic `SqlClient` does not, so it is found by duck typing. */
+function listenOf(client: SqlClient.SqlClient): Listen | undefined {
+  const listen: unknown = Reflect.get(client, 'listen');
+  if (typeof listen !== 'function') {
+    return undefined;
+  }
+  return (channel) =>
+    listen.call(client, channel) as Effect.Effect<Queue.Dequeue<unknown, unknown>, unknown, Scope.Scope>;
+}
+
+/**
+ * The queue's notification channel. Channel names are capped at 63 bytes, so the queue name is hashed; a collision
+ * only costs a spurious wake-up.
+ */
+function channelOf(prefix: string, queue: string): string {
+  const safePrefix = prefix.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 32);
+  return `${safePrefix}wake_${fnv1a(queue, 0x811c9dc5)}${fnv1a(queue, 0x050c5d1f)}`;
+}
+
+/** 32-bit FNV-1a over UTF-16 code units, as 8 hex digits. */
+function fnv1a(text: string, seed: number): string {
+  let hash = seed;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+function quoteIdentifier(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+function lockKey(id: string, token: string): string {
+  return `${id}\u0000${token}`;
+}
+
+function run<A, E, R>(effect: Effect.Effect<A, E, R>, action: string): Effect.Effect<A, QueueBackendError, R> {
+  return Effect.mapError(
+    effect,
+    (cause) => new QueueBackendError({ message: `Postgres backend failed to ${action}`, cause }),
+  );
+}
+
+/** Durations become whole, non-negative milliseconds, rounded up so a delay never ends early. */
+function whole(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.ceil(value)) : 0;
+}
+
+function parseCursor(after: string): Effect.Effect<EventCursor, QueueBackendError> {
+  const match = /^(\d+)-(\d+)$/.exec(after);
+  if (match?.[1] === undefined || match[2] === undefined) {
+    return Effect.fail(new QueueBackendError({ message: `Postgres backend: invalid event id ${after}` }));
+  }
+  return Effect.succeed({ xid: match[1], id: match[2] });
+}
+
+function optionalNumber(value: Int | null): number | undefined {
+  return value === null ? undefined : Number(value);
+}
+
+function toRecord(row: JobRow): JobRecord {
+  return {
+    id: row.id,
+    data: row.data,
+    state: row.state as JobState,
+    priority: Number(row.priority),
+    options: JSON.parse(row.options) as StoredJobOptions,
+    attemptsMade: Number(row.attempts_made),
+    attemptsStarted: Number(row.attempts_started),
+    stalledCount: Number(row.stalled_count),
+    createdAt: Number(row.created_at),
+    processAt: optionalNumber(row.process_at),
+    processedAt: optionalNumber(row.processed_at),
+    finishedAt: optionalNumber(row.finished_at),
+    result: row.result ?? undefined,
+    failedReason: row.failed_reason ?? undefined,
+    progress: row.progress ?? undefined,
+    traceContext: row.trace_context ?? undefined,
+  };
+}
+
+/** Event ids are `<xid>-<id>`: the order they are read in, like a Redis stream's `<ms>-<seq>`. */
+function toEvent(row: EventRow): QueueEvent {
+  return {
+    id: `${row.xid}-${String(row.id)}`,
+    type: row.type as QueueEventType,
+    jobId: row.job_id ?? undefined,
+    detail: row.detail ?? undefined,
+    timestamp: Number(row.at),
+  };
+}

@@ -1,0 +1,164 @@
+import { Context, Schema } from 'effect';
+import type { Effect, Option, Scope, Stream } from 'effect';
+import type { JobCounts, JobRecord, JobState, QueueEvent, Retention, StoredJobOptions } from '../job/job.type.ts';
+
+export class QueueBackendError extends Schema.TaggedError<QueueBackendError>()('QueueBackendError', {
+  message: Schema.String,
+  cause: Schema.optional(Schema.Defect()),
+}) {}
+
+/** The job's lock expired or was taken over by another worker, so this worker may no longer settle it. */
+export class LockLostError extends Schema.TaggedError<LockLostError>()('LockLostError', {
+  jobId: Schema.String,
+}) {}
+
+export type NewJob = {
+  readonly id: string;
+  readonly data: string;
+  readonly options: StoredJobOptions;
+  readonly priority: number;
+  readonly delayMs: number;
+  /** W3C `traceparent` of the span that dispatched the job. Opaque to the backend: stored and returned as is. */
+  readonly traceContext?: string | undefined;
+};
+
+export type AddResult = {
+  readonly id: string;
+  /** The id already existed, so nothing was added. */
+  readonly isDuplicate: boolean;
+};
+
+export type Limiter = {
+  /** At most `max` claims per `durationMs` window, across every worker on the queue. */
+  readonly max: number;
+  readonly durationMs: number;
+};
+
+export type ClaimResult =
+  /** `job.state` is ACTIVE and `job.attemptsStarted` already counts this claim. */
+  | { readonly _tag: 'Claimed'; readonly job: JobRecord }
+  /** Nothing ready. `nextDelayedInMs` is when the earliest delayed job becomes due, if any. */
+  | { readonly _tag: 'Empty'; readonly nextDelayedInMs: number | undefined }
+  | { readonly _tag: 'RateLimited'; readonly retryInMs: number }
+  | { readonly _tag: 'Paused' };
+
+export type Lock = {
+  readonly id: string;
+  readonly token: string;
+};
+
+export type RemoveResult = 'removed' | 'not-found' | 'active';
+
+export type StalledResult = {
+  /** Jobs moved back to waiting. */
+  readonly requeued: ReadonlyArray<string>;
+  /** Jobs that stalled more than `maxStalledCount` times and were failed. */
+  readonly failed: ReadonlyArray<string>;
+};
+
+/** Blocks until work may be available. Each waiter owns a connection, so it never delays other commands. */
+export type Waiter = {
+  readonly await: (timeoutMs: number) => Effect.Effect<void, QueueBackendError>;
+};
+
+/**
+ * Storage for queues. Every method that moves a job is atomic. Methods that settle a held job take its lock
+ * `token` and fail with `LockLostError` when the token no longer holds the job.
+ *
+ * Timestamps come from the store's clock (Redis `TIME`, or `Clock` in memory), never from the caller.
+ */
+export type QueueBackendShape = {
+  /** The store's clock, in epoch milliseconds: the clock that delays and due times are measured against. */
+  readonly time: (queue: string) => Effect.Effect<number, QueueBackendError>;
+
+  readonly add: (
+    queue: string,
+    jobs: ReadonlyArray<NewJob>,
+  ) => Effect.Effect<ReadonlyArray<AddResult>, QueueBackendError>;
+
+  /** Promotes due delayed jobs, then claims the next ready job and locks it with `token` for `lockMs`. */
+  readonly claim: (
+    queue: string,
+    options: { readonly token: string; readonly lockMs: number; readonly limiter?: Limiter | undefined },
+  ) => Effect.Effect<ClaimResult, QueueBackendError>;
+
+  readonly waiter: (queue: string) => Effect.Effect<Waiter, QueueBackendError, Scope.Scope>;
+
+  readonly complete: (
+    queue: string,
+    options: Lock & { readonly result: string; readonly retention: Retention },
+  ) => Effect.Effect<void, QueueBackendError | LockLostError>;
+
+  /**
+   * Puts an active job back: waiting when `delayMs` is 0, delayed otherwise. `isAttempt` false releases the job
+   * without counting the attempt, for interrupted handlers and `RetryLaterError`.
+   */
+  readonly retry: (
+    queue: string,
+    options: Lock & {
+      readonly delayMs: number;
+      readonly reason: string | undefined;
+      readonly isAttempt: boolean;
+    },
+  ) => Effect.Effect<void, QueueBackendError | LockLostError>;
+
+  readonly fail: (
+    queue: string,
+    options: Lock & { readonly reason: string; readonly retention: Retention },
+  ) => Effect.Effect<void, QueueBackendError | LockLostError>;
+
+  /** Extends every lock still held by its token. Returns the ids whose lock was lost. */
+  readonly extendLocks: (
+    queue: string,
+    locks: ReadonlyArray<Lock>,
+    lockMs: number,
+  ) => Effect.Effect<ReadonlyArray<string>, QueueBackendError>;
+
+  readonly updateProgress: (
+    queue: string,
+    options: Lock & { readonly progress: string },
+  ) => Effect.Effect<void, QueueBackendError | LockLostError>;
+
+  /**
+   * Requeues active jobs whose lock expired. Runs at most once per `intervalMs` per queue across all workers;
+   * other calls return empty results.
+   */
+  readonly recoverStalled: (
+    queue: string,
+    options: { readonly maxStalledCount: number; readonly intervalMs: number },
+  ) => Effect.Effect<StalledResult, QueueBackendError>;
+
+  readonly getJob: (queue: string, id: string) => Effect.Effect<Option.Option<JobRecord>, QueueBackendError>;
+
+  /**
+   * Jobs in one state. Order: waiting in claim order, delayed by due time, completed and failed newest first.
+   */
+  readonly getJobs: (
+    queue: string,
+    state: JobState,
+    page: { readonly offset: number; readonly limit: number },
+  ) => Effect.Effect<ReadonlyArray<JobRecord>, QueueBackendError>;
+
+  readonly getCounts: (queue: string) => Effect.Effect<JobCounts, QueueBackendError>;
+
+  readonly pause: (queue: string) => Effect.Effect<void, QueueBackendError>;
+  readonly resume: (queue: string) => Effect.Effect<void, QueueBackendError>;
+  readonly isPaused: (queue: string) => Effect.Effect<boolean, QueueBackendError>;
+
+  /** Removes a job that is not active. */
+  readonly remove: (queue: string, id: string) => Effect.Effect<RemoveResult, QueueBackendError>;
+
+  /** Moves a failed job back to waiting with its attempts reset. Returns false if the job is not failed. */
+  readonly retryJob: (queue: string, id: string) => Effect.Effect<boolean, QueueBackendError>;
+
+  /** Events from now on, or from just after the event id `after`. Bounded: old events are trimmed. */
+  readonly events: (
+    queue: string,
+    options?: { readonly after?: string | undefined },
+  ) => Stream.Stream<QueueEvent, QueueBackendError>;
+
+  /** Deletes every job, lock, event and setting of the queue. */
+  readonly obliterate: (queue: string) => Effect.Effect<void, QueueBackendError>;
+};
+
+export class QueueBackend extends Context.Service<QueueBackend, QueueBackendShape>()('effect-queue/QueueBackend') {}

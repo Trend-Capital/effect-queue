@@ -1,0 +1,48 @@
+{
+  "name": "effect-queue",
+  "version": "0.0.0",
+  "description": "Effect-native job queue with swappable backends and processor runtimes",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "bun test",
+    "test:unit": "bun test src",
+    "test:e2e": "bun test test",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "lint:fix": "bun run lint --fix",
+    "prettier": "prettier '**/*.ts' '**/*.mjs' '**/*.json' '**/*.md'",
+    "prettier:write": "bun run prettier --write",
+    "prettier:check": "bun run prettier --check",
+    "redis:up": "docker compose up -d --wait",
+    "redis:down": "docker compose down"
+  },
+  "peerDependencies": {
+    "effect": "^4.1.3"
+  },
+  "devDependencies": {
+    "@effect/platform-bun": "4.1.3",
+    "@effect/platform-node": "4.1.3",
+    "@effect/sql-pg": "4.1.3",
+    "@eslint/js": "^9.39.5",
+    "@types/bun": "latest",
+    "@vitest/eslint-plugin": "1.6.27",
+    "effect": "^4.1.3",
+    "eslint": "^9.39.5",
+    "eslint-config-prettier": "^10.1.8",
+    "eslint-import-resolver-typescript": "^4.4.5",
+    "eslint-plugin-check-file": "^3.3.2",
+    "eslint-plugin-import": "^2.32.0",
+    "globals": "^17.13.0",
+    "prettier": "^3.9.10",
+    "redis": "^6.3.1",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.72.1"
+  }
+}

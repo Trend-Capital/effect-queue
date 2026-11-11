@@ -1,0 +1,49 @@
+import { Metric } from 'effect';
+
+/** How a worker settled a job, the `outcome` attribute of `jobsSettled`. */
+export enum JobOutcome {
+  COMPLETED = 'completed',
+  /** Retried after a failed attempt. */
+  RETRIED = 'retried',
+  /** Put back without counting an attempt: `RetryLaterError` or interruption. */
+  RELEASED = 'released',
+  FAILED = 'failed',
+}
+
+/** What the stalled sweep did with a job whose lock expired, the `outcome` attribute of `jobsStalled`. */
+export enum StalledOutcome {
+  REQUEUED = 'requeued',
+  FAILED = 'failed',
+}
+
+const MILLIS_BOUNDARIES = Metric.exponentialBoundaries({ start: 1, factor: 2, count: 24 });
+
+/** Jobs added, by `queue`. Duplicate ids are not counted. */
+export const jobsDispatched = Metric.counter('effect_queue_jobs_dispatched_total', {
+  description: 'Jobs added to a queue, excluding duplicate ids',
+  incremental: true,
+});
+
+/** Settlements, by `queue` and `outcome` (`JobOutcome`). */
+export const jobsSettled = Metric.counter('effect_queue_jobs_settled_total', {
+  description: 'Jobs settled by workers, by outcome',
+  incremental: true,
+});
+
+/** Jobs recovered from crashed or stuck workers, by `queue` and `outcome` (`StalledOutcome`). */
+export const jobsStalled = Metric.counter('effect_queue_jobs_stalled_total', {
+  description: 'Jobs whose lock expired, requeued or failed by the stalled sweep',
+  incremental: true,
+});
+
+/** How long each attempt's handler ran, in milliseconds, by `queue`. */
+export const jobDuration = Metric.histogram('effect_queue_job_duration_ms', {
+  description: 'Handler run time per attempt, in milliseconds',
+  boundaries: MILLIS_BOUNDARIES,
+});
+
+/** How long a job waited between becoming due and its first claim, in milliseconds, by `queue`. */
+export const jobWait = Metric.histogram('effect_queue_job_wait_ms', {
+  description: 'Time from a job becoming due to its first claim, in milliseconds',
+  boundaries: MILLIS_BOUNDARIES,
+});

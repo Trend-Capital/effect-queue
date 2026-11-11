@@ -1,0 +1,167 @@
+# effect-queue design
+
+An Effect-native job queue in the spirit of BullMQ. The platform-specific parts (the Redis client, the thread used
+for sandboxed processing) are ordinary Effect layers, so they can be swapped without touching application code.
+
+Research behind these decisions: [`research/README.md`](../research/README.md).
+
+## Goals
+
+- **Typed end to end.** A queue is defined once with an Effect `Schema` for its payload and result. `dispatch` and
+  the worker's handler both use those types.
+- **Swappable parts.** The library depends only on Effect's portable services:
+
+  | Part              | Service the library needs                             | Bun                     | Node                                   | Tests                 |
+  | ----------------- | ----------------------------------------------------- | ----------------------- | -------------------------------------- | --------------------- |
+  | Storage           | `QueueBackend`, implemented on `effect` `Redis.Redis` | `BunRedis.layer`        | `NodeRedis.layer`                      | `MemoryBackend.layer` |
+  | Sandboxed handler | `effect` `Worker.WorkerPlatform` + `Worker.Spawner`   | `BunWorker.layer`       | `NodeWorker.layer` (threads or `fork`) | run inline            |
+  | Worker entrypoint | `WorkerRunner.WorkerRunnerPlatform`                   | `BunWorkerRunner.layer` | `NodeWorkerRunner.layer`               | n/a                   |
+
+  New backends (Postgres, for example) implement the `QueueBackend` service and pass the shared conformance suite in
+  `test/backend/`.
+
+- **BullMQ-grade correctness core:**
+  - at-least-once delivery;
+  - locks with a fencing token on every claim;
+  - lock renewal;
+  - stalled-job recovery;
+  - retries with backoff;
+  - delayed jobs;
+  - priorities;
+  - a rate limiter;
+  - pause and resume;
+  - retention;
+  - progress;
+  - an event stream;
+  - graceful shutdown.
+
+## Non-goals (for now)
+
+- Flows (parent/child) and deduplication modes beyond idempotent custom ids. The data model leaves room for them.
+- Wire compatibility with BullMQ's Redis keys.
+- Redis Cluster. Bun's client doesn't support it.
+
+## Architecture
+
+```
+JobQueue.define({ name, payload, result, defaults })  -- typed definition, no runtime state
+  ├─ dispatch / dispatchMany / getJob / getCounts / pause / resume / remove / retryJob / events
+  │    encode or decode with Schema, then call QueueBackend
+JobWorker.run(queue, handler, options)                -- scoped; JobWorker.layer wraps it
+  ├─ claim loop (concurrency slots, blocking wait for work)
+  ├─ lock renewal fiber (extends every held lock; interrupts a handler whose lock was lost)
+  ├─ stalled-job sweep fiber (throttled across workers by the backend)
+  └─ settles each job: complete / retry / fail, from the handler's Exit
+QueueBackend (service)
+  ├─ MemoryBackend   -- process-local, Clock-driven (works with TestClock)
+  ├─ RedisBackend    -- atomic Lua per transition, Redis TIME for all timestamps
+  └─ PostgresBackend -- SqlClient; SKIP LOCKED claims, LISTEN/NOTIFY wake-ups, clock_timestamp() for all timestamps
+JobScheduler.run(queue, { id, cron | every, payload }) -- scoped; dispatches each fire time as a delayed job
+  └─ fire times from the store clock (QueueBackend.time); run id `<id>:<fire time>` dedupes across processes
+Sandbox                                                -- optional: run the handler in a thread or process pool
+  ├─ Sandbox.handler(queue)           -- parent side; a drop-in handler that forwards over Effect RPC
+  └─ Sandbox.serve(queue, handler)    -- worker side; layer for the worker entry file
+```
+
+### Decisions (and why)
+
+- **Time comes from the store.** Redis scripts read `TIME`, never the client clock. Effect's PersistedQueue scores
+  delays with the client clock, so clock skew between hosts shifts delivery.
+- **Every claim gets a fresh lock token.** Complete, retry, fail, progress and lock extension all check it, so a
+  handler whose lock lapsed cannot settle a job another worker has re-claimed. Effect fixed exactly this bug in
+  PersistedQueue after 4.0.5.
+- **Retry decisions are made in TypeScript, settlements in the store**, as in BullMQ: the worker computes the backoff
+  and the backend applies the move atomically.
+- **Payloads are opaque strings in the store.** They are JSON-encoded with `Schema.toCodecJson` and never parsed in
+  Lua (Redis cjson rejects lone surrogates). Custom job ids must be well-formed UTF-16 strings.
+- **Single ready set ordered by `priority * 2^32 + sequence`.** Lower priority values run first; equal priorities are
+  FIFO. Priority is an integer in `[0, 2^20]`, default `0`. This differs from BullMQ, where jobs without a priority
+  jump ahead of all prioritized jobs.
+- **Blocking wake-ups, not polling.** Producers push a token onto a marker list. Idle workers block on it with `BLPOP`
+  over a connection from `Redis.reserve`, so the shared connection is never stalled. A claim that leaves more work
+  re-arms the marker, so one wake-up chains through every idle worker.
+- **A lost lock interrupts the handler.** BullMQ lets the handler run on after losing its lock. Here the handler is
+  interrupted, because another worker may already own the job.
+- **Release without spending an attempt.** A handler can fail with `RetryLaterError({ delay })` (rate limited, circuit
+  open), and shutdown interrupts in-flight jobs. Both put the job back without counting an attempt. This is the
+  `CircuitBreaker` integration pattern verified in `research/effect-circuit-breaker.md`.
+- **Schedulers are stateless processes on top of dispatch, not store state.** BullMQ keeps schedulers in Redis and
+  creates the next run inside `moveToActive`. Here a scheduler computes fire times with Effect's `Cron` (or an
+  epoch-aligned interval) from the store clock, and dispatches each run as a delayed job with the id
+  `<id>:<fire time>`, one fire time ahead. Custom-id dedup makes any number of scheduler processes safe, and no
+  backend needs scheduler-specific code. The cost: missed fire times are not caught up, and with
+  `removeOnComplete: true` a run can repeat if a scheduler starts within a round trip of it.
+- **Observability is Effect's, not ours.** Spans, `Metric`s and `ErrorReporter` reports go wherever the app's
+  exporters send them. The dispatch span is stored on the job as a W3C `traceparent` (an opaque string to the
+  backend) and each attempt's span links to it, the OpenTelemetry convention for messaging; `trace: 'parent'` makes
+  it a child instead. Only failures that end a job are reported, with the original cause, so error trackers group
+  them by the handler's own error.
+- **Postgres `add` joins the caller's transaction.** It is one statement on the `SqlClient` in context, with
+  `pg_notify` for the wake-up, so a dispatch inside `sql.withTransaction` is committed or rolled back with the
+  caller's writes, and workers are only woken on commit. It never locks the queue row, so a long caller transaction
+  does not hold up claims.
+- **Postgres events are read by transaction age, not id.** Concurrent transactions commit their `bigserial` ids out
+  of order, so a reader polling `id > last` would skip events. Event ids are `<xid>-<id>`, and a stream reads only
+  events from transactions older than every running one (`pg_snapshot_xmin`). Nothing is skipped; a long
+  transaction anywhere on the server delays events until it ends.
+- **Defaults** (the library's call; override per queue or per job):
+  - `attempts: 3`;
+  - exponential backoff from 1 s, capped at 5 min, with jitter;
+  - keep the last 1000 completed jobs;
+  - keep the last 5000 failed jobs;
+  - lock 30 s, renewed every 10 s;
+  - stalled sweep every 30 s;
+  - `maxStalledCount: 1`.
+
+## Conventions
+
+The coding standards (see `eslint.config.mjs` and `CLAUDE.md`):
+
+- kebab-case files with a role suffix (`job-worker.service.ts`, `job.type.ts`, `redis-backend.lua.ts`);
+- data shapes are `type`s;
+- `function` declarations at the top level;
+- string-valued `enum`s with UPPER_CASE members;
+- `is`/`has`/`can` prefixes on booleans;
+- present-tense test names.
+
+## Status (2026-11-10)
+
+Built and verified (`bun test`: 348 tests across 13 files, stable across repeated runs):
+
+- `QueueBackend` conformance suite: 38 tests, passing on memory, Redis over BunRedis, Redis over NodeRedis, Postgres
+  over `PgClient` (LISTEN wake-ups), and Postgres over a `SqlClient` without `listen` (polling).
+- Postgres: transactional dispatch (rolled back means never seen or run; committed wakes a blocked worker at once), a
+  dropped LISTEN connection surfacing as an error, and the worker on the polling waiter.
+- `JobWorker`: 19 tests per backend, on all four backends, plus option validation and transient-settlement retries.
+  Covers:
+  - retries, backoff and the per-attempt timeout;
+  - `UnrecoverableError` and `RetryLaterError`;
+  - concurrency, priority, delays;
+  - lock renewal and stalled recovery;
+  - progress, the rate limiter, pause;
+  - graceful shutdown.
+- Observability (memory and BunRedis): the process span links to (or, with `trace: 'parent'`, is a child of) the
+  dispatch span; dispatch, settlement and stalled counters and the duration and wait histograms; one
+  `ErrorReporter` report per job that fails for good, including stalled-out jobs, none for retries or releases.
+- `JobScheduler` (memory, BunRedis, NodeRedis): three schedulers with one id run each fire time exactly once; the next
+  run waits as a delayed job; invalid schedules throw up front. Fire-time maths has its own unit tests.
+- `Sandbox`: 8 tests each on BunWorker threads, Node worker_threads and Node child processes, including the
+  dispatcher's trace reaching the sandboxed handler.
+- `JobQueue`: option validation. Invalid options fail `dispatch` with `InvalidJobOptionsError`, and invalid queue
+  defaults or worker options throw `RangeError` up front.
+- `examples/email/main.ts` runs end to end on Redis, inline and sandboxed.
+
+An independent review found nine bugs, all fixed with regression tests. Most came from one root cause: a Redis script
+that errors partway is not rolled back, and some numeric options reached integer-only commands unvalidated. The
+defences:
+
+- validate at the edges;
+- round every number at the Redis boundary;
+- retry transient settlement failures while the lock is still renewed;
+- keep finish order for jobs finishing in the same millisecond;
+- wake idle workers when delayed work arrives.
+
+Next, in rough order of value (see `research/bullmq-features.md`, "Features worth replicating"):
+
+1. Deduplication modes (TTL, extend, keep-last-if-active).
+2. Flows: parent/child dependencies, with failure policies.

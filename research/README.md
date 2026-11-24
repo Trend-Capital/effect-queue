@@ -15,12 +15,13 @@ else was read from source, not run.
 | [effect-circuit-breaker.md](effect-circuit-breaker.md) | `CircuitBreaker`: keyed circuits, trip policies, memory/Redis stores, HTTP integration, **how it interacts with PersistedQueue attempts** (ran) | effect 4.1.3 |
 | [effect-4.0.5-vs-4.1.3.md](effect-4.0.5-vs-4.1.3.md) | Queue-relevant changes between the version first researched and the current one | — |
 
-**The project now installs `effect@4.1.3`** (upgraded 2026-11-10). The PersistedQueue,
+**The project now installs `effect@4.1.5`** (4.0.5 → 4.1.3 on 2026-11-10, → 4.1.5 on 2026-11-24). The PersistedQueue,
 DurableQueue, Redis and Workers files were written against 4.0.5. Read them together
 with `effect-4.0.5-vs-4.1.3.md`. Their architecture descriptions still hold, but
 several bugs they describe are fixed, and `Redis.reserve` / `deduplicate` now exist.
 
-Source trees (read-only): `~/reference-repos/Effect-TS/effect-4.1.3` (current),
+Source trees (read-only): `~/reference-repos/Effect-TS/effect-4.1.5` (current),
+`~/reference-repos/Effect-TS/effect-4.1.3` (what the 4.1.3 files cite),
 `~/reference-repos/Effect-TS/effect-4.0.5`, `~/reference-repos/oven-sh/bun`.
 
 ---

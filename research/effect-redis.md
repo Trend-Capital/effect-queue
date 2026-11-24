@@ -2,7 +2,7 @@
 
 > **Version note (added 2026-11-10):** this describes 4.0.5. In 4.0.7+ the `Redis` service gained `reserve` (dedicated pooled connections for blocking commands) and `BunRedis.layer` takes pool options, which closes the "blocking pops need Bun's raw client" gap below. The PersistedQueue lock-key scoping issue is also fixed upstream. See `effect-4.0.5-vs-4.1.3.md`.
 
-Scope: the Redis abstraction (`effect/persistence/Redis`), its Bun binding (`@effect/platform-bun/BunRedis`), the `Persistence`/`BackingPersistence` model and its Redis backend, and what Bun's native `RedisClient` can and cannot do for a BullMQ-style queue. PersistedQueue/DurableQueue semantics are covered in `research/effect-durable-queue.md`; here they only appear as Redis consumers.
+Scope: the Redis abstraction (`effect/persistence/Redis`), its Bun binding (`@effect/platform-bun/BunRedis`), the `Persistence`/`BackingPersistence` model and its Redis backend, and what Bun's native `RedisClient` can and cannot do for a job queue. PersistedQueue/DurableQueue semantics are covered in `research/effect-durable-queue.md`; here they only appear as Redis consumers.
 
 Repos and versions:
 - **E** = `~/reference-repos/Effect-TS/effect-4.0.5` (`git describe` -> `@effect/ai-anthropic@4.0.5`, the same release commit as `effect@4.0.5`). The project lock pins `effect@4.0.5` (`bun.lock:65`, `node_modules/effect/package.json` version 4.0.5).
@@ -18,7 +18,7 @@ Repos and versions:
 - `BunRedis.layer(options)` / `layerConfig(options)` build **one** Bun `RedisClient` and provide both `Redis.Redis` and `BunRedis` (`{ client, use }`) (E `packages/platform/bun/src/BunRedis.ts:30-33, 110-128`). All `send`/`eval` traffic shares that one auto-pipelined connection. Each `subscribe(channel)` opens a **new** connection with `autoReconnect: false` (BunRedis.ts:63-66).
 - The Node equivalent is **`NodeRedis` on node-redis (`redis` >=5 <7), not ioredis** (E `packages/platform/node/src/NodeRedis.ts:21`, `packages/platform/node/package.json:74`). Deno has `DenoRedis` on `@db/redis` (E `packages/platform/deno/src/DenoRedis.ts:13`).
 - In-tree consumers of `Redis`: `Persistence.layerBackingRedis` (GET/MGET/SET PX/DEL/KEYS + one Lua), `PersistedQueue.layerStoreRedis` (10 Lua scripts plus RPUSH/ZADD/SCAN/ZREMRANGEBYSCORE, **polling and no blocking pops**), and `RateLimiter.layerStoreRedis` (4 Lua scripts). Nothing in effect uses `subscribe`, blocking commands, MULTI, or streams.
-- What a BullMQ-style queue needs:
+- What a job queue needs:
   - Atomic Lua: available through `Redis.eval`.
   - Pub/sub on a channel: available through `Redis.subscribe`.
   - Blocking pops (BZPOPMIN/BLMOVE/XREAD BLOCK) and connection duplication: **not** available through the service. Use `BunRedis.client.duplicate()` and give each blocker its own connection. A blocking command on the shared client stalls every other command for its whole timeout (measured).
@@ -229,7 +229,7 @@ Implementation: Rust, RESP3 only, with automatic reconnect and pipelining (B `do
 
 ---
 
-## 7. Capability table: what a BullMQ-style queue needs
+## 7. Capability table: what a job queue needs
 
 "Service" means the portable `Redis.Redis`. "Bun direct" means `BunRedis.client` / `use` or a client you construct yourself.
 

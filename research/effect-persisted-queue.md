@@ -278,11 +278,11 @@ Other Redis behaviour:
   - `idx_{t}_take` `(queue_name, visible_at) WHERE state='pending'`. This is a partial index; on mysql it is `(queue_name, state, visible_at)` instead (`:2110-2122`).
 - **Claim queries, per dialect** (`:1608-1692`): every dialect selects `state='pending' AND attempts < maxAttempts AND visible_at <= now AND lock free-or-expired`, orders by `(visible_at, sequence)`, limits to the number of takers, and sets the lock while incrementing `attempts`.
 - **Single table for all queues:** one table holds every queue, keyed by `queue_name`. `tableName` is the only isolation knob.
-- **Transactional offer:** `offer` uses the ambient `SqlClient`, so it can run inside a user transaction. `PersistedQueueSqlTest.ts:44-58` offers inside `sql.withTransaction`. Inference: this gives you a transactional outbox for free, because the job becomes visible only when the transaction commits. That is a real advantage over BullMQ.
+- **Transactional offer:** `offer` uses the ambient `SqlClient`, so it can run inside a user transaction. `PersistedQueueSqlTest.ts:44-58` offers inside `sql.withTransaction`. Inference: this gives you a transactional outbox for free, because the job becomes visible only when the transaction commits. That is a real advantage over Redis-only job queues.
 
 ---
 
-## 8. What is NOT supported, compared with a full job queue (BullMQ)
+## 8. What is NOT supported, compared with a full job queue
 
 | Feature | Status |
 | --- | --- |
@@ -429,4 +429,4 @@ The examples repo (`~/reference-repos/Effect-TS/examples`) has **no** PersistedQ
 9. **Schema changes:** an old payload that fails to decode is dead-lettered on its first take, with no retry, so deploy decoders that are backward-compatible.
 10. **No admin surface.** Requeue a failed job by hand. In SQL: `UPDATE … SET state='pending', attempts=0, visible_at=NOW()`. In Redis: move the record from `:failed` back to the list as `{"id","element"}`, and reset `:attempts` and `:ids`. Both are inferences from the queries above and untested.
 11. **The pg `NOW()` used for immediate `visible_at`** is the transaction start time, so jobs offered inside a long transaction sort earlier than their commit order. Visibility still waits for the commit.
-12. **For a BullMQ-like project:** the SQL store plus the transactional offer, the leases and the Schedule-based retries are a solid core. Priorities, cron, rate limits, events, progress, job introspection and DLQ tooling all have to be built on top, or as a custom `PersistedQueueStore`. The SPI is small (`:498-535`), but it carries no hooks for priority or job introspection.
+12. **For a full job queue project:** the SQL store plus the transactional offer, the leases and the Schedule-based retries are a solid core. Priorities, cron, rate limits, events, progress, job introspection and DLQ tooling all have to be built on top, or as a custom `PersistedQueueStore`. The SPI is small (`:498-535`), but it carries no hooks for priority or job introspection.

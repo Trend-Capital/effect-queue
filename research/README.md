@@ -7,12 +7,10 @@ else was read from source, not run.
 
 | File | What it covers | Version |
 |---|---|---|
-| [effect-persisted-queue.md](effect-persisted-queue.md) | `PersistedQueue`: API, delivery semantics, memory/Redis/SQL store internals (keys, Lua, SQL tables), gaps compared with BullMQ. Example ran. | effect 4.0.5 |
+| [effect-persisted-queue.md](effect-persisted-queue.md) | `PersistedQueue`: API, delivery semantics, memory/Redis/SQL store internals (keys, Lua, SQL tables), gaps compared with a full job queue. Example ran. | effect 4.0.5 |
 | [effect-durable-queue.md](effect-durable-queue.md) | `DurableQueue`: workflow-side queue that suspends a workflow until a worker completes the item. Engine requirements. Example ran (in-memory). | effect 4.0.5 |
-| [effect-redis.md](effect-redis.md) | `Redis` service, `BunRedis`, `Persistence` backing, and Bun's `RedisClient`, with a capability table for a BullMQ-style queue. Probed against a real Redis 7. | effect 4.0.5, Bun 1.4.4 |
+| [effect-redis.md](effect-redis.md) | `Redis` service, `BunRedis`, `Persistence` backing, and Bun's `RedisClient`, with a capability table for a job queue. Probed against a real Redis 7. | effect 4.0.5, Bun 1.4.4 |
 | [effect-workers.md](effect-workers.md) | `Worker` / `WorkerRunner`, `BunWorker`, and typed RPC over workers (the v4 replacement for `SerializedWorker`). Crash and pool behaviour. Example ran. | effect 4.0.5 |
-| [bullmq-core.md](bullmq-core.md) | BullMQ internals: Redis keys, the lifecycle state machine and its Lua scripts, worker loop, locks and stalled jobs, retries, delays, priority, rate limits, the v6 `IQueueBackend` spec. Ends with a prioritised "minimal reimplementation" list. | bullmq 6.3.15 |
-| [bullmq-features.md](bullmq-features.md) | Flows, job schedulers, deduplication, events, sandboxed processors, the Postgres backend, the Bun Redis adapter. Ends with a ranked replicate-vs-skip list. | bullmq 6.3.15 |
 | [effect-website-notes.md](effect-website-notes.md) | What the effect.website blog post and the 6 API pages say. **They document 4.1.3.** | effect 4.1.3 |
 | [effect-circuit-breaker.md](effect-circuit-breaker.md) | `CircuitBreaker`: keyed circuits, trip policies, memory/Redis stores, HTTP integration, **how it interacts with PersistedQueue attempts** (ran) | effect 4.1.3 |
 | [effect-4.0.5-vs-4.1.3.md](effect-4.0.5-vs-4.1.3.md) | Queue-relevant changes between the version first researched and the current one | — |
@@ -23,8 +21,7 @@ with `effect-4.0.5-vs-4.1.3.md`. Their architecture descriptions still hold, but
 several bugs they describe are fixed, and `Redis.reserve` / `deduplicate` now exist.
 
 Source trees (read-only): `~/reference-repos/Effect-TS/effect-4.1.3` (current),
-`~/reference-repos/Effect-TS/effect-4.0.5`,
-`~/reference-repos/taskforcesh/bullmq-6.3.15`, `~/reference-repos/oven-sh/bun`.
+`~/reference-repos/Effect-TS/effect-4.0.5`, `~/reference-repos/oven-sh/bun`.
 
 ---
 
@@ -63,7 +60,7 @@ what changed.
 - A SQL `offer` joins the caller's transaction, which gives a transactional outbox
   for free.
 
-**What it lacks compared with BullMQ** (see the table in `effect-persisted-queue.md` §8):
+**What it lacks compared with a full job queue** (see the table in `effect-persisted-queue.md` §8):
 
 - priorities, cron/repeat, rate limiting, progress, logs, events;
 - job lookup and counts, cancel/pause;
@@ -92,41 +89,7 @@ resolves.
 
 Use it only if you're adopting Effect workflows anyway.
 
-### 4. BullMQ's design, reduced to what matters (`bullmq-core.md`)
-
-- **One atomic Lua script per state transition.** The scripts are effectively the
-  wire protocol; BullMQ's Python, Elixir and .NET ports reuse them.
-- **No polling:**
-  - Workers block with `BZPOPMIN` on a tiny `marker` zset, on a **dedicated
-    connection**. A score of 0 means "work available"; otherwise the score is the
-    next delayed job's due time.
-  - Claiming (`moveToActive`) also promotes due delayed jobs and checks the rate limit.
-  - Finishing a job can claim the next one in the same round trip.
-- **Locks and stalled jobs:**
-  - The lock is a per-job token with a 30 s TTL, renewed in batches every
-    `lockDuration/4`.
-  - A two-sweep stalled checker, with a cross-worker mutex, requeues jobs whose
-    lock is gone.
-  - Losing the lock does **not** stop the running handler; only its result is rejected.
-- **v6:**
-  - adds a pluggable `IQueueBackend` (Redis and Postgres); it's tabulated in §11 as
-    a spec of what a backend must provide;
-  - removes the separate `paused` list (pause is now a meta flag);
-  - removes the old repeat API and debounce.
-- **Delivery and ordering:** delivery is at-least-once. Ordering is *not* strict
-  FIFO: stalled and rate-limited jobs go back to the head of the queue.
-
-**BullMQ's Postgres backend** (`bullmq-features.md` §6):
-
-- one PL/pgSQL function per operation;
-- `FOR UPDATE SKIP LOCKED` to claim;
-- `LISTEN/NOTIFY` on a dedicated connection for wake-ups;
-- a probe right after subscribing, plus a timer for the next delayed job, because
-  NOTIFY never fires for delays.
-
-This is a proven recipe if you go Postgres-first.
-
-### 5. Bun-specific sharp edges
+### 4. Bun-specific sharp edges
 
 **Redis** (`effect-redis.md`):
 
@@ -154,19 +117,18 @@ This is a proven recipe if you go Postgres-first.
   in-flight call on that worker fails.
 - Set `disableFatalDefects: true` on the worker-side `RpcServer.layer`. Otherwise
   one `Effect.die` fails every in-flight call on the client.
-- Use `concurrency: 1, size: N` to get BullMQ-like processor isolation.
+- Use `concurrency: 1, size: N` to get one job per worker (processor isolation).
 - This is a worker-threads sandbox, not a process boundary.
 
 ---
 
-### 6. A `CircuitBreaker` rejection inside a job uses up an attempt (`effect-circuit-breaker.md` §7)
+### 5. A `CircuitBreaker` rejection inside a job uses up an attempt (`effect-circuit-breaker.md` §7)
 
 A `CircuitOpen` rejection inside a `PersistedQueue.take` handler counts as a failed
 attempt. In a test (Bun, memory stores), both jobs were dead-lettered on
 rejections alone, even though the dependency had already recovered. The fix that
 worked: catch `CircuitOpen`, sleep `retryAfter`, then `Effect.interrupt`.
-Interruption releases the job without spending an attempt, which is the
-equivalent of BullMQ's `RateLimitError`. The worker loop must use `Effect.exit`
+Interruption releases the job without spending an attempt. The worker loop must use `Effect.exit`
 rather than `Effect.ignore`, so it survives the self-interrupt. The breaker's Redis store uses
 Redis `TIME`, so it isn't affected by clock skew.
 
@@ -175,14 +137,13 @@ Redis `TIME`, so it isn't affected by clock skew.
 | | Approach | When it fits | Cost |
 |---|---|---|---|
 | A | **Use `PersistedQueue` as-is** (now on 4.1.3; Redis or SQL store; N fibers per process; `layerCleanup`) | You need durable background jobs with retries, delays and dedup, and can live without priorities, cron, events, a dashboard or flows | Near zero. Polling latency of about 1 s, with no admin API for failed jobs |
-| B | **`PersistedQueue` + thin extensions**: cron via `effect/cluster` `ClusterCron` or a scheduler with deterministic ids, progress/events in your own table or stream, an admin API over the store's tables/keys | You need a couple of BullMQ features | Moderate. You'd be coupling to the store's internal schema, which is `unstable` and has changed recently |
-| C | **Own queue on Effect**, following the P0→P2 list in `bullmq-core.md` and the "replicate" list in `bullmq-features.md`. Define an Effect-native backend interface (Schema-typed, not Redis tuples). Implement Postgres (`SKIP LOCKED` + `LISTEN/NOTIFY`) and/or Redis (Lua + marker `BZPOPMIN` on a reserved connection) | The goal is a BullMQ-class library (which "effect-queue" suggests) | High. The P0 core (claim/finish/lock renewal/stalled sweep/retry) is the bulk of the correctness work; flows and schedulers come on top |
-| D | **BullMQ directly**, wrapped in Effect | You want features today and accept a non-Effect core | Low. BullMQ 6 has a Bun Redis adapter, but upstream skips sandbox tests under Bun, and one scheduler stress test hangs there |
+| B | **`PersistedQueue` + thin extensions**: cron via `effect/cluster` `ClusterCron` or a scheduler with deterministic ids, progress/events in your own table or stream, an admin API over the store's tables/keys | You need a couple of features beyond it | Moderate. You'd be coupling to the store's internal schema, which is `unstable` and has changed recently |
+| C | **Own queue on Effect**. Define an Effect-native backend interface (Schema-typed, not Redis tuples). Implement Postgres (`SKIP LOCKED` + `LISTEN/NOTIFY`) and/or Redis (Lua + marker `BZPOPMIN` on a reserved connection) | The goal is a full-featured job queue library (which "effect-queue" suggests) | High. The core (claim/finish/lock renewal/stalled sweep/retry) is the bulk of the correctness work; flows and schedulers come on top |
 
 If you choose C, start by reading `PersistedQueue.ts`'s Redis and SQL stores.
 They already solve claim, lock refresh, retry-with-schedule-replay and
-dead-lettering in Effect idiom, and they are the natural seed for P0. Use `CircuitBreaker` for per-dependency protection inside handlers. Then add
-what they lack, in BullMQ's order:
+dead-lettering in Effect idiom, and they are the natural seed for the core. Use `CircuitBreaker` for per-dependency protection inside handlers. Then add
+what they lack, in this order:
 
 1. a blocking wake-up instead of polling;
 2. server-side time for delays, instead of the client clock (avoids skew);
@@ -196,7 +157,5 @@ what they lack, in BullMQ's order:
 - The Redis and SQL `PersistedQueue` stores were analysed from source, not run.
   Only the memory store was executed.
 - None of the DurableQueue durable (SQL/cluster) wiring was run.
-- BullMQ's own test suites were not run. Citations in `bullmq-core.md` were
-  spot-checked, and six line numbers were corrected, not exhaustively verified.
 - The `@effect/platform-bun` examples ran in throwaway directories at 4.0.5.
   The project itself still has only `effect` installed.

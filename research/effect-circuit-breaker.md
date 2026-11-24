@@ -262,13 +262,11 @@ const worker = queue.take(handler).pipe(Effect.exit, Effect.forever)
   intended backpressure, but size worker concurrency with it in mind.
 - Handle `CircuitHalfOpen` the same way, with a short jittered sleep instead of
   `retryAfter`.
-- BullMQ has the same idea built in: `RateLimitError` / `Worker.RateLimitError`
-  re-queues a job at the head without counting an attempt (`bullmq-core.md` §5, §7).
 - **Not verified on the Redis/SQL PersistedQueue stores.** Their docs say
   interruption releases the element without counting an attempt, but I only ran
   the memory store.
 - This makes CircuitBreaker a natural per-dependency guard for job handlers. In a
-  BullMQ-style queue built on Effect, a queue-level "pause this dependency" could be
+  job queue built on Effect, a queue-level "pause this dependency" could be
   derived from `transitions` (Closed→Open pauses workers for that key).
 
 ## 8. Gaps / gotchas

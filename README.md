@@ -1,6 +1,6 @@
 # effect-queue
 
-A job queue for [Effect](https://effect.website) 4, in the spirit of BullMQ. Jobs are typed end to end with `Schema`,
+A job queue for [Effect](https://effect.website) 4. Jobs are typed end to end with `Schema`,
 and every platform-specific part is a layer you can swap:
 
 | Part               | Bun                               | Node                                          | Tests                 |

@@ -24,7 +24,7 @@ All of these modules are marked **unstable**.
 **Why it exists.** Background jobs should survive API and worker restarts: a job
 stays persisted until a worker acknowledges it. Producers and consumers scale
 independently. The post came out of a conversation about `effect-mq`, an
-Effect-native BullMQ alternative from Warp, whose author did not know this module
+Effect-native job queue from Warp, whose author did not know this module
 existed.
 
 **Recommended patterns**

@@ -1,6 +1,6 @@
 # effect-queue design
 
-An Effect-native job queue in the spirit of BullMQ. The platform-specific parts (the Redis client, the thread used
+An Effect-native job queue. The platform-specific parts (the Redis client, the thread used
 for sandboxed processing) are ordinary Effect layers, so they can be swapped without touching application code.
 
 Research behind these decisions: [`research/README.md`](../research/README.md).
@@ -20,7 +20,7 @@ Research behind these decisions: [`research/README.md`](../research/README.md).
   New backends (Postgres, for example) implement the `QueueBackend` service and pass the shared conformance suite in
   `test/backend/`.
 
-- **BullMQ-grade correctness core:**
+- **Production-grade correctness core:**
   - at-least-once delivery;
   - locks with a fencing token on every claim;
   - lock renewal;
@@ -38,7 +38,6 @@ Research behind these decisions: [`research/README.md`](../research/README.md).
 ## Non-goals (for now)
 
 - Flows (parent/child) and deduplication modes beyond idempotent custom ids. The data model leaves room for them.
-- Wire compatibility with BullMQ's Redis keys.
 - Redis Cluster. Bun's client doesn't support it.
 
 ## Architecture
@@ -77,23 +76,22 @@ Sandbox                                                -- optional: run the hand
   more slots free up meanwhile. A batch shares the claim's lock token, which is safe because every settlement checks
   the job id and the token together. Under a limiter a batch gets what is left of the window. The alternative, having the
   completing call claim the next job, would touch every settlement of every backend.
-- **Retry decisions are made in TypeScript, settlements in the store**, as in BullMQ: the worker computes the backoff
+- **Retry decisions are made in TypeScript, settlements in the store**: the worker computes the backoff
   and the backend applies the move atomically.
 - **Payloads are opaque strings in the store.** They are JSON-encoded with `Schema.toCodecJson` and never parsed in
   Lua (Redis cjson rejects lone surrogates). Custom job ids must be well-formed UTF-16 strings.
 - **Single ready set ordered by `priority * 2^32 + sequence`.** Lower priority values run first; equal priorities are
-  FIFO. Priority is an integer in `[0, 2^20]`, default `0`. This differs from BullMQ, where jobs without a priority
-  jump ahead of all prioritized jobs.
+  FIFO. Priority is an integer in `[0, 2^20]`, default `0`.
 - **Blocking wake-ups, not polling.** Producers push a token onto a marker list. Idle workers block on it with `BLPOP`
   over a connection from `Redis.reserve`, so the shared connection is never stalled. A claim that leaves more work
   re-arms the marker, so one wake-up chains through every idle worker.
-- **A lost lock interrupts the handler.** BullMQ lets the handler run on after losing its lock. Here the handler is
-  interrupted, because another worker may already own the job.
+- **A lost lock interrupts the handler**, rather than letting it run on with only its result rejected, because
+  another worker may already own the job.
 - **Release without spending an attempt.** A handler can fail with `RetryLaterError({ delay })` (rate limited, circuit
   open), and shutdown interrupts in-flight jobs. Both put the job back without counting an attempt. This is the
   `CircuitBreaker` integration pattern verified in `research/effect-circuit-breaker.md`.
-- **Schedulers are stateless processes on top of dispatch, not store state.** BullMQ keeps schedulers in Redis and
-  creates the next run inside `moveToActive`. Here a scheduler computes fire times with Effect's `Cron` (or an
+- **Schedulers are stateless processes on top of dispatch, not store state.** Rather than keeping schedulers in the
+  store and creating the next run inside the claim, a scheduler computes fire times with Effect's `Cron` (or an
   epoch-aligned interval) from the store clock, and dispatches each run as a delayed job with the id
   `<id>:<fire time>`, one fire time ahead. Custom-id dedup makes any number of scheduler processes safe, and no
   backend needs scheduler-specific code. The cost: missed fire times are not caught up, and with
@@ -168,7 +166,7 @@ defences:
 - keep finish order for jobs finishing in the same millisecond;
 - wake idle workers when delayed work arrives.
 
-Next, in rough order of value (see `research/bullmq-features.md`, "Features worth replicating"):
+Next, in rough order of value:
 
 1. Deduplication modes (TTL, extend, keep-last-if-active).
 2. Flows: parent/child dependencies, with failure policies.

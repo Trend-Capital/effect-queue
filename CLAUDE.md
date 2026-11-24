@@ -1,6 +1,6 @@
 # effect-queue
 
-An Effect-native job queue (BullMQ-like) with swappable backends and processor runtimes. Read `README.md` for the
+An Effect-native job queue with swappable backends and processor runtimes. Read `README.md` for the
 API, `docs/design.md` for the architecture and decisions, and `research/README.md` for the background research.
 
 ## Coding standards

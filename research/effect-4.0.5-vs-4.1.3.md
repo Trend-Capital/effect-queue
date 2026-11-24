@@ -29,8 +29,8 @@ silent data loss. All three are in the stores a production queue would use.
 
 | Commit | Feature |
 |---|---|
-| `251e9c91b` (#10316) | `offer(..., { deduplicate: "untilExecuted" })`: a custom id can be offered again once its element completed or failed its final attempt. The default (`"untilRemoved"`) keeps the id reserved until cleanup removes the record. This allows "at most one in flight per key" semantics, the BullMQ `jobId` and simple-dedup pattern. |
-| `45c467a10` (#9828) | `Redis.reserve`: leases a **dedicated pooled connection** (`Redis.Connection` with `send`/`eval`), so blocking commands (`BLPOP`, `BZPOPMIN`, `XREAD BLOCK`) don't stall the shared connection. `BunRedis.layer` accepts `maxConnections` (10), `minConnections` (0), `idleTimeout` (60 s) and `acquireTimeout`. **Breaking:** `Redis.make` requires `connect`, and hand-written `Redis` services need `reserve`. This is the main missing piece for a BullMQ-style worker loop on Effect's `Redis` service. On 4.0.5 you would drop to the raw Bun client for blocking commands. |
+| `251e9c91b` (#10316) | `offer(..., { deduplicate: "untilExecuted" })`: a custom id can be offered again once its element completed or failed its final attempt. The default (`"untilRemoved"`) keeps the id reserved until cleanup removes the record. This allows "at most one in flight per key" semantics (custom job id as a simple dedup key). |
+| `45c467a10` (#9828) | `Redis.reserve`: leases a **dedicated pooled connection** (`Redis.Connection` with `send`/`eval`), so blocking commands (`BLPOP`, `BZPOPMIN`, `XREAD BLOCK`) don't stall the shared connection. `BunRedis.layer` accepts `maxConnections` (10), `minConnections` (0), `idleTimeout` (60 s) and `acquireTimeout`. **Breaking:** `Redis.make` requires `connect`, and hand-written `Redis` services need `reserve`. This is the main missing piece for a blocking worker loop on Effect's `Redis` service. On 4.0.5 you would drop to the raw Bun client for blocking commands. |
 | (4.1.3) | `PersistedQueue.isDeadLetterCause`: lets custom stores mark payloads that can't be decoded as failed immediately. |
 
 ## Persistence key-layout change (`f97711f43`, #9223)

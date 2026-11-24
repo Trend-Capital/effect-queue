@@ -142,15 +142,15 @@ There are two independent stores. Both must be durable to get durability.
 | Infrastructure | Store only (memory, SQL or Redis) | Store **plus** WorkflowEngine (cluster, therefore SQL) |
 | Dead letter | Item `failed` | Item `failed` **and the workflow is parked forever** |
 
-Choose **PersistedQueue** for BullMQ-style background jobs: enqueue from an HTTP handler, retry on failure, no caller waiting.
+Choose **PersistedQueue** for background jobs: enqueue from an HTTP handler, retry on failure, no caller waiting.
 
 Choose **DurableQueue** when a long-running *workflow* needs to delegate a step to a pool of workers rather than run it inline as an `Activity`, and has to resume with the result. Two typical reasons for using workers: you need to limit concurrency against a rate-limited API, or the workers run on different machines.
 
-For a project building "BullMQ on Effect", DurableQueue is at most a *consumer* pattern on top of PersistedQueue, not the foundation. Inference.
+For a project building a job queue on Effect, DurableQueue is at most a *consumer* pattern on top of PersistedQueue, not the foundation. Inference.
 
 ---
 
-## 7. Limitations compared with a full job queue (BullMQ-like)
+## 7. Limitations compared with a full job queue
 
 - There is no enqueue API outside workflows, and no job handle, status query, progress, or events. Visibility is only through the workflow's `poll` or the raw store tables or keys.
 - There are no priorities, delayed jobs, repeatable or cron jobs (`ClusterCron` exists separately in `effect/cluster`), rate limiting, or global concurrency. Concurrency is per worker process (`DurableQueue.ts:347`).
@@ -289,7 +289,7 @@ Only 14 commits touch the directory up to 4.0.5. Most are wake and suspend corre
 
 ## Open questions / gotchas
 
-1. **Handler errors are terminal for the workflow step.** Do not expect BullMQ-style retries: PersistedQueue's 10 attempts only count crash, lock-expiry and ack-failure redeliveries. Put `Effect.retry` inside the handler.
+1. **Handler errors are terminal for the workflow step.** Do not expect job-queue-style retries: PersistedQueue's 10 attempts only count crash, lock-expiry and ack-failure redeliveries. Put `Effect.retry` inside the handler.
 2. **A dead letter means a workflow parked forever,** with no alert. Monitor `state = 'failed'` rows in `effect_queue` (or the Redis `:failed` list) and build a requeue or `DurableDeferred.fail` tool.
 3. **Dedupe expires.** After `layerCleanup`'s `timeToLive` (30 d), a still-running workflow that replays `process` re-offers the item, and the handler runs again.
    - The result is ignored because the first write wins, but side effects repeat. Inference.

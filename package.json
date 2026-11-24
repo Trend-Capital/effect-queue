@@ -20,6 +20,7 @@
     "prettier": "prettier '**/*.ts' '**/*.mjs' '**/*.json' '**/*.md'",
     "prettier:write": "bun run prettier --write",
     "prettier:check": "bun run prettier --check",
+    "bench:stress": "bun bench/stress.bench.ts",
     "redis:up": "docker compose up -d --wait",
     "redis:down": "docker compose down"
   },

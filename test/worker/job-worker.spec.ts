@@ -75,6 +75,39 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
     );
 
     test(
+      'claims a job for every free slot in one call',
+      Effect.gen(function* () {
+        const queue = makeQueue();
+        const backend = yield* QueueBackend;
+        const batches: Array<number> = [];
+        const counting: QueueBackend['Service'] = {
+          ...backend,
+          claim: (name, options) =>
+            backend.claim(name, options).pipe(
+              Effect.tap((result) =>
+                Effect.sync(() => {
+                  if (result._tag === 'Claimed') {
+                    batches.push(result.jobs.length);
+                  }
+                }),
+              ),
+            ),
+        };
+        const added = yield* queue.dispatchMany(
+          ['a', 'b', 'c', 'd'].map((to) => ({ payload: email(`${to}@example.com`) })),
+        );
+        yield* JobWorker.run(queue, () => Effect.succeed({ messageId: 'sent' }), { ...FAST, concurrency: 4 }).pipe(
+          Effect.provideService(QueueBackend, counting),
+          Effect.forkScoped,
+        );
+        for (const { id } of added) {
+          yield* awaitState(queue, id, JobState.COMPLETED);
+        }
+        expect(batches).toEqual([4]);
+      }),
+    );
+
+    test(
       'wakes promptly when a job arrives at an idle worker',
       Effect.gen(function* () {
         const queue = makeQueue();

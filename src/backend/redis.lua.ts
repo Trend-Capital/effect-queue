@@ -169,16 +169,18 @@ return results
 }).withReturnType<ReadonlyArray<number>>();
 
 /**
- * ARGV: prefix, token, lockMs, limiterMax (0 for none), limiterDurationMs.
- * Returns {'paused'}, {'empty', msUntilNextDelayed or -1}, {'limited', retryInMs} or {'claimed', ...job hash}.
+ * ARGV: prefix, token, lockMs, limiterMax (0 for none), limiterDurationMs, count.
+ * Returns {'paused'}, {'empty', msUntilNextDelayed or -1}, {'limited', retryInMs} or {'claimed', jobHash, ...}: one
+ * HGETALL reply per claimed job, at most `count` of them, in claim order.
  */
 export const claim = Redis.script(
-  (prefix: string, token: string, lockMs: number, limiterMax: number, limiterDurationMs: number) => [
+  (prefix: string, token: string, lockMs: number, limiterMax: number, limiterDurationMs: number, count: number) => [
     prefix,
     token,
     lockMs,
     limiterMax,
     limiterDurationMs,
+    count,
   ],
   {
     numberOfKeys: 0,
@@ -191,40 +193,44 @@ for _, id in ipairs(due) do
   redis.call('ZREM', key('delayed'), id)
   toReady(id)
 end
-local next = redis.call('ZRANGE', key('ready'), 0, 0)
-if #next == 0 then
+local ready = redis.call('ZCARD', key('ready'))
+if ready == 0 then
   local delayed = redis.call('ZRANGE', key('delayed'), 0, 0, 'WITHSCORES')
   if #delayed == 0 then
     return { 'empty', -1 }
   end
   return { 'empty', int(math.max(0, tonumber(delayed[2]) - now)) }
 end
+local granted = math.min(tonumber(ARGV[6]), ready)
 local limiterMax = tonumber(ARGV[4])
 if limiterMax > 0 then
-  local count = redis.call('INCR', key('limiter'))
-  if count == 1 then
-    redis.call('PEXPIRE', key('limiter'), ARGV[5])
-  end
-  if count > limiterMax then
+  local left = limiterMax - tonumber(redis.call('GET', key('limiter')) or '0')
+  if left <= 0 then
     return { 'limited', int(math.max(1, redis.call('PTTL', key('limiter')))) }
   end
+  granted = math.min(granted, left)
+  if redis.call('INCRBY', key('limiter'), granted) == granted then
+    redis.call('PEXPIRE', key('limiter'), ARGV[5])
+  end
 end
-local id = next[1]
-redis.call('ZREM', key('ready'), id)
-redis.call('SADD', key('active'), id)
-redis.call('SET', lockKey(id), ARGV[2], 'PX', ARGV[3])
-redis.call('HSET', jobKey(id), 'state', 'active', 'processedAt', int(now))
-redis.call('HINCRBY', jobKey(id), 'attemptsStarted', 1)
-emit('active', id, nil)
+local ids = redis.call('ZRANGE', key('ready'), 0, granted - 1)
+local result = { 'claimed' }
+for _, id in ipairs(ids) do
+  redis.call('ZREM', key('ready'), id)
+  redis.call('SADD', key('active'), id)
+  redis.call('SET', lockKey(id), ARGV[2], 'PX', ARGV[3])
+  redis.call('HSET', jobKey(id), 'state', 'active', 'processedAt', int(now))
+  redis.call('HINCRBY', jobKey(id), 'attemptsStarted', 1)
+  emit('active', id, nil)
+  table.insert(result, redis.call('HGETALL', jobKey(id)))
+end
 if redis.call('ZCARD', key('ready')) > 0 then
   wake()
 end
-local result = redis.call('HGETALL', jobKey(id))
-table.insert(result, 1, 'claimed')
 return result
 `,
   },
-).withReturnType<ReadonlyArray<string | number>>();
+).withReturnType<ReadonlyArray<string | number | ReadonlyArray<string | number>>>();
 
 /** ARGV: prefix, id, token, result, retention mode, count, age. Returns 1, or 0 when the lock is not held. */
 export const complete = Redis.script(

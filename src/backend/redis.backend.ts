@@ -88,7 +88,7 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
       );
     },
 
-    claim: (queue, { limiter, lockMs, token }) =>
+    claim: (queue, { count = 1, limiter, lockMs, token }) =>
       run(
         claimScript(
           prefixOf(queue),
@@ -96,8 +96,9 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
           Math.max(1, whole(lockMs)),
           limiter === undefined ? 0 : Math.max(1, Math.floor(limiter.max)),
           limiter === undefined ? 0 : Math.max(1, whole(limiter.durationMs)),
+          Math.max(1, Math.floor(count)),
         ),
-        'claim a job',
+        'claim jobs',
       ).pipe(Effect.map(parseClaim)),
 
     waiter: (queue) =>
@@ -256,7 +257,7 @@ function retentionArgs(retention: Retention): RetentionArgs {
   return ['limit', count, age];
 }
 
-function parseClaim(reply: ReadonlyArray<string | number>): ClaimResult {
+function parseClaim(reply: ReadonlyArray<string | number | ReadonlyArray<string | number>>): ClaimResult {
   const [tag, ...rest] = reply;
   switch (tag) {
     case 'paused':
@@ -267,8 +268,12 @@ function parseClaim(reply: ReadonlyArray<string | number>): ClaimResult {
     }
     case 'limited':
       return { _tag: 'RateLimited', retryInMs: Number(rest[0]) };
-    default:
-      return { _tag: 'Claimed', job: parseJob(rest) };
+    default: {
+      const [first, ...others] = rest.filter((fields) => Array.isArray(fields)).map(parseJob);
+      return first === undefined
+        ? { _tag: 'Empty', nextDelayedInMs: undefined }
+        : { _tag: 'Claimed', jobs: [first, ...others] };
+    }
   }
 }
 

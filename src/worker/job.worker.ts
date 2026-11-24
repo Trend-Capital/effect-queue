@@ -354,33 +354,44 @@ export function run<P extends Schema.Constraint, Res extends Schema.Constraint, 
 
       const waiter = yield* makeResilientWaiter(backend, queue.name);
 
-      // Uninterruptible, so shutdown can never land between claiming a job and tracking it.
-      const claim = Effect.uninterruptible(
-        Effect.gen(function* () {
-          const token = `${workerId}:${++claims}`;
-          const result: ClaimResult = yield* backend
-            .claim(queue.name, { token, lockMs: config.lockMs, limiter: config.limiter })
-            .pipe(
-              Effect.catchTag('QueueBackendError', (error) =>
-                Effect.logError('Failed to claim a job', error).pipe(
-                  Effect.andThen(Effect.sleep(BACKEND_RETRY_DELAY)),
-                  Effect.as<ClaimResult>({ _tag: 'Empty', nextDelayedInMs: 0 }),
+      /**
+       * Claims up to `count` jobs, one slot each, and gives back the slots it could not fill. Uninterruptible, so
+       * shutdown can never land between claiming a job and tracking it.
+       */
+      const claim = (count: number) =>
+        Effect.uninterruptible(
+          Effect.gen(function* () {
+            const token = `${workerId}:${++claims}`;
+            const result: ClaimResult = yield* backend
+              .claim(queue.name, { token, lockMs: config.lockMs, limiter: config.limiter, count })
+              .pipe(
+                Effect.catchTag('QueueBackendError', (error) =>
+                  Effect.logError('Failed to claim a job', error).pipe(
+                    Effect.andThen(Effect.sleep(BACKEND_RETRY_DELAY)),
+                    Effect.as<ClaimResult>({ _tag: 'Empty', nextDelayedInMs: 0 }),
+                  ),
                 ),
-              ),
-            );
-          if (result._tag === 'Claimed') {
-            yield* startJob(result.job, token);
-          } else {
-            yield* slots.release(1);
-          }
-          return result;
-        }),
-      );
+              );
+            const jobs = result._tag === 'Claimed' ? result.jobs : [];
+            for (const job of jobs) {
+              yield* startJob(job, token);
+            }
+            if (jobs.length < count) {
+              yield* slots.release(count - jobs.length);
+            }
+            return result;
+          }),
+        );
 
       const claimNext: Effect.Effect<void, never, R | P['DecodingServices'] | Res['EncodingServices']> = Effect.gen(
         function* () {
           yield* slots.take(1);
-          const result = yield* claim;
+          // Every other free slot joins this claim, so one round trip to the store can fill them all.
+          let count = 1;
+          while (count < config.concurrency && (yield* slots.takeIfAvailable(1))) {
+            count++;
+          }
+          const result = yield* claim(count);
           switch (result._tag) {
             case 'Claimed':
               return;

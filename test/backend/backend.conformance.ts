@@ -19,11 +19,19 @@ function newJob(id: string, overrides: Partial<NewJob> = {}): NewJob {
   return { id, data: JSON.stringify({ id }), options: OPTIONS, priority: 0, delayMs: 0, ...overrides };
 }
 
-function expectClaimed(result: ClaimResult): JobRecord {
+function expectClaimedMany(result: ClaimResult): ReadonlyArray<JobRecord> {
   if (result._tag !== 'Claimed') {
-    throw new Error(`Expected a claimed job, got ${result._tag}`);
+    throw new Error(`Expected claimed jobs, got ${result._tag}`);
   }
-  return result.job;
+  return result.jobs;
+}
+
+function expectClaimed(result: ClaimResult): JobRecord {
+  const [job, ...rest] = expectClaimedMany(result);
+  if (job === undefined || rest.length > 0) {
+    throw new Error(`Expected exactly one claimed job, got ${rest.length + (job === undefined ? 0 : 1)}`);
+  }
+  return job;
 }
 
 function claim(queue: string, token: string, lockMs = LOCK_MS) {
@@ -189,6 +197,53 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expect(limited._tag).toBe('RateLimited');
           expect(limited._tag === 'RateLimited' ? limited.retryInMs : 0).toBeGreaterThan(0);
           expect((yield* getJobOrFail(queue, 'c')).state).toBe(JobState.WAITING);
+        }));
+
+      test('claims up to count jobs at once, in claim order, under the one token', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [
+            newJob('low', { priority: 5 }),
+            newJob('first'),
+            newJob('second'),
+            newJob('mid', { priority: 1 }),
+          ]);
+          const jobs = expectClaimedMany(yield* backend.claim(queue, { token: 't1', lockMs: LOCK_MS, count: 3 }));
+          expect(jobs.map((job) => job.id)).toEqual(['first', 'second', 'mid']);
+          for (const job of jobs) {
+            expect(job.state).toBe(JobState.ACTIVE);
+            expect(job.attemptsStarted).toBe(1);
+            expect((yield* getJobOrFail(queue, job.id)).state).toBe(JobState.ACTIVE);
+          }
+          expect((yield* getJobOrFail(queue, 'low')).state).toBe(JobState.WAITING);
+          for (const job of jobs) {
+            yield* backend.complete(queue, { id: job.id, token: 't1', result: '"ok"', retention: false });
+          }
+          expect((yield* getJobOrFail(queue, 'mid')).state).toBe(JobState.COMPLETED);
+        }));
+
+      test('claims only the ready jobs when count is larger', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a'), newJob('b'), newJob('later', { delayMs: 60_000 })]);
+          const jobs = expectClaimedMany(yield* backend.claim(queue, { token: 't1', lockMs: LOCK_MS, count: 5 }));
+          expect(jobs.map((job) => job.id)).toEqual(['a', 'b']);
+          expect((yield* claim(queue, 't2'))._tag).toBe('Empty');
+        }));
+
+      test('grants a batch no more than what is left of the rate-limit window', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(
+            queue,
+            ['a', 'b', 'c', 'd'].map((id) => newJob(id)),
+          );
+          const limiter = { max: 3, durationMs: 1_000 };
+          const claimTwo = (token: string) => backend.claim(queue, { token, lockMs: LOCK_MS, limiter, count: 2 });
+          expect(expectClaimedMany(yield* claimTwo('t1')).map((job) => job.id)).toEqual(['a', 'b']);
+          expect(expectClaimedMany(yield* claimTwo('t2')).map((job) => job.id)).toEqual(['c']);
+          expect((yield* claimTwo('t3'))._tag).toBe('RateLimited');
+          expect((yield* getJobOrFail(queue, 'd')).state).toBe(JobState.WAITING);
         }));
     });
 

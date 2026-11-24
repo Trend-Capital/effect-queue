@@ -48,7 +48,7 @@ JobQueue.define({ name, payload, result, defaults })  -- typed definition, no ru
   ├─ dispatch / dispatchMany / getJob / getCounts / pause / resume / remove / retryJob / events
   │    encode or decode with Schema, then call QueueBackend
 JobWorker.run(queue, handler, options)                -- scoped; JobWorker.layer wraps it
-  ├─ claim loop (concurrency slots, blocking wait for work)
+  ├─ claim loop (one claim fills every free concurrency slot; blocking wait for work)
   ├─ lock renewal fiber (extends every held lock; interrupts a handler whose lock was lost)
   ├─ stalled-job sweep fiber (throttled across workers by the backend)
   └─ settles each job: complete / retry / fail, from the handler's Exit
@@ -70,6 +70,13 @@ Sandbox                                                -- optional: run the hand
 - **Every claim gets a fresh lock token.** Complete, retry, fail, progress and lock extension all check it, so a
   handler whose lock lapsed cannot settle a job another worker has re-claimed. Effect fixed exactly this bug in
   PersistedQueue after 4.0.5.
+- **One claim fills every free slot.** A worker claims sequentially, so before this its throughput was capped at one
+  job per claim round trip whatever its `concurrency` (measured: about 6k jobs/s on Redis and 500 on Postgres at any
+  concurrency). Now the worker waits for one free slot, takes every other free slot, and claims that many jobs in one
+  atomic call (one Lua script, one Postgres transaction). The batch adapts to load: the longer a claim takes, the
+  more slots free up meanwhile. A batch shares the claim's lock token, which is safe because every settlement checks
+  the job id and the token together. Under a limiter a batch gets what is left of the window. The alternative, having the
+  completing call claim the next job, would touch every settlement of every backend.
 - **Retry decisions are made in TypeScript, settlements in the store**, as in BullMQ: the worker computes the backoff
   and the backend applies the move atomically.
 - **Payloads are opaque strings in the store.** They are JSON-encoded with `Schema.toCodecJson` and never parsed in

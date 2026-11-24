@@ -135,33 +135,38 @@ function makeMemoryBackend(): QueueBackendShape {
         return results;
       }),
 
-    claim: (name, { limiter, lockMs, token }) =>
+    claim: (name, { count = 1, limiter, lockMs, token }) =>
       withQueue(name, (state, now): ClaimResult => {
         if (state.isPaused) {
           return { _tag: 'Paused' };
         }
         promoteDue(state, now);
-        const job = state.ready[0];
-        if (job === undefined) {
+        if (state.ready.length === 0) {
           const next = state.delayed[0];
           return { _tag: 'Empty', nextDelayedInMs: next?.processAt === undefined ? undefined : next.processAt - now };
         }
+        let granted = Math.min(Math.max(1, Math.floor(count)), state.ready.length);
         if (limiter !== undefined && limiter.max > 0) {
-          const retryInMs = takeRateLimitSlot(state, limiter, now);
-          if (retryInMs > 0) {
-            return { _tag: 'RateLimited', retryInMs };
+          granted = takeRateLimitSlots(state, limiter, granted, now);
+          if (granted === 0) {
+            return { _tag: 'RateLimited', retryInMs: state.limiterWindowEndsAt - now };
           }
         }
-        state.ready.shift();
-        job.state = JobState.ACTIVE;
-        job.attemptsStarted += 1;
-        job.processedAt = now;
-        job.lockToken = token;
-        job.lockExpiresAt = now + lockMs;
-        state.active.add(job.id);
-        emit(state, QueueEventType.ACTIVE, job.id, undefined, now);
+        const claimed = state.ready.splice(0, granted).map((job) => {
+          job.state = JobState.ACTIVE;
+          job.attemptsStarted += 1;
+          job.processedAt = now;
+          job.lockToken = token;
+          job.lockExpiresAt = now + lockMs;
+          state.active.add(job.id);
+          emit(state, QueueEventType.ACTIVE, job.id, undefined, now);
+          return toRecord(job);
+        });
         wakeIfReady(state);
-        return { _tag: 'Claimed', job: toRecord(job) };
+        const [first, ...rest] = claimed;
+        return first === undefined
+          ? { _tag: 'Empty', nextDelayedInMs: undefined }
+          : { _tag: 'Claimed', jobs: [first, ...rest] };
       }),
 
     waiter: (name) =>
@@ -463,17 +468,15 @@ function promoteDue(state: MemoryQueue, now: number): void {
   }
 }
 
-/** Counts this claim against the limiter. Returns 0 when allowed, or the milliseconds until the window resets. */
-function takeRateLimitSlot(state: MemoryQueue, limiter: Limiter, now: number): number {
+/** Takes up to `wanted` claims from the limiter's window. Returns how many it got: 0 when the window is used up. */
+function takeRateLimitSlots(state: MemoryQueue, limiter: Limiter, wanted: number, now: number): number {
   if (now >= state.limiterWindowEndsAt) {
     state.limiterWindowEndsAt = now + limiter.durationMs;
     state.limiterCount = 0;
   }
-  if (state.limiterCount >= limiter.max) {
-    return state.limiterWindowEndsAt - now;
-  }
-  state.limiterCount += 1;
-  return 0;
+  const granted = Math.max(0, Math.min(wanted, limiter.max - state.limiterCount));
+  state.limiterCount += granted;
+  return granted;
 }
 
 function wakeIfReady(state: MemoryQueue): void {

@@ -35,8 +35,11 @@ export type Limiter = {
 };
 
 export type ClaimResult =
-  /** `job.state` is ACTIVE and `job.attemptsStarted` already counts this claim. */
-  | { readonly _tag: 'Claimed'; readonly job: JobRecord }
+  /**
+   * One to `count` jobs, in claim order. Each is ACTIVE, locked with the claim's token, and its `attemptsStarted`
+   * already counts this claim.
+   */
+  | { readonly _tag: 'Claimed'; readonly jobs: readonly [JobRecord, ...Array<JobRecord>] }
   /** Nothing ready. `nextDelayedInMs` is when the earliest delayed job becomes due, if any. */
   | { readonly _tag: 'Empty'; readonly nextDelayedInMs: number | undefined }
   | { readonly _tag: 'RateLimited'; readonly retryInMs: number }
@@ -76,10 +79,19 @@ export type QueueBackendShape = {
     jobs: ReadonlyArray<NewJob>,
   ) => Effect.Effect<ReadonlyArray<AddResult>, QueueBackendError>;
 
-  /** Promotes due delayed jobs, then claims the next ready job and locks it with `token` for `lockMs`. */
+  /**
+   * Promotes due delayed jobs, then claims up to `count` (default 1) ready jobs in claim order and locks each with
+   * `token` for `lockMs`. Under a `limiter`, a batch gets no more than what is left of the window, and is
+   * `RateLimited` only when nothing is left. Settlements check the job id with the token, so a batch can share one.
+   */
   readonly claim: (
     queue: string,
-    options: { readonly token: string; readonly lockMs: number; readonly limiter?: Limiter | undefined },
+    options: {
+      readonly token: string;
+      readonly lockMs: number;
+      readonly limiter?: Limiter | undefined;
+      readonly count?: number | undefined;
+    },
   ) => Effect.Effect<ClaimResult, QueueBackendError>;
 
   readonly waiter: (queue: string) => Effect.Effect<Waiter, QueueBackendError, Scope.Scope>;

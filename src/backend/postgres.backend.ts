@@ -437,7 +437,7 @@ function makePostgresBackend(
       );
     },
 
-    claim: (queue, { limiter, lockMs, token }) =>
+    claim: (queue, { count = 1, limiter, lockMs, token }) =>
       run(
         sql.withTransaction(
           Effect.gen(function* (): Effect.fn.Return<ClaimResult, SqlError.SqlError> {
@@ -459,14 +459,14 @@ function makePostgresBackend(
               ) AS due
               WHERE j.queue = ${queue} AND j.id = due.id
             `;
-            const [next] = yield* sql<{ readonly id: string }>`
+            const ready = yield* sql<{ readonly id: string }>`
               SELECT id FROM ${jobTable}
               WHERE queue = ${queue} AND state = 'waiting'
               ORDER BY priority, sequence
-              LIMIT 1
+              LIMIT ${Math.max(1, Math.floor(count))}
               FOR UPDATE SKIP LOCKED
             `;
-            if (next === undefined) {
+            if (ready.length === 0) {
               const [delayed] = yield* sql<{ readonly due: Int | null }>`
                 SELECT min(process_at) AS due FROM ${jobTable} WHERE queue = ${queue} AND state = 'delayed'
               `;
@@ -475,39 +475,53 @@ function makePostgresBackend(
                 nextDelayedInMs: delayed?.due == null ? undefined : Math.max(0, Number(delayed.due) - at),
               };
             }
+            let granted = ready.length;
             if (limiter !== undefined) {
               const max = Math.max(1, Math.floor(limiter.max));
               const windowEndsAt = at + Math.max(1, whole(limiter.durationMs));
               // Upserting locks the queue row, so limited claims on one queue take their slots one at a time.
               const [window] = yield* sql<{ readonly ends_at: Int; readonly count: Int }>`
                 INSERT INTO ${queueTable} AS q (name, limiter_window_ends_at, limiter_count)
-                VALUES (${queue}, ${windowEndsAt}, 1)
+                VALUES (${queue}, ${windowEndsAt}, 0)
                 ON CONFLICT (name) DO UPDATE SET
                   limiter_window_ends_at = CASE WHEN q.limiter_window_ends_at <= ${at} THEN ${windowEndsAt}
                     ELSE q.limiter_window_ends_at END,
-                  limiter_count = CASE WHEN q.limiter_window_ends_at <= ${at} THEN 1 ELSE q.limiter_count + 1 END
+                  limiter_count = CASE WHEN q.limiter_window_ends_at <= ${at} THEN 0 ELSE q.limiter_count END
                 RETURNING limiter_window_ends_at AS ends_at, limiter_count AS count
               `;
-              if (window !== undefined && Number(window.count) > max) {
-                return { _tag: 'RateLimited', retryInMs: Math.max(1, Number(window.ends_at) - at) };
+              granted = Math.min(granted, max - Number(window?.count ?? 0));
+              if (granted <= 0) {
+                return { _tag: 'RateLimited', retryInMs: Math.max(1, Number(window?.ends_at ?? at) - at) };
               }
+              yield* sql`UPDATE ${queueTable} SET limiter_count = limiter_count + ${granted} WHERE name = ${queue}`;
             }
-            const [claimed] = yield* sql<JobRow>`
+            const ids = ready.slice(0, granted).map((row) => row.id);
+            const rows = yield* sql<JobRow>`
               UPDATE ${jobTable} AS j
               SET state = 'active', attempts_started = j.attempts_started + 1, processed_at = ${at},
                 lock_token = ${token}, lock_expires_at = ${at + Math.max(1, whole(lockMs))}
-              WHERE j.queue = ${queue} AND j.id = ${next.id}
+              WHERE j.queue = ${queue} AND j.id IN (SELECT value FROM json_array_elements_text(${JSON.stringify(ids)}::json))
               RETURNING ${columns('j')}
             `;
-            if (claimed === undefined) {
+            // RETURNING has no order; hand the jobs back in claim order.
+            const byId = new Map(rows.map((row) => [row.id, toRecord(row)]));
+            const [first, ...rest] = ids.flatMap((id) => {
+              const job = byId.get(id);
+              return job === undefined ? [] : [job];
+            });
+            if (first === undefined) {
               return { _tag: 'Empty', nextDelayedInMs: 0 };
             }
-            yield* emit(queue, at, [{ type: QueueEventType.ACTIVE, jobId: claimed.id }]);
+            yield* emit(
+              queue,
+              at,
+              ids.map((id) => ({ type: QueueEventType.ACTIVE, jobId: id })),
+            );
             yield* wake(queue, sql`EXISTS (SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND state = 'waiting')`);
-            return { _tag: 'Claimed', job: toRecord(claimed) };
+            return { _tag: 'Claimed', jobs: [first, ...rest] };
           }),
         ),
-        'claim a job',
+        'claim jobs',
       ),
 
     waiter: (queue) => {

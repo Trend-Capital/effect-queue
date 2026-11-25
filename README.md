@@ -282,8 +282,9 @@ yield *
 
 ## Known limitations
 
-- **Bun worker exits:** if a Bun sandbox thread calls `process.exit`, Effect's `BunWorker` does not notice, and the
-  job hangs. Set the worker's `timeout`. Node's `NodeWorker` detects exits.
+- **Bun worker exits:** if a Bun sandbox thread calls `process.exit`, Effect's `BunWorker` does not notice. The job
+  hangs, and the thread is never replaced, so every later job sent to that pool slot hangs too. The worker's
+  `timeout` fails those attempts but does not bring the slot back. Node's `NodeWorker` detects exits and respawns.
 - **Not built yet:**
   - flows (parent/child jobs);
   - deduplication beyond custom ids.

@@ -1,20 +1,24 @@
 import { describe, expect, it } from 'bun:test';
-import { Effect, ErrorReporter, Metric, Option, References, Schedule, Schema } from 'effect';
+import { Effect, ErrorReporter, Exit, Metric, Option, References, Schedule, Schema } from 'effect';
 import type { Duration, Layer, Scope, Tracer } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import { RetryLaterError, UnrecoverableError } from '../../src/job/job.error.ts';
 import { JobState } from '../../src/job/job.type.ts';
-import { fromTraceContext } from '../../src/job/trace-context.util.ts';
+import { fromTraceContext, toTraceContext } from '../../src/job/trace-context.util.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import type { JobWorkerOptions } from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
+import { eventually } from '../support/job-test.util.ts';
+import { POSTGRES_BACKENDS } from '../support/postgres.util.ts';
 import { REDIS_BACKENDS } from '../support/redis.util.ts';
+import { wrapBackend } from '../support/worker-test.util.ts';
 
 const BACKENDS: Record<string, Layer.Layer<QueueBackend, unknown>> = {
   memory: MemoryBackend.layer,
   BunRedis: REDIS_BACKENDS.BunRedis,
+  ...POSTGRES_BACKENDS,
 };
 
 const FAST: JobWorkerOptions = { blockTimeout: '200 millis', stalledInterval: '100 millis' };
@@ -210,6 +214,216 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
         expect(reports).toHaveLength(1);
         expect(reports[0]?.annotations['jobId']).toBe(id);
         expect(reports[0]?.message).toContain('stalled');
+      }),
+    );
+
+    test(
+      'runs each dispatch in one producer span carrying the queue and job count, and stores it on every job',
+      Effect.gen(function* () {
+        const queue = makeQueue();
+        const spans: Array<Tracer.Span> = [];
+        // `add` runs inside the dispatch span, so the span can be captured there.
+        const recording = yield* wrapBackend((backend) => ({
+          add: (name, jobs) =>
+            Effect.option(Effect.currentSpan).pipe(
+              Effect.tap((span) => Effect.sync(() => spans.push(...Option.toArray(span)))),
+              Effect.andThen(backend.add(name, jobs)),
+            ),
+        }));
+        // Dispatched outside any span of the caller's: the job still gets a trace context.
+        const single = yield* queue.dispatch({ kind: 'ok' }).pipe(Effect.provideService(QueueBackend, recording));
+        const batch = yield* queue
+          .dispatchMany([{ payload: { kind: 'ok' } }, { payload: { kind: 'ok' } }, { payload: { kind: 'ok' } }])
+          .pipe(Effect.provideService(QueueBackend, recording));
+
+        expect(spans).toHaveLength(2);
+        const [singleSpan, batchSpan] = spans;
+        if (singleSpan === undefined || batchSpan === undefined) {
+          throw new Error('dispatch ran outside a span');
+        }
+        for (const span of spans) {
+          expect(span.name).toBe('effect-queue.dispatch');
+          expect(span.kind).toBe('producer');
+          expect(span.attributes.get('queue')).toBe(queue.name);
+          expect(span.status._tag).toBe('Ended');
+          expect(span.status._tag === 'Ended' && Exit.isSuccess(span.status.exit)).toBe(true);
+        }
+        expect(singleSpan.attributes.get('count')).toBe(1);
+        expect(batchSpan.attributes.get('count')).toBe(3);
+        expect(batchSpan.traceId).not.toBe(singleSpan.traceId);
+
+        const stored = Option.getOrThrow(yield* queue.getJob(single.id)).traceContext;
+        expect(stored).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]$/);
+        expect(stored).toBe(toTraceContext(singleSpan));
+        for (const { id } of batch) {
+          expect(Option.getOrThrow(yield* queue.getJob(id)).traceContext).toBe(toTraceContext(batchSpan));
+        }
+      }),
+    );
+
+    test(
+      'runs every attempt in its own consumer span with the queue, job id and attempt, ended with the outcome',
+      Effect.gen(function* () {
+        const queue = makeQueue();
+        const spans: Array<Tracer.Span> = [];
+        yield* JobWorker.run(
+          queue,
+          ({ attempt }) =>
+            Effect.currentSpan.pipe(
+              Effect.tap((span) => Effect.sync(() => spans.push(span))),
+              Effect.andThen(attempt === 1 ? Effect.fail(new Error('first try')) : Effect.succeed('ok')),
+            ),
+          FAST,
+        ).pipe(Effect.forkScoped);
+        const { id } = yield* queue.dispatch({ kind: 'flaky' });
+        yield* awaitState(queue, id, JobState.COMPLETED);
+        const job = Option.getOrThrow(yield* queue.getJob(id));
+        const dispatcher = Option.getOrThrow(fromTraceContext(job.traceContext));
+
+        expect(spans).toHaveLength(2);
+        const [failed, succeeded] = spans;
+        if (failed === undefined || succeeded === undefined) {
+          throw new Error('the handler did not run twice');
+        }
+        expect(failed.spanId).not.toBe(succeeded.spanId);
+        expect(spans.map((span) => span.attributes.get('attempt'))).toEqual([1, 2]);
+        for (const span of spans) {
+          expect(span.name).toBe('effect-queue.process');
+          expect(span.kind).toBe('consumer');
+          expect(span.attributes.get('queue')).toBe(queue.name);
+          expect(span.attributes.get('jobId')).toBe(id);
+          expect(span.links.map((link) => link.span.spanId)).toEqual([dispatcher.spanId]);
+          expect(span.status._tag).toBe('Ended');
+        }
+        expect(failed.status._tag === 'Ended' && Exit.isFailure(failed.status.exit)).toBe(true);
+        expect(succeeded.status._tag === 'Ended' && Exit.isSuccess(succeeded.status.exit)).toBe(true);
+      }),
+    );
+
+    test(
+      'counts the jobs the stalled sweep requeues and the ones it fails',
+      Effect.gen(function* () {
+        const queue = makeQueue();
+        const backend = yield* QueueBackend;
+        const abandon = (count: number) =>
+          backend
+            .claim(queue.name, { token: `crashed-${crypto.randomUUID()}`, lockMs: 50, count })
+            .pipe(Effect.andThen(Effect.sleep('80 millis')));
+        // One job stalls for the second time and is failed; the other stalls for the first time and is requeued.
+        const { id: twice } = yield* queue.dispatch({ kind: 'ok' });
+        yield* abandon(1);
+        yield* backend.recoverStalled(queue.name, { maxStalledCount: 1, intervalMs: 1 });
+        const { id: once } = yield* queue.dispatch({ kind: 'ok' });
+        yield* abandon(2);
+        yield* JobWorker.run(queue, makeHandler(), FAST).pipe(Effect.forkScoped);
+        yield* awaitState(queue, twice, JobState.FAILED);
+        yield* awaitState(queue, once, JobState.COMPLETED);
+
+        const stalled = (snapshots: ReadonlyArray<Metric.Metric.Snapshot>, outcome: string) =>
+          counterValue(snapshots, 'effect_queue_jobs_stalled_total', { queue: queue.name, outcome });
+        const snapshots = yield* eventually(Metric.snapshot, (latest) => stalled(latest, 'failed') === 1);
+        expect(stalled(snapshots, 'requeued')).toBe(1);
+        expect(stalled(snapshots, 'failed')).toBe(1);
+        const settled = (outcome: string) =>
+          counterValue(snapshots, 'effect_queue_jobs_settled_total', { queue: queue.name, outcome });
+        expect(settled('completed')).toBe(1);
+        // The sweep failed the job; no worker settled it.
+        expect(settled('failed')).toBe(0);
+        // Only the recovered job ran, and neither was claimed for the first time by this worker.
+        expect(histogramCount(snapshots, 'effect_queue_job_duration_ms', queue.name)).toBe(1);
+        expect(histogramCount(snapshots, 'effect_queue_job_wait_ms', queue.name)).toBe(0);
+      }).pipe(Effect.provideService(Metric.MetricRegistry, new Map())),
+    );
+
+    test(
+      'reports a payload that does not decode and a result that does not encode, once each',
+      Effect.gen(function* () {
+        const reports: Array<Report> = [];
+        const reporter = ErrorReporter.make(({ error, fiber }) => {
+          reports.push({ message: error.message, annotations: fiber.getRef(References.CurrentLogAnnotations) });
+        });
+        const queue = makeQueue();
+        const backend = yield* QueueBackend;
+        yield* backend.add(queue.name, [
+          { id: 'bad-payload', data: '{"kind":42}', options: queue.defaults, priority: 0, delayMs: 0 },
+        ]);
+        yield* queue.dispatch({ kind: 'bad-result' }, { jobId: 'bad-result' });
+        yield* JobWorker.run(queue, () => Effect.succeed(42 as never), FAST).pipe(
+          Effect.provide(ErrorReporter.layer([reporter])),
+          Effect.forkScoped,
+        );
+        for (const id of ['bad-payload', 'bad-result']) {
+          const record = yield* eventually(backend.getJob(queue.name, id), (job) =>
+            Option.exists(job, (found) => found.state === JobState.FAILED),
+          );
+          // Neither is worth retrying, though the queue allows two attempts.
+          expect(Option.getOrThrow(record).attemptsMade).toBe(1);
+        }
+        yield* eventually(
+          Effect.sync(() => reports.length),
+          (count) => count >= 2,
+        );
+        yield* Effect.sleep('100 millis');
+        expect(reports.map((report) => report.annotations['jobId']).sort()).toEqual(['bad-payload', 'bad-result']);
+        for (const report of reports) {
+          expect(report.annotations['queue']).toBe(queue.name);
+          expect(report.message.length).toBeGreaterThan(0);
+        }
+      }),
+    );
+
+    test(
+      'reports nothing when a job is given up because its lock was lost',
+      Effect.gen(function* () {
+        const reports: Array<Report> = [];
+        const reporter = ErrorReporter.make(({ error, fiber }) => {
+          reports.push({ message: error.message, annotations: fiber.getRef(References.CurrentLogAnnotations) });
+        });
+        // One worker is told its lock is lost; the other never renews, so its completion is rejected.
+        const lossy = yield* wrapBackend(() => ({
+          extendLocks: (_name, locks) => Effect.succeed(locks.map((lock) => lock.id)),
+        }));
+        const forgetful = yield* wrapBackend(() => ({ extendLocks: () => Effect.succeed([]) }));
+        const interrupted = makeQueue();
+        const rejected = makeQueue();
+        let isInterrupted = false;
+        yield* JobWorker.run(
+          interrupted,
+          () =>
+            Effect.never.pipe(
+              Effect.onInterrupt(() =>
+                Effect.sync(() => {
+                  isInterrupted = true;
+                }),
+              ),
+            ),
+          { ...FAST, lockRenewInterval: '50 millis' },
+        ).pipe(
+          Effect.provideService(QueueBackend, lossy),
+          Effect.provide(ErrorReporter.layer([reporter])),
+          Effect.forkScoped,
+        );
+        yield* JobWorker.run(
+          rejected,
+          ({ record }) =>
+            record.attemptsStarted > 1 ? Effect.succeed('ok') : Effect.as(Effect.sleep('300 millis'), 'late'),
+          { ...FAST, lockDuration: '100 millis' },
+        ).pipe(
+          Effect.provideService(QueueBackend, forgetful),
+          Effect.provide(ErrorReporter.layer([reporter])),
+          Effect.forkScoped,
+        );
+        yield* interrupted.dispatch({ kind: 'ok' });
+        const { id } = yield* rejected.dispatch({ kind: 'ok' });
+        const job = yield* awaitState(rejected, id, JobState.COMPLETED);
+        expect(job?.result).toBe('ok');
+        expect(job?.stalledCount).toBe(1);
+        yield* eventually(
+          Effect.sync(() => isInterrupted),
+          (done) => done,
+        );
+        yield* Effect.sleep('100 millis');
+        expect(reports).toEqual([]);
       }),
     );
   });

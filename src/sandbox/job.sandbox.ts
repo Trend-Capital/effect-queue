@@ -186,13 +186,25 @@ function processInSandbox<P extends Schema.Constraint, Res extends Schema.Constr
           Queue.offerUnsafe(output, { _tag: 'Progress', value: JSON.stringify(progress) ?? 'null' });
         }),
     };
-    const exit = yield* Effect.exit(Effect.flatMap(handle(context), queue.encodeResult));
-    if (exit._tag === 'Success') {
-      Queue.offerUnsafe(output, { _tag: 'Done', result: exit.value });
-      Queue.endUnsafe(output);
-    } else {
+    // Suspended, so a handler that throws before returning its Effect fails the attempt like any defect.
+    const exit = yield* Effect.exit(Effect.suspend(() => handle(context)));
+    if (exit._tag === 'Failure') {
       Queue.failCauseUnsafe(output, Cause.fail(toSandboxJobError(exit.cause)));
+      return;
     }
+    const encoded = yield* Effect.exit(queue.encodeResult(exit.value));
+    if (encoded._tag === 'Failure') {
+      // As for an inline handler: a result the schema rejects fails the job at once, since a retry cannot fix it.
+      Queue.failCauseUnsafe(
+        output,
+        Cause.fail(
+          new SandboxJobError({ kind: 'unrecoverable', message: `invalid result: ${describeCause(encoded.cause)}` }),
+        ),
+      );
+      return;
+    }
+    Queue.offerUnsafe(output, { _tag: 'Done', result: encoded.value });
+    Queue.endUnsafe(output);
   });
 }
 

@@ -2,9 +2,9 @@ import { describe, expect, it } from 'bun:test';
 import { Duration, Effect, Fiber, Option, Stream } from 'effect';
 import type { Layer } from 'effect';
 import { LockLostError, QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import type { ClaimResult, NewJob } from '../../src/backend/queue-backend.service.ts';
+import type { ClaimResult, NewJob, QueueBackendError, Waiter } from '../../src/backend/queue-backend.service.ts';
 import { JobState, QueueEventType } from '../../src/job/job.type.ts';
-import type { JobRecord, StoredJobOptions } from '../../src/job/job.type.ts';
+import type { JobCounts, JobRecord, QueueEvent, Retention, StoredJobOptions } from '../../src/job/job.type.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 
 const OPTIONS: StoredJobOptions = {
@@ -42,6 +42,124 @@ function getJobOrFail(queue: string, id: string) {
   return Effect.flatMap(Effect.service(QueueBackend), (backend) => backend.getJob(queue, id)).pipe(
     Effect.map(Option.getOrThrow),
   );
+}
+
+const NO_JOBS: JobCounts = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
+const MAX_PRIORITY = 2 ** 20;
+
+function claimMany(queue: string, token: string, count: number, lockMs = LOCK_MS) {
+  return Effect.flatMap(Effect.service(QueueBackend), (backend) => backend.claim(queue, { token, lockMs, count }));
+}
+
+/** Claims `count` jobs one at a time, each under its own token `<prefix><n>`, and returns their ids in claim order. */
+function claimIds(queue: string, count: number, prefix = 'order-') {
+  return Effect.forEach(
+    Array.from({ length: count }, (_, i) => `${prefix}${i}`),
+    (token) => Effect.map(claim(queue, token), (result) => expectClaimed(result).id),
+  );
+}
+
+function complete(queue: string, id: string, token: string, retention: Retention = false) {
+  return Effect.flatMap(Effect.service(QueueBackend), (backend) =>
+    backend.complete(queue, { id, token, result: 'null', retention }),
+  );
+}
+
+function fail(queue: string, id: string, token: string, retention: Retention = false) {
+  return Effect.flatMap(Effect.service(QueueBackend), (backend) =>
+    backend.fail(queue, { id, token, reason: 'boom', retention }),
+  );
+}
+
+function release(queue: string, id: string, token: string) {
+  return Effect.flatMap(Effect.service(QueueBackend), (backend) =>
+    backend.retry(queue, { id, token, delayMs: 0, reason: undefined, isAttempt: false }),
+  );
+}
+
+/** Claims the next job, checks it is `id`, and settles it: completed, or failed when `isFailure`. */
+function finish(queue: string, id: string, options: { readonly isFailure?: boolean; readonly retention?: Retention }) {
+  return Effect.gen(function* () {
+    const token = `finish-${id}`;
+    expect(expectClaimed(yield* claim(queue, token)).id).toBe(id);
+    yield* options.isFailure === true
+      ? fail(queue, id, token, options.retention)
+      : complete(queue, id, token, options.retention);
+  });
+}
+
+function idsIn(queue: string, state: JobState, page = { offset: 0, limit: 100 }) {
+  return Effect.flatMap(Effect.service(QueueBackend), (backend) => backend.getJobs(queue, state, page)).pipe(
+    Effect.map((jobs) => jobs.map((job) => job.id)),
+  );
+}
+
+function expectLockLost<A>(effect: Effect.Effect<A, QueueBackendError | LockLostError, QueueBackend>) {
+  return Effect.map(Effect.flip(effect), (error) => {
+    expect(error).toBeInstanceOf(LockLostError);
+  });
+}
+
+/** Every settlement a lock holder can make, to show none of them goes through without the lock. */
+function expectEverySettlementRejected(queue: string, id: string, token: string) {
+  return Effect.gen(function* () {
+    const backend = yield* QueueBackend;
+    yield* expectLockLost(backend.complete(queue, { id, token, result: '"late"', retention: false }));
+    yield* expectLockLost(backend.fail(queue, { id, token, reason: 'late', retention: false }));
+    yield* expectLockLost(backend.retry(queue, { id, token, delayMs: 0, reason: 'late', isAttempt: true }));
+    yield* expectLockLost(backend.updateProgress(queue, { id, token, progress: '"late"' }));
+    expect(yield* backend.extendLocks(queue, [{ id, token }], LOCK_MS)).toEqual([id]);
+  });
+}
+
+/**
+ * Event ids are backend-specific (`7`, `1731-0`, `812-44`) but always dash-separated numbers that grow, so they
+ * compare part by part.
+ */
+function compareEventIds(left: string, right: string): number {
+  const a = left.split('-').map(BigInt);
+  const b = right.split('-').map(BigInt);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const difference = (a[i] ?? 0n) - (b[i] ?? 0n);
+    if (difference !== 0n) {
+      return difference < 0n ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Subscribes to the queue's events and returns an Effect that yields the next `count` of them. With no `after`, the
+ * stream starts "from now", so this waits for it to find its starting point before the caller emits anything.
+ */
+function collectEvents(queue: string, count: number, options?: { readonly after?: string | undefined }) {
+  return Effect.gen(function* () {
+    const backend = yield* QueueBackend;
+    const fiber = yield* backend.events(queue, options).pipe(Stream.take(count), Stream.runCollect, Effect.forkChild);
+    yield* Effect.sleep('100 millis');
+    return Fiber.join(fiber).pipe(Effect.timeout(Duration.seconds(5)));
+  });
+}
+
+function summarize(events: ReadonlyArray<QueueEvent>) {
+  return events.map((event) => [event.type, event.jobId, event.detail]);
+}
+
+/** Uses up wake-up tokens left by earlier adds, so the next wait only returns for something new. */
+function drain(waiter: Waiter) {
+  return Effect.andThen(waiter.await(20), waiter.await(20));
+}
+
+/** Waits on `waiter` in the background while `trigger` runs, and returns how long the wait took. */
+function timeWait<E>(waiter: Waiter, timeoutMs: number, trigger: Effect.Effect<unknown, E, QueueBackend>) {
+  return Effect.gen(function* () {
+    const started = Date.now();
+    const fiber = yield* Effect.forkChild(waiter.await(timeoutMs));
+    yield* Effect.sleep('50 millis');
+    yield* trigger;
+    yield* Fiber.join(fiber);
+    return Date.now() - started;
+  });
 }
 
 /**
@@ -636,6 +754,1397 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
             .events(queue, { after: added?.id })
             .pipe(Stream.take(1), Stream.runCollect, Effect.timeout(Duration.seconds(5)));
           expect(replay.map((event) => event.jobId)).toEqual(['b']);
+        }));
+    });
+
+    describe('add and duplicate ids', () => {
+      test('returns nothing for an empty batch', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          expect(yield* backend.add(queue, [])).toEqual([]);
+          expect(yield* backend.getCounts(queue)).toEqual(NO_JOBS);
+        }));
+
+      test('reports the second of two equal ids in one batch as a duplicate', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const results = yield* backend.add(queue, [
+            newJob('a', { data: '"first"' }),
+            newJob('a', { data: '"second"' }),
+            newJob('b'),
+          ]);
+          expect(results).toEqual([
+            { id: 'a', isDuplicate: false },
+            { id: 'a', isDuplicate: true },
+            { id: 'b', isDuplicate: false },
+          ]);
+          expect((yield* getJobOrFail(queue, 'a')).data).toBe('"first"');
+          expect((yield* backend.getCounts(queue)).waiting).toBe(2);
+          expect(yield* claimIds(queue, 2)).toEqual(['a', 'b']);
+        }));
+
+      test('treats an id as a duplicate whatever state its job is in, and leaves the job alone', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [
+            newJob('completed'),
+            newJob('failed'),
+            newJob('active'),
+            newJob('waiting'),
+            newJob('delayed', { delayMs: 60_000 }),
+          ]);
+          yield* finish(queue, 'completed', {});
+          yield* finish(queue, 'failed', { isFailure: true });
+          expectClaimed(yield* claim(queue, 't-active'));
+          const ids = ['completed', 'failed', 'active', 'waiting', 'delayed'];
+          const before = yield* Effect.forEach(ids, (id) => getJobOrFail(queue, id));
+          const counts = yield* backend.getCounts(queue);
+
+          const results = yield* backend.add(
+            queue,
+            ids.map((id) => newJob(id, { data: '"other"', priority: 7, delayMs: 5_000 })),
+          );
+          expect(results).toEqual(ids.map((id) => ({ id, isDuplicate: true })));
+          expect(yield* Effect.forEach(ids, (id) => getJobOrFail(queue, id))).toEqual(before);
+          expect(yield* backend.getCounts(queue)).toEqual(counts);
+        }));
+
+      test('accepts an id again once its job is removed, by hand or by retention', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('removed'), newJob('retired')]);
+          expect(yield* backend.remove(queue, 'removed')).toBe('removed');
+          yield* finish(queue, 'retired', { retention: true });
+
+          const results = yield* backend.add(queue, [
+            newJob('removed', { data: '"again"' }),
+            newJob('retired', { data: '"again"' }),
+          ]);
+          expect(results.map((result) => result.isDuplicate)).toEqual([false, false]);
+          for (const id of ['removed', 'retired']) {
+            const job = yield* getJobOrFail(queue, id);
+            expect(job.state).toBe(JobState.WAITING);
+            expect(job.data).toBe('"again"');
+            expect(job.attemptsMade).toBe(0);
+            expect(job.attemptsStarted).toBe(0);
+            expect(job.finishedAt).toBeUndefined();
+          }
+        }));
+
+      test('stores a job with no delay as waiting, whatever its priority', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [
+            newJob('plain', { delayMs: 0 }),
+            newJob('prioritized', { delayMs: 0, priority: 9 }),
+          ]);
+          for (const id of ['plain', 'prioritized']) {
+            const job = yield* getJobOrFail(queue, id);
+            expect(job.state).toBe(JobState.WAITING);
+            expect(job.processAt).toBeUndefined();
+          }
+          expect((yield* getJobOrFail(queue, 'prioritized')).priority).toBe(9);
+          expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, waiting: 2 });
+        }));
+
+      test(
+        'stores a large batch once each and hands it out in insertion order',
+        (queue) =>
+          Effect.gen(function* () {
+            const backend = yield* QueueBackend;
+            const ids = Array.from({ length: 2_000 }, (_, i) => `job-${String(i).padStart(4, '0')}`);
+            const results = yield* backend.add(
+              queue,
+              ids.map((id) => newJob(id)),
+            );
+            expect(results).toHaveLength(2_000);
+            expect(results.every((result) => !result.isDuplicate)).toBe(true);
+            expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, waiting: 2_000 });
+
+            const claimed: Array<string> = [];
+            for (let batch = 0; batch < 4; batch++) {
+              const jobs = expectClaimedMany(yield* claimMany(queue, `t${batch}`, 500));
+              claimed.push(...jobs.map((job) => job.id));
+            }
+            expect(claimed).toEqual(ids);
+            expect((yield* claim(queue, 'last'))._tag).toBe('Empty');
+          }),
+        30_000,
+      );
+
+      test('round-trips a payload of about a megabyte', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const data = JSON.stringify({ blob: 'é😀"\\ '.repeat(150_000) });
+          expect(data.length).toBeGreaterThan(1_000_000);
+          yield* backend.add(queue, [newJob('big', { data })]);
+          expect((yield* getJobOrFail(queue, 'big')).data).toBe(data);
+          expect(expectClaimed(yield* claim(queue, 't1')).data).toBe(data);
+          yield* backend.complete(queue, { id: 'big', token: 't1', result: data, retention: false });
+          expect((yield* getJobOrFail(queue, 'big')).result).toBe(data);
+        }));
+
+      test('round-trips a payload whose JSON holds escaped control characters', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const data = JSON.stringify({ text: 'nul \u0000 bell \u0007 escape \u001b tab \t', nested: ['\u0000'] });
+          yield* backend.add(queue, [newJob('a', { data })]);
+          expect((yield* getJobOrFail(queue, 'a')).data).toBe(data);
+          expectClaimed(yield* claim(queue, 't1'));
+          yield* backend.updateProgress(queue, { id: 'a', token: 't1', progress: data });
+          yield* backend.complete(queue, { id: 'a', token: 't1', result: data, retention: false });
+          const job = yield* getJobOrFail(queue, 'a');
+          expect(job.result).toBe(data);
+          expect(job.progress).toBe(data);
+        }));
+
+      test('handles ids with spaces, punctuation, quotes and non-ASCII characters', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const ids = [
+            'with space',
+            'a:b:c',
+            '{braces}',
+            'quo"te\'s',
+            'ünï-😀',
+            'back\\slash',
+            'new\nline',
+            '*star?[x]%',
+          ];
+          const results = yield* backend.add(
+            queue,
+            ids.map((id) => newJob(id)),
+          );
+          expect(results).toEqual(ids.map((id) => ({ id, isDuplicate: false })));
+          expect((yield* backend.add(queue, [newJob('a:b:c')]))[0]?.isDuplicate).toBe(true);
+
+          const jobs = expectClaimedMany(yield* claimMany(queue, 't1', ids.length));
+          expect(jobs.map((job) => job.id)).toEqual(ids);
+          expect(
+            yield* backend.extendLocks(
+              queue,
+              ids.map((id) => ({ id, token: 't1' })),
+              LOCK_MS,
+            ),
+          ).toEqual([]);
+          for (const [index, id] of ids.entries()) {
+            yield* backend.updateProgress(queue, { id, token: 't1', progress: String(index) });
+            if (index % 2 === 0) {
+              yield* complete(queue, id, 't1');
+            } else {
+              yield* fail(queue, id, 't1');
+            }
+            const job = yield* getJobOrFail(queue, id);
+            expect(job.id).toBe(id);
+            expect(job.progress).toBe(String(index));
+            expect(job.state).toBe(index % 2 === 0 ? JobState.COMPLETED : JobState.FAILED);
+          }
+          expect(yield* backend.retryJob(queue, 'a:b:c')).toBe(true);
+          expect((yield* getJobOrFail(queue, 'a:b:c')).state).toBe(JobState.WAITING);
+          for (const id of ids) {
+            expect(yield* backend.remove(queue, id)).toBe('removed');
+          }
+          expect(yield* backend.getCounts(queue)).toEqual(NO_JOBS);
+        }));
+    });
+
+    describe('ordering', () => {
+      test('keeps insertion order at the highest priority, after every lower one', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          // Ids sort opposite to insertion order, so a score that lost its low digits would fall back to id order.
+          yield* backend.add(queue, [
+            newJob('zz', { priority: MAX_PRIORITY }),
+            newJob('mm', { priority: MAX_PRIORITY }),
+            newJob('aa', { priority: MAX_PRIORITY }),
+            newJob('below', { priority: MAX_PRIORITY - 1 }),
+            newJob('top'),
+          ]);
+          expect(yield* idsIn(queue, JobState.WAITING)).toEqual(['top', 'below', 'zz', 'mm', 'aa']);
+          expect(yield* claimIds(queue, 5)).toEqual(['top', 'below', 'zz', 'mm', 'aa']);
+          expect((yield* getJobOrFail(queue, 'zz')).priority).toBe(MAX_PRIORITY);
+        }));
+
+      test('promotes delayed jobs due at the same time in insertion order', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(
+            queue,
+            ['zz', 'mm', 'aa'].map((id) => newJob(id, { delayMs: 50 })),
+          );
+          yield* Effect.sleep('100 millis');
+          expect(yield* claimIds(queue, 3)).toEqual(['zz', 'mm', 'aa']);
+        }));
+
+      test('orders promoted delayed jobs with waiting jobs by priority, then insertion', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [
+            newJob('later', { delayMs: 60_000 }),
+            newJob('delayed-low', { delayMs: 50, priority: 5 }),
+            newJob('delayed-top', { delayMs: 50 }),
+            newJob('waiting-mid', { priority: 2 }),
+            newJob('waiting-top'),
+          ]);
+          yield* Effect.sleep('100 millis');
+          expect(yield* claimIds(queue, 4)).toEqual(['delayed-top', 'waiting-top', 'waiting-mid', 'delayed-low']);
+          const next = yield* claim(queue, 'last');
+          expect(next._tag).toBe('Empty');
+          expect(next._tag === 'Empty' ? next.nextDelayedInMs : 0).toBeGreaterThan(50_000);
+        }));
+
+      test('promotes delayed jobs as each comes due, not before', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('second', { delayMs: 400 }), newJob('first', { delayMs: 100 })]);
+          expect(yield* idsIn(queue, JobState.DELAYED)).toEqual(['first', 'second']);
+          yield* Effect.sleep('150 millis');
+          expect(expectClaimed(yield* claim(queue, 't1')).id).toBe('first');
+          const next = yield* claim(queue, 't2');
+          expect(next._tag).toBe('Empty');
+          expect(next._tag === 'Empty' ? next.nextDelayedInMs : 0).toBeLessThanOrEqual(300);
+          expect((yield* getJobOrFail(queue, 'second')).state).toBe(JobState.DELAYED);
+          yield* Effect.sleep('300 millis');
+          expect(expectClaimed(yield* claim(queue, 't3')).id).toBe('second');
+        }));
+
+      test('puts released jobs back in their original places', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a'), newJob('b'), newJob('c')]);
+          expectClaimed(yield* claim(queue, 't-a'));
+          expectClaimed(yield* claim(queue, 't-b'));
+          yield* release(queue, 'b', 't-b');
+          yield* release(queue, 'a', 't-a');
+          expect(yield* idsIn(queue, JobState.WAITING)).toEqual(['a', 'b', 'c']);
+          expect(yield* claimIds(queue, 3)).toEqual(['a', 'b', 'c']);
+        }));
+
+      test('puts a stalled job back in its original place', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a'), newJob('b'), newJob('c')]);
+          expectClaimed(yield* claim(queue, 't1', 50));
+          yield* Effect.sleep('80 millis');
+          yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 });
+          expect(yield* claimIds(queue, 3)).toEqual(['a', 'b', 'c']);
+        }));
+
+      test('puts a failed job retried on request back in its original place', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a'), newJob('b'), newJob('c')]);
+          yield* finish(queue, 'a', { isFailure: true });
+          expect(yield* backend.retryJob(queue, 'a')).toBe(true);
+          expect(yield* claimIds(queue, 3)).toEqual(['a', 'b', 'c']);
+        }));
+
+      test('brings back a job retried with a delay once the delay passes, ahead of later jobs', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a'), newJob('b'), newJob('c')]);
+          expectClaimed(yield* claim(queue, 't1'));
+          yield* backend.retry(queue, { id: 'a', token: 't1', delayMs: 100, reason: 'boom', isAttempt: true });
+          expect(expectClaimed(yield* claim(queue, 't2')).id).toBe('b');
+          yield* Effect.sleep('150 millis');
+          expect(expectClaimed(yield* claim(queue, 't3')).id).toBe('a');
+          expect(expectClaimed(yield* claim(queue, 't4')).id).toBe('c');
+        }));
+    });
+
+    describe('getters', () => {
+      test('reads nothing from a queue that was never used', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          expect(yield* backend.getJob(queue, 'missing')).toEqual(Option.none());
+          expect(yield* backend.getCounts(queue)).toEqual(NO_JOBS);
+          expect(yield* backend.isPaused(queue)).toBe(false);
+          for (const state of Object.values(JobState)) {
+            expect(yield* backend.getJobs(queue, state, { offset: 0, limit: 10 })).toEqual([]);
+          }
+          expect(yield* backend.remove(queue, 'missing')).toBe('not-found');
+          expect(yield* backend.retryJob(queue, 'missing')).toBe(false);
+          expect(yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 })).toEqual({
+            requeued: [],
+            failed: [],
+          });
+        }));
+
+      test('returns none for an id that is not in a queue with other jobs', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a')]);
+          expect(yield* backend.getJob(queue, 'b')).toEqual(Option.none());
+          expect(yield* backend.getJob(queue, '')).toEqual(Option.none());
+        }));
+
+      test('counts and lists jobs in all five states at once', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [
+            newJob('completed'),
+            newJob('failed'),
+            newJob('active'),
+            newJob('waiting'),
+            newJob('delayed', { delayMs: 60_000 }),
+          ]);
+          yield* finish(queue, 'completed', {});
+          yield* finish(queue, 'failed', { isFailure: true });
+          expectClaimed(yield* claim(queue, 't-active'));
+          expect(yield* backend.getCounts(queue)).toEqual({
+            waiting: 1,
+            delayed: 1,
+            active: 1,
+            completed: 1,
+            failed: 1,
+          });
+          for (const state of Object.values(JobState)) {
+            const jobs = yield* backend.getJobs(queue, state, { offset: 0, limit: 10 });
+            expect(jobs.map((job) => [job.id, job.state])).toEqual([[state, state]]);
+          }
+        }));
+
+      test('lists completed and failed jobs newest first, in pages', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const completed = ['c1', 'c2', 'c3', 'c4', 'c5'];
+          const failed = ['f1', 'f2', 'f3'];
+          yield* backend.add(
+            queue,
+            [...completed, ...failed].map((id) => newJob(id)),
+          );
+          for (const id of completed) {
+            yield* finish(queue, id, {});
+          }
+          for (const id of failed) {
+            yield* finish(queue, id, { isFailure: true });
+          }
+          const page = (state: JobState, offset: number, limit: number) => idsIn(queue, state, { offset, limit });
+          expect(yield* page(JobState.COMPLETED, 0, 10)).toEqual(['c5', 'c4', 'c3', 'c2', 'c1']);
+          expect(yield* page(JobState.COMPLETED, 0, 2)).toEqual(['c5', 'c4']);
+          expect(yield* page(JobState.COMPLETED, 1, 2)).toEqual(['c4', 'c3']);
+          expect(yield* page(JobState.COMPLETED, 4, 10)).toEqual(['c1']);
+          expect(yield* page(JobState.COMPLETED, 5, 10)).toEqual([]);
+          expect(yield* page(JobState.COMPLETED, 100, 10)).toEqual([]);
+          expect(yield* page(JobState.COMPLETED, 0, 0)).toEqual([]);
+          expect(yield* page(JobState.FAILED, 0, 2)).toEqual(['f3', 'f2']);
+          expect(yield* page(JobState.FAILED, 2, 5)).toEqual(['f1']);
+          expect(yield* page(JobState.WAITING, 0, 10)).toEqual([]);
+        }));
+
+      test('lists active jobs in pages that cover each job once', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const ids = ['a', 'b', 'c', 'd', 'e'];
+          yield* backend.add(
+            queue,
+            [...ids, 'waiting'].map((id) => newJob(id)),
+          );
+          expectClaimedMany(yield* claimMany(queue, 't1', 5));
+          const all = yield* backend.getJobs(queue, JobState.ACTIVE, { offset: 0, limit: 10 });
+          expect(all.map((job) => job.id).sort()).toEqual(ids);
+          expect(all.every((job) => job.state === JobState.ACTIVE)).toBe(true);
+          const pages = [
+            ...(yield* idsIn(queue, JobState.ACTIVE, { offset: 0, limit: 2 })),
+            ...(yield* idsIn(queue, JobState.ACTIVE, { offset: 2, limit: 2 })),
+            ...(yield* idsIn(queue, JobState.ACTIVE, { offset: 4, limit: 2 })),
+          ];
+          expect(pages).toEqual(all.map((job) => job.id));
+          expect(yield* idsIn(queue, JobState.ACTIVE, { offset: 5, limit: 2 })).toEqual([]);
+        }));
+
+      test('pages through waiting and delayed jobs up to and past the end', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [
+            newJob('w1'),
+            newJob('w2'),
+            newJob('w3'),
+            newJob('d1', { delayMs: 10_000 }),
+            newJob('d2', { delayMs: 20_000 }),
+            newJob('d3', { delayMs: 30_000 }),
+          ]);
+          const page = (state: JobState, offset: number, limit: number) => idsIn(queue, state, { offset, limit });
+          expect(yield* page(JobState.WAITING, 2, 10)).toEqual(['w3']);
+          expect(yield* page(JobState.WAITING, 3, 10)).toEqual([]);
+          expect(yield* page(JobState.WAITING, 0, 0)).toEqual([]);
+          expect(yield* page(JobState.DELAYED, 1, 1)).toEqual(['d2']);
+          expect(yield* page(JobState.DELAYED, 2, 10)).toEqual(['d3']);
+          expect(yield* page(JobState.DELAYED, 3, 10)).toEqual([]);
+        }));
+
+      test('tracks every field of a job from delayed to completed', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const traceContext = '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01';
+          yield* backend.add(queue, [newJob('a', { delayMs: 50, priority: 3, traceContext })]);
+          const delayed = yield* getJobOrFail(queue, 'a');
+          expect(delayed).toEqual({
+            id: 'a',
+            data: JSON.stringify({ id: 'a' }),
+            state: JobState.DELAYED,
+            priority: 3,
+            options: OPTIONS,
+            attemptsMade: 0,
+            attemptsStarted: 0,
+            stalledCount: 0,
+            createdAt: delayed.createdAt,
+            processAt: delayed.createdAt + 50,
+            processedAt: undefined,
+            finishedAt: undefined,
+            result: undefined,
+            failedReason: undefined,
+            progress: undefined,
+            traceContext,
+          });
+
+          yield* Effect.sleep('80 millis');
+          const claimed = expectClaimed(yield* claim(queue, 't1'));
+          expect(claimed).toEqual(yield* getJobOrFail(queue, 'a'));
+          expect(claimed).toEqual({
+            ...delayed,
+            state: JobState.ACTIVE,
+            attemptsStarted: 1,
+            processedAt: claimed.processedAt,
+          });
+          expect(claimed.processedAt).toBeGreaterThanOrEqual(delayed.createdAt + 50);
+
+          yield* backend.updateProgress(queue, { id: 'a', token: 't1', progress: '{"percent":50}' });
+          yield* backend.retry(queue, { id: 'a', token: 't1', delayMs: 0, reason: 'boom', isAttempt: true });
+          const retried = yield* getJobOrFail(queue, 'a');
+          expect(retried).toEqual({
+            ...claimed,
+            state: JobState.WAITING,
+            attemptsMade: 1,
+            failedReason: 'boom',
+            progress: '{"percent":50}',
+          });
+
+          const reclaimed = expectClaimed(yield* claim(queue, 't2'));
+          expect(reclaimed).toEqual({
+            ...retried,
+            state: JobState.ACTIVE,
+            attemptsStarted: 2,
+            processedAt: reclaimed.processedAt,
+          });
+          expect(reclaimed.processedAt).toBeGreaterThanOrEqual(claimed.processedAt ?? 0);
+
+          yield* backend.complete(queue, { id: 'a', token: 't2', result: '"done"', retention: false });
+          const completed = yield* getJobOrFail(queue, 'a');
+          expect(completed).toEqual({
+            ...reclaimed,
+            state: JobState.COMPLETED,
+            attemptsMade: 2,
+            result: '"done"',
+            finishedAt: completed.finishedAt,
+          });
+          expect(completed.finishedAt).toBeGreaterThanOrEqual(reclaimed.processedAt ?? 0);
+        }));
+
+      test('records the failure of a failed job, and no result', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a')]);
+          const claimed = expectClaimed(yield* claim(queue, 't1'));
+          yield* backend.fail(queue, { id: 'a', token: 't1', reason: 'it broke', retention: false });
+          const failed = yield* getJobOrFail(queue, 'a');
+          expect(failed).toEqual({
+            ...claimed,
+            state: JobState.FAILED,
+            attemptsMade: 1,
+            failedReason: 'it broke',
+            finishedAt: failed.finishedAt,
+          });
+          expect(failed.result).toBeUndefined();
+          expect(failed.processAt).toBeUndefined();
+          expect(failed.finishedAt).toBeGreaterThanOrEqual(claimed.processedAt ?? 0);
+        }));
+    });
+
+    describe('fencing', () => {
+      test('rejects every settlement of a job that is not held', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('completed'), newJob('failed'), newJob('removed'), newJob('waiting')]);
+          expectClaimed(yield* claim(queue, 't-completed'));
+          yield* backend.complete(queue, { id: 'completed', token: 't-completed', result: '"ok"', retention: false });
+          expectClaimed(yield* claim(queue, 't-failed'));
+          yield* backend.fail(queue, { id: 'failed', token: 't-failed', reason: 'boom', retention: false });
+          expect(yield* backend.remove(queue, 'removed')).toBe('removed');
+          const before = yield* Effect.forEach(['completed', 'failed', 'waiting'], (id) => getJobOrFail(queue, id));
+
+          // The tokens that once held the finished jobs, and a made-up one for the rest.
+          yield* expectEverySettlementRejected(queue, 'completed', 't-completed');
+          yield* expectEverySettlementRejected(queue, 'failed', 't-failed');
+          yield* expectEverySettlementRejected(queue, 'removed', 't-removed');
+          yield* expectEverySettlementRejected(queue, 'waiting', 't-waiting');
+          yield* expectEverySettlementRejected(queue, 'never-added', 't-never');
+
+          expect(yield* Effect.forEach(['completed', 'failed', 'waiting'], (id) => getJobOrFail(queue, id))).toEqual(
+            before,
+          );
+          expect(yield* backend.getJob(queue, 'removed')).toEqual(Option.none());
+          expect(yield* backend.getJob(queue, 'never-added')).toEqual(Option.none());
+          expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, waiting: 1, completed: 1, failed: 1 });
+        }));
+
+      test('rejects a retry and a release with the wrong token', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a')]);
+          expectClaimed(yield* claim(queue, 't1'));
+          yield* expectLockLost(
+            backend.retry(queue, { id: 'a', token: 'wrong', delayMs: 0, reason: 'x', isAttempt: true }),
+          );
+          yield* expectLockLost(release(queue, 'a', 'wrong'));
+          const job = yield* getJobOrFail(queue, 'a');
+          expect(job.state).toBe(JobState.ACTIVE);
+          expect(job.attemptsMade).toBe(0);
+          expect(job.failedReason).toBeUndefined();
+          // The real holder is unaffected.
+          yield* complete(queue, 'a', 't1');
+        }));
+
+      test('fences the first holder once a released job is claimed again', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a')]);
+          expectClaimed(yield* claim(queue, 't1'));
+          yield* release(queue, 'a', 't1');
+          expectClaimed(yield* claim(queue, 't2'));
+          yield* expectEverySettlementRejected(queue, 'a', 't1');
+          yield* backend.complete(queue, { id: 'a', token: 't2', result: '"second"', retention: false });
+          expect((yield* getJobOrFail(queue, 'a')).result).toBe('"second"');
+        }));
+
+      test('refuses an expired lock, and does not hand the job out again before the sweep', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a')]);
+          expectClaimed(yield* claim(queue, 't1', 50));
+          yield* Effect.sleep('100 millis');
+          yield* expectEverySettlementRejected(queue, 'a', 't1');
+          const job = yield* getJobOrFail(queue, 'a');
+          expect(job.state).toBe(JobState.ACTIVE);
+          expect(job.attemptsMade).toBe(0);
+          expect(job.result).toBeUndefined();
+          expect(yield* claim(queue, 't2')).toEqual({ _tag: 'Empty', nextDelayedInMs: undefined });
+          expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, active: 1 });
+          expect(yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 })).toEqual({
+            requeued: ['a'],
+            failed: [],
+          });
+        }));
+
+      test('returns no lost locks for an empty list', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          expect(yield* backend.extendLocks(queue, [], LOCK_MS)).toEqual([]);
+          yield* backend.add(queue, [newJob('a')]);
+          expectClaimed(yield* claim(queue, 't1'));
+          expect(yield* backend.extendLocks(queue, [], LOCK_MS)).toEqual([]);
+        }));
+
+      test('extends each lock of a batch claimed under one token on its own', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a'), newJob('b'), newJob('c')]);
+          expectClaimedMany(yield* claimMany(queue, 't1', 3, 300));
+          yield* complete(queue, 'a', 't1');
+          // `a` is settled, so only its lock is reported lost; `c` is left to expire.
+          expect(
+            yield* backend.extendLocks(
+              queue,
+              [
+                { id: 'a', token: 't1' },
+                { id: 'b', token: 't1' },
+              ],
+              LOCK_MS,
+            ),
+          ).toEqual(['a']);
+          yield* Effect.sleep('400 millis');
+          expect(yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 })).toEqual({
+            requeued: ['c'],
+            failed: [],
+          });
+          expect((yield* getJobOrFail(queue, 'b')).state).toBe(JobState.ACTIVE);
+          yield* complete(queue, 'b', 't1');
+        }));
+
+      test(
+        'hands out each job exactly once to concurrent claims',
+        (queue) =>
+          Effect.gen(function* () {
+            const backend = yield* QueueBackend;
+            const ids = Array.from({ length: 60 }, (_, i) => `job-${i}`);
+            yield* backend.add(
+              queue,
+              ids.map((id) => newJob(id)),
+            );
+            const claimUntilEmpty = (worker: number, count: number) =>
+              Effect.gen(function* () {
+                const claimed: Array<{ readonly id: string; readonly token: string }> = [];
+                for (let round = 0; ; round++) {
+                  const token = `w${worker}-${round}`;
+                  const result = yield* backend.claim(queue, { token, lockMs: LOCK_MS, count });
+                  if (result._tag !== 'Claimed') {
+                    return claimed;
+                  }
+                  claimed.push(...result.jobs.map((job) => ({ id: job.id, token })));
+                }
+              });
+            // Twelve claimers at once, asking for one to three jobs a time.
+            const batches = yield* Effect.forEach(
+              Array.from({ length: 12 }, (_, worker) => worker),
+              (worker) => claimUntilEmpty(worker, 1 + (worker % 3)),
+              { concurrency: 'unbounded' },
+            );
+            // A claim racing others may see nothing claimable while they hold the rows; whatever is left is claimed here.
+            const claimed = [...batches.flat(), ...(yield* claimUntilEmpty(99, 10))];
+            expect(claimed).toHaveLength(60);
+            expect(new Set(claimed.map((job) => job.id)).size).toBe(60);
+            expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, active: 60 });
+            // Each job is held by the token that claimed it.
+            yield* Effect.forEach(claimed, ({ id, token }) => complete(queue, id, token), { concurrency: 8 });
+            expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, completed: 60 });
+          }),
+        30_000,
+      );
+    });
+
+    describe('retention', () => {
+      test('keeps no finished job when the retention count is 0', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a'), newJob('b'), newJob('c')]);
+          yield* finish(queue, 'a', {});
+          yield* finish(queue, 'b', { retention: { count: 0 } });
+          yield* finish(queue, 'c', { isFailure: true, retention: { count: 0 } });
+          expect(yield* backend.getCounts(queue)).toEqual(NO_JOBS);
+          for (const id of ['a', 'b', 'c']) {
+            expect(yield* backend.getJob(queue, id)).toEqual(Option.none());
+          }
+        }));
+
+      test('applies a retention age and count together', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const retention = { age: 150, count: 2 };
+          yield* backend.add(
+            queue,
+            ['a', 'b', 'c', 'd'].map((id) => newJob(id)),
+          );
+          yield* finish(queue, 'a', { retention });
+          yield* Effect.sleep('250 millis');
+          yield* finish(queue, 'b', { retention });
+          // `a` is over the age; the count alone would have kept it.
+          expect(yield* idsIn(queue, JobState.COMPLETED)).toEqual(['b']);
+          yield* finish(queue, 'c', { retention });
+          yield* finish(queue, 'd', { retention });
+          // `b` is within the age; the count trims it.
+          expect(yield* idsIn(queue, JobState.COMPLETED)).toEqual(['d', 'c']);
+          expect(yield* backend.getJob(queue, 'a')).toEqual(Option.none());
+          expect(yield* backend.getJob(queue, 'b')).toEqual(Option.none());
+        }));
+
+      test('trims failed jobs by count, and removes one at once when asked', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(
+            queue,
+            ['a', 'b', 'c', 'd'].map((id) => newJob(id)),
+          );
+          for (const id of ['a', 'b', 'c']) {
+            yield* finish(queue, id, { isFailure: true, retention: { count: 2 } });
+          }
+          expect(yield* idsIn(queue, JobState.FAILED)).toEqual(['c', 'b']);
+          expect(yield* backend.getJob(queue, 'a')).toEqual(Option.none());
+          yield* finish(queue, 'd', { isFailure: true, retention: true });
+          expect(yield* backend.getJob(queue, 'd')).toEqual(Option.none());
+          expect(yield* idsIn(queue, JobState.FAILED)).toEqual(['c', 'b']);
+          expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, failed: 2 });
+        }));
+
+      test('trims only the list a job finishes into', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(
+            queue,
+            ['c1', 'f1', 'f2', 'c2', 'f3'].map((id) => newJob(id)),
+          );
+          yield* finish(queue, 'c1', {});
+          yield* finish(queue, 'f1', { isFailure: true });
+          yield* finish(queue, 'f2', { isFailure: true });
+          yield* finish(queue, 'c2', { retention: { count: 1 } });
+          expect(yield* idsIn(queue, JobState.COMPLETED)).toEqual(['c2']);
+          expect(yield* idsIn(queue, JobState.FAILED)).toEqual(['f2', 'f1']);
+          yield* finish(queue, 'f3', { isFailure: true, retention: { count: 1 } });
+          expect(yield* idsIn(queue, JobState.FAILED)).toEqual(['f3']);
+          expect(yield* idsIn(queue, JobState.COMPLETED)).toEqual(['c2']);
+        }));
+
+      test('keeps every finished job when retention is false', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const ids = Array.from({ length: 12 }, (_, i) => `job-${String(i).padStart(2, '0')}`);
+          yield* backend.add(
+            queue,
+            ids.map((id) => newJob(id)),
+          );
+          for (const [index, id] of ids.entries()) {
+            yield* finish(queue, id, { isFailure: index % 2 === 1 });
+          }
+          expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, completed: 6, failed: 6 });
+        }));
+    });
+
+    describe('retrying a failed job on request', () => {
+      test('moves only failed jobs', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [
+            newJob('completed'),
+            newJob('active'),
+            newJob('waiting'),
+            newJob('delayed', { delayMs: 60_000 }),
+          ]);
+          yield* finish(queue, 'completed', {});
+          expectClaimed(yield* claim(queue, 't-active'));
+          const ids = ['completed', 'active', 'waiting', 'delayed'];
+          const before = yield* Effect.forEach(ids, (id) => getJobOrFail(queue, id));
+          for (const id of [...ids, 'missing']) {
+            expect(yield* backend.retryJob(queue, id)).toBe(false);
+          }
+          expect(yield* Effect.forEach(ids, (id) => getJobOrFail(queue, id))).toEqual(before);
+          // The active job's holder still holds it.
+          yield* complete(queue, 'active', 't-active');
+        }));
+
+      test('clears the finish and stall bookkeeping, and keeps the failure reason', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a')]);
+          expectClaimed(yield* claim(queue, 't1', 50));
+          yield* Effect.sleep('80 millis');
+          yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 });
+          expectClaimed(yield* claim(queue, 't2'));
+          yield* backend.fail(queue, { id: 'a', token: 't2', reason: 'boom', retention: false });
+          const failed = yield* getJobOrFail(queue, 'a');
+          expect(failed.stalledCount).toBe(1);
+          expect(failed.finishedAt).toBeGreaterThan(0);
+
+          expect(yield* backend.retryJob(queue, 'a')).toBe(true);
+          expect(yield* getJobOrFail(queue, 'a')).toEqual({
+            ...failed,
+            state: JobState.WAITING,
+            attemptsMade: 0,
+            stalledCount: 0,
+            finishedAt: undefined,
+          });
+          expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, waiting: 1 });
+          expect(yield* idsIn(queue, JobState.FAILED)).toEqual([]);
+
+          // It runs again like a new job, and the old holder stays fenced.
+          const claimed = expectClaimed(yield* claim(queue, 't3'));
+          expect(claimed.attemptsStarted).toBe(3);
+          yield* expectLockLost(complete(queue, 'a', 't2'));
+          yield* complete(queue, 'a', 't3');
+          expect((yield* getJobOrFail(queue, 'a')).attemptsMade).toBe(1);
+        }));
+    });
+
+    describe('stalled jobs', () => {
+      test('fails a job on its first stall when maxStalledCount is 0', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a')]);
+          expectClaimed(yield* claim(queue, 't1', 50));
+          yield* Effect.sleep('80 millis');
+          expect(yield* backend.recoverStalled(queue, { maxStalledCount: 0, intervalMs: 1 })).toEqual({
+            requeued: [],
+            failed: ['a'],
+          });
+          const job = yield* getJobOrFail(queue, 'a');
+          expect(job.state).toBe(JobState.FAILED);
+          expect(job.stalledCount).toBe(1);
+          expect(job.attemptsMade).toBe(1);
+          expect(job.failedReason).toContain('stalled');
+          expect(job.finishedAt).toBeGreaterThan(0);
+          expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, failed: 1 });
+          yield* expectEverySettlementRejected(queue, 'a', 't1');
+        }));
+
+      test('requeues a job maxStalledCount times before failing it', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a')]);
+          const sweeps: Array<unknown> = [];
+          for (const token of ['t1', 't2', 't3']) {
+            expectClaimed(yield* claim(queue, token, 50));
+            yield* Effect.sleep('80 millis');
+            sweeps.push(yield* backend.recoverStalled(queue, { maxStalledCount: 2, intervalMs: 1 }));
+          }
+          expect(sweeps).toEqual([
+            { requeued: ['a'], failed: [] },
+            { requeued: ['a'], failed: [] },
+            { requeued: [], failed: ['a'] },
+          ]);
+          const job = yield* getJobOrFail(queue, 'a');
+          expect(job.state).toBe(JobState.FAILED);
+          expect(job.stalledCount).toBe(3);
+          expect(job.attemptsStarted).toBe(3);
+          // Only the stall that failed the job counts as an attempt.
+          expect(job.attemptsMade).toBe(1);
+        }));
+
+      test('recovers every stalled job in one sweep and leaves held jobs alone', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(
+            queue,
+            ['a', 'b', 'c', 'held'].map((id) => newJob(id)),
+          );
+          expectClaimedMany(yield* claimMany(queue, 't1', 3, 50));
+          expectClaimed(yield* claim(queue, 't2'));
+          yield* Effect.sleep('80 millis');
+          const result = yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 });
+          expect([...result.requeued].sort()).toEqual(['a', 'b', 'c']);
+          expect(result.failed).toEqual([]);
+          expect((yield* getJobOrFail(queue, 'held')).state).toBe(JobState.ACTIVE);
+          expect((yield* getJobOrFail(queue, 'held')).stalledCount).toBe(0);
+          expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, waiting: 3, active: 1 });
+          yield* complete(queue, 'held', 't2');
+        }));
+
+      test('throttles the sweep of each queue separately', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const other = `${queue}-other`;
+          yield* backend.recoverStalled(other, { maxStalledCount: 1, intervalMs: 10_000 });
+          yield* backend.add(queue, [newJob('a')]);
+          expectClaimed(yield* claim(queue, 't1', 50));
+          yield* Effect.sleep('80 millis');
+          expect(yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 10_000 })).toEqual({
+            requeued: ['a'],
+            failed: [],
+          });
+        }));
+
+      test('sweeps again once the interval has passed', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a')]);
+          const sweep = backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 400 });
+          yield* sweep;
+          expectClaimed(yield* claim(queue, 't1', 50));
+          yield* Effect.sleep('80 millis');
+          expect((yield* sweep).requeued).toEqual([]);
+          yield* Effect.sleep('400 millis');
+          expect((yield* sweep).requeued).toEqual(['a']);
+        }));
+
+      const stalledRetentions: ReadonlyArray<readonly [string, Retention, number]> = [
+        ['removes it at once when removeOnFail is true', true, 0],
+        ['keeps only the newest when removeOnFail has a count', { count: 1 }, 1],
+        ['keeps it when removeOnFail is false', false, 2],
+      ];
+      for (const [title, removeOnFail, kept] of stalledRetentions) {
+        test(`applies the retention of a job the sweep fails: ${title}`, (queue) =>
+          Effect.gen(function* () {
+            const backend = yield* QueueBackend;
+            const options = { ...OPTIONS, removeOnFail };
+            yield* backend.add(queue, [newJob('a', { options }), newJob('b', { options })]);
+            expectClaimedMany(yield* claimMany(queue, 't1', 2, 50));
+            yield* Effect.sleep('80 millis');
+            const result = yield* backend.recoverStalled(queue, { maxStalledCount: 0, intervalMs: 1 });
+            expect([...result.failed].sort()).toEqual(['a', 'b']);
+            expect(result.requeued).toEqual([]);
+            const failed = yield* backend.getJobs(queue, JobState.FAILED, { offset: 0, limit: 10 });
+            expect(failed).toHaveLength(kept);
+            expect(failed.every((job) => job.failedReason?.includes('stalled') === true)).toBe(true);
+            expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, failed: kept });
+          }));
+      }
+
+      test('wakes a waiter when a stalled job is requeued', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a')]);
+          expectClaimed(yield* claim(queue, 't1', 50));
+          const waiter = yield* backend.waiter(queue);
+          yield* drain(waiter);
+          const waited = yield* timeWait(
+            waiter,
+            5_000,
+            Effect.sleep('50 millis').pipe(
+              Effect.andThen(backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 })),
+            ),
+          );
+          expect(waited).toBeLessThan(2_500);
+        }).pipe(Effect.scoped));
+    });
+
+    describe('rate limiter', () => {
+      test('opens a new window once the limiter duration passes, leaving limited jobs waiting', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const limiter = { max: 1, durationMs: 300 };
+          const limited = (token: string) => backend.claim(queue, { token, lockMs: LOCK_MS, limiter });
+          yield* backend.add(queue, [newJob('a'), newJob('b'), newJob('c')]);
+          expect(expectClaimed(yield* limited('t1')).id).toBe('a');
+          const refused = yield* limited('t2');
+          expect(refused._tag).toBe('RateLimited');
+          const retryInMs = refused._tag === 'RateLimited' ? refused.retryInMs : 0;
+          expect(retryInMs).toBeGreaterThan(0);
+          expect(retryInMs).toBeLessThanOrEqual(300);
+          expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, waiting: 2, active: 1 });
+
+          yield* Effect.sleep(`${retryInMs + 50} millis`);
+          expect(expectClaimed(yield* limited('t3')).id).toBe('b');
+          expect((yield* limited('t4'))._tag).toBe('RateLimited');
+          expect((yield* getJobOrFail(queue, 'c')).state).toBe(JobState.WAITING);
+        }));
+
+      test('reports Empty, not RateLimited, when the window is used up and nothing is waiting', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const limiter = { max: 1, durationMs: 10_000 };
+          yield* backend.add(queue, [newJob('a')]);
+          expectClaimed(yield* backend.claim(queue, { token: 't1', lockMs: LOCK_MS, limiter }));
+          expect(yield* backend.claim(queue, { token: 't2', lockMs: LOCK_MS, limiter })).toEqual({
+            _tag: 'Empty',
+            nextDelayedInMs: undefined,
+          });
+        }));
+
+      test('does not count a claim made without a limiter against the window', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const limiter = { max: 1, durationMs: 10_000 };
+          yield* backend.add(queue, [newJob('a'), newJob('b'), newJob('c')]);
+          expectClaimed(yield* claim(queue, 't1'));
+          expect(expectClaimed(yield* backend.claim(queue, { token: 't2', lockMs: LOCK_MS, limiter })).id).toBe('b');
+          expect((yield* backend.claim(queue, { token: 't3', lockMs: LOCK_MS, limiter }))._tag).toBe('RateLimited');
+          // A worker without a limiter is not held back by another worker's window.
+          expect(expectClaimed(yield* claim(queue, 't4')).id).toBe('c');
+        }));
+
+      test('limits each queue separately', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const other = `${queue}-other`;
+          const limiter = { max: 1, durationMs: 10_000 };
+          yield* backend.add(queue, [newJob('a'), newJob('b')]);
+          yield* backend.add(other, [newJob('a'), newJob('b')]);
+          expectClaimed(yield* backend.claim(queue, { token: 't1', lockMs: LOCK_MS, limiter }));
+          expect((yield* backend.claim(queue, { token: 't2', lockMs: LOCK_MS, limiter }))._tag).toBe('RateLimited');
+          expect(expectClaimed(yield* backend.claim(other, { token: 't1', lockMs: LOCK_MS, limiter })).id).toBe('a');
+        }));
+
+      test('reports Paused, not RateLimited, on a paused queue', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const limiter = { max: 1, durationMs: 10_000 };
+          yield* backend.add(queue, [newJob('a'), newJob('b')]);
+          expectClaimed(yield* backend.claim(queue, { token: 't1', lockMs: LOCK_MS, limiter }));
+          yield* backend.pause(queue);
+          expect(yield* backend.claim(queue, { token: 't2', lockMs: LOCK_MS, limiter })).toEqual({ _tag: 'Paused' });
+        }));
+    });
+
+    describe('pausing', () => {
+      test('pauses and resumes idempotently', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a')]);
+          yield* backend.resume(queue);
+          expect(yield* backend.isPaused(queue)).toBe(false);
+          yield* backend.pause(queue);
+          yield* backend.pause(queue);
+          expect(yield* backend.isPaused(queue)).toBe(true);
+          expect(yield* claim(queue, 't1')).toEqual({ _tag: 'Paused' });
+          yield* backend.resume(queue);
+          expect(yield* backend.isPaused(queue)).toBe(false);
+          yield* backend.resume(queue);
+          expect(yield* backend.isPaused(queue)).toBe(false);
+          expect(expectClaimed(yield* claim(queue, 't1')).id).toBe('a');
+        }));
+
+      test('stores, counts and lists jobs added while paused', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.pause(queue);
+          const results = yield* backend.add(queue, [newJob('a'), newJob('b', { delayMs: 60_000 })]);
+          expect(results.map((result) => result.isDuplicate)).toEqual([false, false]);
+          expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, waiting: 1, delayed: 1 });
+          expect(yield* idsIn(queue, JobState.WAITING)).toEqual(['a']);
+          expect(yield* backend.remove(queue, 'b')).toBe('removed');
+          expect(yield* claim(queue, 't1')).toEqual({ _tag: 'Paused' });
+          yield* backend.resume(queue);
+          expect(expectClaimed(yield* claim(queue, 't1')).id).toBe('a');
+        }));
+
+      test('does not wake a waiter for a job added while paused', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.pause(queue);
+          const waiter = yield* backend.waiter(queue);
+          const waited = yield* timeWait(waiter, 400, backend.add(queue, [newJob('a')]));
+          expect(waited).toBeGreaterThanOrEqual(350);
+        }).pipe(Effect.scoped));
+
+      test('leaves a due delayed job alone while paused and hands it out after resume', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a', { delayMs: 50 })]);
+          yield* backend.pause(queue);
+          yield* Effect.sleep('100 millis');
+          expect(yield* claim(queue, 't1')).toEqual({ _tag: 'Paused' });
+          expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, delayed: 1 });
+          yield* backend.resume(queue);
+          expect(expectClaimed(yield* claim(queue, 't1')).id).toBe('a');
+        }));
+
+      test('lets the holder of an active job settle it while paused', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a'), newJob('b'), newJob('c')]);
+          expectClaimedMany(yield* claimMany(queue, 't1', 3));
+          yield* backend.pause(queue);
+          yield* backend.updateProgress(queue, { id: 'a', token: 't1', progress: '1' });
+          expect(yield* backend.extendLocks(queue, [{ id: 'a', token: 't1' }], LOCK_MS)).toEqual([]);
+          yield* complete(queue, 'a', 't1');
+          yield* fail(queue, 'b', 't1');
+          yield* backend.retry(queue, { id: 'c', token: 't1', delayMs: 0, reason: 'boom', isAttempt: true });
+          expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, waiting: 1, completed: 1, failed: 1 });
+          // The retried job waits for the queue to resume.
+          expect(yield* claim(queue, 't2')).toEqual({ _tag: 'Paused' });
+          expect(yield* backend.retryJob(queue, 'b')).toBe(true);
+          yield* backend.resume(queue);
+          expect(yield* claimIds(queue, 2)).toEqual(['b', 'c']);
+        }));
+
+      test('recovers a stalled job while paused, and holds it until resume', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a')]);
+          expectClaimed(yield* claim(queue, 't1', 50));
+          yield* backend.pause(queue);
+          yield* Effect.sleep('80 millis');
+          expect((yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 })).requeued).toEqual(['a']);
+          expect((yield* getJobOrFail(queue, 'a')).state).toBe(JobState.WAITING);
+          expect(yield* claim(queue, 't2')).toEqual({ _tag: 'Paused' });
+          yield* backend.resume(queue);
+          expect(expectClaimed(yield* claim(queue, 't2')).id).toBe('a');
+        }));
+    });
+
+    describe('isolation and obliterate', () => {
+      test('keeps two queues on one backend apart', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const other = `${queue}-other`;
+          yield* backend.add(queue, [newJob('a', { data: '"mine"' }), newJob('b')]);
+          yield* backend.add(other, [newJob('a', { data: '"theirs"' })]);
+          expect((yield* getJobOrFail(queue, 'a')).data).toBe('"mine"');
+          expect((yield* getJobOrFail(other, 'a')).data).toBe('"theirs"');
+          expect(yield* backend.getJob(other, 'b')).toEqual(Option.none());
+
+          yield* backend.pause(queue);
+          expect(yield* backend.isPaused(other)).toBe(false);
+          expect(expectClaimed(yield* claim(other, 't1')).data).toBe('"theirs"');
+          // The same id and token on the other queue hold nothing.
+          yield* expectEverySettlementRejected(queue, 'a', 't1');
+          expect(yield* backend.remove(queue, 'a')).toBe('removed');
+          expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, waiting: 1 });
+          expect(yield* backend.getCounts(other)).toEqual({ ...NO_JOBS, active: 1 });
+          yield* backend.complete(other, { id: 'a', token: 't1', result: '"done"', retention: false });
+          expect((yield* getJobOrFail(other, 'a')).state).toBe(JobState.COMPLETED);
+          expect(yield* idsIn(queue, JobState.COMPLETED)).toEqual([]);
+        }));
+
+      test('obliterates one queue and leaves another intact', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const other = `${queue}-other`;
+          yield* backend.add(other, [newJob('kept'), newJob('held'), newJob('later', { delayMs: 60_000 })]);
+          expect(expectClaimed(yield* claim(other, 't1')).id).toBe('kept');
+          yield* backend.pause(other);
+          yield* backend.add(queue, [newJob('a')]);
+
+          yield* backend.obliterate(queue);
+          expect(yield* backend.getCounts(queue)).toEqual(NO_JOBS);
+          expect(yield* backend.getCounts(other)).toEqual({ ...NO_JOBS, waiting: 1, delayed: 1, active: 1 });
+          expect(yield* backend.isPaused(other)).toBe(true);
+          yield* complete(other, 'kept', 't1');
+          yield* backend.resume(other);
+          expect(expectClaimed(yield* claim(other, 't2')).id).toBe('held');
+        }));
+
+      test('obliterates a queue that was never used', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.obliterate(queue);
+          yield* backend.obliterate(queue);
+          expect(yield* backend.getCounts(queue)).toEqual(NO_JOBS);
+        }));
+
+      test('fences the holder of a job in an obliterated queue', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a')]);
+          expectClaimed(yield* claim(queue, 't1'));
+          yield* backend.obliterate(queue);
+          yield* expectEverySettlementRejected(queue, 'a', 't1');
+          expect(yield* backend.getCounts(queue)).toEqual(NO_JOBS);
+          expect(yield* backend.getJob(queue, 'a')).toEqual(Option.none());
+        }));
+
+      test('starts a queue afresh after obliterate', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const limiter = { max: 1, durationMs: 10_000 };
+          yield* backend.add(queue, [newJob('a'), newJob('b'), newJob('c'), newJob('later', { delayMs: 60_000 })]);
+          yield* finish(queue, 'a', { isFailure: true });
+          expectClaimed(yield* backend.claim(queue, { token: 't1', lockMs: LOCK_MS, limiter }));
+          expect((yield* backend.claim(queue, { token: 't2', lockMs: LOCK_MS, limiter }))._tag).toBe('RateLimited');
+          yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 10_000 });
+
+          yield* backend.obliterate(queue);
+          // The same ids are new jobs, the limiter window is gone, and so is the sweep's throttle.
+          expect(yield* backend.add(queue, [newJob('a'), newJob('b')])).toEqual([
+            { id: 'a', isDuplicate: false },
+            { id: 'b', isDuplicate: false },
+          ]);
+          expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, waiting: 2 });
+          const claimed = expectClaimed(yield* backend.claim(queue, { token: 't3', lockMs: 50, limiter }));
+          expect(claimed.id).toBe('a');
+          expect(claimed.attemptsStarted).toBe(1);
+          yield* Effect.sleep('80 millis');
+          expect(yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 10_000 })).toEqual({
+            requeued: ['a'],
+            failed: [],
+          });
+        }));
+    });
+
+    describe('waking waiters', () => {
+      test('returns promptly when a job is already waiting', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a')]);
+          const waiter = yield* backend.waiter(queue);
+          const started = Date.now();
+          yield* waiter.await(5_000);
+          expect(Date.now() - started).toBeLessThan(2_500);
+        }).pipe(Effect.scoped));
+
+      test('wakes a waiter when a job is released', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a')]);
+          expectClaimed(yield* claim(queue, 't1'));
+          const waiter = yield* backend.waiter(queue);
+          yield* drain(waiter);
+          expect(yield* timeWait(waiter, 5_000, release(queue, 'a', 't1'))).toBeLessThan(2_500);
+        }).pipe(Effect.scoped));
+
+      test('wakes a waiter when a job is retried with a delay, so it can reschedule its wait', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a')]);
+          expectClaimed(yield* claim(queue, 't1'));
+          const waiter = yield* backend.waiter(queue);
+          yield* drain(waiter);
+          const retry = backend.retry(queue, { id: 'a', token: 't1', delayMs: 60_000, reason: 'x', isAttempt: true });
+          expect(yield* timeWait(waiter, 5_000, retry)).toBeLessThan(2_500);
+        }).pipe(Effect.scoped));
+
+      test('wakes a waiter when a failed job is retried on request', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a')]);
+          yield* finish(queue, 'a', { isFailure: true });
+          const waiter = yield* backend.waiter(queue);
+          yield* drain(waiter);
+          expect(yield* timeWait(waiter, 5_000, backend.retryJob(queue, 'a'))).toBeLessThan(2_500);
+        }).pipe(Effect.scoped));
+    });
+
+    describe('event stream', () => {
+      test('emits delayed, retrying and failed events with their detail', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const events = yield* collectEvents(queue, 8);
+          yield* backend.add(queue, [newJob('later', { delayMs: 60_000 }), newJob('a')]);
+          expectClaimed(yield* claim(queue, 't1'));
+          yield* backend.retry(queue, { id: 'a', token: 't1', delayMs: 0, reason: 'boom', isAttempt: true });
+          expectClaimed(yield* claim(queue, 't2'));
+          yield* release(queue, 'a', 't2');
+          expectClaimed(yield* claim(queue, 't3'));
+          yield* backend.fail(queue, { id: 'a', token: 't3', reason: 'dead', retention: true });
+          expect(summarize(yield* events)).toEqual([
+            [QueueEventType.DELAYED, 'later', '60000'],
+            [QueueEventType.ADDED, 'a', undefined],
+            [QueueEventType.ACTIVE, 'a', undefined],
+            [QueueEventType.RETRYING, 'a', 'boom'],
+            [QueueEventType.ACTIVE, 'a', undefined],
+            [QueueEventType.RETRYING, 'a', undefined],
+            [QueueEventType.ACTIVE, 'a', undefined],
+            [QueueEventType.FAILED, 'a', 'dead'],
+          ]);
+        }));
+
+      test('emits stalled for each stall, then failed when the sweep gives up', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const events = yield* collectEvents(queue, 6);
+          yield* backend.add(queue, [newJob('a')]);
+          for (const token of ['t1', 't2']) {
+            expectClaimed(yield* claim(queue, token, 50));
+            yield* Effect.sleep('80 millis');
+            yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 });
+          }
+          const emitted = yield* events;
+          const failed = emitted.at(-1);
+          expect(emitted.map((event) => [event.type, event.jobId])).toEqual([
+            [QueueEventType.ADDED, 'a'],
+            [QueueEventType.ACTIVE, 'a'],
+            [QueueEventType.STALLED, 'a'],
+            [QueueEventType.ACTIVE, 'a'],
+            [QueueEventType.STALLED, 'a'],
+            [QueueEventType.FAILED, 'a'],
+          ]);
+          expect(failed?.detail).toBe((yield* getJobOrFail(queue, 'a')).failedReason);
+          expect(failed?.detail).toContain('stalled');
+        }));
+
+      test('emits added for a retried job, removed, paused and resumed, stamped by the store clock', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const events = yield* collectEvents(queue, 7);
+          const before = yield* backend.time(queue);
+          yield* backend.add(queue, [newJob('a')]);
+          yield* finish(queue, 'a', { isFailure: true });
+          yield* backend.retryJob(queue, 'a');
+          yield* backend.remove(queue, 'a');
+          yield* backend.pause(queue);
+          yield* backend.resume(queue);
+          const after = yield* backend.time(queue);
+          const emitted = yield* events;
+          expect(summarize(emitted)).toEqual([
+            [QueueEventType.ADDED, 'a', undefined],
+            [QueueEventType.ACTIVE, 'a', undefined],
+            [QueueEventType.FAILED, 'a', 'boom'],
+            [QueueEventType.ADDED, 'a', undefined],
+            [QueueEventType.REMOVED, 'a', undefined],
+            [QueueEventType.PAUSED, undefined, undefined],
+            [QueueEventType.RESUMED, undefined, undefined],
+          ]);
+          for (const event of emitted) {
+            expect(event.timestamp).toBeGreaterThanOrEqual(before);
+            expect(event.timestamp).toBeLessThanOrEqual(after);
+          }
+        }));
+
+      test('emits nothing for a duplicate add or for removing a missing job', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const events = yield* collectEvents(queue, 3);
+          yield* backend.add(queue, [newJob('a')]);
+          yield* backend.add(queue, [newJob('a')]);
+          expect(yield* backend.remove(queue, 'missing')).toBe('not-found');
+          expect(yield* backend.retryJob(queue, 'a')).toBe(false);
+          expectClaimed(yield* claim(queue, 't1'));
+          expect(yield* backend.remove(queue, 'a')).toBe('active');
+          yield* expectLockLost(complete(queue, 'a', 'wrong'));
+          yield* backend.add(queue, [newJob('b')]);
+          expect(summarize(yield* events)).toEqual([
+            [QueueEventType.ADDED, 'a', undefined],
+            [QueueEventType.ACTIVE, 'a', undefined],
+            [QueueEventType.ADDED, 'b', undefined],
+          ]);
+        }));
+
+      test('emits one event per job of a batch, in batch order', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const events = yield* collectEvents(queue, 7);
+          yield* backend.add(queue, [newJob('zz'), newJob('mm', { delayMs: 60_000 }), newJob('aa'), newJob('kk')]);
+          expectClaimedMany(yield* claimMany(queue, 't1', 3));
+          expect((yield* events).map((event) => [event.type, event.jobId])).toEqual([
+            [QueueEventType.ADDED, 'zz'],
+            [QueueEventType.DELAYED, 'mm'],
+            [QueueEventType.ADDED, 'aa'],
+            [QueueEventType.ADDED, 'kk'],
+            [QueueEventType.ACTIVE, 'zz'],
+            [QueueEventType.ACTIVE, 'aa'],
+            [QueueEventType.ACTIVE, 'kk'],
+          ]);
+        }));
+
+      test('assigns increasing ids, replays everything after one, then continues live', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const events = yield* collectEvents(queue, 5);
+          yield* backend.add(queue, [newJob('a'), newJob('b'), newJob('c')]);
+          expectClaimed(yield* claim(queue, 't1'));
+          yield* complete(queue, 'a', 't1');
+          const emitted = yield* events;
+          const ids = emitted.map((event) => event.id);
+          expect(new Set(ids).size).toBe(5);
+          expect(ids.toSorted(compareEventIds)).toEqual(ids);
+
+          const replay = yield* collectEvents(queue, 5, { after: ids[0] });
+          yield* backend.add(queue, [newJob('d')]);
+          const replayed = yield* replay;
+          expect(replayed.slice(0, 4)).toEqual(emitted.slice(1));
+          expect(summarize(replayed.slice(4))).toEqual([[QueueEventType.ADDED, 'd', undefined]]);
+          expect(compareEventIds(replayed[4]?.id ?? '0', ids[4] ?? '0')).toBe(1);
+
+          // After the latest id there is nothing to replay, only what comes next.
+          const live = yield* collectEvents(queue, 1, { after: replayed[4]?.id });
+          yield* backend.add(queue, [newJob('e')]);
+          expect(summarize(yield* live)).toEqual([[QueueEventType.ADDED, 'e', undefined]]);
+        }));
+
+      test('delivers every event to each subscriber', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const first = yield* collectEvents(queue, 4);
+          const second = yield* collectEvents(queue, 4);
+          yield* backend.add(queue, [newJob('a')]);
+          expectClaimed(yield* claim(queue, 't1'));
+          yield* backend.updateProgress(queue, { id: 'a', token: 't1', progress: '{"percent":10}' });
+          yield* complete(queue, 'a', 't1');
+          const seen = yield* first;
+          expect(summarize(seen)).toEqual([
+            [QueueEventType.ADDED, 'a', undefined],
+            [QueueEventType.ACTIVE, 'a', undefined],
+            [QueueEventType.PROGRESS, 'a', '{"percent":10}'],
+            [QueueEventType.COMPLETED, 'a', undefined],
+          ]);
+          expect(yield* second).toEqual(seen);
+        }));
+
+      test('keeps the events of two queues apart', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const other = `${queue}-other`;
+          const mine = yield* collectEvents(queue, 2);
+          const theirs = yield* collectEvents(other, 2);
+          yield* backend.add(other, [newJob('x')]);
+          yield* backend.add(queue, [newJob('a')]);
+          yield* backend.pause(other);
+          yield* backend.pause(queue);
+          expect(summarize(yield* mine)).toEqual([
+            [QueueEventType.ADDED, 'a', undefined],
+            [QueueEventType.PAUSED, undefined, undefined],
+          ]);
+          expect(summarize(yield* theirs)).toEqual([
+            [QueueEventType.ADDED, 'x', undefined],
+            [QueueEventType.PAUSED, undefined, undefined],
+          ]);
         }));
     });
   });

@@ -31,6 +31,10 @@ export function nextFireTime(schedule: JobSchedule): (after: number) => number {
     }
     return (after) => (Math.floor(after / interval) + 1) * interval;
   }
+  // The types rule this out, but a schedule built from untyped config can still arrive with neither.
+  if ((schedule.cron as unknown) === undefined) {
+    throw new RangeError('JobScheduler: a schedule needs a cron expression or an every interval');
+  }
   const cron = typeof schedule.cron === 'string' ? parseCron(schedule.cron, schedule.timeZone ?? 'UTC') : schedule.cron;
   return (after) => Cron.next(cron, after).getTime();
 }

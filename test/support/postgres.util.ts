@@ -10,3 +10,11 @@ export const POSTGRES_CLIENT = PgClient.layer({ url: Redacted.make(POSTGRES_URL)
 export const POSTGRES_BACKENDS = {
   postgres: PostgresBackend.layer().pipe(Layer.provide(POSTGRES_CLIENT)),
 } as const;
+
+/**
+ * A pooled client whose connections carry `applicationName`, so a test that terminates connections can pick out
+ * its own in `pg_stat_activity`.
+ */
+export function namedPostgresClient(applicationName: string) {
+  return PgClient.layer({ url: Redacted.make(POSTGRES_URL), applicationName });
+}

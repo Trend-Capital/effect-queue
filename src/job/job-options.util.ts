@@ -47,6 +47,10 @@ function invalidRetention(name: string, retention: Retention): string | undefine
 
 /** Milliseconds in `input`, rounded up, or undefined when it is not a valid, finite, non-negative duration. */
 export function toMillis(input: Duration.Input): number | undefined {
+  // Duration reads NaN as zero, which would turn a miscalculated delay into "run now".
+  if (typeof input === 'number' && Number.isNaN(input)) {
+    return undefined;
+  }
   const millis = Option.map(Duration.fromInput(input), Duration.toMillis);
   return Option.isSome(millis) && isMillis(millis.value) ? Math.ceil(millis.value) : undefined;
 }

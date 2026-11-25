@@ -129,34 +129,49 @@ The coding standards (see `eslint.config.mjs` and `CLAUDE.md`):
 - `is`/`has`/`can` prefixes on booleans;
 - present-tense test names.
 
-## Status (2026-11-10)
+## Status (2026-11-24)
 
-Built and verified (`bun test`: 348 tests across 13 files, stable across repeated runs):
+Built and verified (`bun test`: 1,452 tests across 25 files, about 3.7 minutes, stable across repeated runs):
 
-- `QueueBackend` conformance suite: 38 tests, passing on memory, Redis over BunRedis, Redis over NodeRedis, Postgres
-  over `PgClient` (LISTEN wake-ups), and Postgres over a `SqlClient` without `listen` (polling).
-- Postgres: transactional dispatch (rolled back means never seen or run; committed wakes a blocked worker at once), a
-  dropped LISTEN connection surfacing as an error, and the worker on the polling waiter.
-- `JobWorker`: 19 tests per backend, on all four backends, plus option validation and transient-settlement retries.
-  Covers:
-  - retries, backoff and the per-attempt timeout;
-  - `UnrecoverableError` and `RetryLaterError`;
-  - concurrency, priority, delays;
-  - lock renewal and stalled recovery;
-  - progress, the rate limiter, pause;
-  - graceful shutdown.
-- Observability (memory and BunRedis): the process span links to (or, with `trace: 'parent'`, is a child of) the
-  dispatch span; dispatch, settlement and stalled counters and the duration and wait histograms; one
-  `ErrorReporter` report per job that fails for good, including stalled-out jobs, none for retries or releases.
-- `JobScheduler` (memory, BunRedis, NodeRedis): three schedulers with one id run each fire time exactly once; the next
-  run waits as a delayed job; invalid schedules throw up front. Fire-time maths has its own unit tests.
-- `Sandbox`: 8 tests each on BunWorker threads, Node worker_threads and Node child processes, including the
-  dispatcher's trace reaching the sandboxed handler.
-- `JobQueue`: option validation. Invalid options fail `dispatch` with `InvalidJobOptionsError`, and invalid queue
-  defaults or worker options throw `RangeError` up front.
+- `QueueBackend` conformance suite: 117 tests, passing on memory, Redis over BunRedis, Redis over NodeRedis, Postgres
+  over `PgClient` (LISTEN wake-ups), and Postgres over a `SqlClient` without `listen` (polling). It covers adding and
+  duplicate ids, claim order, getters and paging, fencing, retention, retrying on request, stalled jobs, the rate
+  limiter, pausing, isolation between queues, obliterate, waiters and every event type.
+- Memory: delays, lock expiry, the stalled sweep, the limiter window and retention age all run on `TestClock`.
+- Redis (both clients): key layout and no leaked keys after settlement, removal, retention or obliterate; the marker
+  and event stream caps; prefix isolation; timestamps from Redis `TIME` under a skewed client clock; a worker
+  recovering after `CLIENT KILL`.
+- Postgres: transactional dispatch (rolled back means never seen or run; committed wakes a blocked worker at once),
+  events delivered in transaction order, idempotent table creation, prefix isolation, a dropped LISTEN connection
+  surfacing as an error, and a worker recovering after `pg_terminate_backend` in both LISTEN and polling modes.
+- `JobWorker` on all four backends:
+  - processing, result and progress types, bulk dispatch;
+  - retries, backoff timing, `UnrecoverableError`, `RetryLaterError`, interruption, handlers that throw or die;
+  - ordering by priority and delay, pause, the rate limiter, retention;
+  - lock renewal, lost locks and fencing, stalled recovery, graceful shutdown;
+  - on memory with a faulty backend: surviving failing claims, waits, sweeps and settlements, and option
+    validation.
+- Observability (memory, BunRedis, Postgres): span links and parents, span attributes per attempt, dispatch,
+  settlement and stalled counters, the duration and wait histograms, and one `ErrorReporter` report per job that
+  fails for good.
+- `JobScheduler`: fire-time maths (intervals, cron, time zones, DST); on memory with `TestClock`, hours of fire times
+  each run exactly once; on every backend, several schedulers with one id run each fire time once.
+- `Sandbox` on BunWorker threads, Node worker_threads and Node child processes: outcomes, progress, typed payloads
+  and results, pool concurrency and reuse, timeouts, exits, crashes, a killed child process and graceful shutdown.
+- `JobQueue`: typed round trips, option resolution and validation, ids and duplicates, and every control method.
 - `examples/email/main.ts` runs end to end on Redis, inline and sandboxed.
 
-An independent review found nine bugs, all fixed with regression tests. Most came from one root cause: a Redis script
+The suite was written against BullMQ 6.3.15's tests for every behaviour the two libraries share. It found six bugs,
+all fixed with regression tests:
+
+- a handler that throws before returning its Effect was never settled, and sat until its lock expired;
+- a scheduler `payload` function that throws killed the scheduler;
+- a `NaN` delay or timeout was read as zero;
+- a schedule with neither `cron` nor `every` was not rejected up front;
+- a sandboxed handler's invalid result was retried instead of failing at once;
+- on Redis, the finish order of jobs wrapped once per thousand finishes.
+
+Before that, an independent review found nine bugs, all fixed with regression tests. Most came from one root cause: a Redis script
 that errors partway is not rolled back, and some numeric options reached integer-only commands unvalidated. The
 defences:
 

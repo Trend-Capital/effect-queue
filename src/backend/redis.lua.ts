@@ -101,10 +101,14 @@ local function applyRetention(list, id, mode, count, age)
   end
 end
 
--- Finished jobs are scored by finish time in microsecond-sized slots, so jobs finishing in the same millisecond keep
--- their finish order (equal scores would sort by id). 1.8e15 is still exact in a double.
+-- Finished jobs are scored by finish time in microsecond-sized slots, and each score is at least one above the last,
+-- so jobs finishing in the same millisecond keep their finish order (equal scores would sort by id). 1.8e15 is still
+-- exact in a double.
 local function finishScore()
-  return int(now * 1000 + redis.call('HINCRBY', key('meta'), 'finishSequence', 1) % 1000)
+  local last = tonumber(redis.call('HGET', key('meta'), 'finishScore') or '0')
+  local score = math.max(now * 1000, last + 1)
+  redis.call('HSET', key('meta'), 'finishScore', int(score))
+  return int(score)
 end
 
 local function finish(id)

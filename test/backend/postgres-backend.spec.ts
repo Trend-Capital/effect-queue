@@ -1,32 +1,40 @@
 import { describe, expect, it } from 'bun:test';
-import { Context, Data, Effect, Exit, Fiber, Layer, Option, Ref, Schedule, Schema } from 'effect';
+import { Context, Data, Deferred, Effect, Exit, Fiber, Layer, Option, Ref, Schedule, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
 import { SqlClient } from 'effect/sql';
+import { TestClock } from 'effect/testing';
 import { backendConformance } from './backend.conformance.ts';
 import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
 import { QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
-import { JobState } from '../../src/job/job.type.ts';
+import type { NewJob } from '../../src/backend/queue-backend.service.ts';
+import { JobState, QueueEventType } from '../../src/job/job.type.ts';
+import type { QueueEvent, StoredJobOptions } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { POSTGRES_BACKENDS, POSTGRES_CLIENT } from '../support/postgres.util.ts';
+import { awaitState, eventually, FAST } from '../support/job-test.util.ts';
+import { namedPostgresClient, POSTGRES_BACKENDS, POSTGRES_CLIENT } from '../support/postgres.util.ts';
 
 for (const [client, layer] of Object.entries(POSTGRES_BACKENDS)) {
   backendConformance(client, layer);
 }
 
-/** The pooled client with `listen` hidden, like a `SqlClient` from a driver that cannot LISTEN. */
-const CLIENT_WITHOUT_LISTEN = Layer.effect(
-  SqlClient.SqlClient,
-  Effect.map(
+/** A client with `listen` hidden, like a `SqlClient` from a driver that cannot LISTEN. */
+function withoutListen<E>(client: Layer.Layer<SqlClient.SqlClient, E>): Layer.Layer<SqlClient.SqlClient, E> {
+  return Layer.effect(
     SqlClient.SqlClient,
-    (sql) =>
-      new Proxy(sql, {
-        get: (target, property, receiver) =>
-          property === 'listen' ? undefined : (Reflect.get(target, property, receiver) as unknown),
-      }),
-  ),
-).pipe(Layer.provide(POSTGRES_CLIENT));
+    Effect.map(
+      SqlClient.SqlClient,
+      (sql) =>
+        new Proxy(sql, {
+          get: (target, property, receiver) =>
+            property === 'listen' ? undefined : (Reflect.get(target, property, receiver) as unknown),
+        }),
+    ),
+  ).pipe(Layer.provide(client));
+}
+
+const CLIENT_WITHOUT_LISTEN = withoutListen(POSTGRES_CLIENT);
 
 const POLLING_BACKEND = PostgresBackend.layer({ pollInterval: '100 millis' }).pipe(
   Layer.provide(CLIENT_WITHOUT_LISTEN),
@@ -192,4 +200,330 @@ describe('postgres backend LISTEN connection', () => {
       }).pipe(Effect.scoped),
     );
   }, 15_000);
+});
+
+const OPTIONS: StoredJobOptions = {
+  attempts: 3,
+  backoff: { type: 'fixed', delay: 10 },
+  removeOnComplete: false,
+  removeOnFail: false,
+};
+
+function newJob(id: string, overrides: Partial<NewJob> = {}): NewJob {
+  return { id, data: JSON.stringify({ id }), options: OPTIONS, priority: 0, delayMs: 0, ...overrides };
+}
+
+/** A table prefix no other test uses, so the tables under it can be created and dropped freely. */
+function uniquePrefix(label: string): string {
+  return `eq_${label}_${crypto.randomUUID().slice(0, 8)}_`;
+}
+
+function tablesUnder(sql: SqlClient.SqlClient, prefix: string) {
+  return Effect.map(
+    sql<{ readonly name: string }>`
+      SELECT relname AS name FROM pg_class
+      WHERE relname LIKE ${`${prefix.replaceAll('_', '\\_')}%`} AND relkind IN ('r', 'S')
+      ORDER BY relname
+    `,
+    (rows) => rows.map((row) => row.name.slice(prefix.length)),
+  );
+}
+
+/** Drops what a backend created under `prefix` when the test ends. */
+function dropTablesAfterwards(sql: SqlClient.SqlClient, prefix: string) {
+  return Effect.addFinalizer(() =>
+    Effect.gen(function* () {
+      for (const table of ['job', 'event', 'queue']) {
+        yield* sql`DROP TABLE IF EXISTS ${sql(`${prefix}${table}`)}`.unprepared;
+      }
+      yield* sql`DROP SEQUENCE IF EXISTS ${sql(`${prefix}sequence`)}`.unprepared;
+    }).pipe(Effect.orDie),
+  );
+}
+
+function backendUnder(prefix: string) {
+  return Effect.service(QueueBackend).pipe(Effect.provide(PostgresBackend.layer({ prefix })));
+}
+
+describe('postgres backend events', () => {
+  const layer = PostgresBackend.layer({ pollInterval: '50 millis' }).pipe(Layer.provideMerge(POSTGRES_CLIENT));
+
+  function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | SqlClient.SqlClient | Scope.Scope>) {
+    it(title, async () => await runTest(layer, body), 30_000);
+  }
+
+  test(
+    'holds back an event until every older transaction has ended, then delivers both in transaction order',
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      const sql = yield* SqlClient.SqlClient;
+      const queue = uniqueQueueName('pg-event');
+      const seen: Array<QueueEvent> = [];
+      yield* backend.events(queue).pipe(
+        Stream.runForEach((event) => Effect.sync(() => seen.push(event))),
+        Effect.forkScoped,
+      );
+      yield* Effect.sleep('200 millis');
+
+      // The first transaction writes its event and stays open while a later one commits.
+      const isWritten = yield* Deferred.make<void>();
+      const canCommit = yield* Deferred.make<void>();
+      const first = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            yield* backend.add(queue, [newJob('first')]);
+            yield* Deferred.succeed(isWritten, undefined);
+            yield* Deferred.await(canCommit);
+          }),
+        )
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(isWritten);
+      yield* backend.add(queue, [newJob('second')]);
+      expect(Option.isSome(yield* backend.getJob(queue, 'second'))).toBe(true);
+
+      // A reader that moved past `second` now could never go back for `first`, so it must wait.
+      yield* Effect.sleep('400 millis');
+      expect(seen).toEqual([]);
+
+      yield* Deferred.succeed(canCommit, undefined);
+      yield* Fiber.join(first);
+      yield* eventually(
+        Effect.sync(() => seen.length),
+        (count) => count >= 2,
+      );
+      expect(seen.map((event) => [event.type, event.jobId])).toEqual([
+        [QueueEventType.ADDED, 'first'],
+        [QueueEventType.ADDED, 'second'],
+      ]);
+
+      // Resuming after `first` replays `second`, although `second` was committed earlier.
+      const replayed = yield* backend
+        .events(queue, { after: seen[0]?.id })
+        .pipe(Stream.take(1), Stream.runCollect, Effect.timeout('5 seconds'));
+      expect(replayed.map((event) => event.jobId)).toEqual(['second']);
+      yield* backend.obliterate(queue);
+    }),
+  );
+
+  test(
+    'never delivers the event of a transaction that rolls back',
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      const sql = yield* SqlClient.SqlClient;
+      const queue = uniqueQueueName('pg-event');
+      const events = yield* backend.events(queue).pipe(Stream.take(1), Stream.runCollect, Effect.forkChild);
+      yield* Effect.sleep('200 millis');
+      yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            yield* backend.add(queue, [newJob('rolled-back')]);
+            return yield* new RollbackError();
+          }),
+        )
+        .pipe(Effect.flip);
+      yield* backend.add(queue, [newJob('committed')]);
+      const [event, ...rest] = yield* Fiber.join(events).pipe(Effect.timeout('5 seconds'));
+      expect([event?.type, event?.jobId]).toEqual([QueueEventType.ADDED, 'committed']);
+      expect(rest).toEqual([]);
+      yield* backend.obliterate(queue);
+    }),
+  );
+
+  test(
+    'rejects an event id that is not one of its own',
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      const error = yield* backend
+        .events(uniqueQueueName('pg-event'), { after: 'not-an-id' })
+        .pipe(Stream.runCollect, Effect.flip);
+      expect(error).toBeInstanceOf(QueueBackendError);
+    }),
+  );
+
+  test(
+    'trims the event table to about 10,000 rows per queue',
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      const sql = yield* SqlClient.SqlClient;
+      const queue = uniqueQueueName('pg-event');
+      const other = uniqueQueueName('pg-event');
+      yield* backend.add(other, [newJob('untouched')]);
+      for (let batch = 0; batch < 4; batch++) {
+        yield* backend.add(
+          queue,
+          Array.from({ length: 2_650 }, (_, i) => newJob(`job-${batch}-${i}`, { data: '0' })),
+        );
+      }
+      // Trimming rides on the events of other transitions; a claim this size is sure to cross a trim point.
+      const claimed = yield* backend.claim(queue, { token: 't1', lockMs: 5_000, count: 600 });
+      expect(claimed._tag === 'Claimed' ? claimed.jobs.length : 0).toBe(600);
+      const countOf = (name: string) =>
+        Effect.map(
+          sql<{ readonly count: number }>`SELECT count(*)::int AS count FROM eq_event WHERE queue = ${name}`,
+          ([row]) => row?.count ?? 0,
+        );
+      expect(yield* countOf(queue)).toBeLessThanOrEqual(10_500);
+      expect(yield* countOf(queue)).toBeGreaterThanOrEqual(10_000);
+      expect(yield* countOf(other)).toBe(1);
+      yield* backend.obliterate(queue);
+      yield* backend.obliterate(other);
+      expect(yield* countOf(queue)).toBe(0);
+    }),
+  );
+});
+
+describe('postgres backend schema', () => {
+  function test(title: string, body: Effect.Effect<void, unknown, SqlClient.SqlClient | Scope.Scope>) {
+    it(title, async () => await runTest(POSTGRES_CLIENT, body), 30_000);
+  }
+
+  test(
+    'creates its tables once, however many layers start together, and again finds them in place',
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const prefix = uniquePrefix('build');
+      yield* dropTablesAfterwards(sql, prefix);
+      expect(yield* tablesUnder(sql, prefix)).toEqual([]);
+
+      const backends = yield* Effect.forEach([1, 2, 3, 4], () => backendUnder(prefix), { concurrency: 'unbounded' });
+      expect(yield* tablesUnder(sql, prefix)).toEqual(['event', 'event_id_seq', 'job', 'queue', 'sequence']);
+      const queue = uniqueQueueName('pg-build');
+      yield* Effect.forEach(backends, (backend, i) => backend.add(queue, [newJob(`job-${i}`)]), {
+        concurrency: 'unbounded',
+      });
+
+      // A later start finds everything in place and keeps the data.
+      const later = yield* backendUnder(prefix);
+      expect(yield* later.getCounts(queue)).toEqual({ waiting: 4, delayed: 0, active: 0, completed: 0, failed: 0 });
+      expect(yield* tablesUnder(sql, prefix)).toEqual(['event', 'event_id_seq', 'job', 'queue', 'sequence']);
+    }),
+  );
+
+  test(
+    'isolates backends with different prefixes in one database',
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const [left, right] = [uniquePrefix('left'), uniquePrefix('right')];
+      yield* dropTablesAfterwards(sql, left);
+      yield* dropTablesAfterwards(sql, right);
+      const first = yield* backendUnder(left);
+      const second = yield* backendUnder(right);
+      const unprefixed = yield* Effect.service(QueueBackend).pipe(Effect.provide(PostgresBackend.layer()));
+      const queue = uniqueQueueName('pg-prefix');
+
+      yield* first.add(queue, [newJob('a', { data: '"left"' }), newJob('b')]);
+      yield* second.add(queue, [newJob('a', { data: '"right"' })]);
+      yield* first.pause(queue);
+      expect(Option.getOrThrow(yield* first.getJob(queue, 'a')).data).toBe('"left"');
+      expect(Option.getOrThrow(yield* second.getJob(queue, 'a')).data).toBe('"right"');
+      expect(yield* second.isPaused(queue)).toBe(false);
+      expect((yield* second.getCounts(queue)).waiting).toBe(1);
+      expect((yield* unprefixed.getCounts(queue)).waiting).toBe(0);
+
+      // A wake-up on one prefix's channel does not reach a waiter on the other.
+      const waiter = yield* second.waiter(queue);
+      yield* waiter.await(10);
+      yield* waiter.await(10);
+      const started = Date.now();
+      const waiting = yield* Effect.forkChild(waiter.await(400));
+      yield* Effect.sleep('50 millis');
+      yield* first.resume(queue);
+      yield* first.add(queue, [newJob('c')]);
+      yield* Fiber.join(waiting);
+      expect(Date.now() - started).toBeGreaterThanOrEqual(350);
+
+      yield* first.obliterate(queue);
+      expect((yield* first.getCounts(queue)).waiting).toBe(0);
+      expect((yield* second.claim(queue, { token: 't1', lockMs: 5_000 }))._tag).toBe('Claimed');
+    }),
+  );
+
+  it('rejects a poll interval that is not a positive duration', () => {
+    expect(() => PostgresBackend.layer({ pollInterval: 0 })).toThrow(RangeError);
+    expect(() => PostgresBackend.layer({ pollInterval: 'soon' as never })).toThrow(RangeError);
+  });
+});
+
+describe('postgres backend clock', () => {
+  it('measures delays, locks and timestamps by the server clock while the client clock stands still', async () => {
+    await runTest(
+      POSTGRES_BACKENDS.postgres,
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const queue = uniqueQueueName('pg-clock');
+        const realSleep = (millis: number) => TestClock.withLive(Effect.sleep(`${millis} millis`));
+        // Under the test clock the client believes it is 1970 and no time passes.
+        expect(yield* Effect.clockWith((clock) => clock.currentTimeMillis)).toBe(0);
+        const now = yield* backend.time(queue);
+        expect(Math.abs(now - Date.now())).toBeLessThan(60_000);
+
+        yield* backend.add(queue, [newJob('a', { delayMs: 150 })]);
+        const added = Option.getOrThrow(yield* backend.getJob(queue, 'a'));
+        expect(added.createdAt).toBeGreaterThanOrEqual(now);
+        expect(added.processAt).toBe(added.createdAt + 150);
+        expect((yield* backend.claim(queue, { token: 't1', lockMs: 100 }))._tag).toBe('Empty');
+        yield* realSleep(200);
+        const claimed = yield* backend.claim(queue, { token: 't1', lockMs: 100 });
+        expect(claimed._tag).toBe('Claimed');
+        expect(claimed._tag === 'Claimed' ? claimed.jobs[0].processedAt : 0).toBeGreaterThanOrEqual(
+          added.createdAt + 150,
+        );
+        yield* realSleep(150);
+        expect(yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 })).toEqual({
+          requeued: ['a'],
+          failed: [],
+        });
+        yield* backend.obliterate(queue);
+      }).pipe(Effect.provide(TestClock.layer())),
+    );
+  }, 15_000);
+});
+
+/** Terminates every server connection opened under `applicationName`, from a client of its own. */
+function terminateConnections(applicationName: string) {
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{ readonly terminated: boolean }>`
+      SELECT pg_terminate_backend(pid) AS terminated FROM pg_stat_activity
+      WHERE application_name = ${applicationName} AND pid <> pg_backend_pid()
+    `;
+    return rows.filter((row) => row.terminated).length;
+  }).pipe(Effect.provide(POSTGRES_CLIENT));
+}
+
+describe('postgres backend when its connections drop', () => {
+  const modes = {
+    'with LISTEN': (client: Layer.Layer<SqlClient.SqlClient, unknown>) => client,
+    'by polling': (client: Layer.Layer<SqlClient.SqlClient, unknown>) => withoutListen(client),
+  };
+  const Payload = Schema.Struct({ n: Schema.Number });
+
+  for (const [mode, clientFor] of Object.entries(modes)) {
+    it(`keeps a worker waiting ${mode} processing jobs dispatched after its connections were terminated`, async () => {
+      // Its own application name, so only this test's connections are terminated.
+      const applicationName = `eq-drop-${crypto.randomUUID().slice(0, 8)}`;
+      const layer = PostgresBackend.layer({ pollInterval: '100 millis' }).pipe(
+        Layer.provide(clientFor(namedPostgresClient(applicationName))),
+      );
+      await runTest(
+        layer,
+        Effect.gen(function* () {
+          const queue = JobQueue.define({ name: uniqueQueueName('pg-drop'), payload: Payload, result: Schema.Number });
+          yield* JobWorker.run(queue, ({ payload }) => Effect.succeed(payload.n * 2), FAST).pipe(Effect.forkScoped);
+          const { id: before } = yield* queue.dispatch({ n: 1 });
+          expect((yield* awaitState(queue, before, JobState.COMPLETED)).result).toBe(2);
+          // The worker is idle: listening on a connection of its own, or between polls.
+          yield* Effect.sleep('300 millis');
+
+          expect(yield* terminateConnections(applicationName)).toBeGreaterThanOrEqual(1);
+          // A dispatch may fail while the pool replaces its connections; the custom id makes retrying it safe.
+          const { id: after } = yield* queue
+            .dispatch({ n: 21 }, { jobId: 'after-the-drop' })
+            .pipe(Effect.retry({ schedule: Schedule.spaced('100 millis'), times: 50 }));
+          expect((yield* awaitState(queue, after, JobState.COMPLETED, '15 seconds')).result).toBe(42);
+          yield* queue.obliterate();
+        }),
+      );
+    }, 30_000);
+  }
 });

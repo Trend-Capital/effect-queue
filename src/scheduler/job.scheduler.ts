@@ -60,7 +60,9 @@ export function run<P extends Schema.Constraint, Res extends Schema.Constraint>(
       const now = yield* backend.time(queue.name);
       const firesAt = next(Math.max(now, lastFiresAt));
       const delay = Duration.millis(firesAt - now);
-      yield* queue.dispatch(payloadAt(firesAt), { ...options.options, jobId: `${options.id}:${firesAt}`, delay });
+      // Effect.try, so a payload function that throws is logged and retried below instead of killing the scheduler.
+      const payload = yield* Effect.try({ try: () => payloadAt(firesAt), catch: (cause) => cause });
+      yield* queue.dispatch(payload, { ...options.options, jobId: `${options.id}:${firesAt}`, delay });
       lastFiresAt = firesAt;
       yield* Effect.logDebug('Scheduled the next run').pipe(Effect.annotateLogs({ firesAt }));
       // Once this run fires, schedule the one after it.

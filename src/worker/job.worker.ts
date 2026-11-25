@@ -247,9 +247,11 @@ export function run<P extends Schema.Constraint, Res extends Schema.Constraint, 
             const startedAt = yield* Clock.currentTimeMillis;
             const exit = yield* Effect.exit(
               restore(
-                withTimeout(handler(context), config.timeout).pipe(
-                  Effect.withSpan('effect-queue.process', processSpanOptions(record, context.attempt)),
-                ),
+                // Suspended, so a handler that throws before returning its Effect fails the attempt like any defect.
+                withTimeout(
+                  Effect.suspend(() => handler(context)),
+                  config.timeout,
+                ).pipe(Effect.withSpan('effect-queue.process', processSpanOptions(record, context.attempt))),
               ),
             );
             const finishedAt = yield* Clock.currentTimeMillis;

@@ -1,57 +1,20 @@
-import { BunWorker } from '@effect/platform-bun';
-import { NodeWorker } from '@effect/platform-node';
 import { describe, expect, it } from 'bun:test';
-import { Effect, Layer, Option, Schedule } from 'effect';
-import type { Duration, Scope } from 'effect';
-import type { Worker } from 'effect/workers';
-import ChildProcess from 'node:child_process';
-import WorkerThreads from 'node:worker_threads';
+import { Effect, Fiber, Layer, Option, Schedule, Schema, Stream } from 'effect';
+import type { Scope } from 'effect';
+import { awaitState, makeQueue, PLATFORMS, sandboxLayer } from './sandbox-platform.util.ts';
+import type { TaskQueue } from './sandbox-platform.util.ts';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import { JobState } from '../../src/job/job.type.ts';
+import { JobState, QueueEventType } from '../../src/job/job.type.ts';
 import { fromTraceContext } from '../../src/job/trace-context.util.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as Sandbox from '../../src/sandbox/job.sandbox.ts';
-import { Task, TaskResult } from '../fixture/sandbox.fixture.ts';
+import * as JobWorker from '../../src/worker/job.worker.ts';
+import { TaskResult } from '../fixture/sandbox.fixture.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 
-const BUN_ENTRY = new URL('../fixture/bun-sandbox.entry.ts', import.meta.url);
-const NODE_ENTRY = new URL('../fixture/node-sandbox.entry.ts', import.meta.url);
-
-/** The same sandbox on each platform's worker primitive. */
-const PLATFORMS: Record<string, Layer.Layer<Worker.WorkerPlatform | Worker.Spawner>> = {
-  'BunWorker (thread)': BunWorker.layer(() => new globalThis.Worker(BUN_ENTRY.href)),
-  'NodeWorker (worker_threads)': NodeWorker.layer(() => new WorkerThreads.Worker(NODE_ENTRY)),
-  'NodeWorker (child process)': NodeWorker.layer(() => ChildProcess.fork(NODE_ENTRY.pathname)),
-};
-
-function makeQueue() {
-  return JobQueue.define({
-    name: uniqueQueueName('sandbox-task'),
-    payload: Task,
-    result: TaskResult,
-    defaults: { attempts: 2, backoff: { type: 'fixed', delay: 20 } },
-  });
-}
-
-type TaskQueue = ReturnType<typeof makeQueue>;
-
-function awaitState(queue: TaskQueue, id: string, state: JobState, timeout: Duration.Input = '10 seconds') {
-  return queue.getJob(id).pipe(
-    Effect.map(Option.getOrUndefined),
-    Effect.repeat({ schedule: Schedule.spaced('25 millis'), until: (job) => job?.state === state }),
-    Effect.timeout(timeout),
-    Effect.map((job) => {
-      if (job === undefined) {
-        throw new Error(`job ${id} disappeared`);
-      }
-      return job;
-    }),
-  );
-}
-
-for (const [platform, platformLayer] of Object.entries(PLATFORMS)) {
-  describe(`Sandbox on ${platform}`, () => {
+for (const [platformName, platform] of Object.entries(PLATFORMS)) {
+  describe(`Sandbox on ${platformName}`, () => {
     function test(
       title: string,
       body: (queue: TaskQueue) => Effect.Effect<void, unknown, QueueBackend | Scope.Scope>,
@@ -61,10 +24,7 @@ for (const [platform, platformLayer] of Object.entries(PLATFORMS)) {
         title,
         async () => {
           const queue = makeQueue();
-          const worker = Sandbox.layer(queue, { size: 2, blockTimeout: '200 millis' }).pipe(
-            Layer.provide(platformLayer),
-          );
-          await runTest(worker.pipe(Layer.provideMerge(MemoryBackend.layer)), body(queue));
+          await runTest(sandboxLayer(queue, platform), body(queue));
         },
         timeout,
       );
@@ -72,11 +32,8 @@ for (const [platform, platformLayer] of Object.entries(PLATFORMS)) {
 
     it('continues the dispatching trace inside the sandbox', async () => {
       const queue = makeQueue();
-      const worker = Sandbox.layer(queue, { size: 1, blockTimeout: '200 millis', trace: 'parent' }).pipe(
-        Layer.provide(platformLayer),
-      );
       await runTest(
-        worker.pipe(Layer.provideMerge(MemoryBackend.layer)),
+        sandboxLayer(queue, platform, { size: 1, trace: 'parent' }),
         Effect.gen(function* () {
           const { id } = yield* queue.dispatch({ kind: 'trace' });
           const job = yield* awaitState(queue, id, JobState.COMPLETED);
@@ -90,7 +47,7 @@ for (const [platform, platformLayer] of Object.entries(PLATFORMS)) {
       Effect.gen(function* () {
         const { id } = yield* queue.dispatch({ kind: 'ok' });
         const job = yield* awaitState(queue, id, JobState.COMPLETED);
-        if (platform.includes('child process')) {
+        if (platform.isProcess) {
           expect(job.result?.pid).not.toBe(process.pid);
         } else {
           expect(job.result?.isMainThread).toBe(false);
@@ -143,5 +100,147 @@ for (const [platform, platformLayer] of Object.entries(PLATFORMS)) {
         const { id } = yield* queue.dispatch({ kind: 'ok' });
         yield* awaitState(queue, id, JobState.COMPLETED);
       }));
+
+    test('fails the attempt of a handler that throws before returning its Effect, and retries it', (queue) =>
+      Effect.gen(function* () {
+        const { id } = yield* queue.dispatch({ kind: 'throw' });
+        const job = yield* awaitState(queue, id, JobState.FAILED);
+        expect(job.attemptsMade).toBe(2);
+        expect(job.failedReason).toContain('thrown before the effect');
+        // The thread survives it.
+        const { id: next } = yield* queue.dispatch({ kind: 'ok' });
+        yield* awaitState(queue, next, JobState.COMPLETED);
+      }));
+
+    test('decodes dates and nested data inside the sandbox and returns them intact', (queue) =>
+      Effect.gen(function* () {
+        const data = {
+          at: new Date('2026-02-28T23:59:59.999Z'),
+          tags: ['naïve', '😀', '"quoted" \\ \n'],
+          nested: { count: 0, note: null },
+        };
+        const { id } = yield* queue.dispatch({ kind: 'echo', data });
+        const job = yield* awaitState(queue, id, JobState.COMPLETED);
+        expect(job.result?.isDateDecoded).toBe(true);
+        expect(job.result?.echo).toEqual(data);
+        expect(job.result?.echo?.at).toBeInstanceOf(Date);
+        expect(job.payload.data).toEqual(data);
+      }));
+
+    test('fails a job whose result the schema rejects, with the reason', (queue) =>
+      Effect.gen(function* () {
+        const { id } = yield* queue.dispatch({ kind: 'bad-result' });
+        const job = yield* awaitState(queue, id, JobState.FAILED);
+        expect(job.failedReason).toContain('SchemaError');
+        expect(job.failedReason).toContain('pid');
+        expect(job.result).toBeUndefined();
+      }));
+
+    // Regression: the sandbox used to report an invalid result as an ordinary failure, so the job was retried.
+    test('fails a job whose result the schema rejects at once, as an inline handler does', (queue) =>
+      Effect.gen(function* () {
+        const { id } = yield* queue.dispatch({ kind: 'bad-result' }, { attempts: 3 });
+        const job = yield* awaitState(queue, id, JobState.FAILED);
+        expect(job.attemptsMade).toBe(1);
+        expect(job.failedReason).toContain('invalid result');
+      }));
+
+    test('forwards every progress update in order', (queue) =>
+      Effect.gen(function* () {
+        const progress = yield* queue.events().pipe(
+          Stream.filter((event) => event.type === QueueEventType.PROGRESS),
+          Stream.take(5),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* Effect.sleep('50 millis');
+        const { id } = yield* queue.dispatch({ kind: 'progress-many' });
+        const job = yield* awaitState(queue, id, JobState.COMPLETED);
+        expect(job.progress).toEqual({ step: 5 });
+        const events = yield* Fiber.join(progress).pipe(Effect.timeout('5 seconds'));
+        expect(events.map((event) => JSON.parse(event.detail ?? 'null') as unknown)).toEqual(
+          [1, 2, 3, 4, 5].map((step) => ({ step })),
+        );
+        expect(events.every((event) => event.jobId === id)).toBe(true);
+      }));
+
+    test('carries the delay and the reason of a RetryLaterError across the boundary', (queue) =>
+      Effect.gen(function* () {
+        const { id } = yield* queue.dispatch({ kind: 'later-long' }, { attempts: 1 });
+        const released = yield* awaitState(queue, id, JobState.DELAYED);
+        expect(released.failedReason).toBe('rate limited by the provider');
+        expect(released.attemptsMade).toBe(0);
+        const waitMs = (released.processAt ?? 0) - (released.processedAt ?? 0);
+        expect(waitMs).toBeGreaterThanOrEqual(400);
+        expect(waitMs).toBeLessThan(3_000);
+
+        const job = yield* awaitState(queue, id, JobState.COMPLETED);
+        expect(job.attemptsMade).toBe(1);
+        expect(job.attemptsStarted).toBe(2);
+        expect((job.processedAt ?? 0) - (released.processedAt ?? 0)).toBeGreaterThanOrEqual(400);
+      }));
+
+    test('puts a job back without spending an attempt when its sandboxed handler is interrupted', (queue) =>
+      Effect.gen(function* () {
+        const { id } = yield* queue.dispatch({ kind: 'interrupt' }, { attempts: 1 });
+        const job = yield* awaitState(queue, id, JobState.COMPLETED);
+        expect(job.attemptsMade).toBe(1);
+        expect(job.attemptsStarted).toBe(2);
+      }));
+
+    it('fails a job at once when the sandbox cannot decode a payload the worker accepted', async () => {
+      // The worker's definition is looser than the sandbox's, as when the two run different versions of the code.
+      const queue = JobQueue.define({
+        name: uniqueQueueName('sandbox-task'),
+        payload: Schema.Struct({ kind: Schema.Unknown }),
+        result: TaskResult,
+        defaults: { attempts: 3, backoff: { type: 'fixed', delay: 20 } },
+      });
+      const worker = Sandbox.layer(queue, { size: 1, blockTimeout: '200 millis' }).pipe(
+        Layer.provide(platform.layer()),
+        Layer.provideMerge(MemoryBackend.layer),
+      );
+      await runTest(
+        worker,
+        Effect.gen(function* () {
+          const { id } = yield* queue.dispatch({ kind: 42 });
+          const job = yield* queue.getJob(id).pipe(
+            Effect.map(Option.getOrThrow),
+            Effect.repeat({
+              schedule: Schedule.spaced('25 millis'),
+              until: (found) => found.state === JobState.FAILED,
+            }),
+            Effect.timeout('10 seconds'),
+          );
+          expect(job.attemptsMade).toBe(1);
+          expect(job.failedReason).toContain('invalid payload');
+        }),
+      );
+    }, 20_000);
+
+    it('behaves the same when the handler, the pool and the worker are composed by hand', async () => {
+      const queue = makeQueue();
+      const worker = Layer.unwrap(
+        Effect.map(Sandbox.handler(queue), (sandboxed) =>
+          JobWorker.layer(queue, sandboxed, { concurrency: 2, blockTimeout: '200 millis' }),
+        ),
+      ).pipe(
+        Layer.provide(Sandbox.layerPool({ size: 2 })),
+        Layer.provide(platform.layer()),
+        Layer.provideMerge(MemoryBackend.layer),
+      );
+      await runTest(
+        worker,
+        Effect.gen(function* () {
+          const [ok, failing, unrecoverable, progress] = yield* queue.dispatchMany(
+            ['ok', 'fail', 'unrecoverable', 'progress'].map((kind) => ({ payload: { kind } })),
+          );
+          expect((yield* awaitState(queue, ok?.id ?? '', JobState.COMPLETED)).result?.pid).toBeGreaterThan(0);
+          expect((yield* awaitState(queue, failing?.id ?? '', JobState.FAILED)).attemptsMade).toBe(2);
+          expect((yield* awaitState(queue, unrecoverable?.id ?? '', JobState.FAILED)).attemptsMade).toBe(1);
+          expect((yield* awaitState(queue, progress?.id ?? '', JobState.COMPLETED)).progress).toEqual({ percent: 50 });
+        }),
+      );
+    }, 20_000);
   });
 }

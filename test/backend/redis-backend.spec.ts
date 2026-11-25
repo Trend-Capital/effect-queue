@@ -1,6 +1,384 @@
+import { describe, expect, it } from 'bun:test';
+import { Effect, Exit, Fiber, Layer, Option, Schedule, Schema, Stream } from 'effect';
+import type { Scope } from 'effect';
+import { Redis } from 'effect/persistence';
+import { TestClock } from 'effect/testing';
 import { backendConformance } from './backend.conformance.ts';
-import { REDIS_BACKENDS } from '../support/redis.util.ts';
+import { QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
+import type { NewJob } from '../../src/backend/queue-backend.service.ts';
+import * as RedisBackend from '../../src/backend/redis.backend.ts';
+import { JobState, QueueEventType } from '../../src/job/job.type.ts';
+import type { QueueEvent, StoredJobOptions } from '../../src/job/job.type.ts';
+import * as JobQueue from '../../src/queue/job-queue.definition.ts';
+import * as JobWorker from '../../src/worker/job.worker.ts';
+import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
+import { awaitState, eventually, FAST } from '../support/job-test.util.ts';
+import {
+  killRedisConnections,
+  REDIS_BACKENDS,
+  REDIS_CLIENTS,
+  REDIS_ISOLATED_DB,
+  REDIS_ISOLATED_URL,
+} from '../support/redis.util.ts';
 
 for (const [client, layer] of Object.entries(REDIS_BACKENDS)) {
   backendConformance(`redis over ${client}`, layer);
+}
+
+const OPTIONS: StoredJobOptions = {
+  attempts: 3,
+  backoff: { type: 'fixed', delay: 10 },
+  removeOnComplete: false,
+  removeOnFail: false,
+};
+const LOCK_MS = 5_000;
+
+function newJob(id: string, overrides: Partial<NewJob> = {}): NewJob {
+  return { id, data: JSON.stringify({ id }), options: OPTIONS, priority: 0, delayMs: 0, ...overrides };
+}
+
+/** The names of the keys under `prefix`, with the prefix cut off, sorted. */
+function keysUnder(prefix: string) {
+  return Effect.flatMap(Effect.service(Redis.Redis), (redis) =>
+    redis.send<ReadonlyArray<string>>('KEYS', `${prefix.replace(/[*?[\]\\]/g, '\\$&')}*`),
+  ).pipe(Effect.map((keys) => keys.map((key) => key.slice(prefix.length)).sort()));
+}
+
+function send<A>(command: string, ...args: ReadonlyArray<string>) {
+  return Effect.flatMap(Effect.service(Redis.Redis), (redis) => redis.send<A>(command, ...args));
+}
+
+for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
+  describe(`redis backend keys over ${clientName}`, () => {
+    const layer = RedisBackend.layer().pipe(Layer.provideMerge(makeClient()));
+
+    function test(
+      title: string,
+      body: (queue: string, prefix: string) => Effect.Effect<void, unknown, QueueBackend | Redis.Redis | Scope.Scope>,
+      timeout = 15_000,
+      run: typeof it | typeof it.failing = it,
+    ) {
+      run(
+        title,
+        async () => {
+          const queue = uniqueQueueName('redis-keys');
+          await runTest(layer, body(queue, `eq:{${queue}}:`));
+        },
+        timeout,
+      );
+    }
+
+    test('keeps every key of a queue under its prefix, and leaves none after obliterate', (queue, prefix) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const limiter = { max: 10, durationMs: 60_000 };
+        yield* backend.add(queue, [
+          newJob('completed'),
+          newJob('failed'),
+          newJob('active'),
+          newJob('waiting'),
+          newJob('delayed', { delayMs: 60_000 }),
+        ]);
+        yield* backend.claim(queue, { token: 't1', lockMs: LOCK_MS, limiter, count: 3 });
+        yield* backend.complete(queue, { id: 'completed', token: 't1', result: 'null', retention: false });
+        yield* backend.fail(queue, { id: 'failed', token: 't1', reason: 'boom', retention: false });
+        yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 60_000 });
+        yield* backend.pause(queue);
+        expect(yield* keysUnder(prefix)).toEqual(
+          [
+            'active',
+            'completed',
+            'delayed',
+            'events',
+            'failed',
+            'job:active',
+            'job:completed',
+            'job:delayed',
+            'job:failed',
+            'job:waiting',
+            'limiter',
+            'lock:active',
+            'marker',
+            'meta',
+            'ready',
+            'stalled-check',
+          ].sort(),
+        );
+
+        yield* backend.obliterate(queue);
+        expect(yield* keysUnder(prefix)).toEqual([]);
+      }));
+
+    test('obliterates a queue whose name has pattern characters without touching its neighbours', () =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const base = uniqueQueueName('redis-keys');
+        const pattern = `${base}*[a]?`;
+        // A name the pattern would match if obliterate did not escape it.
+        const neighbour = `${base}xxaz`;
+        yield* backend.add(pattern, [newJob('a')]);
+        yield* backend.add(neighbour, [newJob('a')]);
+        yield* backend.obliterate(pattern);
+        expect(yield* keysUnder(`eq:{${pattern}}:`)).toEqual([]);
+        expect((yield* backend.getCounts(neighbour)).waiting).toBe(1);
+        yield* backend.obliterate(neighbour);
+      }));
+
+    test('deletes the lock when a job settles, and the job when it is removed or trimmed', (queue, prefix) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const stalledOptions = { ...OPTIONS, removeOnFail: true };
+        yield* backend.add(queue, [
+          newJob('kept'),
+          newJob('retired'),
+          newJob('trimmed'),
+          newJob('retried'),
+          newJob('stalled', { options: stalledOptions }),
+          newJob('removed'),
+        ]);
+        yield* backend.claim(queue, { token: 't1', lockMs: LOCK_MS, count: 4 });
+        expect(yield* send<string | null>('GET', `${prefix}lock:kept`)).toBe('t1');
+        const ttl = yield* send<number>('PTTL', `${prefix}lock:kept`);
+        expect(Number(ttl)).toBeGreaterThan(0);
+        expect(Number(ttl)).toBeLessThanOrEqual(LOCK_MS);
+
+        yield* backend.complete(queue, { id: 'kept', token: 't1', result: 'null', retention: false });
+        yield* backend.complete(queue, { id: 'retired', token: 't1', result: 'null', retention: true });
+        yield* backend.fail(queue, { id: 'trimmed', token: 't1', reason: 'boom', retention: { count: 0 } });
+        yield* backend.retry(queue, { id: 'retried', token: 't1', delayMs: 60_000, reason: 'x', isAttempt: true });
+        yield* backend.claim(queue, { token: 't2', lockMs: 50 });
+        yield* Effect.sleep('100 millis');
+        expect(yield* backend.recoverStalled(queue, { maxStalledCount: 0, intervalMs: 1 })).toEqual({
+          requeued: [],
+          failed: ['stalled'],
+        });
+        expect(yield* backend.remove(queue, 'removed')).toBe('removed');
+
+        const keys = yield* keysUnder(prefix);
+        expect(keys.filter((key) => key.startsWith('lock:'))).toEqual([]);
+        expect(keys.filter((key) => key.startsWith('job:'))).toEqual(['job:kept', 'job:retried']);
+        expect(yield* send<number>('ZCARD', `${prefix}failed`)).toBe(0);
+        expect(yield* send<number>('SCARD', `${prefix}active`)).toBe(0);
+        yield* backend.obliterate(queue);
+      }));
+
+    test('never leaves more than one wake-up token on the marker', (queue, prefix) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const markerLength = Effect.map(send<number>('LLEN', `${prefix}marker`), Number);
+        yield* backend.add(queue, [newJob('a'), newJob('b')]);
+        yield* backend.add(queue, [newJob('c'), newJob('later', { delayMs: 60_000 })]);
+        expect(yield* markerLength).toBe(1);
+        yield* backend.claim(queue, { token: 't1', lockMs: LOCK_MS, count: 2 });
+        yield* backend.retry(queue, { id: 'a', token: 't1', delayMs: 0, reason: undefined, isAttempt: false });
+        yield* backend.fail(queue, { id: 'b', token: 't1', reason: 'boom', retention: false });
+        yield* backend.retryJob(queue, 'b');
+        yield* backend.pause(queue);
+        yield* backend.resume(queue);
+        yield* backend.resume(queue);
+        expect(yield* markerLength).toBe(1);
+
+        // A waiter takes the token; nothing puts a second one there while no work arrives.
+        const waiter = yield* backend.waiter(queue);
+        yield* waiter.await(1_000);
+        expect(yield* markerLength).toBe(0);
+        yield* backend.obliterate(queue);
+      }));
+
+    test(
+      'caps the event stream near 10,000 entries',
+      (queue, prefix) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          for (let batch = 0; batch < 4; batch++) {
+            yield* backend.add(
+              queue,
+              Array.from({ length: 2_650 }, (_, i) => newJob(`job-${batch}-${i}`, { data: '0' })),
+            );
+          }
+          const length = Number(yield* send<number>('XLEN', `${prefix}events`));
+          // MAXLEN ~ trims whole stream nodes, so the length sits just above the cap.
+          expect(length).toBeGreaterThanOrEqual(10_000);
+          expect(length).toBeLessThan(10_300);
+          expect((yield* backend.getCounts(queue)).waiting).toBe(10_600);
+          yield* backend.obliterate(queue);
+        }),
+      30_000,
+    );
+
+    // Regression: finish scores used to take their tiebreak from a counter modulo 1000, so the job that finished as
+    // the counter wrapped sorted as older than the 999 before it whenever they shared a millisecond.
+    test(
+      'keeps finish order across more than a thousand jobs finishing back to back',
+      (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const ids = Array.from({ length: 1_100 }, (_, i) => `job-${i}`);
+          // Jobs only share a millisecond by chance, so this repeats to give a wrong order every chance to show.
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const name = `${queue}-${attempt}`;
+            const keys = `eq:{${name}}:`;
+            yield* backend.add(
+              name,
+              ids.map((id) => newJob(id)),
+            );
+            yield* backend.claim(name, { token: 't1', lockMs: LOCK_MS, count: ids.length });
+            yield* Effect.forEach(
+              ids,
+              (id) => backend.complete(name, { id, token: 't1', result: 'null', retention: false }),
+              { concurrency: 'unbounded' },
+            );
+            // The event stream records the order the jobs really finished in.
+            const entries = yield* send<ReadonlyArray<readonly [string, ReadonlyArray<string>]>>(
+              'XRANGE',
+              `${keys}events`,
+              '-',
+              '+',
+            );
+            const finished = entries
+              .map(([, fields]) => fields)
+              .filter((fields) => fields[fields.indexOf('type') + 1] === QueueEventType.COMPLETED)
+              .map((fields) => fields[fields.indexOf('job') + 1] ?? '');
+            const listed = yield* backend.getJobs(name, JobState.COMPLETED, { offset: 0, limit: ids.length });
+            yield* backend.obliterate(name);
+            expect(finished).toHaveLength(ids.length);
+            expect(listed.map((job) => job.id)).toEqual(finished.toReversed());
+          }
+        }),
+      30_000,
+    );
+
+    test('isolates backends with different prefixes on one Redis', (queue) =>
+      Effect.gen(function* () {
+        const suffix = crypto.randomUUID().slice(0, 8);
+        const [left, right] = [`eq-left-${suffix}`, `eq-right-${suffix}`];
+        const backendWith = (prefix: string) =>
+          Effect.service(QueueBackend).pipe(Effect.provide(RedisBackend.layer({ prefix })));
+        const first = yield* backendWith(left);
+        const second = yield* backendWith(right);
+
+        yield* first.add(queue, [newJob('a', { data: '"left"' }), newJob('b')]);
+        yield* second.add(queue, [newJob('a', { data: '"right"' })]);
+        yield* first.pause(queue);
+        expect(Option.getOrThrow(yield* first.getJob(queue, 'a')).data).toBe('"left"');
+        expect(Option.getOrThrow(yield* second.getJob(queue, 'a')).data).toBe('"right"');
+        expect(yield* second.isPaused(queue)).toBe(false);
+        expect((yield* second.getCounts(queue)).waiting).toBe(1);
+        expect((yield* (yield* QueueBackend).getCounts(queue)).waiting).toBe(0);
+
+        expect((yield* keysUnder(`${left}:{${queue}}:`)).length).toBeGreaterThan(0);
+        expect((yield* keysUnder(`${right}:{${queue}}:`)).length).toBeGreaterThan(0);
+        expect(yield* keysUnder(`eq:{${queue}}:`)).toEqual([]);
+
+        yield* first.obliterate(queue);
+        expect(yield* keysUnder(`${left}:{${queue}}:`)).toEqual([]);
+        expect((yield* second.claim(queue, { token: 't1', lockMs: LOCK_MS }))._tag).toBe('Claimed');
+        yield* second.obliterate(queue);
+      }));
+
+    test('measures delays, locks and timestamps by the Redis clock while the client clock stands still', (queue) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const realSleep = (millis: number) => TestClock.withLive(Effect.sleep(`${millis} millis`));
+        // Under the test clock the client believes it is 1970 and no time passes.
+        expect(yield* Effect.clockWith((clock) => clock.currentTimeMillis)).toBe(0);
+        const now = yield* backend.time(queue);
+        expect(Math.abs(now - Date.now())).toBeLessThan(60_000);
+
+        yield* backend.add(queue, [newJob('a', { delayMs: 150 })]);
+        const added = Option.getOrThrow(yield* backend.getJob(queue, 'a'));
+        expect(added.createdAt).toBeGreaterThanOrEqual(now);
+        expect(added.processAt).toBe(added.createdAt + 150);
+        expect((yield* backend.claim(queue, { token: 't1', lockMs: 100 }))._tag).toBe('Empty');
+        yield* realSleep(200);
+        const claimed = yield* backend.claim(queue, { token: 't1', lockMs: 100 });
+        expect(claimed._tag).toBe('Claimed');
+        expect(claimed._tag === 'Claimed' ? claimed.jobs[0].processedAt : 0).toBeGreaterThanOrEqual(
+          added.createdAt + 150,
+        );
+        yield* realSleep(150);
+        expect(yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 })).toEqual({
+          requeued: ['a'],
+          failed: [],
+        });
+        yield* backend.obliterate(queue);
+      }).pipe(Effect.provide(TestClock.layer())));
+  });
+
+  describe(`redis backend over ${clientName} when its connections drop`, () => {
+    // On its own logical database, so killing "every connection on that database" only hits this suite.
+    const layer = RedisBackend.layer().pipe(Layer.provideMerge(makeClient(REDIS_ISOLATED_URL)));
+    const Payload = Schema.Struct({ n: Schema.Number });
+
+    function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | Redis.Redis | Scope.Scope>) {
+      it(title, async () => await runTest(layer, body), 30_000);
+    }
+
+    test(
+      'keeps a worker processing jobs dispatched after every connection was killed',
+      Effect.gen(function* () {
+        const queue = JobQueue.define({ name: uniqueQueueName('redis-drop'), payload: Payload, result: Schema.Number });
+        yield* JobWorker.run(queue, ({ payload }) => Effect.succeed(payload.n * 2), FAST).pipe(Effect.forkScoped);
+        const { id: before } = yield* queue.dispatch({ n: 1 });
+        expect((yield* awaitState(queue, before, JobState.COMPLETED)).result).toBe(2);
+        // The worker is idle, blocked on its reserved connection.
+        yield* Effect.sleep('300 millis');
+
+        expect(yield* Effect.promise(async () => await killRedisConnections(REDIS_ISOLATED_DB))).toBeGreaterThanOrEqual(
+          2,
+        );
+        // A dispatch may fail while the client reconnects; the custom id makes retrying it safe.
+        const { id: after } = yield* queue
+          .dispatch({ n: 21 }, { jobId: 'after-the-drop' })
+          .pipe(Effect.retry({ schedule: Schedule.spaced('100 millis'), times: 50 }));
+        expect((yield* awaitState(queue, after, JobState.COMPLETED, '15 seconds')).result).toBe(42);
+        yield* queue.obliterate();
+      }),
+    );
+
+    test(
+      'fails an event stream whose connection was killed, and resumes after its last event without losing any',
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const queue = uniqueQueueName('redis-drop');
+        const seen: Array<QueueEvent> = [];
+        const fiber = yield* backend.events(queue).pipe(
+          Stream.runForEach((event) => Effect.sync(() => seen.push(event))),
+          Effect.forkChild,
+        );
+        yield* Effect.sleep('200 millis');
+        yield* backend.add(queue, [newJob('a')]);
+        yield* eventually(
+          Effect.sync(() => seen.length),
+          (count) => count === 1,
+        );
+
+        yield* Effect.promise(async () => await killRedisConnections(REDIS_ISOLATED_DB));
+        const exit = yield* Fiber.await(fiber).pipe(Effect.timeout('10 seconds'));
+        expect(Exit.isFailure(exit)).toBe(true);
+        expect(Exit.findErrorOption(exit).pipe(Option.getOrUndefined)).toBeInstanceOf(QueueBackendError);
+
+        // Emitted while nobody was listening.
+        yield* backend
+          .add(queue, [newJob('b')])
+          .pipe(Effect.retry({ schedule: Schedule.spaced('100 millis'), times: 50 }));
+        const resumed = yield* backend
+          .events(queue, { after: seen[0]?.id })
+          .pipe(
+            Stream.take(2),
+            Stream.runCollect,
+            Effect.retry({ schedule: Schedule.spaced('100 millis'), times: 50 }),
+            Effect.forkChild,
+          );
+        yield* Effect.sleep('200 millis');
+        yield* backend.add(queue, [newJob('c')]);
+        const events = yield* Fiber.join(resumed).pipe(Effect.timeout('10 seconds'));
+        expect(events.map((event) => [event.type, event.jobId])).toEqual([
+          [QueueEventType.ADDED, 'b'],
+          [QueueEventType.ADDED, 'c'],
+        ]);
+        yield* backend.obliterate(queue);
+      }),
+    );
+  });
 }

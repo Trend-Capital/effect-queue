@@ -3,16 +3,47 @@ import { RetryLaterError, UnrecoverableError } from '../../src/job/job.error.ts'
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import type { JobContext } from '../../src/worker/job.worker.ts';
 
-export const Task = Schema.Struct({ kind: Schema.String });
-export const TaskResult = Schema.Struct({ pid: Schema.Number, isMainThread: Schema.Boolean });
+/** Data whose stored form differs from its type, to show it is decoded again on the far side of the boundary. */
+export const TaskData = Schema.Struct({
+  at: Schema.Date,
+  tags: Schema.Array(Schema.String),
+  nested: Schema.Struct({ count: Schema.Number, note: Schema.NullOr(Schema.String) }),
+});
+
+export const Task = Schema.Struct({
+  kind: Schema.String,
+  data: Schema.optional(TaskData),
+  sleepMs: Schema.optional(Schema.Number),
+});
+
+export const TaskResult = Schema.Struct({
+  pid: Schema.Number,
+  isMainThread: Schema.Boolean,
+  threadId: Schema.Number,
+  startedAt: Schema.Number,
+  finishedAt: Schema.Number,
+  echo: Schema.optional(TaskData),
+  /** Whether the handler saw `data.at` as a Date, not as its stored string. */
+  isDateDecoded: Schema.optional(Schema.Boolean),
+  greeting: Schema.optional(Schema.String),
+});
+
+/** The environment variable the `env` task reads back. */
+export const GREETING_VARIABLE = 'EQ_SANDBOX_GREETING';
 
 /** The schemas are what matter to a sandbox; the name is only used by the parent's worker. */
 export const SANDBOX_QUEUE = JobQueue.define({ name: 'sandbox-task', payload: Task, result: TaskResult });
 
 /** Behaves according to `kind`, so one entry file can exercise every outcome. */
 export function handleTask({ payload, record, updateProgress }: JobContext<typeof Task.Type>) {
+  if (payload.kind === 'throw') {
+    // Thrown before any Effect exists, as plain code at the top of a handler would.
+    throw new Error('thrown before the effect');
+  }
   return Effect.gen(function* () {
-    const { isMainThread } = yield* Effect.promise(async () => await import('node:worker_threads'));
+    const { isMainThread, threadId } = yield* Effect.promise(async () => await import('node:worker_threads'));
+    const startedAt = Date.now();
+    const result = () => ({ pid: process.pid, isMainThread, threadId, startedAt, finishedAt: Date.now() });
     switch (payload.kind) {
       case 'fail':
         return yield* Effect.fail(new Error('task failed in the sandbox'));
@@ -24,8 +55,23 @@ export function handleTask({ payload, record, updateProgress }: JobContext<typeo
           return yield* new RetryLaterError({ delay: '20 millis', reason: 'not yet' });
         }
         break;
+      case 'later-long':
+        if (record.attemptsStarted === 1) {
+          return yield* new RetryLaterError({ delay: '400 millis', reason: 'rate limited by the provider' });
+        }
+        break;
+      case 'interrupt':
+        if (record.attemptsStarted === 1) {
+          return yield* Effect.interrupt;
+        }
+        break;
       case 'progress':
         yield* updateProgress({ percent: 50 });
+        break;
+      case 'progress-many':
+        for (let step = 1; step <= 5; step++) {
+          yield* updateProgress({ step });
+        }
         break;
       case 'trace': {
         // Reports the span the handler runs in, to show the trace crosses the thread boundary.
@@ -33,6 +79,28 @@ export function handleTask({ payload, record, updateProgress }: JobContext<typeo
         yield* updateProgress({ traceId: span.traceId });
         break;
       }
+      case 'echo':
+        return { ...result(), echo: payload.data, isDateDecoded: payload.data?.at instanceof Date };
+      case 'env':
+        return { ...result(), greeting: process.env[GREETING_VARIABLE] ?? '' };
+      case 'bad-result':
+        return { pid: 'not a number' } as never;
+      case 'slow':
+        yield* Effect.sleep(payload.sleepMs ?? 300);
+        break;
+      case 'hang':
+        // Says where it runs, then never finishes.
+        yield* updateProgress({ pid: process.pid, threadId });
+        return yield* Effect.never;
+      case 'exit-clean':
+        return process.exit(0);
+      case 'exit-error':
+        return process.exit(1);
+      case 'exit-once':
+        if (record.attemptsStarted === 1) {
+          process.exit(1);
+        }
+        break;
       case 'die':
         return yield* Effect.die('defect in the sandbox');
       case 'crash':
@@ -42,6 +110,6 @@ export function handleTask({ payload, record, updateProgress }: JobContext<typeo
         }, 0);
         return yield* Effect.never;
     }
-    return { pid: process.pid, isMainThread };
+    return result();
   });
 }

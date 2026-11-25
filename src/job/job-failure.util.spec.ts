@@ -1,0 +1,73 @@
+import { describe, expect, it } from 'bun:test';
+import { Cause, Data } from 'effect';
+import { describeCause } from './job-failure.util.ts';
+import { RetryLaterError, UnrecoverableError } from './job.error.ts';
+
+class PaymentDeclinedError extends Data.TaggedError('PaymentDeclinedError')<{ readonly message: string }> {}
+
+describe('describeCause', () => {
+  it('describes an Error by its name and message', () => {
+    expect(describeCause(Cause.fail(new Error('connection reset')))).toBe('Error: connection reset');
+    expect(describeCause(Cause.fail(new TypeError('not a function')))).toBe('TypeError: not a function');
+  });
+
+  it('describes a tagged error by its tag and message', () => {
+    expect(describeCause(Cause.fail(new PaymentDeclinedError({ message: 'card expired' })))).toBe(
+      'PaymentDeclinedError: card expired',
+    );
+    expect(describeCause(Cause.fail(new UnrecoverableError({ message: 'bad address' })))).toBe(
+      'UnrecoverableError: bad address',
+    );
+  });
+
+  it('describes a tagged error without a message by its tag', () => {
+    const reason = describeCause(Cause.fail(new RetryLaterError({ delay: '1 second' })));
+    expect(reason).toStartWith('RetryLaterError');
+  });
+
+  it('describes a non-Error failure as JSON', () => {
+    expect(describeCause(Cause.fail('out of stock'))).toBe('"out of stock"');
+    expect(describeCause(Cause.fail({ code: 42, retryable: false }))).toBe('{"code":42,"retryable":false}');
+    expect(describeCause(Cause.fail(404))).toBe('404');
+    expect(describeCause(Cause.fail(null))).toBe('null');
+  });
+
+  it('falls back to String for a failure JSON cannot serialise', () => {
+    const circular: Record<string, unknown> = { name: 'loop' };
+    circular['self'] = circular;
+    expect(describeCause(Cause.fail(circular))).toBe('[object Object]');
+    expect(describeCause(Cause.fail(10n))).toBe('10');
+  });
+
+  it('describes a defect with its message', () => {
+    expect(describeCause(Cause.die(new Error('null pointer')))).toContain('null pointer');
+    expect(describeCause(Cause.die('plain defect'))).toContain('plain defect');
+  });
+
+  it('describes an interruption without throwing', () => {
+    const reason = describeCause(Cause.interrupt());
+    expect(typeof reason).toBe('string');
+    expect(reason.toLowerCase()).toContain('interrupt');
+  });
+
+  it('prefers the failure over a defect in the same cause', () => {
+    const cause = Cause.combine(Cause.die(new Error('defect')), Cause.fail(new Error('typed failure')));
+    expect(describeCause(cause)).toBe('Error: typed failure');
+  });
+
+  it('keeps a reason of exactly 4,000 characters whole', () => {
+    const message = 'x'.repeat(4_000 - 'Error: '.length);
+    const reason = describeCause(Cause.fail(new Error(message)));
+    expect(reason).toHaveLength(4_000);
+    expect(reason.endsWith('…')).toBe(false);
+  });
+
+  it('truncates a longer reason to 4,000 characters and marks it', () => {
+    const reason = describeCause(Cause.fail(new Error('x'.repeat(10_000))));
+    expect(reason).toHaveLength(4_001);
+    expect(reason.endsWith('…')).toBe(true);
+    expect(reason.startsWith('Error: xxx')).toBe(true);
+    expect(describeCause(Cause.fail('y'.repeat(10_000)))).toHaveLength(4_001);
+    expect(describeCause(Cause.die(new Error('z'.repeat(10_000))))).toHaveLength(4_001);
+  });
+});

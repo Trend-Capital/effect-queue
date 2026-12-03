@@ -53,17 +53,23 @@ JobWorker.run(queue, handler, options)                -- scoped; JobWorker.layer
   └─ settles each job: complete / retry / fail, from the handler's Exit
 QueueBackend (service)
   ├─ MemoryBackend   -- process-local, Clock-driven (works with TestClock)
-  ├─ RedisBackend    -- atomic Lua per transition, Redis TIME for all timestamps
-  └─ PostgresBackend -- SqlClient; SKIP LOCKED claims, LISTEN/NOTIFY wake-ups, clock_timestamp() for all timestamps
+  ├─ RedisBackend    -- effect-queue/redis; atomic Lua per transition, Redis TIME for all timestamps
+  └─ PostgresBackend -- effect-queue/postgres; SqlClient; SKIP LOCKED claims, LISTEN/NOTIFY wake-ups, clock_timestamp()
 JobScheduler.run(queue, { id, cron | every, payload }) -- scoped; dispatches each fire time as a delayed job
   └─ fire times from the store clock (QueueBackend.time); run id `<id>:<fire time>` dedupes across processes
-Sandbox                                                -- optional: run the handler in a thread or process pool
+Sandbox                                                -- effect-queue/sandbox; run the handler in a thread or process pool
   ├─ Sandbox.handler(queue)           -- parent side; a drop-in handler that forwards over Effect RPC
   └─ Sandbox.serve(queue, handler)    -- worker side; layer for the worker entry file
 ```
 
 ### Decisions (and why)
 
+- **Optional parts are subpath exports.** The root `effect-queue` is the core (queue, worker, scheduler, metrics, the
+  memory backend, the `QueueBackend` contract, errors and types) and never imports the rest. `effect-queue/redis`,
+  `effect-queue/postgres` and `effect-queue/sandbox` each pull in one area of `effect` (`persistence`, `sql`, `rpc` and
+  `workers`), so an app only loads and type checks what it uses. The package ships `.ts` source, so a consumer's type
+  checker checks every file it reaches; with one entry, a memory-only app type checked the Postgres backend against its
+  own `effect` and TypeScript. `test/queue/public-api.spec.ts` walks the root's import graph to keep it that way.
 - **Time comes from the store.** Redis scripts read `TIME`, never the client clock. Effect's PersistedQueue scores
   delays with the client clock, so clock skew between hosts shifts delivery.
 - **Every claim gets a fresh lock token.** Complete, retry, fail, progress and lock extension all check it, so a
@@ -131,19 +137,19 @@ The coding standards (see `eslint.config.mjs` and `CLAUDE.md`):
 
 ## Status (2026-11-24)
 
-Built and verified (`bun test`: 1,452 tests across 25 files, about 3.7 minutes, stable across repeated runs):
+Built and verified (`bun test`: 1,525 tests across 26 files, about 3.8 minutes, stable across repeated runs):
 
-- `QueueBackend` conformance suite: 117 tests, passing on memory, Redis over BunRedis, Redis over NodeRedis, Postgres
+- `QueueBackend` conformance suite: 122 tests, passing on memory, Redis over BunRedis, Redis over NodeRedis, Postgres
   over `PgClient` (LISTEN wake-ups), and Postgres over a `SqlClient` without `listen` (polling). It covers adding and
   duplicate ids, claim order, getters and paging, fencing, retention, retrying on request, stalled jobs, the rate
   limiter, pausing, isolation between queues, obliterate, waiters and every event type.
 - Memory: delays, lock expiry, the stalled sweep, the limiter window and retention age all run on `TestClock`.
 - Redis (both clients): key layout and no leaked keys after settlement, removal, retention or obliterate; the marker
   and event stream caps; prefix isolation; timestamps from Redis `TIME` under a skewed client clock; a worker
-  recovering after `CLIENT KILL`.
+  recovering after `CLIENT KILL`, and an event stream resuming after it without losing or repeating an event.
 - Postgres: transactional dispatch (rolled back means never seen or run; committed wakes a blocked worker at once),
   events delivered in transaction order, idempotent table creation, prefix isolation, a dropped LISTEN connection
-  surfacing as an error, and a worker recovering after `pg_terminate_backend` in both LISTEN and polling modes.
+  surfacing as an error, and a worker and an event stream recovering after `pg_terminate_backend`.
 - `JobWorker` on all four backends:
   - processing, result and progress types, bulk dispatch;
   - retries, backoff timing, `UnrecoverableError`, `RetryLaterError`, interruption, handlers that throw or die;
@@ -170,6 +176,23 @@ all fixed with regression tests:
 - a schedule with neither `cron` nor `every` was not rejected up front;
 - a sandboxed handler's invalid result was retried instead of failing at once;
 - on Redis, the finish order of jobs wrapped once per thousand finishes.
+
+A second pass closed what the first left open, again with regression tests:
+
+- a Bun sandbox thread that exits (`process.exit`) kept its pool slot, so every later job on it hung. Effect's
+  `BunWorker` only listens for `error`; `Sandbox.layerPool` now re-emits the thread's `close` as an `error`, and the
+  pool replaces the thread as it does on Node;
+- queue names were not validated: an empty name worked, and on Redis `a}:job:{x` shared keys with queue `a`;
+- on Postgres, a NUL character in a custom `jobId` failed the dispatch, and one in a failure reason made the job
+  impossible to settle, so it ended up stalled. Ids with NUL are rejected on every backend, ids and names are capped
+  below the Postgres index row limit, and Postgres stores a NUL in a reason as U+FFFD;
+- an event stream failed when its connection dropped. Redis and Postgres streams now reconnect and resume from
+  their cursor, and every backend rejects an `after` that is not an event id;
+- `getJobs` order differed between backends for active jobs and for delayed jobs due at the same millisecond (the
+  memory backend ignored priority there). All three now agree; the order is in the `QueueBackend` doc comment.
+
+`failedReason` staying on a job that later completes was left as it is: BullMQ behaves the same, and it is now
+documented.
 
 Before that, an independent review found nine bugs, all fixed with regression tests. Most came from one root cause: a Redis script
 that errors partway is not rolled back, and some numeric options reached integer-only commands unvalidated. The

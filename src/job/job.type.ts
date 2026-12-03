@@ -56,6 +56,7 @@ export type JobRecord = {
   readonly processedAt: number | undefined;
   readonly finishedAt: number | undefined;
   readonly result: string | undefined;
+  /** The reason of the latest failed or released attempt. It stays on a job that completes on a later attempt. */
   readonly failedReason: string | undefined;
   readonly progress: string | undefined;
   /** W3C `traceparent` of the span that dispatched the job, if it was dispatched inside one. */

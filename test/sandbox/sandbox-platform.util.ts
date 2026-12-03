@@ -21,7 +21,7 @@ export const MISSING_ENTRY = new URL('../fixture/missing-sandbox.entry.ts', impo
 export type SandboxPlatform = {
   /** Sandboxes are separate processes, not threads of this one. */
   readonly isProcess: boolean;
-  /** Effect's `BunWorker`, which does not notice a thread that exits (README, "Known limitations"). */
+  /** Bun's own `Worker` threads, behind Effect's `BunWorker`. */
   readonly isBunWorker: boolean;
   /** The platform's worker layer, spawning `entry` (the fixture's entry file by default). */
   readonly layer: (entry?: URL) => Layer.Layer<Worker.WorkerPlatform | Worker.Spawner>;

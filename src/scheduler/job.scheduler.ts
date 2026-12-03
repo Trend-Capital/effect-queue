@@ -3,10 +3,13 @@ import type { Schema } from 'effect';
 import { nextFireTime } from './job-schedule.util.ts';
 import type { JobSchedule } from './job-schedule.util.ts';
 import { QueueBackend } from '../backend/queue-backend.service.ts';
+import { invalidJobId } from '../job/job-id.util.ts';
 import type { DispatchOptions } from '../job/job.type.ts';
 import type { JobQueue } from '../queue/job-queue.definition.ts';
 
 const ERROR_RETRY_DELAY = Duration.seconds(1);
+/** The latest time a Date can hold. */
+const MAX_FIRE_TIME = 8.64e15;
 
 export type JobSchedulerOptions<Payload> = JobSchedule & {
   /**
@@ -43,8 +46,11 @@ export function run<P extends Schema.Constraint, Res extends Schema.Constraint>(
   options: JobSchedulerOptions<P['Type']>,
 ): Effect.Effect<never, never, QueueBackend | P['EncodingServices']> {
   const next = nextFireTime(options);
-  if (options.id.length === 0 || !options.id.isWellFormed()) {
-    throw new RangeError('JobScheduler: id must be a non-empty, well-formed string');
+  // Checked as the longest job id a run can get, so a bad id fails here and not on every dispatch.
+  const invalidId =
+    options.id.length === 0 ? 'id must be a non-empty string' : invalidJobId(`${options.id}:${MAX_FIRE_TIME}`);
+  if (invalidId !== undefined) {
+    throw new RangeError(`JobScheduler: the id cannot make a job id: ${invalidId}`);
   }
   const payloadAt = (firesAt: number): P['Type'] =>
     typeof options.payload === 'function'

@@ -96,7 +96,10 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
     test('survives a crashed sandbox and keeps processing', (queue) =>
       Effect.gen(function* () {
         const { id: crashing } = yield* queue.dispatch({ kind: 'crash' }, { attempts: 1 });
-        yield* awaitState(queue, crashing, JobState.FAILED);
+        const crashed = yield* awaitState(queue, crashing, JobState.FAILED);
+        expect(crashed.failedReason).toContain('sandbox thread failed');
+        // A thread reports what it threw; a child process only its exit code.
+        expect(crashed.failedReason).toContain(platform.isProcess ? 'exited with code: ' : 'thread crashed');
         const { id } = yield* queue.dispatch({ kind: 'ok' });
         yield* awaitState(queue, id, JobState.COMPLETED);
       }));

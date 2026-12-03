@@ -1,7 +1,8 @@
 import { Clock, Data, Effect, Option, Schema, Stream } from 'effect';
+import { invalidQueueName } from './queue-name.util.ts';
 import { QueueBackend } from '../backend/queue-backend.service.ts';
 import type { AddResult, NewJob, QueueBackendError, RemoveResult } from '../backend/queue-backend.service.ts';
-import { generateJobId } from '../job/job-id.util.ts';
+import { generateJobId, invalidJobId } from '../job/job-id.util.ts';
 import { count } from '../job/job-metric.util.ts';
 import { invalidJobOptions, toMillis } from '../job/job-options.util.ts';
 import { jobsDispatched } from '../job/job.metric.ts';
@@ -104,6 +105,9 @@ export type JobQueue<P extends Schema.Constraint, R extends Schema.Constraint> =
 /**
  * Defines a queue. `name` identifies it in the store, so producers and workers must agree on it; queue names are
  * noun-first by convention (`email-send`).
+ *
+ * Throws a RangeError for invalid defaults, or for a name that is empty, longer than 255 characters, or contains a
+ * control character, `{` or `}`.
  */
 export function define<P extends Schema.Constraint, R extends Schema.Constraint = typeof Schema.Void>(config: {
   readonly name: string;
@@ -112,6 +116,10 @@ export function define<P extends Schema.Constraint, R extends Schema.Constraint 
   readonly defaults?: JobDefaults;
 }): JobQueue<P, R> {
   const name = config.name;
+  const invalidName = invalidQueueName(name);
+  if (invalidName !== undefined) {
+    throw new RangeError(`JobQueue.define: ${invalidName}`);
+  }
   const resultSchema = (config.result ?? Schema.Void) as R;
   const defaults: StoredJobOptions = { ...DEFAULT_JOB_OPTIONS, ...config.defaults };
   const invalidDefaults = invalidJobOptions(defaults);
@@ -224,8 +232,9 @@ function resolveOptions(
   if (delayMs === undefined) {
     return invalid(`delay must be a valid, finite, non-negative duration, got ${String(options.delay)}`);
   }
-  if (options.jobId !== undefined && (options.jobId.length === 0 || !options.jobId.isWellFormed())) {
-    return invalid('jobId must be a non-empty, well-formed string');
+  const invalidId = options.jobId === undefined ? undefined : invalidJobId(options.jobId);
+  if (invalidId !== undefined) {
+    return invalid(invalidId);
   }
   const stored: StoredJobOptions = {
     attempts: options.attempts ?? defaults.attempts,

@@ -52,6 +52,30 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
       it(title, async () => await runTest(backendLayer, body), timeout);
     }
 
+    // Regression: on Postgres the reason could not be stored, so the job was never settled and ended up stalled.
+    test(
+      'fails a job whose error message has a NUL character, with the message',
+      Effect.gen(function* () {
+        const queue = makeQueue({ attempts: 2 });
+        const log = makeRunLog();
+        yield* JobWorker.run(
+          queue,
+          ({ id }) => {
+            log.record(id);
+            return Effect.fail(new Error('upstream replied \u0000 garbage'));
+          },
+          FAST,
+        ).pipe(Effect.forkScoped);
+        const { id } = yield* queue.dispatch({ kind: 'nul' });
+        const job = yield* awaitState(queue, id, JobState.FAILED);
+        expect(job.attemptsMade).toBe(2);
+        expect(job.stalledCount).toBe(0);
+        expect(job.failedReason).toContain('upstream replied');
+        expect(job.failedReason).toContain('garbage');
+        expect(log.runs(id)).toBe(2);
+      }),
+    );
+
     test(
       'retries a handler that throws before returning its Effect, then fails the job with the error',
       Effect.gen(function* () {

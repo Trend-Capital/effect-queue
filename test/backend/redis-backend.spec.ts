@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'bun:test';
-import { Effect, Exit, Fiber, Layer, Option, Schedule, Schema, Stream } from 'effect';
+import { Effect, Fiber, Layer, Option, Schedule, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
 import { Redis } from 'effect/persistence';
 import { TestClock } from 'effect/testing';
 import { backendConformance } from './backend.conformance.ts';
-import { QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
+import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import type { NewJob } from '../../src/backend/queue-backend.service.ts';
 import * as RedisBackend from '../../src/backend/redis.backend.ts';
 import { JobState, QueueEventType } from '../../src/job/job.type.ts';
@@ -336,8 +336,9 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
       }),
     );
 
+    // Regression: a killed connection used to fail the stream, leaving the consumer to resubscribe by hand.
     test(
-      'fails an event stream whose connection was killed, and resumes after its last event without losing any',
+      'keeps an event stream going after its connection was killed, without losing or repeating an event',
       Effect.gen(function* () {
         const backend = yield* QueueBackend;
         const queue = uniqueQueueName('redis-drop');
@@ -353,30 +354,59 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
           (count) => count === 1,
         );
 
-        yield* Effect.promise(async () => await killRedisConnections(REDIS_ISOLATED_DB));
-        const exit = yield* Fiber.await(fiber).pipe(Effect.timeout('10 seconds'));
-        expect(Exit.isFailure(exit)).toBe(true);
-        expect(Exit.findErrorOption(exit).pipe(Option.getOrUndefined)).toBeInstanceOf(QueueBackendError);
-
-        // Emitted while nobody was listening.
+        expect(yield* Effect.promise(async () => await killRedisConnections(REDIS_ISOLATED_DB))).toBeGreaterThanOrEqual(
+          1,
+        );
+        // Emitted while the stream has no connection.
         yield* backend
           .add(queue, [newJob('b')])
           .pipe(Effect.retry({ schedule: Schedule.spaced('100 millis'), times: 50 }));
-        const resumed = yield* backend
-          .events(queue, { after: seen[0]?.id })
-          .pipe(
-            Stream.take(2),
-            Stream.runCollect,
-            Effect.retry({ schedule: Schedule.spaced('100 millis'), times: 50 }),
-            Effect.forkChild,
-          );
-        yield* Effect.sleep('200 millis');
+        yield* eventually(
+          Effect.sync(() => seen.length),
+          (count) => count >= 2,
+          '10 seconds',
+        );
         yield* backend.add(queue, [newJob('c')]);
-        const events = yield* Fiber.join(resumed).pipe(Effect.timeout('10 seconds'));
-        expect(events.map((event) => [event.type, event.jobId])).toEqual([
+        yield* eventually(
+          Effect.sync(() => seen.length),
+          (count) => count >= 3,
+        );
+        yield* Effect.sleep('200 millis');
+        expect(seen.map((event) => [event.type, event.jobId])).toEqual([
+          [QueueEventType.ADDED, 'a'],
           [QueueEventType.ADDED, 'b'],
           [QueueEventType.ADDED, 'c'],
         ]);
+        expect(fiber.pollUnsafe()).toBeUndefined();
+        yield* Fiber.interrupt(fiber);
+        yield* backend.obliterate(queue);
+      }),
+    );
+
+    test(
+      'keeps an event stream going through a second dropped connection',
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const queue = uniqueQueueName('redis-drop');
+        const seen: Array<QueueEvent> = [];
+        const fiber = yield* backend.events(queue).pipe(
+          Stream.runForEach((event) => Effect.sync(() => seen.push(event))),
+          Effect.forkChild,
+        );
+        yield* Effect.sleep('200 millis');
+        for (const id of ['a', 'b']) {
+          yield* Effect.promise(async () => await killRedisConnections(REDIS_ISOLATED_DB));
+          yield* backend
+            .add(queue, [newJob(id)])
+            .pipe(Effect.retry({ schedule: Schedule.spaced('100 millis'), times: 50 }));
+          yield* eventually(
+            Effect.sync(() => seen.map((event) => event.jobId)),
+            (ids) => ids.includes(id),
+            '10 seconds',
+          );
+        }
+        expect(seen.map((event) => event.jobId)).toEqual(['a', 'b']);
+        yield* Fiber.interrupt(fiber);
         yield* backend.obliterate(queue);
       }),
     );

@@ -185,75 +185,39 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
       20_000,
     );
 
-    if (platform.isBunWorker) {
-      // README, "Known limitations": BunWorker does not notice a thread that exits, so only the timeout ends the job.
-      for (const kind of ['exit-clean', 'exit-error']) {
-        test(
-          `fails a job whose thread exits (${kind}) once the timeout passes`,
-          { size: 1, timeout: '400 millis' },
-          (queue) =>
-            Effect.gen(function* () {
-              const { id } = yield* queue.dispatch({ kind }, { attempts: 1 });
-              const job = yield* awaitState(queue, id, JobState.FAILED);
-              expect(job.failedReason).toContain('timed out');
-              expect(job.attemptsMade).toBe(1);
-            }),
-        );
-      }
-
-      // BUG: beyond the documented limitation, the exited thread is never replaced: the pool keeps sending it jobs,
-      // and each of them only ends by timing out. A pool of one never completes another job.
+    // Regression: on BunWorker an exited thread used to keep its pool slot, so the job only ended by timing out and
+    // every later job on that slot hung.
+    for (const [kind, code] of [
+      ['exit-clean', 0],
+      ['exit-error', 1],
+    ] as const) {
       test(
-        'serves later jobs after a thread exits',
-        { size: 1, timeout: '400 millis' },
+        `fails the attempt when its sandbox exits with code ${code}, and a new sandbox serves the next job`,
+        { size: 1 },
         (queue) =>
           Effect.gen(function* () {
-            const { id } = yield* queue.dispatch({ kind: 'exit-clean' }, { attempts: 1 });
-            yield* awaitState(queue, id, JobState.FAILED);
-            // Long enough for a replacement thread to start; Effect's worker pool respawns after a second.
-            yield* Effect.sleep('1500 millis');
-            const { id: next } = yield* queue.dispatch({ kind: 'ok' }, { attempts: 1 });
-            const job = yield* eventually(
-              Effect.map(queue.getJob(next), Option.getOrThrow),
-              (found) => found.state === JobState.COMPLETED || found.state === JobState.FAILED,
-            );
-            expect(job.state).toBe(JobState.COMPLETED);
+            const { id } = yield* queue.dispatch({ kind }, { attempts: 1 });
+            const job = yield* awaitState(queue, id, JobState.FAILED);
+            expect(job.failedReason).toContain('sandbox thread failed');
+            expect(job.failedReason).toContain(`exited with code: ${code}`);
+            expect(job.attemptsMade).toBe(1);
+
+            const { id: next } = yield* queue.dispatch({ kind: 'ok' });
+            const served = yield* awaitState(queue, next, JobState.COMPLETED);
+            expect(served.attemptsMade).toBe(1);
           }),
-        it.failing,
-      );
-    } else {
-      for (const [kind, code] of [
-        ['exit-clean', 0],
-        ['exit-error', 1],
-      ] as const) {
-        test(
-          `fails the attempt when its sandbox exits with code ${code}, and a new sandbox serves the next job`,
-          { size: 1 },
-          (queue) =>
-            Effect.gen(function* () {
-              const { id } = yield* queue.dispatch({ kind }, { attempts: 1 });
-              const job = yield* awaitState(queue, id, JobState.FAILED);
-              expect(job.failedReason).toContain('sandbox thread failed');
-              expect(job.failedReason).toContain(`exited with code: ${code}`);
-              expect(job.attemptsMade).toBe(1);
-
-              const { id: next } = yield* queue.dispatch({ kind: 'ok' });
-              const served = yield* awaitState(queue, next, JobState.COMPLETED);
-              expect(served.attemptsMade).toBe(1);
-            }),
-        );
-      }
-
-      test('retries a job whose sandbox exited, in a new sandbox', { size: 1 }, (queue) =>
-        Effect.gen(function* () {
-          const { id } = yield* queue.dispatch({ kind: 'exit-once' }, { attempts: 2 });
-          const job = yield* awaitState(queue, id, JobState.COMPLETED);
-          expect(job.attemptsMade).toBe(2);
-          expect(job.attemptsStarted).toBe(2);
-          expect(job.failedReason).toContain('exited with code: 1');
-        }),
       );
     }
+
+    test('retries a job whose sandbox exited, in a new sandbox', { size: 1 }, (queue) =>
+      Effect.gen(function* () {
+        const { id } = yield* queue.dispatch({ kind: 'exit-once' }, { attempts: 2 });
+        const job = yield* awaitState(queue, id, JobState.COMPLETED);
+        expect(job.attemptsMade).toBe(2);
+        expect(job.attemptsStarted).toBe(2);
+        expect(job.failedReason).toContain('exited with code: 1');
+      }),
+    );
 
     if (platform.isProcess) {
       test(

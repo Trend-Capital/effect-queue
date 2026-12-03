@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { Effect, Layer, Option, Schedule, Schema } from 'effect';
+import path from 'node:path';
 import * as Api from '../../src/index.ts';
 import {
   JobMetric,
@@ -11,18 +12,47 @@ import {
   JobWorker,
   LockLostError,
   MemoryBackend,
-  PostgresBackend,
   QueueBackend,
   QueueBackendError,
   QueueEventType,
-  RedisBackend,
   RetryLaterError,
-  Sandbox,
-  SandboxError,
   UnrecoverableError,
 } from '../../src/index.ts';
 import type { JobContext } from '../../src/index.ts';
+import * as PostgresApi from '../../src/postgres.ts';
+import { PostgresBackend } from '../../src/postgres.ts';
+import * as RedisApi from '../../src/redis.ts';
+import { RedisBackend } from '../../src/redis.ts';
+import * as SandboxApi from '../../src/sandbox.ts';
+import { Sandbox, SandboxError } from '../../src/sandbox.ts';
 import { uniqueQueueName } from '../support/effect-test.util.ts';
+
+const SRC = path.resolve(import.meta.dir, '../../src');
+/** The modules that only the subpath entries may load: a core consumer should never pay for them. */
+const SUBPATH_ONLY = ['effect/persistence', 'effect/sql', 'effect/rpc', 'effect/workers'];
+/** Static, re-export and type-only import specifiers: a type checker follows all three. */
+const IMPORT_SPECIFIER = /(?:\bimport|\bexport)\s[^'";]*?\bfrom\s+'([^']+)'|\bimport\s+'([^']+)'/g;
+
+/** Every file reachable from `entry` through its imports, with the package specifiers each one imports. */
+async function importGraph(entry: string): Promise<Map<string, ReadonlyArray<string>>> {
+  const graph = new Map<string, ReadonlyArray<string>>();
+  const pending = [entry];
+  for (let file = pending.pop(); file !== undefined; file = pending.pop()) {
+    if (graph.has(file)) {
+      continue;
+    }
+    const source = await Bun.file(file).text();
+    const specifiers = [...source.matchAll(IMPORT_SPECIFIER)].map((match) => match[1] ?? match[2] ?? '');
+    graph.set(
+      file,
+      specifiers.filter((specifier) => !specifier.startsWith('.')),
+    );
+    for (const specifier of specifiers.filter((relative) => relative.startsWith('.'))) {
+      pending.push(path.resolve(path.dirname(file), specifier));
+    }
+  }
+  return graph;
+}
 
 describe('public API', () => {
   it('exports every module and error the README uses', () => {
@@ -36,16 +66,28 @@ describe('public API', () => {
       'JobWorker',
       'LockLostError',
       'MemoryBackend',
-      'PostgresBackend',
       'QueueBackend',
       'QueueBackendError',
       'QueueEventType',
-      'RedisBackend',
       'RetryLaterError',
-      'Sandbox',
-      'SandboxError',
       'UnrecoverableError',
     ]);
+    expect(Object.keys(RedisApi)).toEqual(['RedisBackend']);
+    expect(Object.keys(PostgresApi)).toEqual(['PostgresBackend']);
+    expect(Object.keys(SandboxApi).sort()).toEqual(['Sandbox', 'SandboxError']);
+  });
+
+  it('keeps the Redis, Postgres and sandbox modules out of the root entry', async () => {
+    const graph = await importGraph(path.join(SRC, 'index.ts'));
+    const files = [...graph.keys()].map((file) => path.relative(SRC, file));
+    expect(files).not.toContain('backend/redis.backend.ts');
+    expect(files).not.toContain('backend/postgres.backend.ts');
+    expect(files).not.toContain('sandbox/job.sandbox.ts');
+    const packages = new Set([...graph.values()].flat());
+    expect(SUBPATH_ONLY.filter((module) => packages.has(module))).toEqual([]);
+    // The walk itself works: each subpath entry does reach its module.
+    const redis = await importGraph(path.join(SRC, 'redis.ts'));
+    expect(new Set([...redis.values()].flat()).has('effect/persistence')).toBe(true);
   });
 
   it('exposes the functions of each module', () => {

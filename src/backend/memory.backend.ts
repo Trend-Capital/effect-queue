@@ -1,6 +1,6 @@
 import { Clock, Effect, Layer, Option, Queue, Stream } from 'effect';
 import { stalledReason } from './backend.util.ts';
-import { LockLostError, QueueBackend } from './queue-backend.service.ts';
+import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
 import type {
   AddResult,
   ClaimResult,
@@ -275,7 +275,9 @@ function makeMemoryBackend(): QueueBackendShape {
             : jobState === JobState.DELAYED
               ? state.delayed
               : jobState === JobState.ACTIVE
-                ? jobs([...state.active])
+                ? jobs([...state.active]).sort(
+                    (a, b) => (a.processedAt ?? 0) - (b.processedAt ?? 0) || a.score - b.score,
+                  )
                 : jobs((jobState === JobState.COMPLETED ? state.completed : state.failed).toReversed());
         const start = Math.max(0, Math.floor(offset));
         return ordered.slice(start, start + Math.max(0, Math.floor(limit))).map(toRecord);
@@ -338,26 +340,28 @@ function makeMemoryBackend(): QueueBackendShape {
       }),
 
     events: (name, options) =>
-      Stream.callback<QueueEvent>((output) =>
-        Effect.acquireRelease(
-          withQueue(name, (state) => {
-            const after = options?.after === undefined ? undefined : Number(options.after);
-            if (after !== undefined) {
-              for (const event of state.events) {
-                if (Number(event.id) > after) {
-                  Queue.offerUnsafe(output, event);
+      options?.after !== undefined && !/^\d+$/.test(options.after)
+        ? Stream.fail(new QueueBackendError({ message: `Memory backend: invalid event id ${options.after}` }))
+        : Stream.callback<QueueEvent>((output) =>
+            Effect.acquireRelease(
+              withQueue(name, (state) => {
+                const after = options?.after === undefined ? undefined : Number(options.after);
+                if (after !== undefined) {
+                  for (const event of state.events) {
+                    if (Number(event.id) > after) {
+                      Queue.offerUnsafe(output, event);
+                    }
+                  }
                 }
-              }
-            }
-            const listener: EventListener = (event) => {
-              Queue.offerUnsafe(output, event);
-            };
-            state.listeners.add(listener);
-            return () => state.listeners.delete(listener);
-          }),
-          (unsubscribe) => Effect.sync(unsubscribe),
-        ),
-      ),
+                const listener: EventListener = (event) => {
+                  Queue.offerUnsafe(output, event);
+                };
+                state.listeners.add(listener);
+                return () => state.listeners.delete(listener);
+              }),
+              (unsubscribe) => Effect.sync(unsubscribe),
+            ),
+          ),
 
     obliterate: (name) =>
       withQueue(name, (state) => {
@@ -433,14 +437,14 @@ function failJob(state: MemoryQueue, job: StoredJob, reason: string, retention: 
   applyRetention(state, 'failed', retention, now);
 }
 
-function insertSorted(jobs: Array<StoredJob>, job: StoredJob, key: (job: StoredJob) => number): void {
+/** Inserts `job` after every job that does not sort after it. */
+function insertSorted(jobs: Array<StoredJob>, job: StoredJob, compare: (a: StoredJob, b: StoredJob) => number): void {
   let low = 0;
   let high = jobs.length;
-  const value = key(job);
   while (low < high) {
     const middle = (low + high) >>> 1;
     const other = jobs[middle];
-    if (other !== undefined && key(other) <= value) {
+    if (other !== undefined && compare(other, job) <= 0) {
       low = middle + 1;
     } else {
       high = middle;
@@ -450,12 +454,12 @@ function insertSorted(jobs: Array<StoredJob>, job: StoredJob, key: (job: StoredJ
 }
 
 function insertReady(state: MemoryQueue, job: StoredJob): void {
-  insertSorted(state.ready, job, (stored) => stored.score);
+  insertSorted(state.ready, job, (a, b) => a.score - b.score);
 }
 
 function insertDelayed(state: MemoryQueue, job: StoredJob): void {
-  // Due time first; the score only breaks ties, so it is scaled below a millisecond.
-  insertSorted(state.delayed, job, (stored) => (stored.processAt ?? 0) + stored.score / 2 ** 60);
+  // Due time first; the score breaks ties, so jobs due together are listed in the order they will be claimed.
+  insertSorted(state.delayed, job, (a, b) => (a.processAt ?? 0) - (b.processAt ?? 0) || a.score - b.score);
 }
 
 function promoteDue(state: MemoryQueue, now: number): void {

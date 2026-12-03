@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { generateJobId } from './job-id.util.ts';
+import { generateJobId, invalidJobId, MAX_JOB_ID_LENGTH } from './job-id.util.ts';
 
 describe('generateJobId', () => {
   it('produces a version 7 UUID', () => {
@@ -30,5 +30,26 @@ describe('generateJobId', () => {
     const ids = Array.from({ length: 20_000 }, () => generateJobId(1_700_000_000_000));
     expect(new Set(ids).size).toBe(ids.length);
     expect(new Set(ids.map((id) => id.slice(0, 13))).size).toBe(1);
+  });
+});
+
+describe('invalidJobId', () => {
+  it.each([
+    ['a generated id', generateJobId()],
+    ['an id with separators, spaces and braces', 'order:42 / {retry} #1'],
+    ['an id with non-ASCII and control characters', 'naïve-😀\n\t'],
+    ['an id of the maximum length', 'j'.repeat(MAX_JOB_ID_LENGTH)],
+  ])('accepts %s', (_, id) => {
+    expect(invalidJobId(id)).toBeUndefined();
+  });
+
+  it.each([
+    ['an empty id', '', /non-empty/],
+    ['an id with a lone surrogate', 'a\ud800', /well-formed/],
+    ['an id over the maximum length', 'j'.repeat(MAX_JOB_ID_LENGTH + 1), /at most 512 characters, got 513/],
+    ['an id with a NUL character', 'a\u0000b', /NUL/],
+    ['an id that is not a string', 7 as never, /non-empty/],
+  ])('rejects %s', (_, id, reason) => {
+    expect(invalidJobId(id)).toMatch(reason);
   });
 });

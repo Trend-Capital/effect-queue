@@ -37,6 +37,29 @@ describe('JobQueue', () => {
     ).toThrow(RangeError);
   });
 
+  // Regression: any string used to be accepted, so an empty name worked and `a}:job:{x` shared Redis keys with `a`.
+  it.each([
+    ['an empty name', ''],
+    ['a name over 255 characters', 'q'.repeat(256)],
+    ['a name with a lone surrogate', 'a\ud800'],
+    ['a name with a NUL character', 'a\u0000b'],
+    ['a name with a newline', 'a\nb'],
+    ['a name that reaches into the keys of queue a', 'a}:job:{x'],
+    ['a name with an opening brace', '{a'],
+  ])('throws a RangeError when a queue is defined with %s', (_, name) => {
+    expect(() => JobQueue.define({ name, payload: Payload })).toThrow(RangeError);
+    expect(() => JobQueue.define({ name, payload: Payload })).toThrow(/JobQueue\.define: name must/);
+  });
+
+  it.each([
+    ['colons, dots and slashes', 'billing:invoice.send/v2'],
+    ['spaces and pattern characters', 'a b*c?[d]\\e'],
+    ['non-ASCII characters', 'naïve-😀-очередь'],
+    ['255 characters', 'q'.repeat(255)],
+  ])('defines a queue whose name has %s', (_, name) => {
+    expect(JobQueue.define({ name, payload: Payload }).name).toBe(name);
+  });
+
   it.each([
     ['an unparseable delay', { delay: 'soon' as never }],
     ['a negative delay', { delay: -5 }],
@@ -46,6 +69,8 @@ describe('JobQueue', () => {
     ['a NaN backoff delay', { backoff: { type: 'fixed' as const, delay: Number.NaN } }],
     ['an empty job id', { jobId: '' }],
     ['a job id with a lone surrogate', { jobId: 'a\ud800' }],
+    ['a job id with a NUL character', { jobId: 'a\u0000b' }],
+    ['a job id over 512 characters', { jobId: 'j'.repeat(513) }],
   ])('fails dispatch with InvalidJobOptionsError for %s, storing nothing', async (_, options) => {
     const queue = makeQueue();
     await runTest(

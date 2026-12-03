@@ -1,7 +1,8 @@
 import { Cause, Data, Duration, Effect, Layer, Option, Queue, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
 import { Rpc, RpcClient, RpcGroup, RpcServer } from 'effect/rpc';
-import type { Worker, WorkerError, WorkerRunner } from 'effect/workers';
+import { Worker } from 'effect/workers';
+import type { WorkerError, WorkerRunner } from 'effect/workers';
 import type { QueueBackend } from '../backend/queue-backend.service.ts';
 import { describeCause } from '../job/job-failure.util.ts';
 import { toMillis } from '../job/job-options.util.ts';
@@ -51,7 +52,38 @@ export type SandboxOptions = {
 export function layerPool(
   options: SandboxOptions,
 ): Layer.Layer<RpcClient.Protocol, WorkerError.WorkerError, Worker.WorkerPlatform | Worker.Spawner> {
-  return RpcClient.layerProtocolWorker({ size: options.size, concurrency: 1 });
+  return RpcClient.layerProtocolWorker({ size: options.size, concurrency: 1 }).pipe(
+    Layer.provide(Layer.effect(Worker.Spawner, Effect.map(Effect.service(Worker.Spawner), reportingExits))),
+  );
+}
+
+/**
+ * Makes a thread that exits count as a thread that failed. Effect's `BunWorker` listens for `error` only, so a
+ * thread that ends on its own (`process.exit`) would keep its pool slot, and every later job on it would hang. A
+ * web-style worker emits `close` when its thread ends; this re-emits it as the `error` the platform listens for, and
+ * the pool replaces the thread. Node's workers have no `addEventListener` and report their own exits.
+ */
+function reportingExits(spawn: Worker.SpawnerFn): Worker.SpawnerFn {
+  return (id) => {
+    const worker = spawn(id);
+    if (isEventTarget(worker)) {
+      worker.addEventListener('close', (event) => {
+        const code: unknown = Reflect.get(event, 'code');
+        const message = `The worker has exited with code: ${typeof code === 'number' ? code : 'unknown'}`;
+        worker.dispatchEvent(Object.assign(new Event('error'), { message }));
+      });
+    }
+    return worker;
+  };
+}
+
+function isEventTarget(value: unknown): value is EventTarget {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof Reflect.get(value, 'addEventListener') === 'function' &&
+    typeof Reflect.get(value, 'dispatchEvent') === 'function'
+  );
 }
 
 /**
@@ -90,7 +122,9 @@ export function handler<P extends Schema.Constraint, Res extends Schema.Constrai
         Effect.catchTags({
           SandboxJobError: (error) => fromSandboxJobError(error),
           RpcClientError: (error) =>
-            Effect.fail(new SandboxError({ message: `sandbox thread failed: ${error.message}`, cause: error })),
+            Effect.fail(
+              new SandboxError({ message: `sandbox thread failed: ${describeThreadFailure(error)}`, cause: error }),
+            ),
         }),
       ),
   );
@@ -206,6 +240,16 @@ function processInSandbox<P extends Schema.Constraint, Res extends Schema.Constr
     Queue.offerUnsafe(output, { _tag: 'Done', result: encoded.value });
     Queue.endUnsafe(output);
   });
+}
+
+/**
+ * The error's message, followed by its underlying cause when the reason carries one: `BunWorker` only says "An error
+ * event was emitted" and puts what the thread threw, or its exit, in the cause.
+ */
+function describeThreadFailure(error: { readonly message: string; readonly reason: object }): string {
+  const cause: unknown = Reflect.get(error.reason, 'cause');
+  const detail = typeof cause === 'string' ? cause : cause instanceof Error ? cause.message : '';
+  return detail.length === 0 || error.message.includes(detail) ? error.message : `${error.message}: ${detail}`;
 }
 
 function toSandboxJobError(cause: Cause.Cause<unknown>): SandboxJobError {

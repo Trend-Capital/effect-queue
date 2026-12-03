@@ -6,7 +6,9 @@
 import { BunRedis, BunRuntime, BunWorker } from '@effect/platform-bun';
 import { Effect, Layer, Schedule, Stream } from 'effect';
 import { EmailQueue, sendEmail } from './email.queue.ts';
-import { JobState, JobWorker, RedisBackend, Sandbox } from '../../src/index.ts';
+import { JobState, JobWorker } from '../../src/index.ts';
+import { RedisBackend } from '../../src/redis.ts';
+import { Sandbox } from '../../src/sandbox.ts';
 
 const isSandboxed = process.argv.includes('--sandbox');
 const REDIS_URL = process.env['REDIS_URL'] ?? 'redis://localhost:56390';

@@ -14,13 +14,15 @@ else was read from source, not run.
 | [effect-website-notes.md](effect-website-notes.md) | What the effect.website blog post and the 6 API pages say. **They document 4.1.3.** | effect 4.1.3 |
 | [effect-circuit-breaker.md](effect-circuit-breaker.md) | `CircuitBreaker`: keyed circuits, trip policies, memory/Redis stores, HTTP integration, **how it interacts with PersistedQueue attempts** (ran) | effect 4.1.3 |
 | [effect-4.0.5-vs-4.1.3.md](effect-4.0.5-vs-4.1.3.md) | Queue-relevant changes between the version first researched and the current one | — |
+| [effect-4.1.5-vs-4.2.0.md](effect-4.1.5-vs-4.2.0.md) | Queue-relevant changes in the move to 4.2.0, and the TypeScript 7 inference error that was not 4.2's | — |
 
-**The project now installs `effect@4.1.5`** (4.0.5 → 4.1.3 on 2026-11-10, → 4.1.5 on 2026-11-24). The PersistedQueue,
+**The project now installs `effect@4.2.0`** (4.0.5 → 4.1.3 on 2026-11-10, → 4.1.5 on 2026-11-24, → 4.2.0 on
+2026-12-02; see `effect-4.1.5-vs-4.2.0.md`). The PersistedQueue,
 DurableQueue, Redis and Workers files were written against 4.0.5. Read them together
 with `effect-4.0.5-vs-4.1.3.md`. Their architecture descriptions still hold, but
 several bugs they describe are fixed, and `Redis.reserve` / `deduplicate` now exist.
 
-Source trees (read-only): `~/reference-repos/Effect-TS/effect-4.1.5` (current),
+Source trees (read-only): `~/reference-repos/Effect-TS/effect-4.2.0` (current), `~/reference-repos/Effect-TS/effect-4.1.5`,
 `~/reference-repos/Effect-TS/effect-4.1.3` (what the 4.1.3 files cite),
 `~/reference-repos/Effect-TS/effect-4.0.5`, `~/reference-repos/oven-sh/bun`.
 

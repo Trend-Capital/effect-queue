@@ -143,7 +143,9 @@ export type QueueBackendShape = {
   readonly getJob: (queue: string, id: string) => Effect.Effect<Option.Option<JobRecord>, QueueBackendError>;
 
   /**
-   * Jobs in one state. Order: waiting in claim order, delayed by due time, completed and failed newest first.
+   * Jobs in one state. Order: waiting in claim order; delayed by due time; active by claim time, oldest first;
+   * completed and failed newest first. Delayed jobs due at the same millisecond, and active jobs claimed in the same
+   * millisecond, are in the order they would be claimed from waiting: by priority, then insertion.
    */
   readonly getJobs: (
     queue: string,

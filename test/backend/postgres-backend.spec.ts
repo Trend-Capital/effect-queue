@@ -526,4 +526,50 @@ describe('postgres backend when its connections drop', () => {
       );
     }, 30_000);
   }
+  // Regression: a read that failed on a terminated connection used to fail the stream.
+  it('keeps an event stream going after its connections were terminated, without losing or repeating an event', async () => {
+    const applicationName = `eq-drop-${crypto.randomUUID().slice(0, 8)}`;
+    const layer = PostgresBackend.layer({ pollInterval: '50 millis' }).pipe(
+      Layer.provide(namedPostgresClient(applicationName)),
+    );
+    await runTest(
+      layer,
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const queue = uniqueQueueName('pg-drop');
+        const seen: Array<QueueEvent> = [];
+        const fiber = yield* backend.events(queue).pipe(
+          Stream.runForEach((event) => Effect.sync(() => seen.push(event))),
+          Effect.forkChild,
+        );
+        yield* Effect.sleep('200 millis');
+        const retried = { schedule: Schedule.spaced('100 millis'), times: 50 };
+        for (const id of ['a', 'b', 'c']) {
+          yield* backend.add(queue, [newJob(id)]).pipe(Effect.retry(retried));
+          yield* eventually(
+            Effect.sync(() => seen.map((event) => event.jobId)),
+            (ids) => ids.includes(id),
+            '10 seconds',
+          );
+          // Several rounds, so that at least one termination lands while a read is in flight or about to start.
+          for (let round = 0; round < 5; round++) {
+            yield* terminateConnections(applicationName);
+            yield* Effect.sleep('30 millis');
+          }
+        }
+        yield* backend.add(queue, [newJob('d')]).pipe(Effect.retry(retried));
+        yield* eventually(
+          Effect.sync(() => seen.length),
+          (count) => count >= 4,
+          '10 seconds',
+        );
+        expect(seen.map((event) => [event.type, event.jobId])).toEqual(
+          ['a', 'b', 'c', 'd'].map((id) => [QueueEventType.ADDED, id]),
+        );
+        expect(fiber.pollUnsafe()).toBeUndefined();
+        yield* Fiber.interrupt(fiber);
+        yield* backend.obliterate(queue).pipe(Effect.retry(retried));
+      }),
+    );
+  }, 60_000);
 });

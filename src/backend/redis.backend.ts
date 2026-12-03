@@ -1,4 +1,4 @@
-import { Effect, Layer, Option, Stream } from 'effect';
+import { Duration, Effect, Exit, Layer, Option, Scope, Stream } from 'effect';
 import { Redis } from 'effect/persistence';
 import { stalledReason } from './backend.util.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
@@ -10,6 +10,9 @@ import { JobState } from '../job/job.type.ts';
 
 const EVENT_BLOCK_MS = 5_000;
 const EVENT_BATCH = 100;
+const EVENT_RETRY_DELAY = Duration.seconds(1);
+/** A stream entry id: milliseconds, optionally with a sequence. */
+const EVENT_ID = /^\d+(-\d+)?$/;
 
 export type RedisBackendOptions = {
   /** Prepended to every key. Defaults to `eq`. */
@@ -194,22 +197,30 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
       const streamKey = `${prefixOf(queue)}events`;
       return Stream.unwrap(
         Effect.gen(function* () {
-          const connection = yield* run(redis.reserve, 'reserve a connection');
-          let lastId = options?.after ?? (yield* latestEventId(connection, streamKey));
+          const after = options?.after;
+          if (after !== undefined && !EVENT_ID.test(after)) {
+            return yield* Effect.fail(new QueueBackendError({ message: `Redis backend: invalid event id ${after}` }));
+          }
+          let lastId = after ?? (yield* latestEventId(streamKey));
+          const connection = yield* makeReplaceableConnection();
           // Suspended so each read sends the latest `lastId`.
           const read = Effect.suspend(() =>
-            connection.send(
-              'XREAD',
-              'COUNT',
-              String(EVENT_BATCH),
-              'BLOCK',
-              String(EVENT_BLOCK_MS),
-              'STREAMS',
-              streamKey,
-              lastId,
+            Effect.flatMap(connection.get, (reserved) =>
+              run(
+                reserved.send(
+                  'XREAD',
+                  'COUNT',
+                  String(EVENT_BATCH),
+                  'BLOCK',
+                  String(EVENT_BLOCK_MS),
+                  'STREAMS',
+                  streamKey,
+                  lastId,
+                ),
+                'read events',
+              ),
             ),
           ).pipe(
-            (effect) => run(effect, 'read events'),
             Effect.map((reply) => {
               const events = parseStreamReply(reply);
               const last = events.at(-1);
@@ -218,6 +229,14 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
               }
               return events;
             }),
+            // A dropped connection is replaced, and the next read resumes after the last event delivered.
+            Effect.catchTag('QueueBackendError', (error) =>
+              Effect.logError('Reading events failed; reconnecting', error).pipe(
+                Effect.andThen(connection.discard),
+                Effect.andThen(Effect.sleep(EVENT_RETRY_DELAY)),
+                Effect.as<ReadonlyArray<QueueEvent>>([]),
+              ),
+            ),
           );
           return Stream.fromEffectRepeat(read).pipe(Stream.flatMap(Stream.fromIterable));
         }),
@@ -227,13 +246,42 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
     obliterate: (queue) => run(obliterateScript(prefixOf(queue)), 'obliterate the queue'),
   };
 
-  function latestEventId(connection: Redis.Connection, streamKey: string): Effect.Effect<string, QueueBackendError> {
-    return run(connection.send<unknown>('XREVRANGE', streamKey, '+', '-', 'COUNT', '1'), 'read the last event').pipe(
+  function latestEventId(streamKey: string): Effect.Effect<string, QueueBackendError> {
+    return run(redis.send<unknown>('XREVRANGE', streamKey, '+', '-', 'COUNT', '1'), 'read the last event').pipe(
       Effect.map((reply) => {
         const [entry] = Array.isArray(reply) ? reply : [];
         return Array.isArray(entry) && typeof entry[0] === 'string' ? entry[0] : '0-0';
       }),
     );
+  }
+
+  /** A reserved connection that can be thrown away and reserved again, closed with the scope it was made in. */
+  function makeReplaceableConnection() {
+    return Effect.gen(function* () {
+      const parent = yield* Effect.scope;
+      let current: { readonly connection: Redis.Connection; readonly scope: Scope.Closeable } | undefined;
+      return {
+        get: Effect.suspend(() => {
+          if (current !== undefined) {
+            return Effect.succeed(current.connection);
+          }
+          return Effect.gen(function* () {
+            const scope = yield* Scope.fork(parent);
+            const connection = yield* run(redis.reserve, 'reserve a connection').pipe(
+              Scope.provide(scope),
+              Effect.onError(() => Scope.close(scope, Exit.void)),
+            );
+            current = { connection, scope };
+            return connection;
+          });
+        }),
+        discard: Effect.suspend(() => {
+          const stale = current;
+          current = undefined;
+          return stale === undefined ? Effect.void : Scope.close(stale.scope, Exit.void);
+        }),
+      };
+    });
   }
 }
 

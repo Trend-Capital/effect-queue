@@ -490,6 +490,26 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expect(expectClaimed(yield* claim(queue, 't2')).id).toBe('a');
         }));
 
+      // Regression: Postgres text holds no NUL, so such a reason made the job impossible to fail or release.
+      test('settles a job whose failure reason has a NUL character', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const reason = 'bad \u0000 byte in the upstream reply';
+          const readable = (text: string | undefined) => text?.replaceAll('\ufffd', '\u0000');
+          yield* backend.add(queue, [newJob('a'), newJob('b')]);
+          expectClaimedMany(yield* claimMany(queue, 't1', 2));
+
+          yield* backend.fail(queue, { id: 'a', token: 't1', reason, retention: false });
+          const failed = yield* getJobOrFail(queue, 'a');
+          expect(failed.state).toBe(JobState.FAILED);
+          expect(readable(failed.failedReason)).toBe(reason);
+
+          yield* backend.retry(queue, { id: 'b', token: 't1', delayMs: 0, reason, isAttempt: true });
+          const retried = yield* getJobOrFail(queue, 'b');
+          expect(retried.state).toBe(JobState.WAITING);
+          expect(readable(retried.failedReason)).toBe(reason);
+        }));
+
       test('fails a job and retries it on request with attempts reset', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;
@@ -754,6 +774,17 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
             .events(queue, { after: added?.id })
             .pipe(Stream.take(1), Stream.runCollect, Effect.timeout(Duration.seconds(5)));
           expect(replay.map((event) => event.jobId)).toEqual(['b']);
+        }));
+
+      test('rejects an event id that is not one of its own', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          for (const after of ['not-an-id', '', '12-x', ' 1']) {
+            const error = yield* backend
+              .events(queue, { after })
+              .pipe(Stream.take(1), Stream.runCollect, Effect.timeout(Duration.seconds(5)), Effect.flip);
+            expect([after, (error as { readonly _tag?: string })._tag]).toEqual([after, 'QueueBackendError']);
+          }
         }));
     });
 
@@ -1151,6 +1182,84 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           ];
           expect(pages).toEqual(all.map((job) => job.id));
           expect(yield* idsIn(queue, JobState.ACTIVE, { offset: 5, limit: 2 })).toEqual([]);
+        }));
+
+      // Regression: Redis and Postgres listed active jobs by id, the memory backend in claim order.
+      test('lists active jobs by claim time, oldest first, whatever their ids and priorities', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          // Ids sort opposite to the claim order, and the last claim has the highest priority.
+          const claimed: Array<string> = [];
+          for (const [id, priority] of [
+            ['z', 5],
+            ['m', 9],
+            ['a', 0],
+          ] as const) {
+            yield* backend.add(queue, [newJob(id, { priority })]);
+            claimed.push(expectClaimed(yield* claim(queue, `t-${id}`)).id);
+            // Claims are timed to the millisecond, so each gets a time of its own.
+            yield* Effect.sleep('5 millis');
+          }
+          expect(claimed).toEqual(['z', 'm', 'a']);
+          expect(yield* idsIn(queue, JobState.ACTIVE)).toEqual(['z', 'm', 'a']);
+          expect(yield* idsIn(queue, JobState.ACTIVE, { offset: 1, limit: 1 })).toEqual(['m']);
+
+          // A job that is released and claimed again moves to the end.
+          yield* release(queue, 'z', 't-z');
+          yield* Effect.sleep('5 millis');
+          expect(expectClaimed(yield* claim(queue, 't-z2')).id).toBe('z');
+          expect(yield* idsIn(queue, JobState.ACTIVE)).toEqual(['m', 'a', 'z']);
+        }));
+
+      test('lists active jobs claimed in one batch in the order they were claimed', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [
+            newJob('e', { priority: 2 }),
+            newJob('d', { priority: 1 }),
+            newJob('c', { priority: 2 }),
+            newJob('b', { priority: 0 }),
+            newJob('a', { priority: 1 }),
+          ]);
+          const claimed = expectClaimedMany(yield* claimMany(queue, 't1', 5)).map((job) => job.id);
+          expect(claimed).toEqual(['b', 'd', 'a', 'e', 'c']);
+          expect(yield* idsIn(queue, JobState.ACTIVE)).toEqual(claimed);
+          expect([
+            ...(yield* idsIn(queue, JobState.ACTIVE, { offset: 0, limit: 2 })),
+            ...(yield* idsIn(queue, JobState.ACTIVE, { offset: 2, limit: 2 })),
+            ...(yield* idsIn(queue, JobState.ACTIVE, { offset: 4, limit: 2 })),
+          ]).toEqual(claimed);
+        }));
+
+      // Regression: Redis listed delayed jobs due at the same time by id.
+      test('lists delayed jobs due at the same time by priority, then insertion, in pages', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          // One batch, so every job with the same delay is due at the same millisecond.
+          yield* backend.add(queue, [
+            newJob('later', { delayMs: 120_000 }),
+            newJob('e', { delayMs: 60_000, priority: 2 }),
+            newJob('d', { delayMs: 60_000, priority: 1 }),
+            newJob('c', { delayMs: 60_000, priority: 2 }),
+            newJob('b', { delayMs: 60_000, priority: 0 }),
+            newJob('a', { delayMs: 60_000, priority: 1 }),
+            newJob('sooner', { delayMs: 30_000, priority: 9 }),
+          ]);
+          const due = (yield* backend.getJobs(queue, JobState.DELAYED, { offset: 0, limit: 10 })).map(
+            (job) => job.processAt,
+          );
+          expect(new Set(due.slice(1, 6)).size).toBe(1);
+          const expected = ['sooner', 'b', 'd', 'a', 'e', 'c', 'later'];
+          expect(yield* idsIn(queue, JobState.DELAYED)).toEqual(expected);
+          for (const limit of [1, 2, 3, 4]) {
+            const pages: Array<string> = [];
+            for (let offset = 0; offset < expected.length + limit; offset += limit) {
+              pages.push(...(yield* idsIn(queue, JobState.DELAYED, { offset, limit })));
+            }
+            expect([limit, pages]).toEqual([limit, expected]);
+          }
+          expect(yield* idsIn(queue, JobState.DELAYED, { offset: 2, limit: 3 })).toEqual(['d', 'a', 'e']);
+          expect(yield* idsIn(queue, JobState.DELAYED, { offset: 7, limit: 3 })).toEqual([]);
         }));
 
       test('pages through waiting and delayed jobs up to and past the end', (queue) =>

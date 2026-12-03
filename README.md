@@ -17,6 +17,18 @@ The library itself only imports `effect`. You pick the platform packages (`@effe
 bun add effect-queue effect @effect/platform-bun
 ```
 
+### Entry points
+
+| Import                  | Exports                                                                                              | Loads                          |
+| ----------------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------ |
+| `effect-queue`          | `JobQueue`, `JobWorker`, `JobScheduler`, `JobMetric`, `MemoryBackend`, `QueueBackend`, errors, types | `effect`, `effect/http`        |
+| `effect-queue/redis`    | `RedisBackend`                                                                                       | `effect/persistence`           |
+| `effect-queue/postgres` | `PostgresBackend`, `PostgresBackendOptions`                                                          | `effect/sql`                   |
+| `effect-queue/sandbox`  | `Sandbox`, `SandboxError`                                                                            | `effect/rpc`, `effect/workers` |
+
+The root never imports a subpath, so an app on `MemoryBackend` alone never loads or type checks the Redis, Postgres
+or sandbox code.
+
 ## Define a queue
 
 ```ts
@@ -33,6 +45,9 @@ export const EmailQueue = JobQueue.define({
 
 A definition holds no state. Its methods read and write through whichever `QueueBackend` is in context, so producers,
 workers and dashboards share one definition.
+
+A name is 1 to 255 characters and may not contain a control character, `{` or `}`; `define` throws a `RangeError`
+otherwise. A custom `jobId` is 1 to 512 characters and may not contain a NUL character.
 
 ## Dispatch
 
@@ -60,7 +75,8 @@ yield * EmailQueue.dispatchMany(users.map((user) => ({ payload: { to: user.email
 ```ts
 import { Effect, Layer } from 'effect';
 import { BunRedis } from '@effect/platform-bun';
-import { JobWorker, RedisBackend, RetryLaterError, UnrecoverableError } from 'effect-queue';
+import { JobWorker, RetryLaterError, UnrecoverableError } from 'effect-queue';
+import { RedisBackend } from 'effect-queue/redis';
 
 const sendEmail = JobWorker.layer(
   EmailQueue,
@@ -116,6 +132,7 @@ Run handlers in worker threads or child processes, for CPU-heavy or crash-prone 
 ```ts
 // email-sandbox.entry.ts: the sandbox's entry file
 import { BunRuntime, BunWorkerRunner } from '@effect/platform-bun';
+import { Sandbox } from 'effect-queue/sandbox';
 Sandbox.serve(EmailQueue, sendEmail).pipe(Layer.provide(BunWorkerRunner.layer), Layer.launch, BunRuntime.runMain);
 
 // main.ts
@@ -132,7 +149,7 @@ The sandbox behaves like an inline handler:
 
 - progress, `RetryLaterError` and `UnrecoverableError` cross the boundary;
 - a handler that dies fails only its own job;
-- a crashed thread fails its job's attempt and is respawned.
+- a thread that crashes or exits (`process.exit`) fails its job's attempt and is replaced, on Bun and Node alike.
 
 ## Inspect and control
 
@@ -145,6 +162,14 @@ yield * EmailQueue.remove(id); // any state but active
 yield * EmailQueue.pause(); // and resume(), isPaused()
 yield * EmailQueue.events().pipe(Stream.runForEach(Effect.log)); // added, active, progress, completed, failed, ...
 ```
+
+- `getJobs` order: waiting in the order jobs will be claimed, delayed by due time, active by claim time (oldest first),
+  completed and failed newest first. Every backend returns the same order.
+- `failedReason` is the reason of the job's latest failed or released attempt. It stays on a job that later completes,
+  so a completed job with `attemptsMade` above 1 still shows what its retries were for.
+- An `events()` stream that loses its connection logs the error, reconnects and resumes after the last event it
+  delivered, so nothing is skipped or repeated. It fails only if the store cannot be reached when it starts, or for an
+  `after` that is not an event id.
 
 ## Schedule recurring jobs
 
@@ -249,7 +274,7 @@ To report every failed attempt as well, wrap the handler in `Effect.withErrorRep
 
 ```ts
 import { PgClient } from '@effect/sql-pg';
-import { PostgresBackend } from 'effect-queue';
+import { PostgresBackend } from 'effect-queue/postgres';
 
 const Backend = PostgresBackend.layer().pipe(Layer.provide(PgClient.layer({ url: Redacted.make(DATABASE_URL) })));
 ```
@@ -282,9 +307,6 @@ yield *
 
 ## Known limitations
 
-- **Bun worker exits:** if a Bun sandbox thread calls `process.exit`, Effect's `BunWorker` does not notice. The job
-  hangs, and the thread is never replaced, so every later job sent to that pool slot hangs too. The worker's
-  `timeout` fails those attempts but does not bring the slot back. Node's `NodeWorker` detects exits and respawns.
 - **Not built yet:**
   - flows (parent/child jobs);
   - deduplication beyond custom ids.

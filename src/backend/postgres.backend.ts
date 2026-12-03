@@ -13,6 +13,7 @@ const MAX_EVENTS = 10_000;
 /** Events are trimmed when an inserted event id is a multiple of this, so trimming stays approximate and cheap. */
 const TRIM_EVERY = 500;
 const EVENT_BATCH = 100;
+const EVENT_RETRY_DELAY = Duration.seconds(1);
 /** Bounds the rows one transition touches, like the Redis scripts' `LIMIT 0 1000`. */
 const BATCH = 1_000;
 const DEFAULT_POLL_INTERVAL_MS = 500;
@@ -220,7 +221,9 @@ function makePostgresBackend(
     if (retention === true) {
       return Effect.asVoid(sql`DELETE FROM ${jobTable} WHERE queue = ${queue} AND id = ${id}`);
     }
-    const byAge =
+    // Typed as one Effect: inferring `andThen` from the union `Effect<void> | Statement<Row>` depends on the checker's
+    // union order, and TypeScript 7 picks `Statement`'s result type and rejects `Effect.void`.
+    const byAge: Effect.Effect<unknown, SqlError.SqlError> =
       retention.age === undefined
         ? Effect.void
         : sql`
@@ -231,7 +234,7 @@ function makePostgresBackend(
               LIMIT ${BATCH}
             )
           `;
-    const byCount =
+    const byCount: Effect.Effect<unknown, SqlError.SqlError> =
       retention.count === undefined
         ? Effect.void
         : sql`
@@ -560,11 +563,12 @@ function makePostgresBackend(
         finishJob(queue, { id, token, state: JobState.COMPLETED, result, reason: null, retention }),
       ),
 
-    retry: (queue, { delayMs, id, isAttempt, reason, token }) =>
+    retry: (queue, { delayMs, id, isAttempt, reason: rawReason, token }) =>
       settle(
         id,
         'retry a job',
         Effect.gen(function* () {
+          const reason = rawReason === undefined ? undefined : storable(rawReason);
           const at = yield* readNow;
           const delay = whole(delayMs);
           const placement = delay > 0 ? sql`state = 'delayed', process_at = ${at + delay}` : sql`state = 'waiting'`;
@@ -588,7 +592,7 @@ function makePostgresBackend(
       settle(
         id,
         'fail a job',
-        finishJob(queue, { id, token, state: JobState.FAILED, result: null, reason, retention }),
+        finishJob(queue, { id, token, state: JobState.FAILED, result: null, reason: storable(reason), retention }),
       ),
 
     extendLocks: (queue, locks, lockMs) => {
@@ -715,7 +719,7 @@ function makePostgresBackend(
           : state === JobState.DELAYED
             ? sql.literal('j.process_at, j.priority, j.sequence')
             : state === JobState.ACTIVE
-              ? sql.literal('j.id')
+              ? sql.literal('j.processed_at, j.priority, j.sequence')
               : sql.literal('j.finish_sequence DESC');
       return run(
         sql<JobRow>`
@@ -846,6 +850,13 @@ function makePostgresBackend(
               cursor = { xid: last.xid, id: String(last.id) };
               return Effect.succeed(rows.map(toEvent));
             }),
+            // A failed read is tried again from the same cursor, so a dropped connection loses no events.
+            Effect.catchTag('QueueBackendError', (error) =>
+              Effect.logError('Reading events failed; retrying', error).pipe(
+                Effect.andThen(Effect.sleep(EVENT_RETRY_DELAY)),
+                Effect.as<ReadonlyArray<QueueEvent>>([]),
+              ),
+            ),
           );
           return Stream.fromEffectRepeat(read).pipe(Stream.flatMap(Stream.fromIterable));
         }),
@@ -1030,6 +1041,14 @@ function parseCursor(after: string): Effect.Effect<EventCursor, QueueBackendErro
     return Effect.fail(new QueueBackendError({ message: `Postgres backend: invalid event id ${after}` }));
   }
   return Effect.succeed({ xid: match[1], id: match[2] });
+}
+
+/**
+ * Postgres text cannot hold a NUL character, and a failure reason comes from whatever a handler threw. Replacing it
+ * keeps a job with such a reason from being impossible to settle.
+ */
+function storable(text: string): string {
+  return text.includes('\u0000') ? text.replaceAll('\u0000', '\ufffd') : text;
 }
 
 function optionalNumber(value: Int | null): number | undefined {

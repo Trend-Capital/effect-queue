@@ -433,20 +433,57 @@ export const getJobs = Redis.script(
 local state = ARGV[2]
 local start = tonumber(ARGV[3])
 local stop = start + tonumber(ARGV[4]) - 1
+
+-- Sorts { id, time, ... } pairs by time, then by the job's waiting score, and returns ranks first..last (1-based).
+local function slice(pairs, first, last)
+  local rows = {}
+  for i = 1, #pairs, 2 do
+    table.insert(rows, {
+      id = pairs[i],
+      at = tonumber(pairs[i + 1]) or 0,
+      score = tonumber(redis.call('HGET', jobKey(pairs[i]), 'score')) or 0,
+    })
+  end
+  table.sort(rows, function(a, b)
+    if a.at ~= b.at then
+      return a.at < b.at
+    end
+    if a.score ~= b.score then
+      return a.score < b.score
+    end
+    return a.id < b.id
+  end)
+  local ids = {}
+  for i = math.max(first, 1), math.min(last, #rows) do
+    table.insert(ids, rows[i].id)
+  end
+  return ids
+end
+
 local ids
 if state == 'waiting' then
   ids = redis.call('ZRANGE', key('ready'), start, stop)
 elseif state == 'delayed' then
-  ids = redis.call('ZRANGE', key('delayed'), start, stop)
+  -- The zset orders equal due times by id. So the page is taken from every job due at the page's own due times,
+  -- sorted the way the other backends sort them.
+  local page = redis.call('ZRANGE', key('delayed'), start, stop, 'WITHSCORES')
+  ids = {}
+  if #page > 0 then
+    local low = page[2]
+    local high = page[#page]
+    local before = redis.call('ZCOUNT', key('delayed'), '-inf', '(' .. low)
+    local group = redis.call('ZRANGEBYSCORE', key('delayed'), low, high, 'WITHSCORES')
+    ids = slice(group, start - before + 1, stop - before + 1)
+  end
 elseif state == 'completed' or state == 'failed' then
   ids = redis.call('ZREVRANGE', key(state), start, stop)
 else
-  local all = redis.call('SMEMBERS', key('active'))
-  table.sort(all)
-  ids = {}
-  for i = start + 1, math.min(stop + 1, #all) do
-    table.insert(ids, all[i])
+  local claimed = {}
+  for _, id in ipairs(redis.call('SMEMBERS', key('active'))) do
+    table.insert(claimed, id)
+    table.insert(claimed, redis.call('HGET', jobKey(id), 'processedAt') or '0')
   end
+  ids = slice(claimed, start + 1, stop + 1)
 end
 local jobs = {}
 for _, id in ipairs(ids) do

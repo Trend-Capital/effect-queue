@@ -203,6 +203,24 @@ describe('JobScheduler', () => {
     expect(() => JobScheduler.run(queue, { id: '', every: '1 second', payload })).toThrow(RangeError);
   });
 
+  // Regression: such an id used to start a scheduler whose every dispatch then failed.
+  it.each([
+    ['a lone surrogate', 'a\ud800'],
+    ['a NUL character', 'nightly\u0000report'],
+    ['no room left for the fire time', 's'.repeat(500)],
+  ])('rejects an id with %s before it starts, as a run and as a layer', (_, id) => {
+    const queue = makeQueue();
+    const options = { id, every: '1 second', payload: { scheduledFor: 'x' } } as const;
+    expect(() => JobScheduler.run(queue, options)).toThrow(RangeError);
+    expect(() => JobScheduler.layer(queue, options)).toThrow(/JobScheduler: the id cannot make a job id/);
+  });
+
+  it('accepts the longest id that leaves room for the fire time', () => {
+    const queue = makeQueue();
+    const id = 's'.repeat(512 - ':8640000000000000'.length);
+    expect(() => JobScheduler.run(queue, { id, every: '1 second', payload: { scheduledFor: 'x' } })).not.toThrow();
+  });
+
   it.each([
     ['a cron expression with too few fields', { cron: '* * *' }],
     ['an unknown time zone', { cron: '0 3 * * *', timeZone: 'Mars/Olympus' }],

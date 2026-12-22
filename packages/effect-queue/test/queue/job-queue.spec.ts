@@ -143,7 +143,7 @@ describe('JobQueue', () => {
   });
 
   // Regression: Duration reads NaN as zero, so a NaN delay used to be accepted and the job ran at once.
-  it(
+  it.live(
     'fails dispatch with InvalidJobOptionsError for a NaN delay',
     onMemory(
       Effect.gen(function* () {
@@ -154,7 +154,7 @@ describe('JobQueue', () => {
     ),
   );
 
-  it(
+  it.live(
     'names the invalid option in the error message',
     onMemory(
       Effect.gen(function* () {
@@ -171,7 +171,7 @@ describe('JobQueue', () => {
     ),
   );
 
-  it(
+  it.live(
     'stores the library defaults on a job dispatched without options',
     onMemory(
       Effect.gen(function* () {
@@ -195,7 +195,7 @@ describe('JobQueue', () => {
     ),
   );
 
-  it(
+  it.live(
     'overrides the library defaults with the queue defaults, field by field',
     onMemory(
       Effect.gen(function* () {
@@ -206,7 +206,7 @@ describe('JobQueue', () => {
     ),
   );
 
-  it(
+  it.live(
     'overrides the queue defaults with dispatch options, field by field',
     onMemory(
       Effect.gen(function* () {
@@ -236,7 +236,7 @@ describe('JobQueue', () => {
     ),
   );
 
-  it(
+  it.live(
     'falls back to the queue default for an option passed as undefined',
     onMemory(
       Effect.gen(function* () {
@@ -257,7 +257,7 @@ describe('JobQueue', () => {
     ),
   );
 
-  it(
+  it.live(
     "does not let one job's options leak into the next",
     onMemory(
       Effect.gen(function* () {
@@ -271,7 +271,7 @@ describe('JobQueue', () => {
     ),
   );
 
-  it(
+  it.live(
     'accepts the lowest and the highest priority',
     onMemory(
       Effect.gen(function* () {
@@ -284,7 +284,7 @@ describe('JobQueue', () => {
     ),
   );
 
-  it(
+  it.live(
     'reads a delay given as milliseconds, a duration string or a Duration',
     onMemory(
       Effect.gen(function* () {
@@ -305,7 +305,7 @@ describe('JobQueue', () => {
     ),
   );
 
-  it(
+  it.live(
     'stores a job with a zero delay as waiting, with or without a priority',
     onMemory(
       Effect.gen(function* () {
@@ -325,7 +325,7 @@ describe('JobQueue', () => {
     ),
   );
 
-  it(
+  it.live(
     'keeps the priority of a delayed job',
     onMemory(
       Effect.gen(function* () {
@@ -337,7 +337,7 @@ describe('JobQueue', () => {
     ),
   );
 
-  it(
+  it.live(
     "applies each item's own options in a dispatchMany",
     onMemory(
       Effect.gen(function* () {

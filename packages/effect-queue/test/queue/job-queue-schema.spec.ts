@@ -62,7 +62,7 @@ function onMemory(body: Effect.Effect<void, unknown, QueueBackend | Scope.Scope>
 }
 
 describe('JobQueue schemas', () => {
-  it(
+  it.live(
     'returns a payload with dates, bigints, unions and nested data exactly as dispatched',
     onMemory(
       Effect.gen(function* () {
@@ -78,7 +78,7 @@ describe('JobQueue schemas', () => {
     ),
   );
 
-  it(
+  it.live(
     'keeps zeros, empty strings, empty arrays, null and an omitted optional field',
     onMemory(
       Effect.gen(function* () {
@@ -95,7 +95,7 @@ describe('JobQueue schemas', () => {
     ),
   );
 
-  it(
+  it.live(
     'stores the payload as the JSON form of the schema, not of the value',
     onMemory(
       Effect.gen(function* () {
@@ -146,7 +146,7 @@ describe('JobQueue schemas', () => {
     expect(queue.name).toBe('cache-warm');
   });
 
-  it(
+  it.live(
     'completes a job of a queue without a result schema with no result',
     onMemory(
       Effect.gen(function* () {
@@ -160,7 +160,7 @@ describe('JobQueue schemas', () => {
     ),
   );
 
-  it(
+  it.live(
     'leaves the result undefined until the job completes',
     onMemory(
       Effect.gen(function* () {
@@ -174,7 +174,7 @@ describe('JobQueue schemas', () => {
     ),
   );
 
-  it(
+  it.live(
     'fails dispatch with SchemaError for a payload the schema rejects, storing nothing',
     onMemory(
       Effect.gen(function* () {
@@ -198,7 +198,7 @@ describe('JobQueue schemas', () => {
     ),
   );
 
-  it(
+  it.live(
     'enforces schema checks on dispatch',
     onMemory(
       Effect.gen(function* () {
@@ -215,7 +215,7 @@ describe('JobQueue schemas', () => {
     ),
   );
 
-  it(
+  it.live(
     'stores none of a dispatchMany when one payload is invalid',
     onMemory(
       Effect.gen(function* () {
@@ -235,7 +235,7 @@ describe('JobQueue schemas', () => {
     ),
   );
 
-  it(
+  it.live(
     'stores none of a dispatchMany when one item has invalid options',
     onMemory(
       Effect.gen(function* () {
@@ -254,7 +254,7 @@ describe('JobQueue schemas', () => {
     ),
   );
 
-  it(
+  it.live(
     'fails getJob and getJobs with SchemaError when a stored payload no longer decodes',
     onMemory(
       Effect.gen(function* () {
@@ -275,7 +275,7 @@ describe('JobQueue schemas', () => {
     ),
   );
 
-  it(
+  it.live(
     'fails getJob with SchemaError when a stored result no longer decodes',
     onMemory(
       Effect.gen(function* () {
@@ -289,7 +289,7 @@ describe('JobQueue schemas', () => {
     ),
   );
 
-  it(
+  it.live(
     'returns progress as parsed JSON, or as the raw string when it is not JSON',
     onMemory(
       Effect.gen(function* () {

@@ -20,7 +20,7 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
       body: (queue: TaskQueue) => Effect.Effect<void, unknown, QueueBackend | Scope.Scope>,
       timeout = 20_000,
     ) {
-      it(
+      it.live(
         title,
         () => {
           const queue = makeQueue();

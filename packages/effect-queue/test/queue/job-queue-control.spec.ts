@@ -210,7 +210,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
 }
 
 describe('JobQueue controls', () => {
-  it(
+  it.live(
     'returns none for a job that does not exist',
     onMemory(
       Effect.gen(function* () {
@@ -222,7 +222,7 @@ describe('JobQueue controls', () => {
     ),
   );
 
-  it(
+  it.live(
     'counts and lists decoded jobs in every state',
     onMemory(
       Effect.gen(function* () {
@@ -258,7 +258,7 @@ describe('JobQueue controls', () => {
     ),
   );
 
-  it(
+  it.live(
     'lists at most 100 jobs unless a limit is given',
     onMemory(
       Effect.gen(function* () {
@@ -274,7 +274,7 @@ describe('JobQueue controls', () => {
     ),
   );
 
-  it(
+  it.live(
     'clamps a negative or fractional page instead of failing',
     onMemory(
       Effect.gen(function* () {
@@ -292,7 +292,7 @@ describe('JobQueue controls', () => {
     ),
   );
 
-  it(
+  it.live(
     'pauses and resumes, and neither is an error when repeated',
     onMemory(
       Effect.gen(function* () {
@@ -318,7 +318,7 @@ describe('JobQueue controls', () => {
     ),
   );
 
-  it(
+  it.live(
     'removes a job in any state but active',
     onMemory(
       Effect.gen(function* () {
@@ -347,7 +347,7 @@ describe('JobQueue controls', () => {
     ),
   );
 
-  it(
+  it.live(
     'retries only a failed job, back to waiting with its attempts reset',
     onMemory(
       Effect.gen(function* () {
@@ -381,7 +381,7 @@ describe('JobQueue controls', () => {
     ),
   );
 
-  it(
+  it.live(
     'obliterates every job and setting, and the queue works again afterwards',
     onMemory(
       Effect.gen(function* () {
@@ -409,7 +409,7 @@ describe('JobQueue controls', () => {
     ),
   );
 
-  it(
+  it.live(
     'shares one queue between two definitions with the same name',
     onMemory(
       Effect.gen(function* () {
@@ -427,7 +427,7 @@ describe('JobQueue controls', () => {
     ),
   );
 
-  it(
+  it.live(
     'keeps queues with different names apart',
     onMemory(
       Effect.gen(function* () {

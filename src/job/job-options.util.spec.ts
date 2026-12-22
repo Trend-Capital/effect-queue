@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { Duration } from 'effect';
 import { invalidJobOptions, toMillis } from './job-options.util.ts';
 import type { StoredJobOptions } from './job.type.ts';
@@ -45,7 +45,7 @@ describe('invalidJobOptions', () => {
     ['a negative retention age', { ...VALID, removeOnComplete: { age: -1 } }, 'removeOnComplete.age'],
     ['an infinite retention age', { ...VALID, removeOnFail: { age: Infinity } }, 'removeOnFail.age'],
   ] as const)('rejects %s', (_, options, field) => {
-    expect(invalidJobOptions(options as StoredJobOptions)).toStartWith(field);
+    expect(invalidJobOptions(options as StoredJobOptions)?.startsWith(field)).toBe(true);
   });
 
   it.each([
@@ -68,7 +68,7 @@ describe('invalidJobOptions', () => {
       removeOnComplete: { count: -1 },
       removeOnFail: { age: -1 },
     });
-    expect(reason).toStartWith('attempts');
+    expect(reason).toMatch(/^attempts/);
     expect(reason).toContain('got 0');
   });
 });

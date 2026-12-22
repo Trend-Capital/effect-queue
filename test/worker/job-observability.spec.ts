@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { Effect, ErrorReporter, Exit, Metric, Option, References, Schedule, Schema } from 'effect';
 import type { Duration, Layer, Scope, Tracer } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
@@ -87,7 +87,7 @@ function histogramCount(snapshots: ReadonlyArray<Metric.Metric.Snapshot>, id: st
 for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
   describe(`JobWorker observability on ${backendName}`, () => {
     function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | Scope.Scope>, timeout = 15_000) {
-      it(title, async () => await runTest(backendLayer, body), timeout);
+      it.live(title, () => runTest(backendLayer, body), timeout);
     }
 
     function processSpanOf(options: JobWorkerOptions) {

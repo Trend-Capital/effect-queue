@@ -319,7 +319,7 @@ yield *
 ```sh
 bun install
 bun run redis:up   # Redis 7 on localhost:56390 and Postgres 17 on localhost:56391 for the e2e tests
-bun test           # unit, backend conformance (memory, BunRedis, NodeRedis, Postgres), worker, scheduler, sandbox
+bun run test       # Vitest on Bun: unit, backend conformance (memory, BunRedis, NodeRedis, Postgres), worker, scheduler, sandbox
 bun run lint && bun run typecheck && bun run prettier:check
 bun examples/email/main.ts [--sandbox]
 ```

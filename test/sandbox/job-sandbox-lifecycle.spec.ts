@@ -1,5 +1,5 @@
 import { NodeWorker } from '@effect/platform-node';
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { Effect, Exit, Layer, Option, Scope } from 'effect';
 import ChildProcess from 'node:child_process';
 import {
@@ -41,13 +41,13 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
       title: string,
       options: Partial<Sandbox.SandboxOptions> & JobWorkerOptions,
       body: (queue: TaskQueue) => Effect.Effect<void, unknown, QueueBackend | Scope.Scope>,
-      register: (title: string, run: () => Promise<void>, timeout: number) => void = it,
+      register: typeof it.live = it.live,
     ) {
       register(
         title,
-        async () => {
+        () => {
           const queue = makeQueue();
-          await runTest(sandboxLayer(queue, platform, options), body(queue));
+          return runTest(sandboxLayer(queue, platform, options), body(queue));
         },
         20_000,
       );
@@ -142,37 +142,43 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
       );
     }
 
-    it('lets an in-flight sandboxed job finish on graceful shutdown', async () => {
-      const queue = makeQueue();
-      const worker = Sandbox.layer(queue, { size: 1, blockTimeout: '200 millis', shutdownTimeout: '10 seconds' }).pipe(
-        Layer.provide(platform.layer()),
-      );
-      await runTest(
-        MemoryBackend.layer,
-        Effect.gen(function* () {
-          const scope = yield* Scope.make();
-          yield* Layer.buildWithScope(worker, scope);
-          const { id } = yield* queue.dispatch({ kind: 'slow', sleepMs: 600 });
-          yield* awaitState(queue, id, JobState.ACTIVE);
-          yield* Scope.close(scope, Exit.void);
+    it.live(
+      'lets an in-flight sandboxed job finish on graceful shutdown',
+      () => {
+        const queue = makeQueue();
+        const worker = Sandbox.layer(queue, {
+          size: 1,
+          blockTimeout: '200 millis',
+          shutdownTimeout: '10 seconds',
+        }).pipe(Layer.provide(platform.layer()));
+        return runTest(
+          MemoryBackend.layer,
+          Effect.gen(function* () {
+            const scope = yield* Scope.make();
+            yield* Layer.buildWithScope(worker, scope);
+            const { id } = yield* queue.dispatch({ kind: 'slow', sleepMs: 600 });
+            yield* awaitState(queue, id, JobState.ACTIVE);
+            yield* Scope.close(scope, Exit.void);
 
-          // Shutdown returned only once the job was settled.
-          const job = Option.getOrThrow(yield* queue.getJob(id));
-          expect(job.state).toBe(JobState.COMPLETED);
-          expect(job.attemptsMade).toBe(1);
-          expect((job.result?.finishedAt ?? 0) - (job.result?.startedAt ?? 0)).toBeGreaterThanOrEqual(590);
-        }),
-      );
-    }, 20_000);
+            // Shutdown returned only once the job was settled.
+            const job = Option.getOrThrow(yield* queue.getJob(id));
+            expect(job.state).toBe(JobState.COMPLETED);
+            expect(job.attemptsMade).toBe(1);
+            expect((job.result?.finishedAt ?? 0) - (job.result?.startedAt ?? 0)).toBeGreaterThanOrEqual(590);
+          }),
+        );
+      },
+      20_000,
+    );
 
-    it.each([
+    it.live.each<readonly [string, URL]>([
       ['fails to load', BROKEN_ENTRY],
       ['does not exist', MISSING_ENTRY],
     ])(
       'fails the job instead of hanging when the entry file %s',
-      async (_, entry) => {
+      ([, entry]) => {
         const queue = makeQueue();
-        await runTest(
+        return runTest(
           sandboxLayer(queue, platform, { size: 1 }, entry),
           Effect.gen(function* () {
             const { id } = yield* queue.dispatch({ kind: 'ok' }, { attempts: 1 });
@@ -241,27 +247,31 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
           }),
       );
 
-      it('passes the environment given in the fork options to the process', async () => {
-        const queue = makeQueue();
-        const worker = Sandbox.layer(queue, { size: 1, blockTimeout: '200 millis' }).pipe(
-          Layer.provide(
-            NodeWorker.layer(() =>
-              ChildProcess.fork(NODE_ENTRY.pathname, {
-                env: { ...process.env, [GREETING_VARIABLE]: 'set by the fork' },
-              }),
+      it.live(
+        'passes the environment given in the fork options to the process',
+        () => {
+          const queue = makeQueue();
+          const worker = Sandbox.layer(queue, { size: 1, blockTimeout: '200 millis' }).pipe(
+            Layer.provide(
+              NodeWorker.layer(() =>
+                ChildProcess.fork(NODE_ENTRY.pathname, {
+                  env: { ...process.env, [GREETING_VARIABLE]: 'set by the fork' },
+                }),
+              ),
             ),
-          ),
-          Layer.provideMerge(MemoryBackend.layer),
-        );
-        await runTest(
-          worker,
-          Effect.gen(function* () {
-            const { id } = yield* queue.dispatch({ kind: 'env' });
-            const job = yield* awaitState(queue, id, JobState.COMPLETED);
-            expect(job.result?.greeting).toBe('set by the fork');
-          }),
-        );
-      }, 20_000);
+            Layer.provideMerge(MemoryBackend.layer),
+          );
+          return runTest(
+            worker,
+            Effect.gen(function* () {
+              const { id } = yield* queue.dispatch({ kind: 'env' });
+              const job = yield* awaitState(queue, id, JobState.COMPLETED);
+              expect(job.result?.greeting).toBe('set by the fork');
+            }),
+          );
+        },
+        20_000,
+      );
     }
   });
 }

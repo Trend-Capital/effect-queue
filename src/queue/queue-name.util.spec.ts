@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { invalidQueueName, MAX_QUEUE_NAME_LENGTH } from './queue-name.util.ts';
 
 describe('invalidQueueName', () => {

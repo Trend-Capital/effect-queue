@@ -1,43 +1,49 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { Effect, Option, Tracer } from 'effect';
 import { fromTraceContext, toTraceContext } from './trace-context.util.ts';
 
 describe('trace context', () => {
-  it('round-trips a span through a traceparent', async () => {
-    const span = await Effect.runPromise(Effect.currentSpan.pipe(Effect.withSpan('dispatch')));
-    const decoded = Option.getOrThrow(fromTraceContext(toTraceContext(span)));
-    expect(decoded.traceId).toBe(span.traceId);
-    expect(decoded.spanId).toBe(span.spanId);
-    expect(decoded.sampled).toBe(true);
-  });
+  it.effect('round-trips a span through a traceparent', () =>
+    Effect.gen(function* () {
+      const span = yield* Effect.currentSpan.pipe(Effect.withSpan('dispatch'));
+      const decoded = Option.getOrThrow(fromTraceContext(toTraceContext(span)));
+      expect(decoded.traceId).toBe(span.traceId);
+      expect(decoded.spanId).toBe(span.spanId);
+      expect(decoded.sampled).toBe(true);
+    }),
+  );
 
-  it('encodes a span as a version-00 W3C traceparent', async () => {
-    const span = await Effect.runPromise(Effect.currentSpan.pipe(Effect.withSpan('dispatch')));
-    expect(toTraceContext(span)).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
-    expect(toTraceContext(span)).toBe(`00-${span.traceId}-${span.spanId}-01`);
-  });
+  it.effect('encodes a span as a version-00 W3C traceparent', () =>
+    Effect.gen(function* () {
+      const span = yield* Effect.currentSpan.pipe(Effect.withSpan('dispatch'));
+      expect(toTraceContext(span)).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
+      expect(toTraceContext(span)).toBe(`00-${span.traceId}-${span.spanId}-01`);
+    }),
+  );
 
-  it('keeps an unsampled span unsampled', async () => {
-    const span = await Effect.runPromise(Effect.currentSpan.pipe(Effect.withSpan('dispatch', { sampled: false })));
-    expect(span.sampled).toBe(false);
-    const traceContext = toTraceContext(span);
-    expect(traceContext.endsWith('-00')).toBe(true);
-    expect(Option.getOrThrow(fromTraceContext(traceContext)).sampled).toBe(false);
-  });
+  it.effect('keeps an unsampled span unsampled', () =>
+    Effect.gen(function* () {
+      const span = yield* Effect.currentSpan.pipe(Effect.withSpan('dispatch', { sampled: false }));
+      expect(span.sampled).toBe(false);
+      const traceContext = toTraceContext(span);
+      expect(traceContext.endsWith('-00')).toBe(true);
+      expect(Option.getOrThrow(fromTraceContext(traceContext)).sampled).toBe(false);
+    }),
+  );
 
-  it('round-trips a nested span as itself, not as its parent', async () => {
-    const [parent, child] = await Effect.runPromise(
-      Effect.gen(function* () {
+  it.effect('round-trips a nested span as itself, not as its parent', () =>
+    Effect.gen(function* () {
+      const [parent, child] = yield* Effect.gen(function* () {
         const outer = yield* Effect.currentSpan;
         const inner = yield* Effect.currentSpan.pipe(Effect.withSpan('dispatch'));
         return [outer, inner] as const;
-      }).pipe(Effect.withSpan('http.request')),
-    );
-    const decoded = Option.getOrThrow(fromTraceContext(toTraceContext(child)));
-    expect(decoded.traceId).toBe(parent.traceId);
-    expect(decoded.spanId).toBe(child.spanId);
-    expect(decoded.spanId).not.toBe(parent.spanId);
-  });
+      }).pipe(Effect.withSpan('http.request'));
+      const decoded = Option.getOrThrow(fromTraceContext(toTraceContext(child)));
+      expect(decoded.traceId).toBe(parent.traceId);
+      expect(decoded.spanId).toBe(child.spanId);
+      expect(decoded.spanId).not.toBe(parent.spanId);
+    }),
+  );
 
   it('decodes a traceparent written by another tracer as an external span', () => {
     const decoded = Option.getOrThrow(fromTraceContext('00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01'));

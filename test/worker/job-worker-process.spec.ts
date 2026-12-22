@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { Effect, Option, Schema } from 'effect';
 import type { Scope } from 'effect';
 import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
@@ -41,7 +41,7 @@ function makeCountingHandler(work: Effect.Effect<void> = Effect.void) {
 for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
   describe(`JobWorker processing on ${backendName}`, () => {
     function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | Scope.Scope>, timeout = 15_000) {
-      it(title, async () => await runTest(backendLayer, body), timeout);
+      it.live(title, () => runTest(backendLayer, body), timeout);
     }
 
     test(

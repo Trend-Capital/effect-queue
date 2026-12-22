@@ -137,7 +137,7 @@ The coding standards (see `eslint.config.mjs` and `CLAUDE.md`):
 
 ## Status (2026-11-24)
 
-Built and verified (`bun test`: 1,525 tests across 26 files, about 3.8 minutes, stable across repeated runs):
+Built and verified (`bun run test`: 1,525 tests across 26 files, about 3.8 minutes, stable across repeated runs):
 
 - `QueueBackend` conformance suite: 122 tests, passing on memory, Redis over BunRedis, Redis over NodeRedis, Postgres
   over `PgClient` (LISTEN wake-ups), and Postgres over a `SqlClient` without `listen` (polling). It covers adding and

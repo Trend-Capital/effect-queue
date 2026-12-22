@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { Cron, Duration } from 'effect';
 import { nextFireTime } from './job-schedule.util.ts';
 

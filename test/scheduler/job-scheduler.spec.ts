@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { Effect, Exit, Option, Schema, Scope } from 'effect';
 import type { Layer } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
@@ -28,7 +28,7 @@ function makeQueue() {
 for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
   describe(`JobScheduler on ${backendName}`, () => {
     function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | Scope.Scope>, timeout = 15_000) {
-      it(title, async () => await runTest(backendLayer, body), timeout);
+      it.live(title, () => runTest(backendLayer, body), timeout);
     }
 
     test(
@@ -90,7 +90,7 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
 for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
   describe(`JobScheduler runs on ${backendName}`, () => {
     function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | Scope.Scope>, timeout = 15_000) {
-      it(title, async () => await runTest(backendLayer, body), timeout);
+      it.live(title, () => runTest(backendLayer, body), timeout);
     }
 
     test(

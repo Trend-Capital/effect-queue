@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { Effect, Layer, Option, Schedule, Schema } from 'effect';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import * as Api from '../../src/index.ts';
 import {
@@ -27,7 +28,7 @@ import * as SandboxApi from '../../src/sandbox.ts';
 import { Sandbox, SandboxError } from '../../src/sandbox.ts';
 import { uniqueQueueName } from '../support/effect-test.util.ts';
 
-const SRC = path.resolve(import.meta.dir, '../../src');
+const SRC = path.resolve(import.meta.dirname, '../../src');
 /** The modules that only the subpath entries may load: a core consumer should never pay for them. */
 const SUBPATH_ONLY = ['effect/persistence', 'effect/sql', 'effect/rpc', 'effect/workers'];
 /** Static, re-export and type-only import specifiers: a type checker follows all three. */
@@ -41,7 +42,7 @@ async function importGraph(entry: string): Promise<Map<string, ReadonlyArray<str
     if (graph.has(file)) {
       continue;
     }
-    const source = await Bun.file(file).text();
+    const source = await fs.readFile(file, 'utf8');
     const specifiers = [...source.matchAll(IMPORT_SPECIFIER)].map((match) => match[1] ?? match[2] ?? '');
     graph.set(
       file,
@@ -168,40 +169,45 @@ describe('public API', () => {
     }
   });
 
-  it('runs the README flow end to end through the index alone', async () => {
-    const EmailQueue = JobQueue.define({
-      name: uniqueQueueName('email-send'),
-      payload: Schema.Struct({ to: Schema.String, subject: Schema.String }),
-      result: Schema.Struct({ messageId: Schema.String }),
-      defaults: { attempts: 5 },
-    });
-    const sendEmail = JobWorker.layer(
-      EmailQueue,
-      ({ payload, updateProgress }: JobContext<typeof EmailQueue.payload.Type>) =>
-        Effect.gen(function* () {
-          yield* updateProgress({ step: 'sending' });
-          return { messageId: `sent-to-${payload.to}` };
-        }),
-      { concurrency: 10, blockTimeout: '100 millis' },
-    );
-    const program = Effect.gen(function* () {
-      const { id, isDuplicate } = yield* EmailQueue.dispatch(
-        { to: 'ada@example.com', subject: 'Welcome' },
-        { jobId: 'welcome:ada', priority: 0, attempts: 3, removeOnComplete: { count: 1_000 } },
+  it.live(
+    'runs the README flow end to end through the index alone',
+    () => {
+      const EmailQueue = JobQueue.define({
+        name: uniqueQueueName('email-send'),
+        payload: Schema.Struct({ to: Schema.String, subject: Schema.String }),
+        result: Schema.Struct({ messageId: Schema.String }),
+        defaults: { attempts: 5 },
+      });
+      const sendEmail = JobWorker.layer(
+        EmailQueue,
+        ({ payload, updateProgress }: JobContext<typeof EmailQueue.payload.Type>) =>
+          Effect.gen(function* () {
+            yield* updateProgress({ step: 'sending' });
+            return { messageId: `sent-to-${payload.to}` };
+          }),
+        { concurrency: 10, blockTimeout: '100 millis' },
       );
-      expect({ id, isDuplicate }).toEqual({ id: 'welcome:ada', isDuplicate: false });
-      const job = yield* EmailQueue.getJob(id).pipe(
-        Effect.map(Option.getOrThrow),
-        Effect.repeat({ schedule: Schedule.spaced('20 millis'), until: (found) => found.state === JobState.COMPLETED }),
-        Effect.timeout('5 seconds'),
-      );
-      expect(job.result).toEqual({ messageId: 'sent-to-ada@example.com' });
-      expect(job.progress).toEqual({ step: 'sending' });
-      expect(yield* EmailQueue.getCounts()).toEqual({ waiting: 0, delayed: 0, active: 0, completed: 1, failed: 0 });
-      expect((yield* QueueBackend).time).toBeInstanceOf(Function);
-    });
-    await Effect.runPromise(
-      program.pipe(Effect.provide(sendEmail.pipe(Layer.provideMerge(MemoryBackend.layer))), Effect.scoped),
-    );
-  }, 10_000);
+      const program = Effect.gen(function* () {
+        const { id, isDuplicate } = yield* EmailQueue.dispatch(
+          { to: 'ada@example.com', subject: 'Welcome' },
+          { jobId: 'welcome:ada', priority: 0, attempts: 3, removeOnComplete: { count: 1_000 } },
+        );
+        expect({ id, isDuplicate }).toEqual({ id: 'welcome:ada', isDuplicate: false });
+        const job = yield* EmailQueue.getJob(id).pipe(
+          Effect.map(Option.getOrThrow),
+          Effect.repeat({
+            schedule: Schedule.spaced('20 millis'),
+            until: (found) => found.state === JobState.COMPLETED,
+          }),
+          Effect.timeout('5 seconds'),
+        );
+        expect(job.result).toEqual({ messageId: 'sent-to-ada@example.com' });
+        expect(job.progress).toEqual({ step: 'sending' });
+        expect(yield* EmailQueue.getCounts()).toEqual({ waiting: 0, delayed: 0, active: 0, completed: 1, failed: 0 });
+        expect((yield* QueueBackend).time).toBeInstanceOf(Function);
+      });
+      return program.pipe(Effect.provide(sendEmail.pipe(Layer.provideMerge(MemoryBackend.layer))), Effect.scoped);
+    },
+    10_000,
+  );
 });

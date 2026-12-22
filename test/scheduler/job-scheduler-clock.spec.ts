@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { Effect, Exit, Fiber, Layer, Option, Schema, Scope, Stream } from 'effect';
 import { TestClock } from 'effect/testing';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
@@ -15,7 +15,7 @@ import { eventually } from '../support/job-test.util.ts';
  * The scheduler on the memory backend under `TestClock`: the store clock, the scheduler's sleeps and the worker's
  * waits all follow the test clock, so hours of schedule run in milliseconds and every fire time is exact.
  */
-const CLOCKED = Layer.mergeAll(MemoryBackend.layer, TestClock.layer());
+const CLOCKED = MemoryBackend.layer;
 
 const MINUTE = 60_000;
 
@@ -32,7 +32,7 @@ function makeQueue() {
 type ReportQueue = ReturnType<typeof makeQueue>;
 
 function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | Scope.Scope>) {
-  it(title, async () => await runTest(CLOCKED, body), 10_000);
+  it.effect(title, () => runTest(CLOCKED, body), 10_000);
 }
 
 function scheduledFor(firesAt: Date) {

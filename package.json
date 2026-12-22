@@ -14,9 +14,10 @@
     "src"
   ],
   "scripts": {
-    "test": "bun test",
-    "test:unit": "bun test src",
-    "test:e2e": "bun test test",
+    "test": "bun run --bun vitest run",
+    "test:unit": "bun run --bun vitest run src",
+    "test:e2e": "bun run --bun vitest run test",
+    "test:watch": "bun run --bun vitest",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "lint:fix": "bun run lint --fix",
@@ -34,6 +35,7 @@
     "@effect/platform-bun": "4.2.0",
     "@effect/platform-node": "4.2.0",
     "@effect/sql-pg": "4.2.0",
+    "@effect/vitest": "4.2.0",
     "@eslint/js": "^9.39.5",
     "@types/bun": "latest",
     "@vitest/eslint-plugin": "1.6.27",
@@ -47,6 +49,7 @@
     "prettier": "^3.9.10",
     "redis": "^6.3.1",
     "typescript": "~6.0.3",
-    "typescript-eslint": "^8.72.1"
+    "typescript-eslint": "^8.72.1",
+    "vitest": "5.1.2"
   }
 }

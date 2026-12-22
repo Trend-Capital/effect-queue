@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { generateJobId, invalidJobId, MAX_JOB_ID_LENGTH } from './job-id.util.ts';
 
 describe('generateJobId', () => {

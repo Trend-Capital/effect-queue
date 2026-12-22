@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { Effect, Exit, Option, Schema, Scope } from 'effect';
 import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import { JobState } from '../../src/job/job.type.ts';
@@ -49,7 +49,7 @@ function claimTimes(queue: TaskQueue, ids: ReadonlyArray<string>) {
 for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
   describe(`JobWorker ordering on ${backendName}`, () => {
     function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | Scope.Scope>, timeout = 15_000) {
-      it(title, async () => await runTest(backendLayer, body), timeout);
+      it.live(title, () => runTest(backendLayer, body), timeout);
     }
 
     describe('delays', () => {

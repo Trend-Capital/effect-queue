@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { Effect, Fiber, Layer, Option, Schedule, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
 import { Redis } from 'effect/persistence';
@@ -56,13 +56,13 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
       title: string,
       body: (queue: string, prefix: string) => Effect.Effect<void, unknown, QueueBackend | Redis.Redis | Scope.Scope>,
       timeout = 15_000,
-      run: typeof it | typeof it.failing = it,
+      run: typeof it.live = it.live,
     ) {
       run(
         title,
-        async () => {
+        () => {
           const queue = uniqueQueueName('redis-keys');
-          await runTest(layer, body(queue, `eq:{${queue}}:`));
+          return runTest(layer, body(queue, `eq:{${queue}}:`));
         },
         timeout,
       );
@@ -311,7 +311,7 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
     const Payload = Schema.Struct({ n: Schema.Number });
 
     function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | Redis.Redis | Scope.Scope>) {
-      it(title, async () => await runTest(layer, body), 30_000);
+      it.live(title, () => runTest(layer, body), 30_000);
     }
 
     test(

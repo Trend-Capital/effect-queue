@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { Effect, Exit, Fiber, Layer, Option, Ref, Schedule, Schema, Scope } from 'effect';
 import type { Duration } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
@@ -56,7 +56,7 @@ function awaitState(queue: EmailQueue, id: string, state: JobState, timeout: Dur
 for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
   describe(`JobWorker on ${backendName}`, () => {
     function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | Scope.Scope>, timeout = 15_000) {
-      it(title, async () => await runTest(backendLayer, body), timeout);
+      it.live(title, () => runTest(backendLayer, body), timeout);
     }
 
     test(
@@ -438,7 +438,7 @@ describe('JobWorker', () => {
     expect(() => JobWorker.run(queue, handler, { blockTimeout: 'soon' as never })).toThrow(RangeError);
   });
 
-  it('retries a settlement that fails transiently instead of running the handler again', async () => {
+  it.live('retries a settlement that fails transiently instead of running the handler again', () => {
     let failuresLeft = 2;
     // The memory backend, except that `complete` fails twice before going through.
     const FlakyBackend = Layer.effect(
@@ -451,7 +451,7 @@ describe('JobWorker', () => {
             : backend.complete(name, options),
       })),
     ).pipe(Layer.provide(MemoryBackend.layer));
-    await runTest(
+    return runTest(
       FlakyBackend,
       Effect.gen(function* () {
         const queue = makeQueue();

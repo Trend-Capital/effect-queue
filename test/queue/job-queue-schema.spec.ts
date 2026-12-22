@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { Effect, Option, Schema } from 'effect';
 import type { Scope } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
@@ -58,7 +58,7 @@ function makeOrderQueue() {
 }
 
 function onMemory(body: Effect.Effect<void, unknown, QueueBackend | Scope.Scope>) {
-  return async () => await runTest(MemoryBackend.layer, body);
+  return () => runTest(MemoryBackend.layer, body);
 }
 
 describe('JobQueue schemas', () => {
@@ -113,7 +113,7 @@ describe('JobQueue schemas', () => {
     ),
   );
 
-  it.each([
+  it.live.each([
     ['a string', Schema.String, 'hello'],
     ['an empty string', Schema.String, ''],
     ['zero', Schema.Number, 0],
@@ -127,9 +127,9 @@ describe('JobQueue schemas', () => {
     ['a record', Schema.Record(Schema.String, Schema.Number), { a: 1, b: 2 }],
   ] as ReadonlyArray<readonly [string, Schema.Codec<unknown, unknown>, unknown]>)(
     'round-trips %s as the whole payload',
-    async (_, schema, value) => {
+    ([, schema, value]) => {
       const queue = JobQueue.define({ name: uniqueQueueName('value-store'), payload: schema });
-      await runTest(
+      return runTest(
         MemoryBackend.layer,
         Effect.gen(function* () {
           const { id } = yield* queue.dispatch(value);
@@ -312,70 +312,70 @@ describe('JobQueue schemas', () => {
     ),
   );
 
-  it('encodes and decodes payloads and results as the stored strings', async () => {
+  it.effect('encodes and decodes payloads and results as the stored strings', () => {
     const queue = makeOrderQueue();
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const data = yield* queue.encodePayload(ORDER);
-        expect(typeof data).toBe('string');
-        expect((JSON.parse(data) as { placedAt: unknown }).placedAt).toBe('2026-02-28T23:59:59.999Z');
-        expect(yield* queue.decodePayload(data)).toEqual(ORDER);
+    return Effect.gen(function* () {
+      const data = yield* queue.encodePayload(ORDER);
+      expect(typeof data).toBe('string');
+      expect((JSON.parse(data) as { placedAt: unknown }).placedAt).toBe('2026-02-28T23:59:59.999Z');
+      expect(yield* queue.decodePayload(data)).toEqual(ORDER);
 
-        const invoice = { number: 'INV-1', issuedAt: new Date('2026-03-01T00:00:00Z'), lines: ['book-1'] };
-        const result = yield* queue.encodeResult(invoice);
-        expect(JSON.parse(result)).toEqual({
-          number: 'INV-1',
-          issuedAt: '2026-03-01T00:00:00.000Z',
-          lines: ['book-1'],
-        });
-        expect(yield* queue.decodeResult(result)).toEqual(invoice);
+      const invoice = { number: 'INV-1', issuedAt: new Date('2026-03-01T00:00:00Z'), lines: ['book-1'] };
+      const result = yield* queue.encodeResult(invoice);
+      expect(JSON.parse(result)).toEqual({
+        number: 'INV-1',
+        issuedAt: '2026-03-01T00:00:00.000Z',
+        lines: ['book-1'],
+      });
+      expect(yield* queue.decodeResult(result)).toEqual(invoice);
 
-        expect(Schema.isSchemaError(yield* Effect.flip(queue.decodePayload('not json')))).toBe(true);
-        expect(Schema.isSchemaError(yield* Effect.flip(queue.decodePayload('{"id":1}')))).toBe(true);
-        expect(Schema.isSchemaError(yield* Effect.flip(queue.decodeResult('{"number":7}')))).toBe(true);
-        expect(Schema.isSchemaError(yield* Effect.flip(queue.encodePayload({ id: 'x' } as unknown as Order)))).toBe(
-          true,
-        );
-        expect(
-          Schema.isSchemaError(yield* Effect.flip(queue.encodeResult({ number: 7 } as unknown as typeof Invoice.Type))),
-        ).toBe(true);
-      }),
-    );
+      expect(Schema.isSchemaError(yield* Effect.flip(queue.decodePayload('not json')))).toBe(true);
+      expect(Schema.isSchemaError(yield* Effect.flip(queue.decodePayload('{"id":1}')))).toBe(true);
+      expect(Schema.isSchemaError(yield* Effect.flip(queue.decodeResult('{"number":7}')))).toBe(true);
+      expect(Schema.isSchemaError(yield* Effect.flip(queue.encodePayload({ id: 'x' } as unknown as Order)))).toBe(true);
+      expect(
+        Schema.isSchemaError(yield* Effect.flip(queue.encodeResult({ number: 7 } as unknown as typeof Invoice.Type))),
+      ).toBe(true);
+    });
   });
 });
 
 for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
   describe(`JobQueue schemas on ${backendName}`, () => {
-    it('carries dates, bigints and unicode through the store, into the handler and back as a result', async () => {
-      await runTest(
-        backendLayer,
-        Effect.gen(function* () {
-          const queue = makeOrderQueue();
-          const seen: Array<Order> = [];
-          yield* JobWorker.run(
-            queue,
-            ({ payload }) =>
-              Effect.sync(() => {
-                seen.push(payload);
-                return { number: `INV-${payload.id}`, issuedAt: payload.placedAt, lines: [payload.customer.name] };
-              }),
-            FAST,
-          ).pipe(Effect.forkScoped);
-          const order: Order = { ...ORDER, note: UNICODE, customer: { name: UNICODE, tags: ['é', '😀', ''] } };
-          const [full, edge] = yield* queue.dispatchMany([{ payload: order }, { payload: EDGE_ORDER }]);
+    it.live(
+      'carries dates, bigints and unicode through the store, into the handler and back as a result',
+      () => {
+        return runTest(
+          backendLayer,
+          Effect.gen(function* () {
+            const queue = makeOrderQueue();
+            const seen: Array<Order> = [];
+            yield* JobWorker.run(
+              queue,
+              ({ payload }) =>
+                Effect.sync(() => {
+                  seen.push(payload);
+                  return { number: `INV-${payload.id}`, issuedAt: payload.placedAt, lines: [payload.customer.name] };
+                }),
+              FAST,
+            ).pipe(Effect.forkScoped);
+            const order: Order = { ...ORDER, note: UNICODE, customer: { name: UNICODE, tags: ['é', '😀', ''] } };
+            const [full, edge] = yield* queue.dispatchMany([{ payload: order }, { payload: EDGE_ORDER }]);
 
-          const job = yield* awaitState(queue, full?.id ?? '', JobState.COMPLETED);
-          expect(job.payload).toEqual(order);
-          expect(job.result).toEqual({ number: 'INV-42', issuedAt: order.placedAt, lines: [UNICODE] });
-          expect(job.result?.issuedAt).toBeInstanceOf(Date);
-          expect((yield* awaitState(queue, edge?.id ?? '', JobState.COMPLETED)).payload).toEqual(EDGE_ORDER);
-          expect(seen).toContainEqual(order);
-          expect(seen).toContainEqual(EDGE_ORDER);
+            const job = yield* awaitState(queue, full?.id ?? '', JobState.COMPLETED);
+            expect(job.payload).toEqual(order);
+            expect(job.result).toEqual({ number: 'INV-42', issuedAt: order.placedAt, lines: [UNICODE] });
+            expect(job.result?.issuedAt).toBeInstanceOf(Date);
+            expect((yield* awaitState(queue, edge?.id ?? '', JobState.COMPLETED)).payload).toEqual(EDGE_ORDER);
+            expect(seen).toContainEqual(order);
+            expect(seen).toContainEqual(EDGE_ORDER);
 
-          const completed = yield* queue.getJobs(JobState.COMPLETED);
-          expect(completed.map((listed) => listed.payload.id).sort()).toEqual([0, 42]);
-        }),
-      );
-    }, 15_000);
+            const completed = yield* queue.getJobs(JobState.COMPLETED);
+            expect(completed.map((listed) => listed.payload.id).sort()).toEqual([0, 42]);
+          }),
+        );
+      },
+      15_000,
+    );
   });
 }

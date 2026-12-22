@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { Cause, Data } from 'effect';
 import { describeCause } from './job-failure.util.ts';
 import { RetryLaterError, UnrecoverableError } from './job.error.ts';
@@ -22,7 +22,7 @@ describe('describeCause', () => {
 
   it('describes a tagged error without a message by its tag', () => {
     const reason = describeCause(Cause.fail(new RetryLaterError({ delay: '1 second' })));
-    expect(reason).toStartWith('RetryLaterError');
+    expect(reason).toMatch(/^RetryLaterError/);
   });
 
   it('describes a non-Error failure as JSON', () => {

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'bun:test';
-import { Effect, Fiber, Layer, Option, Stream } from 'effect';
+import { describe, expect, it } from '@effect/vitest';
+import { Effect, Fiber, Option, Stream } from 'effect';
 import { TestClock } from 'effect/testing';
 import { backendConformance } from './backend.conformance.ts';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
@@ -24,10 +24,10 @@ function newJob(id: string, overrides: Partial<NewJob> = {}): NewJob {
 
 describe('memory backend on TestClock', () => {
   // The test clock starts at 0 and only moves when a test adjusts it: nothing here sleeps for real.
-  const layer = Layer.merge(MemoryBackend.layer, TestClock.layer());
+  const layer = MemoryBackend.layer;
 
   function test(title: string, body: (queue: string) => Effect.Effect<void, unknown, QueueBackend>) {
-    it(title, async () => await runTest(layer, body(uniqueQueueName('memory-clock'))), 5_000);
+    it.effect(title, () => runTest(layer, body(uniqueQueueName('memory-clock'))), 5_000);
   }
 
   test('reads the test clock as the store clock', (queue) =>
@@ -188,26 +188,28 @@ describe('memory backend on TestClock', () => {
 });
 
 describe('memory backend state', () => {
-  it('lives in the layer, so two layers share nothing', async () => {
-    const queue = uniqueQueueName('memory-state');
-    const addOne = Effect.gen(function* () {
-      const backend = yield* QueueBackend;
-      const [result] = yield* backend.add(queue, [newJob('a')]);
-      yield* backend.pause(queue);
-      return { isDuplicate: result?.isDuplicate, counts: yield* backend.getCounts(queue) };
-    });
-    const first = await Effect.runPromise(addOne.pipe(Effect.provide(MemoryBackend.layer)));
-    const second = await Effect.runPromise(addOne.pipe(Effect.provide(MemoryBackend.layer)));
-    expect(first).toEqual({
-      isDuplicate: false,
-      counts: { waiting: 1, delayed: 0, active: 0, completed: 0, failed: 0 },
-    });
-    expect(second).toEqual(first);
-  });
+  it.live('lives in the layer, so two layers share nothing', () =>
+    Effect.gen(function* () {
+      const queue = uniqueQueueName('memory-state');
+      const addOne = Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const [result] = yield* backend.add(queue, [newJob('a')]);
+        yield* backend.pause(queue);
+        return { isDuplicate: result?.isDuplicate, counts: yield* backend.getCounts(queue) };
+      });
+      const first = yield* addOne.pipe(Effect.provide(MemoryBackend.layer));
+      const second = yield* addOne.pipe(Effect.provide(MemoryBackend.layer));
+      expect(first).toEqual({
+        isDuplicate: false,
+        counts: { waiting: 1, delayed: 0, active: 0, completed: 0, failed: 0 },
+      });
+      expect(second).toEqual(first);
+    }),
+  );
 
-  it('is shared by everything built on one layer', async () => {
+  it.live('is shared by everything built on one layer', () => {
     const queue = uniqueQueueName('memory-state');
-    await runTest(
+    return runTest(
       MemoryBackend.layer,
       Effect.gen(function* () {
         const producer = yield* QueueBackend;

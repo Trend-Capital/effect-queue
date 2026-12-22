@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { Duration, Effect, Option, Schema } from 'effect';
 import type { Scope } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
@@ -20,7 +20,7 @@ function makeQueue(defaults?: JobDefaults) {
 }
 
 function onMemory(body: Effect.Effect<void, unknown, QueueBackend | Scope.Scope>) {
-  return async () => await runTest(MemoryBackend.layer, body);
+  return () => runTest(MemoryBackend.layer, body);
 }
 
 function dispatched(queue: ReturnType<typeof makeQueue>, options?: DispatchOptions) {
@@ -60,7 +60,7 @@ describe('JobQueue', () => {
     expect(JobQueue.define({ name, payload: Payload }).name).toBe(name);
   });
 
-  it.each([
+  it.live.each<readonly [string, DispatchOptions]>([
     ['an unparseable delay', { delay: 'soon' as never }],
     ['a negative delay', { delay: -5 }],
     ['a fractional priority', { priority: 1.5 }],
@@ -71,9 +71,9 @@ describe('JobQueue', () => {
     ['a job id with a lone surrogate', { jobId: 'a\ud800' }],
     ['a job id with a NUL character', { jobId: 'a\u0000b' }],
     ['a job id over 512 characters', { jobId: 'j'.repeat(513) }],
-  ])('fails dispatch with InvalidJobOptionsError for %s, storing nothing', async (_, options) => {
+  ])('fails dispatch with InvalidJobOptionsError for %s, storing nothing', ([, options]) => {
     const queue = makeQueue();
-    await runTest(
+    return runTest(
       MemoryBackend.layer,
       Effect.gen(function* () {
         const error = yield* Effect.flip(queue.dispatch({ n: 1 }, options));
@@ -84,9 +84,9 @@ describe('JobQueue', () => {
     );
   });
 
-  it('rounds a fractional delay up to whole milliseconds', async () => {
+  it.live('rounds a fractional delay up to whole milliseconds', () => {
     const queue = makeQueue();
-    await runTest(
+    return runTest(
       MemoryBackend.layer,
       Effect.gen(function* () {
         const { id } = yield* queue.dispatch({ n: 1 }, { delay: 10.2 });
@@ -115,7 +115,7 @@ describe('JobQueue', () => {
     expect(() => JobQueue.define({ name: 'bad-defaults', payload: Payload, defaults })).toThrow(/bad-defaults/);
   });
 
-  it.each([
+  it.live.each<readonly [string, DispatchOptions]>([
     ['a negative priority', { priority: -1 }],
     ['a priority above the maximum', { priority: MAX_PRIORITY + 1 }],
     ['a NaN priority', { priority: Number.NaN }],
@@ -130,9 +130,9 @@ describe('JobQueue', () => {
     ['jitter above 1', { backoff: { type: 'fixed' as const, delay: 100, jitter: 1.1 } }],
     ['a negative retention count', { removeOnComplete: { count: -1 } }],
     ['a negative retention age', { removeOnFail: { age: -1 } }],
-  ])('fails dispatch with InvalidJobOptionsError for %s, storing nothing', async (_, options) => {
+  ])('fails dispatch with InvalidJobOptionsError for %s, storing nothing', ([, options]) => {
     const queue = makeQueue();
-    await runTest(
+    return runTest(
       MemoryBackend.layer,
       Effect.gen(function* () {
         const error = yield* Effect.flip(queue.dispatch({ n: 1 }, options));

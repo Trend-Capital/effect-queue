@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { Effect, Exit, Layer, Option, Schema, Scope } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
@@ -36,7 +36,7 @@ function abandon(queue: TaskQueue, count = 1, lockMs = 60) {
 for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
   describe(`JobWorker locks on ${backendName}`, () => {
     function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | Scope.Scope>, timeout = 15_000) {
-      it(title, async () => await runTest(backendLayer, body), timeout);
+      it.live(title, () => runTest(backendLayer, body), timeout);
     }
 
     describe('lost locks', () => {
@@ -406,7 +406,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
 
 describe('JobWorker lock renewal', () => {
   function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | Scope.Scope>, timeout = 15_000) {
-    it(title, async () => await runTest(MemoryBackend.layer, body), timeout);
+    it.live(title, () => runTest(MemoryBackend.layer, body), timeout);
   }
 
   test(

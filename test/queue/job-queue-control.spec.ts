@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { Effect, Fiber, Option, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
@@ -24,7 +24,7 @@ function makeQueue(name = uniqueQueueName('number-double')) {
 type NumberQueue = ReturnType<typeof makeQueue>;
 
 function onMemory(body: Effect.Effect<void, unknown, QueueBackend | Scope.Scope>) {
-  return async () => await runTest(MemoryBackend.layer, body);
+  return () => runTest(MemoryBackend.layer, body);
 }
 
 /** Claims the next job straight from the backend, as a worker would, and returns its id. */
@@ -60,7 +60,7 @@ function failNext(queue: NumberQueue, reason: string) {
 for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
   describe(`JobQueue on ${backendName}`, () => {
     function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | Scope.Scope>, timeout = 15_000) {
-      it(title, async () => await runTest(backendLayer, body), timeout);
+      it.live(title, () => runTest(backendLayer, body), timeout);
     }
 
     test(
@@ -449,16 +449,18 @@ describe('JobQueue controls', () => {
     ),
   );
 
-  it('keeps no state of its own between backends', async () => {
-    const queue = makeQueue();
-    const dispatchOnFreshBackend = Effect.gen(function* () {
-      const result = yield* queue.dispatch({ n: 1 }, { jobId: 'only-once' });
-      return { result, counts: yield* queue.getCounts() };
-    }).pipe(Effect.provide(MemoryBackend.layer));
-    const [first, second] = await Effect.runPromise(Effect.all([dispatchOnFreshBackend, dispatchOnFreshBackend]));
-    expect(first.result).toEqual({ id: 'only-once', isDuplicate: false });
-    expect(second.result).toEqual({ id: 'only-once', isDuplicate: false });
-    expect(first.counts).toEqual({ ...EMPTY, waiting: 1 });
-    expect(second.counts).toEqual({ ...EMPTY, waiting: 1 });
-  });
+  it.live('keeps no state of its own between backends', () =>
+    Effect.gen(function* () {
+      const queue = makeQueue();
+      const dispatchOnFreshBackend = Effect.gen(function* () {
+        const result = yield* queue.dispatch({ n: 1 }, { jobId: 'only-once' });
+        return { result, counts: yield* queue.getCounts() };
+      }).pipe(Effect.provide(MemoryBackend.layer));
+      const [first, second] = yield* Effect.all([dispatchOnFreshBackend, dispatchOnFreshBackend]);
+      expect(first.result).toEqual({ id: 'only-once', isDuplicate: false });
+      expect(second.result).toEqual({ id: 'only-once', isDuplicate: false });
+      expect(first.counts).toEqual({ ...EMPTY, waiting: 1 });
+      expect(second.counts).toEqual({ ...EMPTY, waiting: 1 });
+    }),
+  );
 });

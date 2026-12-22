@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { Duration, Effect, Fiber, Option, Stream } from 'effect';
 import type { Layer } from 'effect';
 import { LockLostError, QueueBackend } from '../../src/backend/queue-backend.service.ts';
@@ -167,7 +167,7 @@ function timeWait<E>(waiter: Waiter, timeoutMs: number, trigger: Effect.Effect<u
  */
 export function backendConformance(name: string, layer: Layer.Layer<QueueBackend, unknown>): void {
   function test(title: string, body: (queue: string) => Effect.Effect<void, unknown, QueueBackend>, timeout = 10_000) {
-    it(title, async () => await runTest(layer, body(uniqueQueueName(name))), timeout);
+    it.live(title, () => runTest(layer, body(uniqueQueueName(name))), timeout);
   }
 
   describe(`${name} backend`, () => {

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from '@effect/vitest';
 import { Effect, Exit, Schema, Scope } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
@@ -51,7 +51,7 @@ function unreliable(isDown: () => boolean) {
 
 describe('JobWorker resilience', () => {
   function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | Scope.Scope>, timeout = 20_000) {
-    it(title, async () => await runTest(MemoryBackend.layer, body), timeout);
+    it.live(title, () => runTest(MemoryBackend.layer, body), timeout);
   }
 
   test(

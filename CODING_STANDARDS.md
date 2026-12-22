@@ -53,3 +53,9 @@ Conventions that lint and the type checker do not enforce.
   unit tests for pure logic.
 - **Each test uses its own queue name** (`uniqueQueueName`), so tests can share a Redis.
 - **Test names are present tense**: `it('retries a failing handler, then completes', ...)`.
+- **A test is an Effect.** Tests are Vitest through `@effect/vitest`: `it.live(title, () => runTest(layer, body))` for
+  real time and real stores, `it.effect` when the test drives `TestClock`. `runTest` builds the layer for that test
+  and closes the body's scope before the layer's. Plain `it` is for tests with no Effect in them.
+- **Wait on state, not on time.** Poll with `eventually` or `awaitState` instead of sleeping, and leave real margin
+  (hundreds of milliseconds) wherever a test does measure an interval. Files run one at a time because some of these tests
+  still measure short intervals.

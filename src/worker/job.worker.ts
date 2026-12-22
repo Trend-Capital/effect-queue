@@ -262,7 +262,10 @@ export function run<P extends Schema.Constraint, Res extends Schema.Constraint, 
           Effect.annotateLogs({ ...annotations, jobId: record.id }),
           Effect.ensuring(
             Effect.suspend(() => {
-              inFlight.delete(record.id);
+              // Only its own entry: this worker may have claimed the job again since, after this claim's lock lapsed.
+              if (inFlight.get(record.id) === job) {
+                inFlight.delete(record.id);
+              }
               return slots.release(1);
             }),
           ),
@@ -349,6 +352,18 @@ export function run<P extends Schema.Constraint, Res extends Schema.Constraint, 
 
       const startJob = (record: JobRecord, token: string) =>
         Effect.gen(function* () {
+          const earlier = inFlight.get(record.id);
+          if (earlier !== undefined) {
+            // The store gave this worker a job it still runs: the earlier claim's lock lapsed, and the renewal that
+            // would have said so has not run or could not reach the store. That handler no longer owns the job.
+            earlier.isLockLost = true;
+            yield* Effect.logWarning('Claimed a job this worker was still running; interrupting the earlier run').pipe(
+              Effect.annotateLogs({ ...annotations, jobId: record.id }),
+            );
+            if (earlier.fiber !== undefined) {
+              yield* Fiber.interrupt(earlier.fiber).pipe(Effect.forkDetach);
+            }
+          }
           const job: InFlight = { id: record.id, token, isLockLost: false, fiber: undefined };
           inFlight.set(record.id, job);
           job.fiber = yield* FiberSet.run(jobFibers, processJob(record, token, job));

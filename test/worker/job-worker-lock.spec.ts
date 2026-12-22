@@ -161,6 +161,67 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
       );
 
       test(
+        'interrupts its earlier handler when it claims again a job it lost, frees that slot, and keeps the new lock renewed',
+        Effect.gen(function* () {
+          const queue = makeQueue();
+          let isRenewalDown = false;
+          let starts = 0;
+          let interrupted = 0;
+          const flaky = yield* wrapBackend((backend) => ({
+            extendLocks: (name, locks, lockMs) =>
+              Effect.suspend(() =>
+                isRenewalDown
+                  ? Effect.fail(new QueueBackendError({ message: 'cannot renew' }))
+                  : backend.extendLocks(name, locks, lockMs),
+              ),
+          }));
+          yield* JobWorker.run(
+            queue,
+            ({ payload }) =>
+              Effect.suspend(() => {
+                if (payload.label !== 'lost') {
+                  return Effect.succeed(payload.label);
+                }
+                // The first run never ends by itself; the second outlives its lock three times over.
+                return ++starts === 1
+                  ? Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => interrupted++)))
+                  : Effect.as(Effect.sleep('1200 millis'), 'second run');
+              }),
+            { ...FAST, concurrency: 2, lockDuration: '400 millis' },
+          ).pipe(Effect.provideService(QueueBackend, flaky), Effect.forkScoped);
+          const { id } = yield* queue.dispatch({ label: 'lost' });
+          yield* eventually(
+            Effect.sync(() => starts),
+            (count) => count === 1,
+          );
+          isRenewalDown = true;
+          // The lock lapses, the worker's own sweep requeues the job, and the worker claims it with its free slot.
+          yield* eventually(
+            Effect.sync(() => starts),
+            (count) => count === 2,
+          );
+          isRenewalDown = false;
+          yield* eventually(
+            Effect.sync(() => interrupted),
+            (count) => count === 1,
+          );
+
+          // Both slots would be taken if the earlier handler still held one.
+          const other = yield* queue.dispatch({ label: 'other' });
+          expect((yield* awaitState(queue, other.id, JobState.COMPLETED, '1 second')).result).toBe('other');
+          expect(Option.getOrThrow(yield* queue.getJob(id)).state).toBe(JobState.ACTIVE);
+
+          const job = yield* awaitState(queue, id, JobState.COMPLETED);
+          expect(job.result).toBe('second run');
+          // Stalled once, by the failed renewals. The second claim's lock was renewed until its handler finished.
+          expect(job.stalledCount).toBe(1);
+          expect(job.attemptsStarted).toBe(2);
+          expect(starts).toBe(2);
+          expect(interrupted).toBe(1);
+        }),
+      );
+
+      test(
         'renews the lock of every job running at once',
         Effect.gen(function* () {
           const queue = makeQueue();

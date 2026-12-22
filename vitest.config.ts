@@ -37,6 +37,10 @@ export default defineConfig({
       },
       {
         extends: true,
+        test: { name: 'nestjs', include: ['packages/nestjs/{src,test}/**/*.spec.ts'], sequence: { groupOrder: 1 } },
+      },
+      {
+        extends: true,
         plugins: isBaseline ? [] : [upstreamSuite()],
         test: {
           name: 'upstream',

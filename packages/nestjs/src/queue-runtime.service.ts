@@ -1,0 +1,64 @@
+import { Logger as NestLogger } from '@nestjs/common';
+import type { OnApplicationShutdown } from '@nestjs/common';
+import { Cause, Layer, Logger, ManagedRuntime, References } from 'effect';
+import type { Context, Effect, Fiber } from 'effect';
+import type { QueueBackend } from 'effect-queue';
+
+/** The library's logs through Nest's logger, so they end up wherever the app's own do. */
+const nestLogger = Logger.make<unknown, void>(({ cause, fiber, logLevel, message }) => {
+  const logger = new NestLogger('EffectQueue');
+  const parts = (Array.isArray(message) ? message : [message]).map((part: unknown) =>
+    typeof part === 'string' ? part : part instanceof Error ? (part.stack ?? part.message) : JSON.stringify(part),
+  );
+  const annotations = Object.entries(fiber.getRef(References.CurrentLogAnnotations)).map(
+    ([key, value]) => `${key}=${typeof value === 'string' ? value : JSON.stringify(value)}`,
+  );
+  const reason = cause.reasons.length === 0 ? [] : [Cause.pretty(cause)];
+  const text = [...parts, ...annotations, ...reason].join(' ');
+  switch (logLevel) {
+    case 'Fatal':
+      return logger.fatal(text);
+    case 'Error':
+      return logger.error(text);
+    case 'Warn':
+      return logger.warn(text);
+    case 'Debug':
+      return logger.debug(text);
+    case 'Trace':
+      return logger.verbose(text);
+    default:
+      return logger.log(text);
+  }
+});
+
+/** The queue's storage, connected once per app and shared by its queues and workers. */
+export class QueueRuntime implements OnApplicationShutdown {
+  private constructor(
+    private readonly runtime: ManagedRuntime.ManagedRuntime<QueueBackend, unknown>,
+    public readonly context: Context.Context<QueueBackend>,
+  ) {}
+
+  /** Connects to the store. Rejects, which stops the app from starting, if it cannot. */
+  public static async make(backend: Layer.Layer<QueueBackend, unknown>): Promise<QueueRuntime> {
+    const runtime = ManagedRuntime.make(Layer.provideMerge(backend, Logger.layer([nestLogger])));
+    try {
+      return new QueueRuntime(runtime, await runtime.context());
+    } catch (error) {
+      await runtime.dispose();
+      throw error;
+    }
+  }
+
+  public async run<A, E>(effect: Effect.Effect<A, E, QueueBackend>): Promise<A> {
+    return await this.runtime.runPromise(effect);
+  }
+
+  public fork<A, E>(effect: Effect.Effect<A, E, QueueBackend>): Fiber.Fiber<A, unknown> {
+    return this.runtime.runFork(effect);
+  }
+
+  /** The last of Nest's shutdown hooks: until then, services that are being destroyed can still dispatch. */
+  public async onApplicationShutdown(): Promise<void> {
+    await this.runtime.dispose();
+  }
+}

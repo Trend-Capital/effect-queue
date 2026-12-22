@@ -1,0 +1,127 @@
+# @effect-queue/nestjs
+
+[effect-queue](../effect-queue/README.md) in a NestJS app: injectable queues with promises, a class per job type, and
+workers that start and stop with the app. For Nest 11 and 12, with Effect 4.
+
+## Define the jobs
+
+```ts
+// work.queue.ts
+import { Schema } from 'effect';
+import { JobQueue, JobType } from 'effect-queue';
+
+export const LeadProcess = JobType.define({
+  name: 'lead-process',
+  payload: Schema.Struct({ leadId: Schema.Number }),
+  defaults: { attempts: 4, priority: 100 },
+});
+
+export const Work = JobQueue.group({ name: 'work', jobs: [LeadProcess] });
+```
+
+The adapter works with groups. For a single kind of job, make a group of one.
+
+## Connect and dispatch
+
+```ts
+import { NodeRedis } from '@effect/platform-node';
+import { EffectQueueModule, InjectQueue } from '@effect-queue/nestjs';
+import type { PromiseQueue } from '@effect-queue/nestjs';
+import { RedisBackend } from 'effect-queue/redis';
+
+@Module({
+  imports: [
+    EffectQueueModule.forRootAsync({
+      imports: [ConfigModule],
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) => ({
+        backend: RedisBackend.layer().pipe(Layer.provide(NodeRedis.layer({ url: config.redisUrl }))),
+      }),
+    }),
+    EffectQueueModule.forFeature([Work]),
+  ],
+  providers: [LeadService],
+})
+export class AppModule {}
+
+@Injectable()
+export class LeadService {
+  constructor(@InjectQueue(Work) private readonly queue: PromiseQueue<typeof Work>) {}
+
+  public async submit(leadId: number): Promise<void> {
+    await this.queue.dispatch(LeadProcess, { leadId }, { jobId: `lead-${leadId}` });
+  }
+}
+```
+
+`forRoot({ backend })` takes the options directly. The app connects as it starts, and fails to start if it cannot.
+
+## Process
+
+```ts
+import { Processor } from '@effect-queue/nestjs';
+import type { JobProcessor, JobWrapper, ProcessorJob } from '@effect-queue/nestjs';
+
+@Injectable()
+@Processor(LeadProcess)
+export class LeadProcessor implements JobProcessor<typeof LeadProcess> {
+  constructor(private readonly leads: LeadService) {}
+
+  public async process({ payload, signal }: ProcessorJob<typeof LeadProcess>): Promise<void> {
+    await this.leads.process(payload.leadId, { signal });
+  }
+
+  // Optional: how long to wait before a retry. Undefined uses the job's own backoff.
+  public backoff({ attempt }: ProcessorJob<typeof LeadProcess>): number {
+    return 5_000 * 3 ** attempt;
+  }
+}
+
+@Module({
+  imports: [EffectQueueModule.worker(Work, { processors: [LeadProcessor], around: JobLogger, concurrency: 6 })],
+  providers: [LeadProcessor, JobLogger],
+})
+export class WorkerModule {}
+```
+
+- Resolving completes the job and rejecting retries it. Throw `UnrecoverableError` to fail it at once, or
+  `RetryLaterError` to put it back without counting the attempt.
+- List every processor in `processors` **and** in some module's `providers`. The app does not start if a job type has no
+  processor, or if a processor is missing its decorator, not provided, or request-scoped.
+- `around` is an injectable class that wraps every job, for shared logging and the like:
+
+  ```ts
+  @Injectable()
+  export class JobLogger implements JobWrapper {
+    public async around<Result>(job: ProcessorJob<AnyJobType>, next: () => Promise<Result>): Promise<Result> {
+      const startedAt = Date.now();
+      try {
+        return await next();
+      } finally {
+        this.logger.log(`${job.name} ${job.id} took ${Date.now() - startedAt} ms`);
+      }
+    }
+  }
+  ```
+
+- The other worker options (`lockDuration`, `limiter`, `timeout`, ...) are those of `JobWorker`.
+
+## Shutdown
+
+Call `app.enableShutdownHooks()` for this to happen on a signal. The worker is the first thing to stop, before any
+module's `onModuleDestroy`, so jobs in progress keep their database. It claims no more jobs and waits up to
+`shutdownTimeout` (30 s). Set that below the time your platform gives a process to exit: Kubernetes' default is 30 s too.
+
+A promise cannot be stopped from outside. When `shutdownTimeout` or `timeout` runs out, or the job's lock is lost, the
+job is put back or retried and `signal` is aborted, but code that ignores the signal runs on.
+
+## Test
+
+Use the memory backend, or replace a queue: `overrideProvider(getQueueToken(Work)).useValue(stub)`.
+
+## Good to know
+
+- The library's own logs go to Nest's `Logger`, under the context `EffectQueue`.
+- Dispatches are not linked to spans made with OpenTelemetry outside Effect.
+- For cron, dispatch from `@nestjs/schedule` with a fixed `jobId`. A tick is then skipped while the last job still
+  exists, so give the job type `removeOnComplete: true` and `removeOnFail: true`.

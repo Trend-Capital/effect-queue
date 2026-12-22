@@ -1,0 +1,81 @@
+import { Inject } from '@nestjs/common';
+import { Effect, Option, Stream } from 'effect';
+import type {
+  AddResult,
+  DispatchOptions,
+  GroupDispatchItem,
+  GroupJob,
+  JobCounts,
+  JobQueueGroup,
+  JobState,
+  QueueBackend,
+  QueueEvent,
+  RemoveResult,
+} from 'effect-queue';
+import type { AnyJobType } from './job-processor.type.ts';
+import type { QueueRuntime } from './queue-runtime.service.ts';
+
+/** The job types of a group. */
+export type JobTypeOf<Group> = Group extends JobQueueGroup<infer T> ? T : never;
+
+/**
+ * A queue as Nest code uses it: `JobQueueGroup` with promises. Rejections are the library's own errors
+ * (`InvalidJobOptionsError`, `SchemaError`, `QueueBackendError`). Write it as `PromiseQueue<typeof Work>`.
+ */
+export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>, AnyJobType>> = {
+  readonly name: string;
+  readonly dispatch: <U extends T>(
+    type: U,
+    payload: U['payload']['Type'],
+    options?: DispatchOptions,
+  ) => Promise<AddResult>;
+  /** Adds many jobs in one atomic call. */
+  readonly dispatchMany: (items: ReadonlyArray<GroupDispatchItem<T>>) => Promise<ReadonlyArray<AddResult>>;
+  readonly getJob: (id: string) => Promise<GroupJob<T> | undefined>;
+  readonly getJobs: (
+    state: JobState,
+    page?: { readonly offset?: number; readonly limit?: number },
+  ) => Promise<ReadonlyArray<GroupJob<T>>>;
+  readonly getCounts: () => Promise<JobCounts>;
+  readonly pause: () => Promise<void>;
+  readonly resume: () => Promise<void>;
+  readonly isPaused: () => Promise<boolean>;
+  readonly remove: (id: string) => Promise<RemoveResult>;
+  readonly retryJob: (id: string) => Promise<boolean>;
+  /** The queue's events from now on, or from after an event id. Leaving the `for await` loop ends the stream. */
+  readonly events: (options?: { readonly after?: string | undefined }) => AsyncIterable<QueueEvent>;
+  /** Deletes every job and setting of this queue. */
+  readonly obliterate: () => Promise<void>;
+};
+
+export function makePromiseQueue<T extends AnyJobType>(
+  group: JobQueueGroup<T>,
+  runtime: QueueRuntime,
+): PromiseQueue<JobQueueGroup<T>, T> {
+  const run = async <A, E>(effect: Effect.Effect<A, E, QueueBackend>) => await runtime.run(effect);
+  return {
+    name: group.name,
+    dispatch: async (type, payload, options) => await run(group.dispatch(type, payload, options)),
+    dispatchMany: async (items) => await run(group.dispatchMany(items)),
+    getJob: async (id) => await run(Effect.map(group.getJob(id), Option.getOrUndefined)),
+    getJobs: async (state, page) => await run(group.getJobs(state, page)),
+    getCounts: async () => await run(group.getCounts()),
+    pause: async () => await run(group.pause()),
+    resume: async () => await run(group.resume()),
+    isPaused: async () => await run(group.isPaused()),
+    remove: async (id) => await run(group.remove(id)),
+    retryJob: async (id) => await run(group.retryJob(id)),
+    events: (options) => Stream.toAsyncIterableWith(group.events(options), runtime.context),
+    obliterate: async () => await run(group.obliterate()),
+  };
+}
+
+/** The injection token of a group's `PromiseQueue`, to override it in a test. */
+export function getQueueToken(group: { readonly name: string }): string {
+  return `EffectQueue:${group.name}`;
+}
+
+/** Injects the `PromiseQueue` of a group registered with `EffectQueueModule.forFeature`. */
+export function InjectQueue(group: { readonly name: string }): ParameterDecorator & PropertyDecorator {
+  return Inject(getQueueToken(group));
+}

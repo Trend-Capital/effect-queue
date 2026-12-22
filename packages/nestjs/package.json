@@ -1,0 +1,33 @@
+{
+  "name": "@effect-queue/nestjs",
+  "version": "0.0.0",
+  "description": "NestJS adapter for effect-queue: injectable queues, processor classes and workers tied to the app's lifecycle",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@nestjs/common": "^11.0.0 || ^12.0.0",
+    "@nestjs/core": "^11.0.0 || ^12.0.0",
+    "effect": "^4.2.0",
+    "effect-queue": "workspace:^"
+  },
+  "devDependencies": {
+    "@effect/platform-node": "4.2.0",
+    "@nestjs/common": "^12.7.6",
+    "@nestjs/core": "^12.7.6",
+    "@nestjs/testing": "^12.7.6",
+    "effect": "^4.2.0",
+    "effect-queue": "workspace:*",
+    "redis": "^6.3.1",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2"
+  }
+}

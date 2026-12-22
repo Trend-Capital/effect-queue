@@ -1,0 +1,354 @@
+import { NodeRedis } from '@effect/platform-node';
+import { Inject, Injectable, Logger, Module, Scope } from '@nestjs/common';
+import type { DynamicModule, OnModuleDestroy, Provider } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import { Effect, Layer, Schema } from 'effect';
+import {
+  JobQueue,
+  JobState,
+  JobType,
+  MemoryBackend,
+  QueueBackend,
+  QueueBackendError,
+  RetryLaterError,
+  UnrecoverableError,
+} from 'effect-queue';
+import type { JobQueueGroup } from 'effect-queue';
+import { RedisBackend } from 'effect-queue/redis';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { EffectQueueModule, getQueueToken, InjectQueue, Processor } from '../src/index.ts';
+import type { AnyJobType, JobProcessor, JobWrapper, ProcessorJob, PromiseQueue } from '../src/index.ts';
+
+const LeadProcess = JobType.define({
+  name: 'lead-process',
+  payload: Schema.Struct({ leadId: Schema.Number, kind: Schema.optional(Schema.String) }),
+  result: Schema.String,
+  defaults: { attempts: 3, backoff: { type: 'fixed', delay: 10 } },
+});
+const ClickCheck = JobType.define({ name: 'click-check', payload: Schema.Struct({ clickId: Schema.String }) });
+
+const REDIS_URL = process.env['REDIS_URL'] ?? 'redis://localhost:56390';
+const BACKENDS = {
+  memory: MemoryBackend.layer,
+  NodeRedis: RedisBackend.layer().pipe(Layer.provide(NodeRedis.layer({ url: REDIS_URL }))),
+} as const;
+const FAST = { blockTimeout: '200 millis', stalledInterval: '100 millis' } as const;
+
+const makeWork = () => JobQueue.group({ name: `nest-${crypto.randomUUID()}`, jobs: [LeadProcess, ClickCheck] });
+type Work = ReturnType<typeof makeWork>;
+
+const LOG = Symbol('log');
+type Log = Array<string>;
+
+@Injectable()
+@Processor(LeadProcess)
+class LeadProcessor implements JobProcessor<typeof LeadProcess> {
+  constructor(@Inject(LOG) private readonly log: Log) {}
+
+  public async process(job: ProcessorJob<typeof LeadProcess>): Promise<string> {
+    const { attempt, payload } = job;
+    this.log.push(`lead ${payload.leadId} attempt ${attempt} of ${job.maxAttempts}`);
+    switch (payload.kind) {
+      case 'flaky':
+        if (attempt < 3) {
+          throw new Error('flaky');
+        }
+        break;
+      case 'broken':
+        throw new UnrecoverableError({ message: 'broken for good' });
+      case 'later':
+        if (this.log.filter((line) => line.startsWith('lead')).length === 1) {
+          throw new RetryLaterError({ delay: 10 });
+        }
+        break;
+      case 'slow':
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        break;
+      case 'stuck':
+        await new Promise<void>((resolve) => job.signal.addEventListener('abort', () => resolve()));
+        this.log.push('aborted');
+        break;
+    }
+    await job.updateProgress({ sold: payload.leadId });
+    this.log.push(`lead ${payload.leadId} done`);
+    return `sold ${payload.leadId}`;
+  }
+
+  public backoff(job: ProcessorJob<typeof LeadProcess>, error: unknown): number {
+    this.log.push(`backoff ${job.attempt} ${error instanceof Error ? error.message : ''}`);
+    return 5;
+  }
+}
+
+@Injectable()
+@Processor(ClickCheck)
+class ClickProcessor implements JobProcessor<typeof ClickCheck> {
+  public async process(): Promise<void> {}
+}
+
+@Injectable()
+class JobLogger implements JobWrapper {
+  constructor(@Inject(LOG) private readonly log: Log) {}
+
+  public async around<Result>(job: ProcessorJob<AnyJobType>, next: () => Promise<Result>): Promise<Result> {
+    try {
+      return await next();
+    } finally {
+      this.log.push(`around ${job.name} of ${job.queueName.slice(0, 5)}`);
+    }
+  }
+}
+
+type App = { readonly close: () => Promise<void> };
+const apps: Array<App> = [];
+
+afterEach(async () => {
+  await Promise.all(apps.splice(0).map(async (app) => await app.close()));
+});
+
+/** An app with the lead and click processors as providers of one module, next to `imports` and `providers`. */
+async function startApp(options: {
+  readonly backend?: Layer.Layer<QueueBackend, unknown>;
+  readonly imports: ReadonlyArray<DynamicModule>;
+  readonly providers?: ReadonlyArray<Provider>;
+}) {
+  const log: Log = [];
+  class AppModule {}
+  Module({
+    imports: [EffectQueueModule.forRoot({ backend: options.backend ?? MemoryBackend.layer }), ...options.imports],
+    providers: [
+      { provide: LOG, useValue: log },
+      LeadProcessor,
+      ClickProcessor,
+      JobLogger,
+      ...(options.providers ?? []),
+    ],
+  })(AppModule);
+  const module = await Test.createTestingModule({ imports: [AppModule] })
+    .setLogger(new Logger())
+    .compile();
+  const app = await module.init();
+  apps.push(app);
+  return { app, log, queueOf: (work: Work) => app.get<PromiseQueue<Work>>(getQueueToken(work), { strict: false }) };
+}
+
+function workerOf(work: Work, options: Partial<Parameters<typeof EffectQueueModule.worker>[1]> = {}): DynamicModule {
+  return EffectQueueModule.worker(work, { processors: [LeadProcessor, ClickProcessor], ...FAST, ...options });
+}
+
+for (const [backendName, backend] of Object.entries(BACKENDS)) {
+  describe(`EffectQueueModule on ${backendName}`, () => {
+    async function start(options: Partial<Parameters<typeof EffectQueueModule.worker>[1]> = {}) {
+      const work = makeWork();
+      const started = await startApp({
+        backend,
+        imports: [EffectQueueModule.forFeature([work]), workerOf(work, options)],
+      });
+      return { ...started, work, queue: started.queueOf(work) };
+    }
+
+    async function settled(queue: PromiseQueue<Work>, id: string) {
+      return await vi.waitFor(async () => {
+        const job = await queue.getJob(id);
+        expect([JobState.COMPLETED, JobState.FAILED]).toContain(job?.state);
+        return job;
+      }, 5_000);
+    }
+
+    it('runs a dispatched job in its injected processor and stores the result and progress', async () => {
+      const { log, queue } = await start();
+      const { id } = await queue.dispatch(LeadProcess, { leadId: 1 });
+      const click = await queue.dispatch(ClickCheck, { clickId: 'c' });
+      const job = await settled(queue, id);
+      expect(job).toMatchObject({ name: 'lead-process', result: 'sold 1', progress: { sold: 1 }, attemptsMade: 1 });
+      expect((await settled(queue, click.id))?.state).toBe(JobState.COMPLETED);
+      expect(log).toEqual(['lead 1 attempt 1 of 3', 'lead 1 done']);
+      expect(await queue.getJob('nobody')).toBeUndefined();
+    });
+
+    it("retries a rejection with the processor's backoff, and follows the library's errors", async () => {
+      const { log, queue } = await start({ around: JobLogger });
+      const flaky = await queue.dispatch(LeadProcess, { leadId: 1, kind: 'flaky' });
+      expect((await settled(queue, flaky.id))?.attemptsMade).toBe(3);
+      expect(log.filter((line) => line.startsWith('backoff'))).toEqual(['backoff 1 flaky', 'backoff 2 flaky']);
+      expect(log.filter((line) => line === 'around lead-process of nest-')).toHaveLength(3);
+
+      const broken = await settled(queue, (await queue.dispatch(LeadProcess, { leadId: 2, kind: 'broken' })).id);
+      expect(broken).toMatchObject({ state: JobState.FAILED, attemptsMade: 1 });
+      expect(broken?.failedReason).toContain('broken for good');
+    });
+
+    it('puts a job back without counting an attempt on RetryLaterError', async () => {
+      const { queue } = await start();
+      const { id } = await queue.dispatch(LeadProcess, { leadId: 1, kind: 'later' });
+      expect(await settled(queue, id)).toMatchObject({
+        state: JobState.COMPLETED,
+        attemptsMade: 1,
+        attemptsStarted: 2,
+      });
+    });
+
+    it('waits for the job in progress when the app closes, before anything it uses is destroyed', async () => {
+      const work = makeWork();
+      @Injectable()
+      class Database implements OnModuleDestroy {
+        constructor(@Inject(LOG) private readonly log: Log) {}
+        public onModuleDestroy(): void {
+          this.log.push('database closed');
+        }
+      }
+      const { app, log, queueOf } = await startApp({
+        backend,
+        imports: [EffectQueueModule.forFeature([work]), workerOf(work)],
+        providers: [Database],
+      });
+      const queue = queueOf(work);
+      await queue.dispatch(LeadProcess, { leadId: 1, kind: 'slow' });
+      await vi.waitFor(() => expect(log).toHaveLength(1), 5_000);
+      await Promise.all([app.close(), app.close()]);
+      expect(log.slice(0, 3)).toEqual(['lead 1 attempt 1 of 3', 'lead 1 done', 'database closed']);
+    });
+
+    it('aborts the signal of a job that outlives shutdownTimeout', async () => {
+      const { app, log, queue } = await start({ shutdownTimeout: '100 millis' });
+      await queue.dispatch(LeadProcess, { leadId: 1, kind: 'stuck' });
+      await vi.waitFor(() => expect(log).toHaveLength(1), 5_000);
+      await app.close();
+      await vi.waitFor(() => expect(log).toContain('aborted'), 1_000);
+    });
+
+    it("streams the queue's events as an async iterable", async () => {
+      const { queue } = await start();
+      const seen: Array<string> = [];
+      const reading = (async () => {
+        for await (const event of queue.events()) {
+          seen.push(event.type);
+          if (event.type === 'completed') {
+            break;
+          }
+        }
+      })();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      await queue.dispatch(ClickCheck, { clickId: 'c' });
+      await reading;
+      expect(seen).toEqual(['added', 'active', 'completed']);
+    });
+  });
+}
+
+describe('EffectQueueModule', () => {
+  it('injects a queue into a service, and rejects with the library error for a bad dispatch', async () => {
+    const work = makeWork();
+    @Injectable()
+    class LeadService {
+      constructor(@InjectQueue(work) public readonly queue: PromiseQueue<Work>) {}
+    }
+    const { app } = await startApp({ imports: [EffectQueueModule.forFeature([work])], providers: [LeadService] });
+    const { queue } = app.get(LeadService, { strict: false });
+    await queue.dispatchMany([
+      { type: LeadProcess, payload: { leadId: 1 }, options: { jobId: 'a' } },
+      { type: ClickCheck, payload: { clickId: 'c' }, options: { delay: '1 hour' } },
+    ]);
+    expect(await queue.dispatch(LeadProcess, { leadId: 1 }, { jobId: 'a' })).toEqual({ id: 'a', isDuplicate: true });
+    expect(await queue.getCounts()).toMatchObject({ waiting: 1, delayed: 1 });
+    await expect(queue.dispatch(LeadProcess, { leadId: 1 }, { priority: -1 })).rejects.toMatchObject({
+      _tag: 'InvalidJobOptionsError',
+    });
+    // @ts-expect-error -- a lead has no clickId
+    await expect(queue.dispatch(LeadProcess, { clickId: 'c' })).rejects.toMatchObject({ _tag: 'SchemaError' });
+  });
+
+  it('takes its backend from a factory with injected providers', async () => {
+    const URL = Symbol('url');
+    class ConfigModule {}
+    Module({ providers: [{ provide: URL, useValue: 'memory' }], exports: [URL] })(ConfigModule);
+    const work = makeWork();
+    const seen: Array<unknown> = [];
+    const root = EffectQueueModule.forRootAsync({
+      imports: [ConfigModule],
+      inject: [URL],
+      useFactory: (url: string) => {
+        seen.push(url);
+        return { backend: MemoryBackend.layer };
+      },
+    });
+    class AppModule {}
+    Module({ imports: [root, EffectQueueModule.forFeature([work])] })(AppModule);
+    const app = await (await Test.createTestingModule({ imports: [AppModule] }).compile()).init();
+    apps.push(app);
+    const queue = app.get<PromiseQueue<Work>>(getQueueToken(work), { strict: false });
+    expect((await queue.dispatch(ClickCheck, { clickId: 'c' })).isDuplicate).toBe(false);
+    expect(seen).toEqual(['memory']);
+  });
+
+  it('fails to start when the store cannot be reached', async () => {
+    const error = new QueueBackendError({ message: 'cannot connect', cause: new Error('no store') });
+    const backend = Layer.effect(QueueBackend, Effect.fail(error));
+    await expect(startApp({ backend, imports: [] })).rejects.toBe(error);
+  });
+
+  it('fails to start when the processors do not cover the job types, or cannot be used', async () => {
+    const work = makeWork();
+    @Injectable({ scope: Scope.REQUEST })
+    @Processor(ClickCheck)
+    class PerRequest implements JobProcessor<typeof ClickCheck> {
+      public async process(): Promise<void> {}
+    }
+    @Injectable()
+    class Unmarked implements JobProcessor<typeof ClickCheck> {
+      public async process(): Promise<void> {}
+    }
+    @Processor(ClickCheck)
+    class Unprovided implements JobProcessor<typeof ClickCheck> {
+      public async process(): Promise<void> {}
+    }
+    const starting = async (processors: Parameters<typeof EffectQueueModule.worker>[1]['processors']) =>
+      await startApp({ imports: [workerOf(work, { processors })], providers: [PerRequest, Unmarked] });
+    await expect(starting([LeadProcessor])).rejects.toThrow(/no handler for click-check/);
+    await expect(starting([LeadProcessor, ClickProcessor, ClickProcessor])).rejects.toThrow(/second processor/);
+    await expect(starting([LeadProcessor, Unmarked])).rejects.toThrow(/Unmarked has no @Processor/);
+    await expect(starting([LeadProcessor, Unprovided])).rejects.toThrow(/Unprovided must be a singleton provider/);
+    await expect(starting([LeadProcessor, PerRequest])).rejects.toThrow(/PerRequest must be a singleton provider/);
+  });
+
+  it("sends the library's logs to the app's logger, with their annotations", async () => {
+    const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    try {
+      const name = `nest-${crypto.randomUUID()}`;
+      const older = JobQueue.group({ name, jobs: [ClickCheck] });
+      const newer = JobQueue.group({ name, jobs: [LeadProcess, ClickCheck] });
+      const { queueOf } = await startApp({
+        imports: [
+          EffectQueueModule.forFeature([newer]),
+          EffectQueueModule.worker(older, { processors: [ClickProcessor], ...FAST }),
+        ],
+      });
+      const { id } = await queueOf(newer).dispatch(LeadProcess, { leadId: 1 });
+      await vi.waitFor(() => expect(warn).toHaveBeenCalled(), 5_000);
+      expect(warn.mock.calls[0]?.[0]).toMatch(/No handler for this type of job.*lead-process/);
+      expect(warn.mock.calls[0]?.[0]).toContain(`jobId=${id}`);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('types a processor by its job type', () => {
+    // @ts-expect-error -- lead-process results in a string
+    @Processor(LeadProcess)
+    class WrongResult {
+      public async process(): Promise<number> {
+        return 1;
+      }
+    }
+    // @ts-expect-error -- a lead has no clickId
+    @Processor(LeadProcess)
+    class WrongPayload {
+      public async process(job: ProcessorJob<typeof ClickCheck>): Promise<string> {
+        return job.payload.clickId;
+      }
+    }
+    expect([WrongResult, WrongPayload]).toHaveLength(2);
+    const group: JobQueueGroup<typeof LeadProcess | typeof ClickCheck> = makeWork();
+    expect(group.jobs).toHaveLength(2);
+  });
+});

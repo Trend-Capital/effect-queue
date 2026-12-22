@@ -494,6 +494,7 @@ bun run --bun vitest run --project workflow   # only the workflow tests
 bun run test:upstream           # only Effect's engine tests, on this engine
 bun run test:upstream:baseline  # the same tests on Effect's in-memory engine
 bun run lint && bun run typecheck && bun run prettier:check
+bun run bench:workflow          # the workflow engine across hosts (containers), with faults and under load
 bun examples/email/main.ts [--sandbox]
 bun examples/order/main.ts           # a durable workflow; stop it mid-way and start it again
 ```

@@ -385,8 +385,42 @@ defences:
 - keep finish order for jobs finishing in the same millisecond;
 - wake idle workers when delayed work arrives.
 
-Not measured: the engine with processes on different hosts (the tests run several engines in one OS process), or
-under load; how replay time grows with the number of activities in one execution (each stored result is one read).
+## The workflow engine across hosts (2026-12-22)
+
+`bun run bench:workflow`, results in `bench/result/workflow-2026-12-22.md`. Every host is a container with one CPU and
+its own network stack, so faults between hosts are real, but they share one machine, disk and kernel: the throughput
+is not that of a real cluster.
+
+**Losing a host.** Three hosts, 1,000 executions of four activities and a sleep; one host is killed, frozen for 9 s or
+cut off the network for 9 s, and another host's clock is an hour fast. In every run each execution completed, and every
+later step saw the values its execution ended with. Up to 5 of 4,000 activities ran twice, which at-least-once allows.
+
+**Load** (three activities per execution):
+
+| Backend  | Hosts | Completed / s | With 1 ms packet delay |
+| -------- | ----- | ------------- | ---------------------- |
+| Redis    | 1     | 2,843         | 2,402                  |
+| Redis    | 2     | 5,186         |                        |
+| Redis    | 4     | 7,679         | 5,829                  |
+| Postgres | 1     | 622           |                        |
+| Postgres | 2     | 767           |                        |
+| Postgres | 4     | 620           | 455                    |
+
+What it showed:
+
+- **Postgres does not scale with hosts.** Commits that call `pg_notify` take one lock for the whole server, held while
+  the commit reaches the disk; sampling showed up to 25 commits queued on it.
+- **`execute` is slow to return on Postgres**: p50 263 ms and p99 507 ms at 100 a second, against 4 ms and 8 ms on Redis.
+  Callers wait on `events()`, which polls every 500 ms there.
+- **Replay time grows with the activities**, one read after another: with 1 ms packet delay, 1,000 finished activities
+  take 3.0 s to replay on Redis and 4.8 s on Postgres. Reading an execution's whole state once would remove this.
+- **A host frozen inside a Postgres claim keeps its transaction open**, and the jobs it was claiming locked, until it
+  comes back or Postgres drops the connection. With the default TCP keepalive that can be two hours for a host that
+  vanishes. `idle_in_transaction_session_timeout` on the connection should bound it; not tested.
+- **`obliterate` on Redis blocks the server.** It scans every key of the database in one script: 110 ms at 546,000 keys,
+  even for an empty queue.
+
+Not measured: hosts on different machines, and runs of more than half a minute.
 
 Next, in rough order of value:
 

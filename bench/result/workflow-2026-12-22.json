@@ -1,0 +1,485 @@
+[
+  {
+    "backend": "redis",
+    "scenario": "load",
+    "hosts": 1,
+    "executions": 20000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 0,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-9a55a625",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "startedPerSecond": 27505,
+      "completedPerSecond": 2843,
+      "totalMs": 7034
+    }
+  },
+  {
+    "backend": "redis",
+    "scenario": "load",
+    "hosts": 2,
+    "executions": 20000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 0,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-d0f305ec",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "startedPerSecond": 24283,
+      "completedPerSecond": 5186,
+      "totalMs": 3856
+    }
+  },
+  {
+    "backend": "redis",
+    "scenario": "load",
+    "hosts": 4,
+    "executions": 20000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 0,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-256fecd4",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "startedPerSecond": 11971,
+      "completedPerSecond": 7679,
+      "totalMs": 2604
+    }
+  },
+  {
+    "backend": "postgres",
+    "scenario": "load",
+    "hosts": 1,
+    "executions": 3000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 0,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-4f60779e",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "startedPerSecond": 978,
+      "completedPerSecond": 622,
+      "totalMs": 4826
+    }
+  },
+  {
+    "backend": "postgres",
+    "scenario": "load",
+    "hosts": 2,
+    "executions": 3000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 0,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-7b7eeb49",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "startedPerSecond": 773,
+      "completedPerSecond": 767,
+      "totalMs": 3910
+    }
+  },
+  {
+    "backend": "postgres",
+    "scenario": "load",
+    "hosts": 4,
+    "executions": 3000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 0,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-fe7db25d",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "startedPerSecond": 624,
+      "completedPerSecond": 620,
+      "totalMs": 4835
+    }
+  },
+  {
+    "backend": "redis",
+    "scenario": "storm",
+    "hosts": 4,
+    "executions": 5000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 0,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-f426308f",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "lateMs": {
+        "count": 5000,
+        "p50": 637,
+        "p99": 876,
+        "max": 879
+      },
+      "wokenPerSecond": 5688
+    }
+  },
+  {
+    "backend": "postgres",
+    "scenario": "storm",
+    "hosts": 4,
+    "executions": 2000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 0,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-b8bc85b9",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "lateMs": {
+        "count": 2000,
+        "p50": 2245,
+        "p99": 2760,
+        "max": 2765
+      },
+      "wokenPerSecond": 723
+    }
+  },
+  {
+    "backend": "redis",
+    "scenario": "steady",
+    "hosts": 3,
+    "executions": 3000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 0,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-a85fa9f5",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "executeMs": {
+        "count": 1000,
+        "p50": 4,
+        "p99": 8,
+        "max": 10
+      },
+      "missedEvents": 0
+    }
+  },
+  {
+    "backend": "postgres",
+    "scenario": "steady",
+    "hosts": 3,
+    "executions": 3000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 0,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-3a02ff04",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "executeMs": {
+        "count": 1000,
+        "p50": 263,
+        "p99": 507,
+        "max": 518
+      },
+      "missedEvents": 0
+    }
+  },
+  {
+    "backend": "redis",
+    "scenario": "replay",
+    "hosts": 3,
+    "executions": 3000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 0,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-bd2e41a0",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "first run, 10 activities (ms)": 9,
+      "replay, 10 activities (ms)": 7,
+      "first run, 100 activities (ms)": 12,
+      "replay, 100 activities (ms)": 5,
+      "first run, 1000 activities (ms)": 69,
+      "replay, 1000 activities (ms)": 36
+    }
+  },
+  {
+    "backend": "postgres",
+    "scenario": "replay",
+    "hosts": 3,
+    "executions": 3000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 0,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-839cbed5",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "first run, 10 activities (ms)": 20,
+      "replay, 10 activities (ms)": 516,
+      "first run, 100 activities (ms)": 162,
+      "replay, 100 activities (ms)": 343,
+      "first run, 1000 activities (ms)": 1283,
+      "replay, 1000 activities (ms)": 730
+    }
+  },
+  {
+    "backend": "redis",
+    "scenario": "crash",
+    "hosts": 3,
+    "executions": 1000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 0,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-f666bc18",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "executions": 1000,
+      "totalMs": 21244,
+      "activities": 4000,
+      "activitiesRepeated": 5,
+      "activitiesOnBrokenHost": 392,
+      "activitiesOnOthersSinceItsLast": 3552
+    }
+  },
+  {
+    "backend": "redis",
+    "scenario": "freeze",
+    "hosts": 3,
+    "executions": 1000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 0,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-7c22e6df",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "executions": 1000,
+      "totalMs": 21224,
+      "activities": 4000,
+      "activitiesRepeated": 5,
+      "activitiesOnBrokenHost": 786,
+      "activitiesOnOthersSinceItsLast": 0
+    }
+  },
+  {
+    "backend": "redis",
+    "scenario": "split",
+    "hosts": 3,
+    "executions": 1000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 0,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-33906911",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "executions": 1000,
+      "totalMs": 21235,
+      "activities": 4000,
+      "activitiesRepeated": 5,
+      "activitiesOnBrokenHost": 473,
+      "activitiesOnOthersSinceItsLast": 2
+    }
+  },
+  {
+    "backend": "postgres",
+    "scenario": "crash",
+    "hosts": 3,
+    "executions": 1000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 0,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-cde68ada",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "executions": 1000,
+      "totalMs": 21226,
+      "activities": 4000,
+      "activitiesRepeated": 3,
+      "activitiesOnBrokenHost": 337,
+      "activitiesOnOthersSinceItsLast": 3566
+    }
+  },
+  {
+    "backend": "postgres",
+    "scenario": "freeze",
+    "hosts": 3,
+    "executions": 1000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 0,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-0c57d360",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "executions": 1000,
+      "totalMs": 21233,
+      "activities": 4000,
+      "activitiesRepeated": 5,
+      "activitiesOnBrokenHost": 938,
+      "activitiesOnOthersSinceItsLast": 4
+    }
+  },
+  {
+    "backend": "postgres",
+    "scenario": "split",
+    "hosts": 3,
+    "executions": 1000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 0,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-b1da4383",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "executions": 1000,
+      "totalMs": 21472,
+      "activities": 4000,
+      "activitiesRepeated": 3,
+      "activitiesOnBrokenHost": 661,
+      "activitiesOnOthersSinceItsLast": 6
+    }
+  },
+  {
+    "backend": "redis",
+    "scenario": "load",
+    "hosts": 1,
+    "executions": 10000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 1,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-2dfeb33f",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "startedPerSecond": 21172,
+      "completedPerSecond": 2402,
+      "totalMs": 4163
+    }
+  },
+  {
+    "backend": "redis",
+    "scenario": "load",
+    "hosts": 4,
+    "executions": 10000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 1,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-483e05a3",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "startedPerSecond": 12427,
+      "completedPerSecond": 5829,
+      "totalMs": 1716
+    }
+  },
+  {
+    "backend": "redis",
+    "scenario": "replay",
+    "hosts": 3,
+    "executions": 3000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 1,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-b7ef83a9",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "first run, 10 activities (ms)": 98,
+      "replay, 10 activities (ms)": 71,
+      "first run, 100 activities (ms)": 637,
+      "replay, 100 activities (ms)": 343,
+      "first run, 1000 activities (ms)": 6088,
+      "replay, 1000 activities (ms)": 2992
+    }
+  },
+  {
+    "backend": "postgres",
+    "scenario": "load",
+    "hosts": 4,
+    "executions": 1000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 1,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-be5adf5c",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "startedPerSecond": 617,
+      "completedPerSecond": 455,
+      "totalMs": 2196
+    }
+  },
+  {
+    "backend": "postgres",
+    "scenario": "replay",
+    "hosts": 3,
+    "executions": 1000,
+    "rate": 100,
+    "seconds": 10,
+    "netemMs": 1,
+    "concurrency": 100,
+    "isLogged": false,
+    "run": "eqbench-892b0c28",
+    "isOk": true,
+    "problems": [],
+    "metrics": {
+      "first run, 10 activities (ms)": 298,
+      "replay, 10 activities (ms)": 584,
+      "first run, 100 activities (ms)": 2151,
+      "replay, 100 activities (ms)": 887,
+      "first run, 1000 activities (ms)": 20990,
+      "replay, 1000 activities (ms)": 4784
+    }
+  }
+]

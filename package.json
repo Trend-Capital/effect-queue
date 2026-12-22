@@ -28,6 +28,7 @@
     "prettier:write": "bun run prettier --write",
     "prettier:check": "bun run prettier --check",
     "bench:stress": "bun bench/stress.bench.ts",
+    "bench:workflow": "bun bench/workflow.bench.ts",
     "redis:up": "docker compose up -d --wait",
     "redis:down": "docker compose down"
   },

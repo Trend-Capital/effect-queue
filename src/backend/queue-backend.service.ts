@@ -59,6 +59,23 @@ export type StalledResult = {
   readonly failed: ReadonlyArray<string>;
 };
 
+/** A value in a queue's state, with how many times its key has been written. */
+export type StateEntry = {
+  readonly value: string;
+  /** 1 after the first write, and one more after each write since. */
+  readonly version: number;
+};
+
+export type StateWrite = {
+  readonly key: string;
+  readonly value: string;
+  /**
+   * The version the key must be at for the write to happen: `0` means the key must not exist yet. Leave it out to
+   * write whatever is there.
+   */
+  readonly ifVersion?: number | undefined;
+};
+
 /** Blocks until work may be available. Each waiter owns a connection, so it never delays other commands. */
 export type Waiter = {
   readonly await: (timeoutMs: number) => Effect.Effect<void, QueueBackendError>;
@@ -171,7 +188,32 @@ export type QueueBackendShape = {
     options?: { readonly after?: string | undefined },
   ) => Stream.Stream<QueueEvent, QueueBackendError>;
 
-  /** Deletes every job, lock, event and setting of the queue. */
+  /**
+   * Reads keys of one state group; a key that was never written is `undefined`. State is small durable values kept
+   * beside a queue's jobs, in named groups, for code that has to remember something between jobs. The workflow engine
+   * keeps each execution in a group. Values are opaque strings.
+   */
+  readonly getState: (
+    queue: string,
+    group: string,
+    keys: ReadonlyArray<string>,
+  ) => Effect.Effect<ReadonlyArray<StateEntry | undefined>, QueueBackendError>;
+
+  /**
+   * Writes keys of one state group and adds `jobs` to the queue, all in one atomic step. If any write's `ifVersion`
+   * does not match, nothing is written, no job is added and the result is false. So a reader can change a value it
+   * read without losing someone else's change, and a job that depends on a write exists exactly when the write does.
+   */
+  readonly putState: (
+    queue: string,
+    group: string,
+    options: { readonly writes: ReadonlyArray<StateWrite>; readonly jobs?: ReadonlyArray<NewJob> | undefined },
+  ) => Effect.Effect<boolean, QueueBackendError>;
+
+  /** Deletes every key of a state group. */
+  readonly removeState: (queue: string, group: string) => Effect.Effect<void, QueueBackendError>;
+
+  /** Deletes every job, lock, event, setting and state group of the queue. */
   readonly obliterate: (queue: string) => Effect.Effect<void, QueueBackendError>;
 };
 

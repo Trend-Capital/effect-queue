@@ -2037,6 +2037,239 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
         }));
     });
 
+    describe('state', () => {
+      function read(queue: string, group: string, ...keys: ReadonlyArray<string>) {
+        return Effect.flatMap(Effect.service(QueueBackend), (backend) => backend.getState(queue, group, keys));
+      }
+
+      test('reads a key that was never written as undefined', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          expect(yield* read(queue, 'g', 'a', 'b')).toEqual([undefined, undefined]);
+          expect(yield* read(queue, 'g')).toEqual([]);
+          yield* backend.putState(queue, 'g', { writes: [{ key: 'a', value: '1' }] });
+          expect(yield* read(queue, 'g', 'missing', 'a')).toEqual([undefined, { value: '1', version: 1 }]);
+        }));
+
+      test("writes several keys at once and counts each key's writes", (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const isWritten = yield* backend.putState(queue, 'g', {
+            writes: [
+              { key: 'a', value: 'one' },
+              { key: 'b', value: 'two' },
+            ],
+          });
+          expect(isWritten).toBe(true);
+          expect(yield* backend.putState(queue, 'g', { writes: [{ key: 'a', value: 'three' }] })).toBe(true);
+          expect(yield* read(queue, 'g', 'a', 'b')).toEqual([
+            { value: 'three', version: 2 },
+            { value: 'two', version: 1 },
+          ]);
+        }));
+
+      test('keeps the last value of a key written twice in one call, two versions on', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.putState(queue, 'g', { writes: [{ key: 'a', value: 'zero' }] });
+          yield* backend.putState(queue, 'g', {
+            writes: [
+              { key: 'a', value: 'first' },
+              { key: 'a', value: 'second' },
+            ],
+          });
+          expect(yield* read(queue, 'g', 'a')).toEqual([{ value: 'second', version: 3 }]);
+        }));
+
+      test('writes a key with ifVersion 0 only while it does not exist', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const create = (value: string) =>
+            backend.putState(queue, 'g', { writes: [{ key: 'a', value, ifVersion: 0 }] });
+          expect(yield* create('first')).toBe(true);
+          expect(yield* create('second')).toBe(false);
+          expect(yield* read(queue, 'g', 'a')).toEqual([{ value: 'first', version: 1 }]);
+        }));
+
+      test('writes a key with ifVersion only at that version', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const write = (value: string, ifVersion: number) =>
+            backend.putState(queue, 'g', { writes: [{ key: 'a', value, ifVersion }] });
+          expect(yield* write('v1', 1)).toBe(false);
+          expect(yield* read(queue, 'g', 'a')).toEqual([undefined]);
+          expect(yield* write('v1', 0)).toBe(true);
+          expect(yield* write('v2', 1)).toBe(true);
+          expect(yield* write('stale', 1)).toBe(false);
+          expect(yield* write('ahead', 3)).toBe(false);
+          expect(yield* read(queue, 'g', 'a')).toEqual([{ value: 'v2', version: 2 }]);
+        }));
+
+      test('writes nothing when one of several conditions fails', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.putState(queue, 'g', { writes: [{ key: 'a', value: 'kept' }] });
+          const isWritten = yield* backend.putState(queue, 'g', {
+            writes: [
+              { key: 'b', value: 'new', ifVersion: 0 },
+              { key: 'c', value: 'plain' },
+              { key: 'a', value: 'changed', ifVersion: 0 },
+            ],
+            jobs: [newJob('never')],
+          });
+          expect(isWritten).toBe(false);
+          expect(yield* read(queue, 'g', 'a', 'b', 'c')).toEqual([{ value: 'kept', version: 1 }, undefined, undefined]);
+          expect(Option.isNone(yield* backend.getJob(queue, 'never'))).toBe(true);
+          expect(yield* backend.getCounts(queue)).toEqual(NO_JOBS);
+        }));
+
+      test('adds jobs together with the write', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const isWritten = yield* backend.putState(queue, 'g', {
+            writes: [{ key: 'a', value: '1', ifVersion: 0 }],
+            jobs: [newJob('now'), newJob('later', { delayMs: 60_000 })],
+          });
+          expect(isWritten).toBe(true);
+          expect((yield* getJobOrFail(queue, 'now')).state).toBe(JobState.WAITING);
+          expect((yield* getJobOrFail(queue, 'later')).state).toBe(JobState.DELAYED);
+          expect(expectClaimed(yield* claim(queue, 't1')).id).toBe('now');
+        }));
+
+      test('ignores a job whose id already exists, and still writes', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a')]);
+          const isWritten = yield* backend.putState(queue, 'g', {
+            writes: [{ key: 'k', value: '1' }],
+            jobs: [newJob('a', { data: '"other"' }), newJob('b')],
+          });
+          expect(isWritten).toBe(true);
+          expect((yield* getJobOrFail(queue, 'a')).data).toBe(JSON.stringify({ id: 'a' }));
+          expect(yield* idsIn(queue, JobState.WAITING)).toEqual(['a', 'b']);
+          expect(yield* read(queue, 'g', 'k')).toEqual([{ value: '1', version: 1 }]);
+        }));
+
+      test('adds jobs with no writes at all', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          expect(yield* backend.putState(queue, 'g', { writes: [], jobs: [newJob('a')] })).toBe(true);
+          expect(yield* idsIn(queue, JobState.WAITING)).toEqual(['a']);
+          expect(yield* read(queue, 'g', 'a')).toEqual([undefined]);
+        }));
+
+      test('wakes a waiting worker for a job added with a write', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const waiter = yield* backend.waiter(queue);
+          yield* drain(waiter);
+          const waited = yield* timeWait(
+            waiter,
+            3_000,
+            backend.putState(queue, 'g', { writes: [{ key: 'a', value: '1' }], jobs: [newJob('a')] }),
+          );
+          expect(waited).toBeLessThan(1_500);
+        }).pipe(Effect.scoped));
+
+      test('emits the added event for a job added with a write', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const events = yield* collectEvents(queue, 1);
+          yield* backend.putState(queue, 'g', { writes: [{ key: 'a', value: '1' }], jobs: [newJob('a')] });
+          expect(summarize(yield* events)).toEqual([[QueueEventType.ADDED, 'a', undefined]]);
+        }));
+
+      test('lets exactly one of many concurrent writers create a key', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const results = yield* Effect.forEach(
+            Array.from({ length: 20 }, (_, i) => i),
+            (i) =>
+              backend.putState(queue, 'g', {
+                writes: [{ key: 'a', value: String(i), ifVersion: 0 }],
+                jobs: [newJob(`job-${i}`)],
+              }),
+            { concurrency: 'unbounded' },
+          );
+          const winners = results.flatMap((isWritten, i) => (isWritten ? [i] : []));
+          expect(winners).toHaveLength(1);
+          expect(yield* read(queue, 'g', 'a')).toEqual([{ value: String(winners[0]), version: 1 }]);
+          expect(yield* idsIn(queue, JobState.WAITING)).toEqual([`job-${winners[0]}`]);
+        }));
+
+      test('loses no increment when concurrent writers retry on a version conflict', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const increment: Effect.Effect<void, QueueBackendError> = Effect.gen(function* () {
+            const [entry] = yield* backend.getState(queue, 'g', ['count']);
+            const isWritten = yield* backend.putState(queue, 'g', {
+              writes: [{ key: 'count', value: String(Number(entry?.value ?? 0) + 1), ifVersion: entry?.version ?? 0 }],
+            });
+            if (!isWritten) {
+              yield* increment;
+            }
+          });
+          yield* Effect.forEach(Array.from({ length: 15 }), () => increment, { concurrency: 'unbounded' });
+          expect(yield* read(queue, 'g', 'count')).toEqual([{ value: '15', version: 15 }]);
+        }));
+
+      test('stores a value with non-ASCII and escaped characters unchanged', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const value = JSON.stringify({ text: 'naïve 😀 "quoted" \\ \n \ud800' });
+          const group = 'grüp/😀 one:two';
+          const key = 'kéy/😀 "quoted" 1:2';
+          yield* backend.putState(queue, group, { writes: [{ key, value }] });
+          expect(yield* read(queue, group, key)).toEqual([{ value, version: 1 }]);
+        }));
+
+      test('keeps groups and queues apart', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const other = `${queue}-other`;
+          yield* backend.putState(queue, 'g1', { writes: [{ key: 'a', value: 'mine' }] });
+          yield* backend.putState(queue, 'g2', { writes: [{ key: 'a', value: 'second group', ifVersion: 0 }] });
+          yield* backend.putState(other, 'g1', { writes: [{ key: 'a', value: 'other queue', ifVersion: 0 }] });
+          expect(yield* read(queue, 'g1', 'a')).toEqual([{ value: 'mine', version: 1 }]);
+          expect(yield* read(queue, 'g2', 'a')).toEqual([{ value: 'second group', version: 1 }]);
+          expect(yield* read(other, 'g1', 'a')).toEqual([{ value: 'other queue', version: 1 }]);
+        }));
+
+      test('removes one group and leaves the rest', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.putState(queue, 'g1', {
+            writes: [
+              { key: 'a', value: '1' },
+              { key: 'b', value: '2' },
+            ],
+            jobs: [newJob('a')],
+          });
+          yield* backend.putState(queue, 'g2', { writes: [{ key: 'a', value: 'kept' }] });
+          yield* backend.removeState(queue, 'g1');
+          yield* backend.removeState(queue, 'never-written');
+          expect(yield* read(queue, 'g1', 'a', 'b')).toEqual([undefined, undefined]);
+          expect(yield* read(queue, 'g2', 'a')).toEqual([{ value: 'kept', version: 1 }]);
+          expect(yield* idsIn(queue, JobState.WAITING)).toEqual(['a']);
+          // A removed key starts again from nothing.
+          expect(yield* backend.putState(queue, 'g1', { writes: [{ key: 'a', value: 'again', ifVersion: 0 }] })).toBe(
+            true,
+          );
+          expect(yield* read(queue, 'g1', 'a')).toEqual([{ value: 'again', version: 1 }]);
+        }));
+
+      test("obliterate deletes the queue's state and no other queue's", (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const other = `${queue}-other`;
+          yield* backend.putState(queue, 'g', { writes: [{ key: 'a', value: '1' }] });
+          yield* backend.putState(other, 'g', { writes: [{ key: 'a', value: 'kept' }] });
+          yield* backend.obliterate(queue);
+          expect(yield* read(queue, 'g', 'a')).toEqual([undefined]);
+          expect(yield* read(other, 'g', 'a')).toEqual([{ value: 'kept', version: 1 }]);
+        }));
+    });
+
     describe('waking waiters', () => {
       test('returns promptly when a job is already waiting', (queue) =>
         Effect.gen(function* () {

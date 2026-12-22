@@ -6,7 +6,8 @@ Conventions that lint and the type checker do not enforce.
 
 - **File names are kebab-case with a `.role` suffix**: `job.worker.ts`, `queue-backend.service.ts`, `redis.lua.ts`,
   `backoff.util.ts`. Roles in use: `service` (an Effect service tag and its contract), `backend` (a `QueueBackend`
-  implementation), `definition`, `worker`, `scheduler`, `sandbox`, `lua`, `type`, `error`, `metric`, `util`, and
+  implementation), `definition`, `worker`, `scheduler`, `sandbox`, `engine`, `workflow` (a workflow definition, in
+  examples), `lua`, `type`, `error`, `metric`, `util`, and
   `spec` / `conformance` / `fixture` / `entry` in tests.
 - **Types sit beside their module** in `x.type.ts`. An error class is defined in the file that throws it; errors that
   user code throws (`UnrecoverableError`, `RetryLaterError`) live in `job/job.error.ts`.
@@ -39,6 +40,9 @@ Conventions that lint and the type checker do not enforce.
 - **Payloads are opaque strings in the store.** Never parse them in Lua.
 - **Numbers written from Lua go through `int()`**: Lua's default number format drops digits.
 - **A new backend passes `test/backend/backend.conformance.ts` unchanged.**
+- **State writes are all or nothing.** `putState` checks every `ifVersion`, then writes and adds its jobs, in one
+  atomic step. Code on top of it (the workflow engine) reads, decides in TypeScript and writes conditionally, starting
+  over when the write is refused; it never assumes two calls happen together.
 
 ## Errors and logging
 
@@ -57,5 +61,8 @@ Conventions that lint and the type checker do not enforce.
   real time and real stores, `it.effect` when the test drives `TestClock`. `runTest` builds the layer for that test
   and closes the body's scope before the layer's. Plain `it` is for tests with no Effect in them.
 - **Wait on state, not on time.** Poll with `eventually` or `awaitState` instead of sleeping, and leave real margin
-  (hundreds of milliseconds) wherever a test does measure an interval. Files run one at a time because some of these tests
-  still measure short intervals.
+  (hundreds of milliseconds) wherever a test does measure an interval. Workflow test files run in parallel, so a
+  test there must also hold when two things happen in either order. The other files run one at a time because some
+  of their tests still measure short intervals.
+- **Effect's own tests are not ours to edit.** `test/upstream/effect` is a verbatim copy; what differs here is listed,
+  with reasons, in `test/upstream/upstream-suite.util.ts`.

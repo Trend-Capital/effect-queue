@@ -2,7 +2,7 @@ import { Duration, Effect, Exit, Layer, Option, Scope, Stream } from 'effect';
 import { Redis } from 'effect/persistence';
 import { stalledReason } from './backend.util.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
-import type { ClaimResult, QueueBackendShape, RemoveResult } from './queue-backend.service.ts';
+import type { ClaimResult, NewJob, QueueBackendShape, RemoveResult } from './queue-backend.service.ts';
 import * as Lua from './redis.lua.ts';
 import type { RetentionArgs } from './redis.lua.ts';
 import type { JobRecord, QueueEvent, QueueEventType, Retention, StoredJobOptions } from '../job/job.type.ts';
@@ -67,6 +67,7 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
   const removeScript = redis.eval(Lua.remove);
   const retryJobScript = redis.eval(Lua.retryJob);
   const obliterateScript = redis.eval(Lua.obliterate);
+  const putStateScript = redis.eval(Lua.putState);
 
   return {
     time: () =>
@@ -78,15 +79,7 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
       if (jobs.length === 0) {
         return Effect.succeed([]);
       }
-      const args = jobs.flatMap((job) => [
-        job.id,
-        job.data,
-        JSON.stringify(job.options),
-        Math.floor(job.priority),
-        whole(job.delayMs),
-        job.traceContext ?? '',
-      ]);
-      return run(addScript(prefixOf(queue), args), 'add jobs').pipe(
+      return run(addScript(prefixOf(queue), jobArgs(jobs)), 'add jobs').pipe(
         Effect.map((duplicates) => jobs.map((job, i) => ({ id: job.id, isDuplicate: Number(duplicates[i]) === 1 }))),
       );
     },
@@ -243,8 +236,49 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
       );
     },
 
+    getState: (queue, group, keys) =>
+      keys.length === 0
+        ? Effect.succeed([])
+        : run(
+            redis.send<ReadonlyArray<string | null>>(
+              'HMGET',
+              stateKeyOf(queue, group),
+              ...keys.flatMap((key) => [`d:${key}`, `v:${key}`]),
+            ),
+            'read state',
+          ).pipe(
+            Effect.map((fields) =>
+              keys.map((_, i) => {
+                const value = fields[i * 2];
+                return value == null ? undefined : { value, version: Number(fields[i * 2 + 1] ?? 0) };
+              }),
+            ),
+          ),
+
+    putState: (queue, group, { jobs = [], writes }) =>
+      run(
+        putStateScript(
+          prefixOf(queue),
+          group,
+          writes.flatMap((write) => [
+            write.key,
+            write.value,
+            write.ifVersion === undefined ? -1 : Math.max(0, Math.floor(write.ifVersion)),
+          ]),
+          jobArgs(jobs),
+        ),
+        'write state',
+      ).pipe(Effect.map((applied) => applied === 1)),
+
+    removeState: (queue, group) =>
+      run(redis.send('UNLINK', stateKeyOf(queue, group)), 'remove state').pipe(Effect.asVoid),
+
     obliterate: (queue) => run(obliterateScript(prefixOf(queue)), 'obliterate the queue'),
   };
+
+  function stateKeyOf(queue: string, group: string): string {
+    return `${prefixOf(queue)}state:${group}`;
+  }
 
   function latestEventId(streamKey: string): Effect.Effect<string, QueueBackendError> {
     return run(redis.send<unknown>('XREVRANGE', streamKey, '+', '-', 'COUNT', '1'), 'read the last event').pipe(
@@ -291,6 +325,18 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
  */
 function whole(value: number): number {
   return Number.isFinite(value) ? Math.max(0, Math.ceil(value)) : 0;
+}
+
+/** Six script arguments per job, in the order the `addJobs` Lua function reads them. */
+function jobArgs(jobs: ReadonlyArray<NewJob>): ReadonlyArray<string | number> {
+  return jobs.flatMap((job) => [
+    job.id,
+    job.data,
+    JSON.stringify(job.options),
+    Math.floor(job.priority),
+    whole(job.delayMs),
+    job.traceContext ?? '',
+  ]);
 }
 
 function retentionArgs(retention: Retention): RetentionArgs {

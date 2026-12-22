@@ -1,7 +1,7 @@
 # effect-queue
 
-A job queue for [Effect](https://effect.website) 4. Jobs are typed end to end with `Schema`,
-and every platform-specific part is a layer you can swap:
+A job queue for [Effect](https://effect.website) 4, and a durable workflow engine on top of it. Jobs are typed end
+to end with `Schema`, and every platform-specific part is a layer you can swap:
 
 | Part               | Bun                               | Node                                          | Tests                 |
 | ------------------ | --------------------------------- | --------------------------------------------- | --------------------- |
@@ -25,9 +25,10 @@ bun add effect-queue effect @effect/platform-bun
 | `effect-queue/redis`    | `RedisBackend`                                                                                       | `effect/persistence`           |
 | `effect-queue/postgres` | `PostgresBackend`, `PostgresBackendOptions`                                                          | `effect/sql`                   |
 | `effect-queue/sandbox`  | `Sandbox`, `SandboxError`                                                                            | `effect/rpc`, `effect/workers` |
+| `effect-queue/workflow` | `QueueWorkflowEngine`, `QueueWorkflowEngineOptions`                                                  | `effect/workflow`              |
 
-The root never imports a subpath, so an app on `MemoryBackend` alone never loads or type checks the Redis, Postgres
-or sandbox code.
+The root never imports a subpath, so an app on `MemoryBackend` alone never loads or type checks the Redis, Postgres,
+sandbox or workflow code.
 
 ## Define a queue
 
@@ -231,6 +232,169 @@ const Sentry = ErrorReporter.layer([
 
 To report every failed attempt as well, wrap the handler in `Effect.withErrorReporting`.
 
+## Workflows
+
+`QueueWorkflowEngine` runs Effect's own workflows (`effect/workflow`) on the queue: long-running, multi-step
+processes that survive restarts, in the style of Temporal, with nothing to operate but the Redis or Postgres the
+queue already uses. The `effect` package has two engines for these workflows: an in-memory one for tests, and
+`ClusterWorkflowEngine`, which needs an `effect/cluster` deployment (runners, shards, SQL message storage). This is
+another. A workflow does not know which engine runs it.
+
+```ts
+import { Effect, Layer, Schema } from 'effect';
+import { Activity, DurableClock, DurableDeferred, Workflow } from 'effect/workflow';
+import { QueueWorkflowEngine } from 'effect-queue/workflow';
+
+const OrderWorkflow = Workflow.make('Order', {
+  payload: { orderId: Schema.String, amount: Schema.Number },
+  success: Schema.Struct({ trackingCode: Schema.String }),
+  error: PaymentDeclined,
+  idempotencyKey: ({ orderId }) => orderId, // the same order is the same execution
+});
+const Packed = DurableDeferred.make('packed', { success: Schema.Struct({ weightGrams: Schema.Number }) });
+
+const OrderWorkflowLive = OrderWorkflow.toLayer(({ amount, orderId }) =>
+  Effect.gen(function* () {
+    // An activity runs once: on a replay it returns the result it stored.
+    const chargeId = yield* Activity.make({
+      name: 'charge',
+      success: Schema.String,
+      error: PaymentDeclined,
+      execute: charge(orderId, amount),
+    }).pipe(OrderWorkflow.withCompensation((charged) => refund(charged))); // if the order fails later
+
+    yield* DurableClock.sleep({ name: 'cooling off', duration: '3 days' }); // a delayed job, not a sleeping fiber
+    const { weightGrams } = yield* DurableDeferred.await(Packed); // until someone completes it
+
+    const trackingCode = yield* Activity.make({
+      name: 'ship',
+      success: Schema.String,
+      execute: ship(chargeId, weightGrams),
+    });
+    return { trackingCode };
+  }),
+);
+
+// The engine, the workflows this process runs, and any backend.
+const Workflows = OrderWorkflowLive.pipe(Layer.provideMerge(QueueWorkflowEngine.layer()), Layer.provide(Backend));
+```
+
+```ts
+const { trackingCode } = yield * OrderWorkflow.execute({ orderId: 'o-1', amount: 120 }); // waits for the result
+const executionId = yield * OrderWorkflow.execute({ orderId: 'o-2', amount: 80 }, { discard: true }); // returns at once
+
+yield * OrderWorkflow.poll(executionId); // Option of Suspended or Complete
+yield * OrderWorkflow.interrupt(executionId); // runs its compensations
+yield * OrderWorkflow.resume(executionId);
+
+// From anywhere that holds the token: a webhook, another service.
+const token = DurableDeferred.tokenFromExecutionId(Packed, { workflow: OrderWorkflow, executionId });
+yield * DurableDeferred.succeed(Packed, { token, value: { weightGrams: 450 } });
+```
+
+The rest of `effect/workflow` is used as documented there, and is covered by this repo's tests: `Activity.retry` and
+`Activity.raceAll`, child workflows (calling another workflow's `execute` inside one), compensation,
+`DurableDeferred.into` and `raceAll`, `DurableQueue`, `Workflow.SuspendOnFailure`, and `WorkflowProxy` (workflows
+over RPC). `examples/order` is a complete program.
+
+**How it runs**
+
+- **A run is a job.** Starting or waking an execution adds a job to the engine's queue, and a `JobWorker` in a
+  process that registered the workflow performs it. The workflow function runs from the top each time; activities
+  that already finished return their stored result.
+- **A suspended execution holds nothing.** Waiting on a timer, a deferred or a child ends the run, and the job with
+  it. A timer is a delayed job. A million sleeping executions are a million rows or keys and no fibers.
+- **State and wake-ups commit together.** An execution's payload, activity results, deferred results and latest
+  result live in the backend's state store, and every write that needs a run is one atomic step with the job that
+  performs it (a Lua script, a Postgres transaction). A crash cannot leave a completed deferred with no wake-up.
+- **A stopped or crashed process loses nothing.** Shutdown releases its runs, and a crash lets their locks expire;
+  either way another process replays the execution. Activities are therefore **at-least-once**: one cut short runs
+  again, so make them idempotent (`Activity.idempotencyKey` gives a stable key).
+- **One run at a time per execution**, across all processes, however many wake-ups arrive at once.
+- **Any process can be a client.** An engine with no workflows registered claims no runs, and can still start, poll,
+  signal, interrupt and wait for executions. A caller waiting in `execute` is woken by the run finishing, in
+  whichever process that happens.
+
+**Options** (`QueueWorkflowEngine.layer(options)`)
+
+| Option           | Default    | Meaning                                                                                                                                                             |
+| ---------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`           | `workflow` | The engine's queue and state. Engines with one name on one backend share their executions.                                                                          |
+| `concurrency`    | 100        | Runs in progress at once in this process.                                                                                                                           |
+| `retention`      | forever    | How long a completed execution is kept. After that, executing the same payload starts over. A parent keeps its children's results itself.                           |
+| `defectAttempts` | 3          | Tries of a run that dies (see below) before the execution completes with the defect.                                                                                |
+| `worker`         |            | `lockDuration`, `lockRenewInterval`, `stalledInterval`, `maxStalledCount`, `blockTimeout`, `shutdownTimeout` of the worker. `maxStalledCount` defaults to no limit. |
+
+**What to know**
+
+- **Register the same workflows in every process that registers any** under one engine `name`. A run claimed by a
+  process that lacks its workflow is put back and tried again a second later, which works but is slow. Use a second
+  `name` for a second group of workers.
+- **Workflow code must be deterministic between activities**, as with any replaying engine: read the clock, random
+  numbers and the outside world inside activities. A replay matches stored results by activity name and attempt, and
+  does not notice that the code changed: rename an activity when it starts to mean something else.
+- **Finalizers and compensations run once, in the run that completes the execution.** A run that suspends releases
+  what it holds in its process and skips its `Workflow.addFinalizer` and `withCompensation` callbacks; the replay
+  registers them again. Effect's in-memory engine instead keeps every suspended run's scope until the end, which
+  only works within one process.
+- **Shutting down does not interrupt a workflow.** Its run is released for another process, and no compensation
+  runs. `interrupt` is what cancels an execution.
+- **A defect is retried, then recorded.** With `Workflow.CaptureDefects` off, or when a result cannot be encoded, a
+  run that dies is tried `defectAttempts` times with the queue's backoff, and then the execution completes with the
+  defect. Only the last try runs finalizers and compensations; an activity that died runs again in each try. By
+  default (`CaptureDefects` on) a defect is simply the workflow's failure.
+- **Defects are stored as JSON.** An `Error` keeps its name, message and chain of causes, not its class or other
+  fields, and the workflow sees that stored form on the run that hit the defect as well as on replays. Typed errors
+  and results go through their schemas and come back as they were.
+- **`interrupt` takes effect where the workflow would wait.** A run that is already past its last wait finishes with
+  its result. A run in the middle of an activity lets it finish, then starts nothing new and completes as
+  interrupted, running the compensations of the steps that finished. Children the workflow started are interrupted
+  with it, except detached ones, and except children started from inside an activity.
+- **`interruptUnsafe` also compensates, and stops a run at once only in the process that performs it.** In another
+  process the execution ends as interrupted when its run next suspends or finishes, even if it would have succeeded.
+- **A deferred completed in another process reaches a busy run within about a quarter of a second.** A run that is
+  racing a deferred against an activity looks in the store for it that often; one completed in the run's own process
+  cuts the run short at once. The activity it was racing is interrupted and, if it is reached again, runs again.
+- **Timers are not cancelled.** The timer of a sleep that lost a race, or whose execution finished or was
+  interrupted, stays in the queue as a delayed job until it is due, and then does nothing. When a timer and a
+  deferred, or two timers, are due at the same wake-up, either may win; the winner is recorded once.
+- **A store outage does not fail a workflow.** Inside a run the engine retries the store until it answers; meanwhile
+  the run's lock lapses and whichever process reaches the store first takes over. Callers outside a workflow get a
+  defect after a few quick retries.
+- **Names are stored.** A workflow name plus execution id may be 200 characters, and an activity, deferred or clock
+  name of up to 255 always fits. Registering one workflow name twice in a process is allowed: the latest
+  registration runs it.
+- On Redis each engine that registers workflows holds one reserved connection for its worker, and one more once
+  something waits for an execution. On Postgres it is one `LISTEN` connection for the worker.
+
+Effect's own engine tests (`WorkflowEngine.test.ts` and `DurableQueue.test.ts` of effect 4.2.0) are copied unchanged
+into `test/upstream` and run on this engine, over the memory backend, with every `bun run test`. Of 51, **44 pass**,
+6 fail on purpose and run as expected failures, and 1 is skipped by Effect itself under Bun (it measures garbage
+collection inside the in-memory engine). Effect's in-memory engine passes 50 and skips the same one
+(`bun run test:upstream:baseline`). The six pin behaviour of a single process: two expect a suspended run's
+finalizers to be kept until completion, two expect a defect to reach the caller at once, one expects shutdown to run
+compensations, and one needs a timer's wake-up to land inside an activity that the replay here never has to wait
+for. They are listed with reasons in `test/upstream/upstream-suite.util.ts`.
+
+### The state store
+
+The engine is built on three `QueueBackend` methods that any code can use to remember something between jobs:
+
+```ts
+const backend = yield * QueueBackend;
+const [entry] = yield * backend.getState('email-send', 'campaign-42', ['cursor']); // { value, version } | undefined
+const isWritten =
+  yield *
+  backend.putState('email-send', 'campaign-42', {
+    writes: [{ key: 'cursor', value: '1500', ifVersion: entry?.version ?? 0 }], // only if nobody wrote since
+    jobs: [nextBatchJob], // added in the same atomic step, or not at all
+  });
+yield * backend.removeState('email-send', 'campaign-42');
+```
+
+Values are strings in named groups under a queue. A write with `ifVersion` only happens while the key is at that
+version (`0`: it must not exist), and when any condition fails nothing is written and no job is added.
+
 ## Guarantees
 
 - **At-least-once delivery.** A job can run more than once:
@@ -266,7 +430,7 @@ To report every failed attempt as well, wrap the handler in `Effect.withErrorRep
 - Each worker's idle wait and each `events()` stream uses one connection from `Redis.reserve`, so it never blocks other
   commands. Size the client's `maxConnections` (default 10) to cover your workers and event streams.
 - Keys live under `eq:{<queue>}:`; change the root with `RedisBackend.layer({ prefix })`. Every transition is a single
-  Lua script.
+  Lua script. A state group is one hash, `eq:{<queue>}:state:<group>`.
 - No Redis Cluster support (Bun's client has none). Redis 6.0+ is required (fractional `BLPOP` timeouts); tested on 7.
 - The event stream is capped at about 10,000 entries per queue. It is a live feed, not an audit log.
 
@@ -296,8 +460,11 @@ yield *
 - Use the same `SqlClient` the backend was built from.
 - A failing `dispatch` aborts your transaction, as any failing statement does in Postgres. Wrap it in a nested
   `withTransaction` (a savepoint) if you want to recover from that.
-- Tables (`eq_job`, `eq_queue`, `eq_event`, `eq_sequence`; change the prefix with `PostgresBackend.layer({ prefix })`)
-  are created at layer build when missing.
+- Tables (`eq_job`, `eq_queue`, `eq_event`, `eq_state`, `eq_sequence`; change the prefix with
+  `PostgresBackend.layer({ prefix })`) are created at layer build when missing, so a database from before `eq_state`
+  existed gets it on the next start.
+- `putState` joins your transaction like `dispatch` does. Writers of one state group take turns (an advisory lock
+  held to the end of the transaction), so keep a transaction that writes state short.
 - Idle workers `LISTEN` for wake-ups when the client supports it (`PgClient` does), each holding one pooled
   connection. Size `PgClient`'s `maxConnections` to cover your workers. Other `SqlClient`s poll every `pollInterval`
   (500 ms).
@@ -308,8 +475,9 @@ yield *
 ## Known limitations
 
 - **Not built yet:**
-  - flows (parent/child jobs);
-  - deduplication beyond custom ids.
+  - flows (parent/child jobs); a workflow with child workflows covers the same ground;
+  - deduplication beyond custom ids;
+  - listing or searching workflow executions: the engine reads one by its id.
 
   The `QueueBackend` interface and its conformance suite (`test/backend/backend.conformance.ts`) are the contract a
   new backend has to meet.
@@ -319,9 +487,15 @@ yield *
 ```sh
 bun install
 bun run redis:up   # Redis 7 on localhost:56390 and Postgres 17 on localhost:56391 for the e2e tests
-bun run test       # Vitest on Bun: unit, backend conformance (memory, BunRedis, NodeRedis, Postgres), worker, scheduler, sandbox
+bun run test       # Vitest on Bun, about 6 minutes: unit, backend conformance (memory, BunRedis, NodeRedis, Postgres),
+                   # worker, scheduler, sandbox (one file at a time), workflow (files in parallel), and Effect's
+                   # own engine tests
+bun run --bun vitest run --project workflow   # only the workflow tests
+bun run test:upstream           # only Effect's engine tests, on this engine
+bun run test:upstream:baseline  # the same tests on Effect's in-memory engine
 bun run lint && bun run typecheck && bun run prettier:check
 bun examples/email/main.ts [--sandbox]
+bun examples/order/main.ts           # a durable workflow; stop it mid-way and start it again
 ```
 
 Design notes: [`docs/design.md`](docs/design.md). Background research: [`research/README.md`](research/README.md).

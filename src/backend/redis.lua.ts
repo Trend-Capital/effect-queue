@@ -22,6 +22,7 @@ import { Redis } from 'effect/persistence';
  *   limiter    string  claims in the current rate-limit window
  *   stalled-check string  throttles the stalled sweep across workers
  *   events     stream  lifecycle events, capped
+ *   state:<group> hash  a state group: `d:<key>` holds a value and `v:<key>` its version
  */
 const PRELUDE = `
 local prefix = ARGV[1]
@@ -127,50 +128,92 @@ local function failJob(id, reason, mode, count, age)
 end
 `;
 
+/**
+ * `addJobs(first, last)` adds the jobs in ARGV[first..last], six values each: id, data, options, priority, delayMs,
+ * traceContext (or empty). It returns 1 per duplicate id and 0 otherwise, and wakes idle workers if it added any.
+ */
+const ADD_JOBS = `
+local function addJobs(first, last)
+  local results = {}
+  -- Whether to wake idle workers: a new ready job, or a delayed one they need to schedule a wait for.
+  local hasNew = false
+  for i = first, last, 6 do
+    local id = ARGV[i]
+    if redis.call('EXISTS', jobKey(id)) == 1 then
+      table.insert(results, 1)
+    else
+      local priority = tonumber(ARGV[i + 3])
+      local delay = tonumber(ARGV[i + 4])
+      local sequence = redis.call('HINCRBY', key('meta'), 'sequence', 1)
+      local score = int(priority * 4294967296 + sequence)
+      redis.call('HSET', jobKey(id),
+        'id', id, 'data', ARGV[i + 1], 'options', ARGV[i + 2], 'priority', int(priority), 'score', score,
+        'attemptsMade', 0, 'attemptsStarted', 0, 'stalledCount', 0, 'createdAt', int(now))
+      if ARGV[i + 5] ~= '' then
+        redis.call('HSET', jobKey(id), 'trace', ARGV[i + 5])
+      end
+      if delay > 0 then
+        local processAt = int(now + delay)
+        redis.call('HSET', jobKey(id), 'state', 'delayed', 'processAt', processAt)
+        redis.call('ZADD', key('delayed'), processAt, id)
+        emit('delayed', id, int(delay))
+      else
+        redis.call('HSET', jobKey(id), 'state', 'waiting')
+        redis.call('ZADD', key('ready'), score, id)
+        emit('added', id, nil)
+      end
+      -- Idle workers may be blocked past a delayed job's due time; waking them lets them recompute their wait.
+      hasNew = true
+      table.insert(results, 0)
+    end
+  end
+  if hasNew then
+    wake()
+  end
+  return results
+end
+`;
+
 /** ARGV: prefix, then id, data, options, priority, delayMs, traceContext (or empty) per job. Returns 1 per duplicate id, 0 otherwise. */
 export const add = Redis.script((prefix: string, args: ReadonlyArray<string | number>) => [prefix, ...args], {
   numberOfKeys: 0,
-  lua: `${PRELUDE}
-local results = {}
--- Whether to wake idle workers: a new ready job, or a delayed one they need to schedule a wait for.
-local hasReady = false
-for i = 2, #ARGV, 6 do
-  local id = ARGV[i]
-  if redis.call('EXISTS', jobKey(id)) == 1 then
-    table.insert(results, 1)
-  else
-    local priority = tonumber(ARGV[i + 3])
-    local delay = tonumber(ARGV[i + 4])
-    local sequence = redis.call('HINCRBY', key('meta'), 'sequence', 1)
-    local score = int(priority * 4294967296 + sequence)
-    redis.call('HSET', jobKey(id),
-      'id', id, 'data', ARGV[i + 1], 'options', ARGV[i + 2], 'priority', int(priority), 'score', score,
-      'attemptsMade', 0, 'attemptsStarted', 0, 'stalledCount', 0, 'createdAt', int(now))
-    if ARGV[i + 5] ~= '' then
-      redis.call('HSET', jobKey(id), 'trace', ARGV[i + 5])
-    end
-    if delay > 0 then
-      local processAt = int(now + delay)
-      redis.call('HSET', jobKey(id), 'state', 'delayed', 'processAt', processAt)
-      redis.call('ZADD', key('delayed'), processAt, id)
-      emit('delayed', id, int(delay))
-      -- Idle workers may be blocked past the new due time; waking them lets them recompute their wait.
-      hasReady = true
-    else
-      redis.call('HSET', jobKey(id), 'state', 'waiting')
-      redis.call('ZADD', key('ready'), score, id)
-      emit('added', id, nil)
-      hasReady = true
-    end
-    table.insert(results, 0)
-  end
-end
-if hasReady then
-  wake()
-end
-return results
+  lua: `${PRELUDE}${ADD_JOBS}
+return addJobs(2, #ARGV)
 `,
 }).withReturnType<ReadonlyArray<number>>();
+
+/**
+ * ARGV: prefix, group, the number of writes, then key, value, ifVersion (-1 for none) per write, then the jobs as
+ * for `add`. Returns 1, or 0 when a write's ifVersion did not match, in which case nothing is written or added.
+ */
+export const putState = Redis.script(
+  (prefix: string, group: string, writes: ReadonlyArray<string | number>, jobs: ReadonlyArray<string | number>) => [
+    prefix,
+    group,
+    writes.length / 3,
+    ...writes,
+    ...jobs,
+  ],
+  {
+    numberOfKeys: 0,
+    lua: `${PRELUDE}${ADD_JOBS}
+local stateKey = key('state:' .. ARGV[2])
+local last = 3 + tonumber(ARGV[3]) * 3
+for i = 4, last, 3 do
+  local expected = tonumber(ARGV[i + 2])
+  if expected >= 0 and tonumber(redis.call('HGET', stateKey, 'v:' .. ARGV[i]) or '0') ~= expected then
+    return 0
+  end
+end
+for i = 4, last, 3 do
+  redis.call('HSET', stateKey, 'd:' .. ARGV[i], ARGV[i + 1])
+  redis.call('HINCRBY', stateKey, 'v:' .. ARGV[i], 1)
+end
+addJobs(last + 1, #ARGV)
+return 1
+`,
+  },
+).withReturnType<number>();
 
 /**
  * ARGV: prefix, token, lockMs, limiterMax (0 for none), limiterDurationMs, count.

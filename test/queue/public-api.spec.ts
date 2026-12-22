@@ -26,11 +26,13 @@ import * as RedisApi from '../../src/redis.ts';
 import { RedisBackend } from '../../src/redis.ts';
 import * as SandboxApi from '../../src/sandbox.ts';
 import { Sandbox, SandboxError } from '../../src/sandbox.ts';
+import * as WorkflowApi from '../../src/workflow.ts';
+import { QueueWorkflowEngine } from '../../src/workflow.ts';
 import { uniqueQueueName } from '../support/effect-test.util.ts';
 
 const SRC = path.resolve(import.meta.dirname, '../../src');
 /** The modules that only the subpath entries may load: a core consumer should never pay for them. */
-const SUBPATH_ONLY = ['effect/persistence', 'effect/sql', 'effect/rpc', 'effect/workers'];
+const SUBPATH_ONLY = ['effect/persistence', 'effect/sql', 'effect/rpc', 'effect/workers', 'effect/workflow'];
 /** Static, re-export and type-only import specifiers: a type checker follows all three. */
 const IMPORT_SPECIFIER = /(?:\bimport|\bexport)\s[^'";]*?\bfrom\s+'([^']+)'|\bimport\s+'([^']+)'/g;
 
@@ -76,19 +78,26 @@ describe('public API', () => {
     expect(Object.keys(RedisApi)).toEqual(['RedisBackend']);
     expect(Object.keys(PostgresApi)).toEqual(['PostgresBackend']);
     expect(Object.keys(SandboxApi).sort()).toEqual(['Sandbox', 'SandboxError']);
+    expect(Object.keys(WorkflowApi)).toEqual(['QueueWorkflowEngine']);
   });
 
-  it('keeps the Redis, Postgres and sandbox modules out of the root entry', async () => {
+  it('keeps the Redis, Postgres, sandbox and workflow modules out of the root entry', async () => {
     const graph = await importGraph(path.join(SRC, 'index.ts'));
     const files = [...graph.keys()].map((file) => path.relative(SRC, file));
     expect(files).not.toContain('backend/redis.backend.ts');
     expect(files).not.toContain('backend/postgres.backend.ts');
     expect(files).not.toContain('sandbox/job.sandbox.ts');
+    expect(files).not.toContain('workflow/queue-workflow.engine.ts');
     const packages = new Set([...graph.values()].flat());
     expect(SUBPATH_ONLY.filter((module) => packages.has(module))).toEqual([]);
     // The walk itself works: each subpath entry does reach its module.
     const redis = await importGraph(path.join(SRC, 'redis.ts'));
     expect(new Set([...redis.values()].flat()).has('effect/persistence')).toBe(true);
+    // The workflow entry needs no backend of its own: it runs on whichever `QueueBackend` is provided.
+    const workflow = await importGraph(path.join(SRC, 'workflow.ts'));
+    const workflowPackages = new Set([...workflow.values()].flat());
+    expect(workflowPackages.has('effect/workflow')).toBe(true);
+    expect(['effect/persistence', 'effect/sql'].filter((module) => workflowPackages.has(module))).toEqual([]);
   });
 
   it('exposes the functions of each module', () => {
@@ -104,6 +113,7 @@ describe('public API', () => {
       Sandbox.serve,
       RedisBackend.layer,
       PostgresBackend.layer,
+      QueueWorkflowEngine.layer,
     ]) {
       expect(typeof fn).toBe('function');
     }

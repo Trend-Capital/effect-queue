@@ -154,6 +154,89 @@ describe('postgres backend transactional dispatch', () => {
   );
 });
 
+describe('postgres backend transactional state', () => {
+  function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | SqlClient.SqlClient | Scope.Scope>) {
+    it.live(title, () => runTest(TRANSACTIONAL, body), 15_000);
+  }
+
+  test(
+    "rolls back a state write and its jobs with the caller's transaction",
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const backend = yield* QueueBackend;
+      const queue = uniqueQueueName('pg-state');
+      yield* backend.putState(queue, 'g', { writes: [{ key: 'kept', value: 'before' }] });
+      yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const isWritten = yield* backend.putState(queue, 'g', {
+              writes: [
+                { key: 'kept', value: 'changed', ifVersion: 1 },
+                { key: 'new', value: 'value', ifVersion: 0 },
+              ],
+              jobs: [newJob('a')],
+            });
+            expect(isWritten).toBe(true);
+            // Inside the transaction both are there.
+            expect(yield* backend.getState(queue, 'g', ['kept', 'new'])).toEqual([
+              { value: 'changed', version: 2 },
+              { value: 'value', version: 1 },
+            ]);
+            expect(Option.isSome(yield* backend.getJob(queue, 'a'))).toBe(true);
+            return yield* new RollbackError();
+          }),
+        )
+        .pipe(Effect.flip);
+      expect(yield* backend.getState(queue, 'g', ['kept', 'new'])).toEqual([
+        { value: 'before', version: 1 },
+        undefined,
+      ]);
+      expect(yield* backend.getJob(queue, 'a')).toEqual(Option.none());
+    }),
+  );
+
+  test(
+    "hides a state write and its jobs until the caller's transaction commits",
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const backend = yield* QueueBackend;
+      const queue = uniqueQueueName('pg-state');
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* backend.putState(queue, 'g', {
+            writes: [{ key: 'a', value: '1', ifVersion: 0 }],
+            jobs: [newJob('a')],
+          });
+          expect(yield* outsideTransaction(sql, backend.getState(queue, 'g', ['a']))).toEqual([undefined]);
+          expect(yield* outsideTransaction(sql, backend.getJob(queue, 'a'))).toEqual(Option.none());
+        }),
+      );
+      expect(yield* backend.getState(queue, 'g', ['a'])).toEqual([{ value: '1', version: 1 }]);
+      expect((yield* backend.getCounts(queue)).waiting).toBe(1);
+    }),
+  );
+
+  test(
+    'makes a writer wait for another writer of the same group, then decide on what that one committed',
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const backend = yield* QueueBackend;
+      const queue = uniqueQueueName('pg-state');
+      const create = (value: string) => backend.putState(queue, 'g', { writes: [{ key: 'a', value, ifVersion: 0 }] });
+      // The first writer holds its transaction open after writing.
+      const first = yield* sql
+        .withTransaction(Effect.andThen(create('first'), Effect.sleep('400 millis')))
+        .pipe(Effect.forkChild);
+      yield* Effect.sleep('100 millis');
+      const started = Date.now();
+      expect(yield* outsideTransaction(sql, create('second'))).toBe(false);
+      expect(Date.now() - started).toBeGreaterThan(200);
+      yield* Fiber.join(first);
+      expect(yield* backend.getState(queue, 'g', ['a'])).toEqual([{ value: 'first', version: 1 }]);
+    }),
+  );
+});
+
 describe('postgres backend without LISTEN', () => {
   it.live(
     'processes a dispatched job by polling',
@@ -241,7 +324,7 @@ function tablesUnder(sql: SqlClient.SqlClient, prefix: string) {
 function dropTablesAfterwards(sql: SqlClient.SqlClient, prefix: string) {
   return Effect.addFinalizer(() =>
     Effect.gen(function* () {
-      for (const table of ['job', 'event', 'queue']) {
+      for (const table of ['job', 'event', 'queue', 'state']) {
         yield* sql`DROP TABLE IF EXISTS ${sql(`${prefix}${table}`)}`.unprepared;
       }
       yield* sql`DROP SEQUENCE IF EXISTS ${sql(`${prefix}sequence`)}`.unprepared;
@@ -394,7 +477,7 @@ describe('postgres backend schema', () => {
       expect(yield* tablesUnder(sql, prefix)).toEqual([]);
 
       const backends = yield* Effect.forEach([1, 2, 3, 4], () => backendUnder(prefix), { concurrency: 'unbounded' });
-      expect(yield* tablesUnder(sql, prefix)).toEqual(['event', 'event_id_seq', 'job', 'queue', 'sequence']);
+      expect(yield* tablesUnder(sql, prefix)).toEqual(['event', 'event_id_seq', 'job', 'queue', 'sequence', 'state']);
       const queue = uniqueQueueName('pg-build');
       yield* Effect.forEach(backends, (backend, i) => backend.add(queue, [newJob(`job-${i}`)]), {
         concurrency: 'unbounded',
@@ -403,7 +486,24 @@ describe('postgres backend schema', () => {
       // A later start finds everything in place and keeps the data.
       const later = yield* backendUnder(prefix);
       expect(yield* later.getCounts(queue)).toEqual({ waiting: 4, delayed: 0, active: 0, completed: 0, failed: 0 });
-      expect(yield* tablesUnder(sql, prefix)).toEqual(['event', 'event_id_seq', 'job', 'queue', 'sequence']);
+      expect(yield* tablesUnder(sql, prefix)).toEqual(['event', 'event_id_seq', 'job', 'queue', 'sequence', 'state']);
+    }),
+  );
+
+  test(
+    'adds the state table to a schema created before it existed, and keeps the jobs',
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const prefix = uniquePrefix('upgrade');
+      yield* dropTablesAfterwards(sql, prefix);
+      const queue = uniqueQueueName('pg-upgrade');
+      yield* (yield* backendUnder(prefix)).add(queue, [newJob('a')]);
+      yield* sql`DROP TABLE ${sql(`${prefix}state`)}`.unprepared;
+
+      const upgraded = yield* backendUnder(prefix);
+      expect(yield* tablesUnder(sql, prefix)).toEqual(['event', 'event_id_seq', 'job', 'queue', 'sequence', 'state']);
+      expect(yield* upgraded.putState(queue, 'g', { writes: [{ key: 'a', value: '1', ifVersion: 0 }] })).toBe(true);
+      expect((yield* upgraded.getCounts(queue)).waiting).toBe(1);
     }),
   );
 
@@ -421,6 +521,10 @@ describe('postgres backend schema', () => {
 
       yield* first.add(queue, [newJob('a', { data: '"left"' }), newJob('b')]);
       yield* second.add(queue, [newJob('a', { data: '"right"' })]);
+      yield* first.putState(queue, 'g', { writes: [{ key: 'k', value: 'left' }] });
+      expect(yield* second.getState(queue, 'g', ['k'])).toEqual([undefined]);
+      expect(yield* second.putState(queue, 'g', { writes: [{ key: 'k', value: 'right', ifVersion: 0 }] })).toBe(true);
+      expect(yield* first.getState(queue, 'g', ['k'])).toEqual([{ value: 'left', version: 1 }]);
       yield* first.pause(queue);
       expect(Option.getOrThrow(yield* first.getJob(queue, 'a')).data).toBe('"left"');
       expect(Option.getOrThrow(yield* second.getJob(queue, 'a')).data).toBe('"right"');

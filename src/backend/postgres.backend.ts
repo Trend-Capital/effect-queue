@@ -4,7 +4,15 @@ import { SqlClient } from 'effect/sql';
 import type { SqlError, Statement } from 'effect/sql';
 import { stalledReason } from './backend.util.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
-import type { ClaimResult, QueueBackendShape, RemoveResult, StalledResult, Waiter } from './queue-backend.service.ts';
+import type {
+  AddResult,
+  ClaimResult,
+  NewJob,
+  QueueBackendShape,
+  RemoveResult,
+  StalledResult,
+  Waiter,
+} from './queue-backend.service.ts';
 import { toMillis } from '../job/job-options.util.ts';
 import type { JobRecord, QueueEvent, Retention, StoredJobOptions } from '../job/job.type.ts';
 import { JobState, QueueEventType } from '../job/job.type.ts';
@@ -98,6 +106,7 @@ type Names = {
   readonly queue: string;
   readonly job: string;
   readonly event: string;
+  readonly state: string;
   readonly indexes: {
     readonly jobWaiting: string;
     readonly jobDelayed: string;
@@ -151,6 +160,7 @@ function makePostgresBackend(
   const jobTable = sql(names.job);
   const queueTable = sql(names.queue);
   const eventTable = sql(names.event);
+  const stateTable = sql(names.state);
   const sequence = quoteIdentifier(names.sequence);
   const now = sql.literal(NOW_MS);
   const columns = (alias: string) => sql.literal(JOB_COLUMNS.map((column) => `${alias}.${column}`).join(', '));
@@ -375,70 +385,72 @@ function makePostgresBackend(
     });
   }
 
+  function addJobs(
+    queue: string,
+    jobs: ReadonlyArray<NewJob>,
+  ): Effect.Effect<ReadonlyArray<AddResult>, SqlError.SqlError> {
+    if (jobs.length === 0) {
+      return Effect.succeed([]);
+    }
+    const input = JSON.stringify(
+      jobs.map((job, ord) => ({
+        ord,
+        id: job.id,
+        data: job.data,
+        options: JSON.stringify(job.options),
+        priority: Math.floor(job.priority),
+        delay_ms: whole(job.delayMs),
+        trace_context: job.traceContext ?? null,
+      })),
+    );
+    // One statement, so `add` is atomic on its own and joins the caller's transaction without a savepoint. It never
+    // locks the queue row, so a long caller transaction does not hold up claims. pg_notify is delivered on commit.
+    return sql<{ readonly id: string }>`
+      WITH clock AS (SELECT ${now} AS now),
+      input AS (
+        SELECT i.*, clock.now
+        FROM json_to_recordset(${input}::json)
+          AS i(ord integer, id text, data text, options text, priority integer, delay_ms bigint, trace_context text)
+        CROSS JOIN clock
+        ORDER BY i.ord
+      ),
+      inserted AS (
+        INSERT INTO ${jobTable} (queue, id, state, data, options, priority, sequence, created_at, process_at, trace_context)
+        SELECT ${queue}, id, CASE WHEN delay_ms > 0 THEN 'delayed' ELSE 'waiting' END, data, options, priority,
+          nextval(${sequence}::regclass), now, CASE WHEN delay_ms > 0 THEN now + delay_ms END, trace_context
+        FROM input
+        ON CONFLICT (queue, id) DO NOTHING
+        RETURNING id, state, sequence, created_at, process_at
+      ),
+      events AS (
+        INSERT INTO ${eventTable} (queue, type, job_id, detail, at)
+        SELECT ${queue}, CASE WHEN state = 'delayed' THEN 'delayed' ELSE 'added' END, id,
+          CASE WHEN state = 'delayed' THEN (process_at - created_at)::text END, created_at
+        FROM (SELECT * FROM inserted ORDER BY sequence) AS ordered
+      ),
+      woken AS (
+        SELECT pg_notify(${channelOf(names.prefix, queue)}, '')
+        FROM (SELECT 1 FROM inserted LIMIT 1) AS any_inserted
+        WHERE NOT EXISTS (SELECT 1 FROM ${queueTable} WHERE name = ${queue} AND is_paused)
+      )
+      SELECT id, (SELECT count(*) FROM woken) AS woken FROM inserted
+    `.pipe(
+      Effect.map((rows) => {
+        const inserted = new Set(rows.map((row) => row.id));
+        const seen = new Set<string>();
+        return jobs.map((job) => {
+          const isNew = inserted.has(job.id) && !seen.has(job.id);
+          seen.add(job.id);
+          return { id: job.id, isDuplicate: !isNew };
+        });
+      }),
+    );
+  }
+
   return {
     time: () => run(readNow, 'read the clock'),
 
-    add: (queue, jobs) => {
-      if (jobs.length === 0) {
-        return Effect.succeed([]);
-      }
-      const input = JSON.stringify(
-        jobs.map((job, ord) => ({
-          ord,
-          id: job.id,
-          data: job.data,
-          options: JSON.stringify(job.options),
-          priority: Math.floor(job.priority),
-          delay_ms: whole(job.delayMs),
-          trace_context: job.traceContext ?? null,
-        })),
-      );
-      // One statement, so `add` is atomic on its own and joins the caller's transaction without a savepoint. It never
-      // locks the queue row, so a long caller transaction does not hold up claims. pg_notify is delivered on commit.
-      return run(
-        sql<{ readonly id: string }>`
-          WITH clock AS (SELECT ${now} AS now),
-          input AS (
-            SELECT i.*, clock.now
-            FROM json_to_recordset(${input}::json)
-              AS i(ord integer, id text, data text, options text, priority integer, delay_ms bigint, trace_context text)
-            CROSS JOIN clock
-            ORDER BY i.ord
-          ),
-          inserted AS (
-            INSERT INTO ${jobTable} (queue, id, state, data, options, priority, sequence, created_at, process_at, trace_context)
-            SELECT ${queue}, id, CASE WHEN delay_ms > 0 THEN 'delayed' ELSE 'waiting' END, data, options, priority,
-              nextval(${sequence}::regclass), now, CASE WHEN delay_ms > 0 THEN now + delay_ms END, trace_context
-            FROM input
-            ON CONFLICT (queue, id) DO NOTHING
-            RETURNING id, state, sequence, created_at, process_at
-          ),
-          events AS (
-            INSERT INTO ${eventTable} (queue, type, job_id, detail, at)
-            SELECT ${queue}, CASE WHEN state = 'delayed' THEN 'delayed' ELSE 'added' END, id,
-              CASE WHEN state = 'delayed' THEN (process_at - created_at)::text END, created_at
-            FROM (SELECT * FROM inserted ORDER BY sequence) AS ordered
-          ),
-          woken AS (
-            SELECT pg_notify(${channelOf(names.prefix, queue)}, '')
-            FROM (SELECT 1 FROM inserted LIMIT 1) AS any_inserted
-            WHERE NOT EXISTS (SELECT 1 FROM ${queueTable} WHERE name = ${queue} AND is_paused)
-          )
-          SELECT id, (SELECT count(*) FROM woken) AS woken FROM inserted
-        `,
-        'add jobs',
-      ).pipe(
-        Effect.map((rows) => {
-          const inserted = new Set(rows.map((row) => row.id));
-          const seen = new Set<string>();
-          return jobs.map((job) => {
-            const isNew = inserted.has(job.id) && !seen.has(job.id);
-            seen.add(job.id);
-            return { id: job.id, isDuplicate: !isNew };
-          });
-        }),
-      );
-    },
+    add: (queue, jobs) => run(addJobs(queue, jobs), 'add jobs'),
 
     claim: (queue, { count = 1, limiter, lockMs, token }) =>
       run(
@@ -862,10 +874,78 @@ function makePostgresBackend(
         }),
       ),
 
+    getState: (queue, group, keys) =>
+      keys.length === 0
+        ? Effect.succeed([])
+        : run(
+            sql<{ readonly key: string; readonly value: string; readonly version: Int }>`
+              SELECT key, value, version FROM ${stateTable}
+              WHERE queue = ${queue} AND grp = ${group}
+              AND key IN (SELECT json_array_elements_text(${JSON.stringify(keys)}::json))
+            `,
+            'read state',
+          ).pipe(
+            Effect.map((rows) => {
+              const entries = new Map(rows.map((row) => [row.key, row]));
+              return keys.map((key) => {
+                const row = entries.get(key);
+                return row === undefined ? undefined : { value: row.value, version: Number(row.version) };
+              });
+            }),
+          ),
+
+    putState: (queue, group, { jobs = [], writes }) =>
+      run(
+        sql.withTransaction(
+          Effect.gen(function* () {
+            // One writer per group at a time. The lock is its own statement: the version check below must start
+            // after the lock is held to see what the previous holder committed.
+            yield* sql`
+              SELECT 1 AS locked
+              FROM (SELECT pg_advisory_xact_lock(hashtextextended(${`${names.prefix}state/${queue}/${group}`}, 0))) AS lock
+            `;
+            const conditional = writes.filter((write) => write.ifVersion !== undefined);
+            if (conditional.length > 0) {
+              const current = yield* sql<{ readonly key: string; readonly version: Int }>`
+                SELECT key, version FROM ${stateTable}
+                WHERE queue = ${queue} AND grp = ${group}
+                AND key IN (SELECT json_array_elements_text(${JSON.stringify(conditional.map((write) => write.key))}::json))
+              `;
+              const versions = new Map(current.map((row) => [row.key, Number(row.version)]));
+              if (conditional.some((write) => (versions.get(write.key) ?? 0) !== write.ifVersion)) {
+                return false;
+              }
+            }
+            if (writes.length > 0) {
+              const input = JSON.stringify(writes.map((write, ord) => ({ ord, key: write.key, value: write.value })));
+              // A key written twice in one call keeps its last value and moves two versions on, as on other backends.
+              yield* sql`
+                INSERT INTO ${stateTable} (queue, grp, key, value, version)
+                SELECT ${queue}, ${group}, last.key, last.value, last.writes
+                FROM (
+                  SELECT DISTINCT ON (key) key, value, count(*) OVER (PARTITION BY key) AS writes
+                  FROM json_to_recordset(${input}::json) AS w(ord integer, key text, value text)
+                  ORDER BY key, ord DESC
+                ) AS last
+                ON CONFLICT (queue, grp, key)
+                DO UPDATE SET value = EXCLUDED.value, version = ${stateTable}.version + EXCLUDED.version
+              `;
+            }
+            yield* addJobs(queue, jobs);
+            return true;
+          }),
+        ),
+        'write state',
+      ),
+
+    removeState: (queue, group) =>
+      run(sql`DELETE FROM ${stateTable} WHERE queue = ${queue} AND grp = ${group}`, 'remove state').pipe(Effect.asVoid),
+
     obliterate: (queue) =>
       run(
         sql.withTransaction(
           Effect.gen(function* () {
+            yield* sql`DELETE FROM ${stateTable} WHERE queue = ${queue}`;
             yield* sql`DELETE FROM ${jobTable} WHERE queue = ${queue}`;
             yield* sql`DELETE FROM ${eventTable} WHERE queue = ${queue}`;
             yield* sql`DELETE FROM ${queueTable} WHERE name = ${queue}`;
@@ -882,7 +962,7 @@ function makePostgresBackend(
  * running queue behind any long transaction.
  */
 function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<void, SqlError.SqlError> {
-  const all = [names.sequence, names.queue, names.job, names.event, ...Object.values(names.indexes)];
+  const all = [names.sequence, names.queue, names.job, names.event, names.state, ...Object.values(names.indexes)];
   const job = sql(names.job);
   const event = sql(names.event);
   const index = names.indexes;
@@ -948,6 +1028,16 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
           )
         `.unprepared;
         yield* sql`
+          CREATE TABLE IF NOT EXISTS ${sql(names.state)} (
+            queue text NOT NULL,
+            grp text NOT NULL,
+            key text NOT NULL,
+            value text NOT NULL,
+            version bigint NOT NULL,
+            PRIMARY KEY (queue, grp, key)
+          )
+        `.unprepared;
+        yield* sql`
           CREATE INDEX IF NOT EXISTS ${sql(index.jobWaiting)} ON ${job} (queue, priority, sequence)
           WHERE state = 'waiting'
         `.unprepared;
@@ -975,6 +1065,7 @@ function tableNames(prefix: string): Names {
     queue: `${prefix}queue`,
     job: `${prefix}job`,
     event: `${prefix}event`,
+    state: `${prefix}state`,
     indexes: {
       jobWaiting: `${prefix}job_waiting`,
       jobDelayed: `${prefix}job_delayed`,

@@ -26,7 +26,7 @@ const restrictedSyntax = [
 export default defineConfig(
   { linterOptions: { reportUnusedDisableDirectives: 'off' } },
   {
-    ignores: ['eslint.config.mjs', 'dist/', 'research/'],
+    ignores: ['eslint.config.mjs', 'dist/', 'research/', 'test/upstream/effect/'],
   },
   js.configs.recommended,
   tseslint.configs.recommended,

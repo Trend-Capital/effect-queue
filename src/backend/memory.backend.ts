@@ -10,6 +10,7 @@ import type {
   QueueBackendShape,
   RemoveResult,
   StalledResult,
+  StateEntry,
 } from './queue-backend.service.ts';
 import type { JobCounts, JobRecord, QueueEvent, Retention } from '../job/job.type.ts';
 import { JobState, QueueEventType } from '../job/job.type.ts';
@@ -47,6 +48,8 @@ type MemoryQueue = {
   readonly events: Array<QueueEvent>;
   nextEventId: number;
   readonly listeners: Set<EventListener>;
+  /** State groups: group, then key. */
+  readonly state: Map<string, Map<string, StateEntry>>;
 };
 
 /**
@@ -81,6 +84,7 @@ function makeMemoryBackend(): QueueBackendShape {
         events: [],
         nextEventId: 1,
         listeners: new Set(),
+        state: new Map(),
       };
       queues.set(name, state);
       return state;
@@ -113,27 +117,7 @@ function makeMemoryBackend(): QueueBackendShape {
   const backend: QueueBackendShape = {
     time: () => Clock.currentTimeMillis,
 
-    add: (name, newJobs) =>
-      withQueue(name, (state, now): ReadonlyArray<AddResult> => {
-        const results = newJobs.map((newJob) => {
-          if (state.jobs.has(newJob.id)) {
-            return { id: newJob.id, isDuplicate: true };
-          }
-          const job = createJob(state, newJob, now);
-          state.jobs.set(job.id, job);
-          if (job.state === JobState.DELAYED) {
-            insertDelayed(state, job);
-            emit(state, QueueEventType.DELAYED, job.id, String(newJob.delayMs), now);
-            wake(state);
-          } else {
-            insertReady(state, job);
-            emit(state, QueueEventType.ADDED, job.id, undefined, now);
-          }
-          return { id: job.id, isDuplicate: false };
-        });
-        wakeIfReady(state);
-        return results;
-      }),
+    add: (name, newJobs) => withQueue(name, (state, now) => addJobs(state, newJobs, now)),
 
     claim: (name, { count = 1, limiter, lockMs, token }) =>
       withQueue(name, (state, now): ClaimResult => {
@@ -363,9 +347,40 @@ function makeMemoryBackend(): QueueBackendShape {
             ),
           ),
 
+    getState: (name, group, keys) =>
+      withQueue(name, (state) => {
+        const entries = state.state.get(group);
+        return keys.map((key) => entries?.get(key));
+      }),
+
+    putState: (name, group, { jobs = [], writes }) =>
+      withQueue(name, (state, now) => {
+        const entries = state.state.get(group) ?? new Map<string, StateEntry>();
+        const isCurrent = writes.every(
+          (write) => write.ifVersion === undefined || (entries.get(write.key)?.version ?? 0) === write.ifVersion,
+        );
+        if (!isCurrent) {
+          return false;
+        }
+        for (const write of writes) {
+          entries.set(write.key, { value: write.value, version: (entries.get(write.key)?.version ?? 0) + 1 });
+        }
+        if (entries.size > 0) {
+          state.state.set(group, entries);
+        }
+        addJobs(state, jobs, now);
+        return true;
+      }),
+
+    removeState: (name, group) =>
+      withQueue(name, (state) => {
+        state.state.delete(group);
+      }),
+
     obliterate: (name) =>
       withQueue(name, (state) => {
         state.jobs.clear();
+        state.state.clear();
         state.ready = [];
         state.delayed = [];
         state.active.clear();
@@ -379,6 +394,27 @@ function makeMemoryBackend(): QueueBackendShape {
       }),
   };
   return backend;
+}
+
+function addJobs(state: MemoryQueue, newJobs: ReadonlyArray<NewJob>, now: number): ReadonlyArray<AddResult> {
+  const results = newJobs.map((newJob) => {
+    if (state.jobs.has(newJob.id)) {
+      return { id: newJob.id, isDuplicate: true };
+    }
+    const job = createJob(state, newJob, now);
+    state.jobs.set(job.id, job);
+    if (job.state === JobState.DELAYED) {
+      insertDelayed(state, job);
+      emit(state, QueueEventType.DELAYED, job.id, String(newJob.delayMs), now);
+      wake(state);
+    } else {
+      insertReady(state, job);
+      emit(state, QueueEventType.ADDED, job.id, undefined, now);
+    }
+    return { id: job.id, isDuplicate: false };
+  });
+  wakeIfReady(state);
+  return results;
 }
 
 function createJob(state: MemoryQueue, newJob: NewJob, now: number): StoredJob {

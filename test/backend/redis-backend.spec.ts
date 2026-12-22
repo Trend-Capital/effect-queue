@@ -84,6 +84,12 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         yield* backend.fail(queue, { id: 'failed', token: 't1', reason: 'boom', retention: false });
         yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 60_000 });
         yield* backend.pause(queue);
+        yield* backend.putState(queue, 'group/one', {
+          writes: [
+            { key: 'a', value: '1' },
+            { key: 'b', value: '2' },
+          ],
+        });
         expect(yield* keysUnder(prefix)).toEqual(
           [
             'active',
@@ -102,10 +108,43 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
             'meta',
             'ready',
             'stalled-check',
+            'state:group/one',
           ].sort(),
         );
 
         yield* backend.obliterate(queue);
+        expect(yield* keysUnder(prefix)).toEqual([]);
+      }));
+
+    test('keeps a state group in one hash, a value and a version per key, and deletes it with the group', (queue, prefix) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        yield* backend.putState(queue, 'g', {
+          writes: [
+            { key: 'a', value: 'one' },
+            { key: 'b', value: 'two' },
+          ],
+        });
+        yield* backend.putState(queue, 'g', { writes: [{ key: 'a', value: 'three', ifVersion: 1 }] });
+        expect(yield* keysUnder(prefix)).toEqual(['state:g']);
+        const fields = yield* send<ReadonlyArray<string | null>>(
+          'HMGET',
+          `${prefix}state:g`,
+          'd:a',
+          'v:a',
+          'd:b',
+          'v:b',
+        );
+        expect(fields.map(String)).toEqual(['three', '2', 'two', '1']);
+        expect(Number(yield* send<number>('HLEN', `${prefix}state:g`))).toBe(4);
+
+        // A failed conditional write leaves no trace, not even an empty hash.
+        expect(yield* backend.putState(queue, 'other', { writes: [{ key: 'a', value: 'x', ifVersion: 3 }] })).toBe(
+          false,
+        );
+        expect(yield* keysUnder(prefix)).toEqual(['state:g']);
+
+        yield* backend.removeState(queue, 'g');
         expect(yield* keysUnder(prefix)).toEqual([]);
       }));
 

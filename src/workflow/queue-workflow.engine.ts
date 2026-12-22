@@ -1,0 +1,1243 @@
+import {
+  Cause,
+  Context,
+  Deferred,
+  Duration,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Option,
+  Schedule,
+  Schema,
+  Scope,
+  Stream,
+} from 'effect';
+import { Workflow, WorkflowEngine } from 'effect/workflow';
+import {
+  activityKey,
+  CHILD_STARTED,
+  childKeyOf,
+  clockJobId,
+  deferredKey,
+  EXECUTION_KEY,
+  expireJobId,
+  groupOf,
+  groupOfRunJob,
+  invalidName,
+  isComplete,
+  isUnwakeable,
+  MAX_GROUP_LENGTH,
+  MAX_NAME_LENGTH,
+  mergeWake,
+  PAYLOAD_KEY,
+  runJobId,
+} from './workflow-state.util.ts';
+import { InterruptMode, WakeMode } from './workflow.type.ts';
+import type { ExecutionRecord, ExecutionRef } from './workflow.type.ts';
+import { QueueBackend } from '../backend/queue-backend.service.ts';
+import type { NewJob, QueueBackendError, StateEntry, StateWrite } from '../backend/queue-backend.service.ts';
+import { generateJobId } from '../job/job-id.util.ts';
+import { toMillis } from '../job/job-options.util.ts';
+import { RetryLaterError } from '../job/job.error.ts';
+import { QueueEventType } from '../job/job.type.ts';
+import { toTraceContext } from '../job/trace-context.util.ts';
+import * as JobQueue from '../queue/job-queue.definition.ts';
+import * as JobWorker from '../worker/job.worker.ts';
+import type { JobContext, JobWorkerOptions } from '../worker/job.worker.ts';
+
+const DEFAULT_NAME = 'workflow';
+const DEFAULT_CONCURRENCY = 100;
+const DEFAULT_DEFECT_ATTEMPTS = 3;
+const UNREGISTERED_DELAY = Duration.seconds(1);
+const EVENT_RETRY_DELAY = Duration.seconds(1);
+/** How often a busy run looks in the store for a deferred it waits on. */
+const PREEMPT_INTERVAL = Duration.millis(250);
+/** How often a caller waiting for a run looks at the store without being told to, in case it missed the event. */
+const SETTLE_RECHECK = Duration.seconds(5);
+const PARENT_WAKE_CONCURRENCY = 10;
+
+/** How long the engine keeps trying to reach the store from inside a run, where giving up would fail the workflow. */
+const STORE_RETRY = Schedule.min([Schedule.exponential('200 millis', 1.5), Schedule.spaced('30 seconds')]);
+/** The same for the read a run makes as it exits, where a long wait would hold up a shutdown. */
+const EXIT_RETRY = Schedule.min([Schedule.exponential('200 millis', 1.5), Schedule.spaced('1 second')]);
+
+const WorkflowJob = Schema.Union([
+  Schema.TaggedStruct('Run', {
+    workflowName: Schema.String,
+    executionId: Schema.String,
+    generation: Schema.Number,
+  }),
+  Schema.TaggedStruct('Clock', {
+    workflowName: Schema.String,
+    executionId: Schema.String,
+    deferredName: Schema.String,
+    /** The `id` of the execution record the timer was set for. */
+    incarnation: Schema.String,
+  }),
+  Schema.TaggedStruct('Expire', { workflowName: Schema.String, executionId: Schema.String }),
+]);
+type WorkflowJob = typeof WorkflowJob.Type;
+
+const AnyOrVoid = Schema.Union([Schema.Undefined, Schema.Any]);
+/**
+ * An activity's exit reaches the engine with its success and error already encoded by the activity's schemas, and
+ * its defects as thrown. This makes it text.
+ */
+const ActivityExitJson = Schema.fromJsonString(
+  Schema.toCodecJson(Schema.Exit(Schema.Any, Schema.Any, Schema.Defect())),
+);
+/** A deferred's exit arrives with its defects encoded as well, so nothing in it is touched. */
+const DeferredExitJson = Schema.fromJsonString(Schema.toCodecJson(Schema.Exit(Schema.Any, Schema.Any, Schema.Any)));
+type ExitCodec = typeof ActivityExitJson | typeof DeferredExitJson;
+/** For a result the workflow's own schemas cannot produce: a run that died for good. */
+const DefectResult = Schema.toCodecJson(Workflow.Result({ success: AnyOrVoid, error: AnyOrVoid }));
+
+export type QueueWorkflowEngineOptions = {
+  /**
+   * Names the queue that carries the engine's runs and timers, and that its state is kept under. Engines with the
+   * same name on the same backend are one engine: any of them can run or wait for any execution. Defaults to
+   * `workflow`.
+   */
+  readonly name?: string | undefined;
+  /** Workflow runs in progress at once in this process. A suspended execution holds no slot. Defaults to 100. */
+  readonly concurrency?: number | undefined;
+  /**
+   * How long an execution's state is kept after it completes. Until then, executing the same payload again returns
+   * the stored result; after, it starts over. Kept forever by default.
+   */
+  readonly retention?: Duration.Input | undefined;
+  /**
+   * How many times a run that dies is tried before the execution completes with the defect. Only a workflow with
+   * `Workflow.CaptureDefects` off, or one whose result cannot be encoded, dies; a failed workflow is a result.
+   * Defaults to 3.
+   */
+  readonly defectAttempts?: number | undefined;
+  /** Options of the `JobWorker` that performs the runs. `maxStalledCount` defaults to no limit. */
+  readonly worker?:
+    | Pick<
+        JobWorkerOptions,
+        | 'lockDuration'
+        | 'lockRenewInterval'
+        | 'stalledInterval'
+        | 'maxStalledCount'
+        | 'blockTimeout'
+        | 'shutdownTimeout'
+      >
+    | undefined;
+};
+
+type Execute = (
+  payload: object,
+  executionId: string,
+) => Effect.Effect<unknown, unknown, WorkflowEngine.WorkflowInstance | WorkflowEngine.WorkflowEngine>;
+
+type Registration = {
+  readonly workflow: Workflow.Any;
+  readonly execute: Execute;
+  /** The services the workflow was registered with, which its schemas may need. */
+  readonly context: Context.Context<never>;
+};
+
+type LocalRun = {
+  readonly instance: WorkflowEngine.WorkflowInstance['Service'];
+  /** Set once the run's fiber exists; the run is known here before its body starts. */
+  fiber: Fiber.Fiber<unknown, unknown> | undefined;
+  /** Deferred names the run's activities wait on. They do not interrupt the run, but they must wake it. */
+  readonly activityAwaits: Map<string, number>;
+  /** Deferred names the run looked for and did not find. One of them completing elsewhere must cut the run short. */
+  readonly pending: Set<string>;
+};
+
+/** A job performing an execution's runs in this process. */
+type LocalJob = {
+  /** The run in progress, if one is. */
+  run: LocalRun | undefined;
+  /** An unsafe interrupt arrived: a run this job starts regardless is stopped at once. */
+  isStopRequested: boolean;
+};
+
+type StoredExecution = {
+  readonly record: ExecutionRecord;
+  readonly version: number;
+};
+
+/** What a transaction on an execution decides after reading it. */
+type Change<A> = {
+  readonly result: A;
+  /** The execution record to write, if it changes. It is only written if nobody wrote it since it was read. */
+  readonly record?: ExecutionRecord | undefined;
+  readonly writes?: ReadonlyArray<StateWrite> | undefined;
+  readonly jobs?: ReadonlyArray<NewJob> | undefined;
+};
+
+type Begun =
+  | { readonly _tag: 'Skip' }
+  | { readonly _tag: 'Complete'; readonly parents: ReadonlyArray<ExecutionRef> }
+  | { readonly _tag: 'Run'; readonly payload: string };
+
+type Finished =
+  | { readonly _tag: 'Superseded' | 'Done' | 'Rerun' }
+  | { readonly _tag: 'Complete'; readonly parents: ReadonlyArray<ExecutionRef> };
+
+/**
+ * Effect's `WorkflowEngine` on a `QueueBackend`: durable, Temporal-style workflows with nothing to run but the
+ * queue's own Redis or Postgres. Workflows are written with `effect/workflow` (`Workflow`, `Activity`,
+ * `DurableClock`, `DurableDeferred`) and do not know which engine runs them.
+ *
+ * - An execution's state (payload, activity results, deferred results, latest result) lives in the backend's state
+ *   store, and every change that needs a run is written together with the job that performs it.
+ * - A run is a job. A process that stops mid-run releases it, and one that crashes loses its lock; either way
+ *   another process replays the execution, and activities that already finished return their stored result.
+ * - A suspended execution holds no worker: its run ends, and a timer, a completed deferred, a finished child, a
+ *   resume or an interrupt adds the job for the next one.
+ * - Any process with the engine can start, poll, resume, interrupt or wait for an execution. Runs are only claimed
+ *   by processes that have registered workflows, so every process that registers workflows under one `name` should
+ *   register the same ones. A run claimed where its workflow is missing is put back and tried again a second later.
+ *
+ * Throws a RangeError for invalid options.
+ */
+export function layer(
+  options: QueueWorkflowEngineOptions = {},
+): Layer.Layer<WorkflowEngine.WorkflowEngine, never, QueueBackend> {
+  const retentionMs = options.retention === undefined ? undefined : toMillis(options.retention);
+  if (options.retention !== undefined && retentionMs === undefined) {
+    throw new RangeError(
+      `QueueWorkflowEngine: retention must be a finite, non-negative duration, got ${String(options.retention)}`,
+    );
+  }
+  const queue = JobQueue.define({
+    name: options.name ?? DEFAULT_NAME,
+    payload: WorkflowJob,
+    // Finished jobs are removed: a job id must be free again for the same clock or generation to be added later.
+    defaults: {
+      attempts: options.defectAttempts ?? DEFAULT_DEFECT_ATTEMPTS,
+      removeOnComplete: true,
+      removeOnFail: true,
+    },
+  });
+  const workerOptions: JobWorkerOptions = {
+    maxStalledCount: Number.MAX_SAFE_INTEGER,
+    ...options.worker,
+    concurrency: options.concurrency ?? DEFAULT_CONCURRENCY,
+  };
+  // Building a worker validates its options, so a bad one throws here and not when the first workflow registers.
+  void JobWorker.run(queue, () => Effect.void, workerOptions);
+  return Layer.effect(WorkflowEngine.WorkflowEngine, make(queue, workerOptions, retentionMs));
+}
+
+function make(
+  queue: JobQueue.JobQueue<typeof WorkflowJob, typeof Schema.Void>,
+  workerOptions: JobWorkerOptions,
+  retentionMs: number | undefined,
+): Effect.Effect<WorkflowEngine.WorkflowEngine['Service'], never, QueueBackend | Scope.Scope> {
+  return Effect.gen(function* () {
+    const backend = yield* QueueBackend;
+    const scope = yield* Effect.scope;
+    const voidExit = yield* encodeExit(DeferredExitJson, Exit.void);
+    const encodeJob = Schema.encodeSync(Schema.fromJsonString(Schema.toCodecJson(WorkflowJob)));
+
+    /** Registrations by workflow name, oldest first. The latest one runs the workflow. */
+    const registrations = new Map<string, Array<Registration>>();
+    /** Jobs performing runs in this process, by group. */
+    const localJobs = new Map<string, LocalJob>();
+    /** Callers in this process waiting for an execution to complete, by group. */
+    const waiters = new Map<string, Set<Deferred.Deferred<void>>>();
+    const deferredState = WorkflowEngine.makeDeferredState();
+    /** Interrupted when the engine shuts down, which interrupts every caller still waiting through it. */
+    const shutdown = Deferred.makeUnsafe<never>();
+    yield* Effect.addFinalizer(() => Deferred.interrupt(shutdown));
+    let isWorking = false;
+    let isWatching = false;
+
+    function toJob(id: string, payload: WorkflowJob, delayMs = 0): NewJob {
+      return { id, data: encodeJob(payload), options: queue.defaults, priority: 0, delayMs };
+    }
+
+    /** `ref` may be a wider object (a job payload, say), so its two fields are copied by name. */
+    function runJob(ref: ExecutionRef, generation: number): NewJob {
+      return toJob(runJobId(groupOf(ref.workflowName, ref.executionId), generation), {
+        _tag: 'Run',
+        workflowName: ref.workflowName,
+        executionId: ref.executionId,
+        generation,
+      });
+    }
+
+    function expireJob(ref: ExecutionRef, delayMs: number): NewJob {
+      return toJob(
+        expireJobId(groupOf(ref.workflowName, ref.executionId)),
+        { _tag: 'Expire', workflowName: ref.workflowName, executionId: ref.executionId },
+        Math.max(1, delayMs),
+      );
+    }
+
+    /** The current span as a job stores it, so a run's span links back to whoever started or woke the execution. */
+    const traceContext = Effect.map(Effect.option(Effect.currentSpan), (span) =>
+      Option.isSome(span) ? toTraceContext(span.value) : undefined,
+    );
+
+    /**
+     * Reads the execution (and `keys` of its group), lets `decide` choose a change, and applies it in one atomic
+     * write. If someone else wrote the execution in between, it starts over from a fresh read.
+     *
+     * A write can be applied and its answer lost. Whoever retries the returned Effect then reads the record this
+     * wrote, and deciding again from it would decide something else (a run that stored its result would find itself
+     * no longer running). So the record of a write that got no answer is remembered, and finding exactly that
+     * record on the next read means the write went through.
+     */
+    function transact<A>(
+      group: string,
+      keys: ReadonlyArray<string>,
+      decide: (execution: StoredExecution | undefined, others: ReadonlyArray<StateEntry | undefined>) => Change<A>,
+    ): Effect.Effect<A, QueueBackendError> {
+      let unanswered: { readonly value: string; readonly result: A } | undefined;
+      return Effect.gen(function* () {
+        const trace = yield* traceContext;
+        for (;;) {
+          const [entry, ...others] = yield* backend.getState(queue.name, group, [EXECUTION_KEY, ...keys]);
+          if (unanswered !== undefined && entry?.value === unanswered.value) {
+            return unanswered.result;
+          }
+          unanswered = undefined;
+          const change = decide(entry === undefined ? undefined : toExecution(entry), others);
+          const value = change.record === undefined ? undefined : JSON.stringify(change.record);
+          const writes: ReadonlyArray<StateWrite> = [
+            ...(value === undefined ? [] : [{ key: EXECUTION_KEY, value, ifVersion: entry?.version ?? 0 }]),
+            ...(change.writes ?? []),
+          ];
+          const jobs = (change.jobs ?? []).map((job) => ({ ...job, traceContext: trace }));
+          if (writes.length === 0 && jobs.length === 0) {
+            return change.result;
+          }
+          const isWritten = yield* backend.putState(queue.name, group, { writes, jobs }).pipe(
+            Effect.tapError(() =>
+              Effect.sync(() => {
+                unanswered = value === undefined ? undefined : { value, result: change.result };
+              }),
+            ),
+          );
+          if (isWritten) {
+            return change.result;
+          }
+        }
+      });
+    }
+
+    function readExecution(group: string): Effect.Effect<StoredExecution | undefined, QueueBackendError> {
+      return Effect.map(backend.getState(queue.name, group, [EXECUTION_KEY]), ([entry]) =>
+        entry === undefined ? undefined : toExecution(entry),
+      );
+    }
+
+    /**
+     * Asks for a run. The request and the job that serves it are written together, so neither exists without the
+     * other. An execution that is complete, or that this kind of wake does not concern, is left alone.
+     */
+    function wake(ref: ExecutionRef, mode: WakeMode): Effect.Effect<void, QueueBackendError> {
+      return transact(groupOf(ref.workflowName, ref.executionId), [], (execution): Change<void> => {
+        if (execution === undefined || isComplete(execution.record.result)) {
+          return { result: undefined };
+        }
+        const record = execution.record;
+        if (record.run === undefined && isUnwakeable(record.result, mode)) {
+          return { result: undefined };
+        }
+        const requested = mergeWake(record.wake, mode);
+        // Adding the job again is a no-op while it exists, and brings it back if it was lost.
+        const jobs = [runJob(ref, record.generation)];
+        return requested === record.wake
+          ? { result: undefined, jobs }
+          : { result: undefined, record: { ...record, wake: requested }, jobs };
+      });
+    }
+
+    /**
+     * Stores a deferred's exit unless it has one, and wakes its execution. Returns whether it was stored. `isOwn`: the
+     * execution's run completed it itself and waits on it nowhere, so it reads the exit back without a wake.
+     * `incarnation`: the completion is a timer's, for the execution with that record id only.
+     */
+    function completeDeferred(
+      ref: ExecutionRef,
+      deferredName: string,
+      exit: string,
+      options: { readonly isOwn?: boolean; readonly incarnation?: string } = {},
+    ) {
+      const key = deferredKey(deferredName);
+      const { incarnation, isOwn = false } = options;
+      return transact(groupOf(ref.workflowName, ref.executionId), [key], (execution, [existing]): Change<boolean> => {
+        if (existing !== undefined) {
+          return { result: false };
+        }
+        const writes = [{ key, value: exit, ifVersion: 0 }];
+        const record = execution?.record;
+        // A timer belongs to the execution that set it. One that fires after that execution completed, or was
+        // forgotten and perhaps started again, must leave nothing behind for a sleep of the same name to find.
+        if (
+          incarnation !== undefined &&
+          (record === undefined || isComplete(record.result) || incarnationOf(record) !== incarnation)
+        ) {
+          return { result: false };
+        }
+        if (
+          isOwn ||
+          record === undefined ||
+          isComplete(record.result) ||
+          (record.run === undefined && isUnwakeable(record.result, WakeMode.AUTOMATIC))
+        ) {
+          return { result: true, writes };
+        }
+        // The record is written even when it already asks for a run: that makes this fail and start over if a run
+        // picked the request up in between, since that run may have looked for the deferred before it was stored.
+        return {
+          result: true,
+          writes,
+          record: { ...record, wake: mergeWake(record.wake, WakeMode.AUTOMATIC) },
+          jobs: [runJob(ref, record.generation)],
+        };
+      });
+    }
+
+    function requestInterrupt(ref: ExecutionRef, mode: InterruptMode) {
+      return transact(groupOf(ref.workflowName, ref.executionId), [], (execution): Change<boolean> => {
+        if (execution === undefined || isComplete(execution.record.result)) {
+          return { result: false };
+        }
+        const record = execution.record;
+        return {
+          result: true,
+          record: {
+            ...record,
+            interrupt: record.interrupt === InterruptMode.UNSAFE ? record.interrupt : mode,
+            wake: WakeMode.EXPLICIT,
+          },
+          jobs: [runJob(ref, record.generation)],
+        };
+      });
+    }
+
+    function notify(group: string): void {
+      const waiting = waiters.get(group);
+      if (waiting !== undefined) {
+        waiters.delete(group);
+        for (const waiter of waiting) {
+          Deferred.doneUnsafe(waiter, Exit.void);
+        }
+      }
+    }
+
+    /** Runs finish as completed jobs, so the queue's events tell this process about runs that ended in another. */
+    const watch = Effect.suspend(() => {
+      if (isWatching) {
+        return Effect.void;
+      }
+      isWatching = true;
+      return backend.events(queue.name).pipe(
+        Stream.runForEach((event) =>
+          Effect.sync(() => {
+            const group =
+              event.type === QueueEventType.COMPLETED && event.jobId !== undefined
+                ? groupOfRunJob(event.jobId)
+                : undefined;
+            if (group !== undefined) {
+              notify(group);
+            }
+          }),
+        ),
+        Effect.catchTag('QueueBackendError', (error) =>
+          Effect.logError('Watching for finished workflow runs failed; retrying', error).pipe(
+            Effect.andThen(Effect.sleep(EVENT_RETRY_DELAY)),
+          ),
+        ),
+        Effect.forever,
+        Effect.forkIn(scope),
+        Effect.asVoid,
+      );
+    });
+
+    /**
+     * Cuts short a run of this process that waits on a deferred it looked for and did not find, and may now be busy
+     * with something else while the deferred has a result. A run that has read the result since, one that only
+     * looked without waiting, or a later run, is left alone. The wake is asked for first, so that the run finds it as it ends: the request stored with the deferred
+     * may have been taken by this very run when it began.
+     */
+    const preempt = (ref: ExecutionRef, deferredName: string): Effect.Effect<void> =>
+      Effect.suspend(() => {
+        const group = groupOf(ref.workflowName, ref.executionId);
+        const run = localJobs.get(group)?.run;
+        const isParked = run?.pending.has(deferredName) === true && run.instance.awaitedDeferreds.has(deferredName);
+        run?.pending.delete(deferredName);
+        if (run === undefined || !isParked) {
+          return Effect.void;
+        }
+        return Effect.andThen(
+          durably(wake(ref, WakeMode.AUTOMATIC)),
+          Effect.suspend(() =>
+            localJobs.get(group)?.run === run ? deferredState.deferredDone(ref.executionId, deferredName) : Effect.void,
+          ),
+        );
+      });
+
+    const wakeParents = (parents: ReadonlyArray<ExecutionRef>) =>
+      Effect.forEach(parents, (parent) => durably(wake(parent, WakeMode.AUTOMATIC)), {
+        concurrency: PARENT_WAKE_CONCURRENCY,
+        discard: true,
+      });
+
+    /**
+     * Waits until `read` finds what it looks for in the store, looking again each time a run of the execution ends,
+     * here or in another process, and every `recheckEvery` if given.
+     */
+    function awaitExecution<A>(
+      group: string,
+      read: Effect.Effect<Option.Option<A>>,
+      recheckEvery?: Duration.Duration,
+    ): Effect.Effect<A> {
+      return Effect.gen(function* () {
+        yield* watch;
+        for (;;) {
+          const signal = Deferred.makeUnsafe<void>();
+          const waiting = waiters.get(group) ?? new Set();
+          waiters.set(group, waiting.add(signal));
+          const found = yield* read.pipe(
+            Effect.tap((value) =>
+              Option.isSome(value)
+                ? Effect.void
+                : recheckEvery === undefined
+                  ? Deferred.await(signal)
+                  : Effect.timeoutOption(Deferred.await(signal), recheckEvery),
+            ),
+            Effect.ensuring(
+              Effect.sync(() => {
+                waiting.delete(signal);
+                if (waiting.size === 0 && waiters.get(group) === waiting) {
+                  waiters.delete(group);
+                }
+              }),
+            ),
+          );
+          if (Option.isSome(found)) {
+            return found.value;
+          }
+        }
+      }).pipe(Effect.raceFirst(Deferred.await(shutdown)));
+    }
+
+    /**
+     * Turns a pending interrupt into the run's outcome. A safe one only when the run would suspend (so a run that
+     * can still finish does); an unsafe one whatever the run did. The run interrupts itself with `interrupted` set,
+     * which `Workflow.intoResult` reports as a completed, interrupted workflow, after running its compensations.
+     */
+    function applyInterrupt(
+      group: string,
+      instance: WorkflowEngine.WorkflowInstance['Service'],
+      exit: Exit.Exit<unknown, unknown>,
+      token: string,
+    ): Effect.Effect<void> {
+      if (instance.abandoned) {
+        return Effect.void;
+      }
+      // Kept up until the store answers: giving up would die inside the run, and be recorded as the workflow's failure.
+      // This runs while the run's fiber exits, where it cannot be interrupted, so it also gives up once the job is
+      // taken away: that run is thrown away, and the one that replaces it reads the interrupt itself.
+      const read = readExecution(group).pipe(
+        Effect.tapError((error) => Effect.logWarning('Workflow state is unreachable; retrying', error)),
+        Effect.retry({ schedule: EXIT_RETRY, while: () => !instance.abandoned }),
+        Effect.catch(() => Effect.succeed(undefined)),
+      );
+      return Effect.flatMap(read, (execution) => {
+        if (execution !== undefined && execution.record.run !== token) {
+          // Another job took the execution over while this run went on (its lock had lapsed). Its outcome will not
+          // be stored, so it must not finalize or compensate either: the run that replaced it does.
+          discardRun(instance);
+          return Effect.void;
+        }
+        const interrupt = execution?.record.interrupt;
+        const hasFailedIntoSuspension =
+          Exit.isFailure(exit) && Context.get(instance.workflow.annotations, Workflow.SuspendOnFailure);
+        if (
+          interrupt === undefined ||
+          (interrupt === InterruptMode.SAFE && !instance.suspended && !hasFailedIntoSuspension)
+        ) {
+          return Effect.void;
+        }
+        instance.interrupted = true;
+        instance.suspended = false;
+        return Effect.withFiber((fiber) => Effect.interruptible(Fiber.interrupt(fiber)));
+      });
+    }
+
+    /** One run of the workflow, from the top. Returns its result, encoded for the store. */
+    const runOnce = (
+      registration: Registration,
+      ref: ExecutionRef,
+      payload: string,
+      job: JobContext<WorkflowJob>,
+      local: LocalJob,
+      token: string,
+    ): Effect.Effect<unknown> =>
+      Effect.gen(function* () {
+        const group = groupOf(ref.workflowName, ref.executionId);
+        const workflow = registration.workflow;
+        const instance = WorkflowEngine.WorkflowInstance.initial(workflow, ref.executionId);
+        const run: LocalRun = { instance, fiber: undefined, activityAwaits: new Map(), pending: new Set() };
+        local.run = run;
+        const isRetried = (exit: Exit.Exit<unknown, unknown>): boolean =>
+          Exit.isFailure(exit) &&
+          Cause.hasDies(exit.cause) &&
+          job.attempt < job.maxAttempts &&
+          !Context.get(workflow.annotations, Workflow.CaptureDefects) &&
+          !Context.get(workflow.annotations, Workflow.SuspendOnFailure);
+        const fiber = yield* decodePayload(registration, payload).pipe(
+          Effect.flatMap((decoded) => registration.execute(decoded, ref.executionId)),
+          Effect.onExit((exit) => {
+            if (isRetried(exit)) {
+              // This try's outcome is thrown away and the run is tried again, so it must not compensate or finalize.
+              discardRun(instance);
+              return Effect.void;
+            }
+            return applyInterrupt(group, instance, exit, token);
+          }),
+          // A deferred completed in this process interrupts only the workflow's body, so the run still reports that
+          // it suspended.
+          (body) => deferredState.trackRun(instance, body),
+          Workflow.intoResult,
+          Effect.provideService(WorkflowEngine.WorkflowInstance, instance),
+          Effect.provideService(WorkflowEngine.WorkflowEngine, engine),
+          Effect.flatMap((result) =>
+            Effect.map(encodeResult(registration, result), (encoded) => ({ result, encoded })),
+          ),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        run.fiber = fiber;
+        if (local.isStopRequested) {
+          instance.interrupted = true;
+          yield* Fiber.interrupt(fiber);
+        }
+        // A deferred completed in this process cuts the run short at once. One completed in another process is only
+        // in the store, so the run looks there for the ones it is waiting on.
+        const watcher = yield* Effect.suspend(() => {
+          const names = [...run.pending];
+          if (names.length === 0) {
+            return Effect.void;
+          }
+          return backend.getState(queue.name, group, names.map(deferredKey)).pipe(
+            Effect.flatMap((entries) =>
+              Effect.forEach(
+                names.filter((_, i) => entries[i] !== undefined),
+                (name) => preempt(ref, name),
+                { discard: true },
+              ),
+            ),
+            // The next look will do.
+            Effect.ignore,
+          );
+        }).pipe(Effect.repeat(Schedule.spaced(PREEMPT_INTERVAL)), Effect.forkChild);
+        const exit = yield* Fiber.await(fiber).pipe(
+          // The job is being taken away (shutdown, a lost lock): this run is over without an outcome and another
+          // replays it, so its compensations must not run here.
+          Effect.onInterrupt(() => {
+            instance.abandoned = true;
+            return Fiber.interrupt(fiber);
+          }),
+          Effect.ensuring(
+            Effect.suspend(() => {
+              local.run = undefined;
+              return Fiber.interrupt(watcher);
+            }),
+          ),
+        );
+        if (Exit.isSuccess(exit)) {
+          if (exit.value.result._tag === 'Suspended') {
+            yield* releaseSuspended(instance);
+          }
+          return exit.value.encoded;
+        }
+        if (Cause.hasInterruptsOnly(exit.cause) && instance.suspended) {
+          // Also a compensation or finalizer that waits durably while an interrupt is applied: the next run applies
+          // the interrupt again and carries the wait on.
+          yield* releaseSuspended(instance);
+          return yield* encodeResult(registration, new Workflow.Suspended({}));
+        }
+        if (Cause.hasInterruptsOnly(exit.cause)) {
+          // An unsafe interrupt stopped the run before it could report, or the workflow interrupted itself. Either
+          // way that is its outcome. Failing the job with it instead would look like a release to the worker, which
+          // would hand the job straight back, for ever.
+          return yield* encodeResult(registration, new Workflow.Complete({ exit: Exit.failCause(exit.cause) }));
+        }
+        if (job.attempt < job.maxAttempts) {
+          // Fails the job, which the queue retries with its backoff. The next attempt takes this run over.
+          return yield* Effect.failCause(exit.cause);
+        }
+        yield* Effect.logError(
+          'A workflow run died on its last attempt; completing the execution with the defect',
+        ).pipe(Effect.annotateLogs({ workflow: ref.workflowName, executionId: ref.executionId, cause: exit.cause }));
+        return yield* Effect.orDie(
+          Schema.encodeUnknownEffect(DefectResult)(new Workflow.Complete({ exit: Exit.die(Cause.squash(exit.cause)) })),
+        );
+      });
+
+    /** Marks where the next run of this job starts, or finds there is nothing to run. */
+    function beginRun(ref: ExecutionRef, generation: number, token: string) {
+      return transact(
+        groupOf(ref.workflowName, ref.executionId),
+        [PAYLOAD_KEY],
+        (execution, [payload]): Change<Begun> => {
+          if (execution === undefined || payload === undefined) {
+            return { result: { _tag: 'Skip' } };
+          }
+          const record = execution.record;
+          if (isComplete(record.result)) {
+            // Reached when the process that completed it stopped before waking the parents.
+            return { result: { _tag: 'Complete', parents: record.parents } };
+          }
+          if (record.generation !== generation) {
+            return { result: { _tag: 'Skip' } };
+          }
+          // A run token here belongs to a run that never finished: its process stopped or crashed.
+          const mode = record.run === undefined ? record.wake : WakeMode.EXPLICIT;
+          if (mode === undefined || isUnwakeable(record.result, mode)) {
+            return {
+              result: { _tag: 'Skip' },
+              record: { ...record, wake: undefined, generation: record.generation + 1 },
+            };
+          }
+          return {
+            result: { _tag: 'Run', payload: payload.value },
+            record: { ...record, wake: undefined, run: token },
+          };
+        },
+      );
+    }
+
+    /** Stores a run's result. A run asked for while it ran is performed by the same job, so the job goes on. */
+    function finishRun(ref: ExecutionRef, token: string, result: unknown) {
+      const group = groupOf(ref.workflowName, ref.executionId);
+      return transact(group, [], (execution): Change<Finished> => {
+        const record = execution?.record;
+        if (record === undefined || record.run !== token) {
+          // Another job took the execution over while this one was thought dead. Its result is the one that counts.
+          return { result: { _tag: 'Superseded' } };
+        }
+        if (isComplete(result)) {
+          return {
+            result: { _tag: 'Complete', parents: record.parents },
+            record: { ...record, result, run: undefined, wake: undefined },
+            jobs: retentionMs === undefined ? [] : [expireJob(ref, retentionMs)],
+          };
+        }
+        if (record.wake !== undefined && !isUnwakeable(result, record.wake)) {
+          return { result: { _tag: 'Rerun' }, record: { ...record, result, wake: undefined } };
+        }
+        return {
+          result: { _tag: 'Done' },
+          record: { ...record, result, run: undefined, wake: undefined, generation: record.generation + 1 },
+        };
+      });
+    }
+
+    const performRuns = (job: JobContext<WorkflowJob>, ref: ExecutionRef, generation: number) => {
+      const group = groupOf(ref.workflowName, ref.executionId);
+      const local: LocalJob = { run: undefined, isStopRequested: false };
+      return Effect.gen(function* () {
+        const registration = registrations.get(ref.workflowName)?.at(-1);
+        if (registration === undefined) {
+          return yield* Effect.fail(
+            new RetryLaterError({
+              delay: UNREGISTERED_DELAY,
+              reason: `workflow ${ref.workflowName} is not registered in this process`,
+            }),
+          );
+        }
+        // Registered before the run begins, so an unsafe interrupt cannot fall between a run starting and being known.
+        localJobs.set(group, local);
+        const token = generateJobId();
+        const begun = yield* durably(beginRun(ref, generation, token));
+        if (begun._tag === 'Skip') {
+          return;
+        }
+        if (begun._tag === 'Complete') {
+          return yield* wakeParents(begun.parents);
+        }
+        for (;;) {
+          const result = yield* runOnce(registration, ref, begun.payload, job, local, token);
+          const finished = yield* durably(finishRun(ref, token, result));
+          if (finished._tag === 'Complete') {
+            return yield* wakeParents(finished.parents);
+          }
+          if (finished._tag !== 'Rerun') {
+            return;
+          }
+        }
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (localJobs.get(group) === local) {
+              localJobs.delete(group);
+            }
+            // Whoever waits for this execution looks at the store again, whichever way the job ended.
+            notify(group);
+          }),
+        ),
+        Effect.annotateLogs({ workflow: ref.workflowName, executionId: ref.executionId }),
+      );
+    };
+
+    const handle = (job: JobContext<WorkflowJob>): Effect.Effect<void, RetryLaterError> => {
+      const payload = job.payload;
+      switch (payload._tag) {
+        case 'Run':
+          return performRuns(job, payload, payload.generation);
+        case 'Clock':
+          return durably(
+            completeDeferred(payload, payload.deferredName, voidExit, { incarnation: payload.incarnation }),
+          ).pipe(Effect.flatMap((isNew) => (isNew ? preempt(payload, payload.deferredName) : Effect.void)));
+        case 'Expire':
+          return durably(backend.removeState(queue.name, groupOf(payload.workflowName, payload.executionId)));
+      }
+    };
+
+    /** The worker starts with the first registered workflow, so a process that only starts workflows claims no runs. */
+    const startWorker = Effect.suspend(() => {
+      if (isWorking) {
+        return Effect.void;
+      }
+      isWorking = true;
+      return JobWorker.run(queue, handle, workerOptions).pipe(
+        Effect.provideService(QueueBackend, backend),
+        Effect.forkIn(scope),
+        Effect.asVoid,
+      );
+    });
+
+    const engine: WorkflowEngine.WorkflowEngine['Service'] = WorkflowEngine.makeUnsafe({
+      register: (workflow, execute) =>
+        Effect.gen(function* () {
+          yield* groupFor(workflow._tag, 'execution');
+          const registration: Registration = { workflow, execute, context: yield* Effect.context<never>() };
+          registrations.set(workflow._tag, [...(registrations.get(workflow._tag) ?? []), registration]);
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              const remaining = (registrations.get(workflow._tag) ?? []).filter((other) => other !== registration);
+              if (remaining.length === 0) {
+                registrations.delete(workflow._tag);
+              } else {
+                registrations.set(workflow._tag, remaining);
+              }
+            }),
+          );
+          yield* startWorker;
+        }),
+
+      execute: (workflow, options) =>
+        Effect.gen(function* () {
+          const ref: ExecutionRef = { workflowName: workflow._tag, executionId: options.executionId };
+          const group = yield* groupFor(ref.workflowName, ref.executionId);
+          // An execution that starts itself without waiting is not its own parent.
+          const isOwnChild =
+            options.parent?.workflow._tag === ref.workflowName && options.parent.executionId === ref.executionId;
+          const parent: ExecutionRef | undefined =
+            options.parent === undefined || options.detached === true || isOwnChild
+              ? undefined
+              : { workflowName: options.parent.workflow._tag, executionId: options.parent.executionId };
+          // A workflow that starts a child notes it in its own state, with the child's result once it has seen it.
+          // Its replays read that note, so they do not depend on how long the child's own state is kept.
+          const caller = isOwnChild ? undefined : options.parent;
+          const callerGroup = caller === undefined ? undefined : groupOf(caller.workflow._tag, caller.executionId);
+          const childKey = childKeyOf(group);
+          const [noted, callerExecution] =
+            callerGroup === undefined
+              ? []
+              : yield* durably(backend.getState(queue.name, callerGroup, [childKey, EXECUTION_KEY]));
+          if (noted !== undefined && (noted.value !== CHILD_STARTED || options.discard)) {
+            const known = noted.value === CHILD_STARTED ? undefined : JSON.parse(noted.value);
+            return (options.discard ? undefined : yield* decodeResult(workflow, known)) as never;
+          }
+          // A pending interrupt replays the caller only to rebuild its compensations, so it starts no new child.
+          if (
+            noted === undefined &&
+            caller !== undefined &&
+            !caller.interrupted &&
+            callerExecution !== undefined &&
+            toExecution(callerExecution).record.interrupt !== undefined
+          ) {
+            return (options.discard ? undefined : new Workflow.Suspended({})) as never;
+          }
+          const payload = yield* encodePayload(workflow, options.payload);
+          const stored = yield* persist(
+            transact(group, [], (execution): Change<unknown> => {
+              if (execution === undefined) {
+                return {
+                  result: undefined,
+                  record: {
+                    id: incarnationId(),
+                    parents: parent === undefined ? [] : [parent],
+                    wake: WakeMode.EXPLICIT,
+                    generation: 0,
+                  },
+                  writes: [{ key: PAYLOAD_KEY, value: payload }],
+                  jobs: [runJob(ref, 0)],
+                };
+              }
+              const record = execution.record;
+              if (isComplete(record.result)) {
+                return { result: record.result };
+              }
+              const isKnownParent =
+                parent === undefined ||
+                record.parents.some(
+                  (known) => known.workflowName === parent.workflowName && known.executionId === parent.executionId,
+                );
+              return {
+                result: record.result,
+                record: isKnownParent ? undefined : { ...record, parents: [...record.parents, parent] },
+                // Brings back the job of a run that is owed, should it have been lost.
+                jobs: record.wake === undefined && record.run === undefined ? [] : [runJob(ref, record.generation)],
+              };
+            }),
+          );
+          if (callerGroup !== undefined) {
+            const value = isComplete(stored) ? JSON.stringify(stored) : CHILD_STARTED;
+            if (noted === undefined || value !== CHILD_STARTED) {
+              // Refused only if another run of the caller noted the same thing first.
+              yield* durably(
+                backend.putState(queue.name, callerGroup, {
+                  writes: [{ key: childKey, value, ifVersion: noted?.version ?? 0 }],
+                }),
+              );
+            }
+          }
+          if (options.discard) {
+            return undefined as never;
+          }
+          // A workflow that called this cannot hold its run for the child: it suspends, and the child wakes it. Any
+          // other caller waits for the run that is owed or in progress, so it only sees `Suspended` from a run that
+          // really suspended.
+          const latest =
+            options.parent !== undefined || isComplete(stored)
+              ? stored
+              : yield* awaitExecution(
+                  group,
+                  Effect.map(briefly(readExecution(group)), (execution) => {
+                    const record = execution?.record;
+                    const isSettled =
+                      record === undefined ||
+                      isComplete(record.result) ||
+                      (record.wake === undefined && record.run === undefined);
+                    return isSettled ? Option.some(record?.result) : Option.none();
+                  }),
+                  SETTLE_RECHECK,
+                );
+          const result = latest === undefined ? new Workflow.Suspended({}) : yield* decodeResult(workflow, latest);
+          return result as never;
+        }),
+
+      poll: (workflow, executionId) =>
+        Effect.gen(function* () {
+          const group = yield* groupFor(workflow._tag, executionId);
+          const record = (yield* persist(readExecution(group)))?.record;
+          // With a run requested or in progress, the stored result is the previous run's.
+          if (record?.result === undefined || record.wake !== undefined || record.run !== undefined) {
+            return Option.none();
+          }
+          return Option.some(yield* decodeResult(workflow, record.result));
+        }),
+
+      interrupt: (workflow, executionId) =>
+        Effect.gen(function* () {
+          yield* groupFor(workflow._tag, executionId);
+          yield* persist(requestInterrupt({ workflowName: workflow._tag, executionId }, InterruptMode.SAFE));
+        }),
+
+      interruptUnsafe: (workflow, executionId) =>
+        Effect.gen(function* () {
+          const group = yield* groupFor(workflow._tag, executionId);
+          if (!(yield* persist(requestInterrupt({ workflowName: workflow._tag, executionId }, InterruptMode.UNSAFE)))) {
+            return;
+          }
+          // Looked up after the interrupt is stored: a run that begins from here on finds it there.
+          const local = localJobs.get(group);
+          if (local === undefined) {
+            // A run in another process ends as interrupted when it next suspends or finishes.
+            return;
+          }
+          local.isStopRequested = true;
+          const run = local.run;
+          if (run?.fiber === undefined) {
+            return;
+          }
+          run.instance.interrupted = true;
+          const stop = Fiber.interrupt(run.fiber);
+          const caller = yield* Effect.serviceOption(WorkflowEngine.WorkflowInstance);
+          // A workflow that interrupts itself cannot wait for its own run to end.
+          yield* Option.isSome(caller) && caller.value.executionId === executionId ? Effect.forkIn(stop, scope) : stop;
+        }),
+
+      resume: (workflow, executionId) =>
+        Effect.gen(function* () {
+          yield* groupFor(workflow._tag, executionId);
+          yield* persist(wake({ workflowName: workflow._tag, executionId }, WakeMode.EXPLICIT));
+        }),
+
+      awaitComplete: (workflow, executionId) =>
+        awaitExecution(
+          groupOf(workflow._tag, executionId),
+          readExecution(groupOf(workflow._tag, executionId)).pipe(
+            Effect.map((execution) => (isComplete(execution?.record.result) ? Option.some(undefined) : Option.none())),
+            // Left for the caller's own retry schedule: this must only return for a completed execution.
+            Effect.catchTag('QueueBackendError', () => Effect.succeedNone),
+          ),
+        ),
+
+      activityExecute: (activity, attempt) =>
+        Effect.gen(function* () {
+          const instance = yield* WorkflowEngine.WorkflowInstance;
+          const group = yield* groupFor(instance.workflow._tag, instance.executionId);
+          const key = yield* keyFor('activity', activity.name, (name) => activityKey(name, attempt));
+          const [stored, execution] = yield* durably(backend.getState(queue.name, group, [key, EXECUTION_KEY]));
+          if (stored !== undefined) {
+            return new Workflow.Complete({ exit: yield* decodeExit(ActivityExitJson, stored.value) });
+          }
+          // A pending interrupt replays the workflow only to rebuild its compensations, so nothing new starts.
+          if (
+            !instance.interrupted &&
+            execution !== undefined &&
+            toExecution(execution).record.interrupt !== undefined
+          ) {
+            return new Workflow.Suspended({});
+          }
+          // The activity's durable waits are noted on the run, so that completing one of them wakes the run.
+          const activityInstance = WorkflowEngine.WorkflowInstance.initial(instance.workflow, instance.executionId, {
+            awaitedDeferreds: localJobs.get(group)?.run?.activityAwaits,
+          });
+          activityInstance.interrupted = instance.interrupted;
+          const result: Workflow.Result<unknown, unknown> = yield* activity.executeEncoded.pipe(
+            Workflow.intoResult,
+            Effect.provideService(WorkflowEngine.WorkflowInstance, activityInstance),
+          );
+          // Only a finished activity is remembered: one that suspended or was cut short runs again on replay.
+          if (result._tag !== 'Complete') {
+            return result;
+          }
+          const exit = yield* encodeExit(ActivityExitJson, result.exit);
+          const isStored = yield* durably(
+            backend.putState(queue.name, group, { writes: [{ key, value: exit, ifVersion: 0 }] }),
+          );
+          // A run that was taken over while it still ran this activity may have stored first. Every replay must see
+          // one result, so this run adopts it.
+          const [first] = isStored ? [] : yield* durably(backend.getState(queue.name, group, [key]));
+          // The workflow gets what a replay will read back, not the exit in memory: a defect loses its class in the
+          // store, and code that looks at one must not take a different path the second time.
+          return new Workflow.Complete({ exit: yield* decodeExit(ActivityExitJson, first?.value ?? exit) });
+        }),
+
+      deferredResult: (deferred) =>
+        Effect.gen(function* () {
+          const instance = yield* WorkflowEngine.WorkflowInstance;
+          const group = yield* groupFor(instance.workflow._tag, instance.executionId);
+          const key = yield* keyFor('deferred', deferred.name, deferredKey);
+          const [stored] = yield* durably(backend.getState(queue.name, group, [key]));
+          const pending = localJobs.get(group)?.run?.pending;
+          if (stored === undefined) {
+            pending?.add(deferred.name);
+            return Option.none();
+          }
+          pending?.delete(deferred.name);
+          return Option.some(yield* decodeExit(DeferredExitJson, stored.value));
+        }),
+
+      deferredDone: (options) =>
+        Effect.gen(function* () {
+          const group = yield* groupFor(options.workflowName, options.executionId);
+          yield* keyFor('deferred', options.deferredName, deferredKey);
+          const exit = yield* encodeExit(DeferredExitJson, options.exit);
+          const caller = yield* Effect.serviceOption(WorkflowEngine.WorkflowInstance);
+          const run = localJobs.get(group)?.run;
+          // A run that completes one of its own deferreds (a race's winner, say) would otherwise ask for a replay it
+          // does not need. It still needs one when it, or one of its activities, is already parked on that deferred.
+          const isOwn =
+            Option.isSome(caller) &&
+            run?.instance === caller.value &&
+            !run.instance.awaitedDeferreds.has(options.deferredName) &&
+            !run.activityAwaits.has(options.deferredName);
+          if (!(yield* persist(completeDeferred(options, options.deferredName, exit, { isOwn })))) {
+            return;
+          }
+          // The stored wake reaches the run wherever it is. This spares a run in this process the wait for activities
+          // it no longer needs. A workflow cannot wait for its own run's cleanup, so its own is done on the side.
+          const cutShort = preempt(options, options.deferredName);
+          yield* Option.isSome(caller) && caller.value.executionId === options.executionId
+            ? Effect.forkIn(cutShort, scope)
+            : cutShort;
+        }),
+
+      scheduleClock: (workflow, options) =>
+        Effect.gen(function* () {
+          const group = yield* groupFor(workflow._tag, options.executionId);
+          const deferredName = options.clock.deferred.name;
+          const key = yield* keyFor('clock', deferredName, deferredKey);
+          const delayMs = Duration.toMillis(options.clock.duration);
+          const [fired, execution] = yield* durably(backend.getState(queue.name, group, [key, EXECUTION_KEY]));
+          // An endless sleep needs no timer. Otherwise the job id keeps the first deadline when a replay asks again.
+          if (fired !== undefined || execution === undefined || !Number.isFinite(delayMs)) {
+            return;
+          }
+          const incarnation = incarnationOf(toExecution(execution).record);
+          const job = toJob(
+            clockJobId(group, options.clock.name, incarnation),
+            {
+              _tag: 'Clock',
+              workflowName: workflow._tag,
+              executionId: options.executionId,
+              deferredName,
+              incarnation,
+            },
+            Math.max(1, Math.ceil(delayMs)),
+          );
+          yield* durably(backend.add(queue.name, [{ ...job, traceContext: yield* traceContext }]));
+          // Not to be cut short: a sibling that suspends the run interrupts this one, and a sleep whose timer was
+          // never set would only start counting in a later run.
+        }).pipe(Effect.uninterruptible),
+    });
+
+    return engine;
+  });
+}
+
+/** Short, and unique among the executions that ever had one id: the time it was made, and a random part. */
+function incarnationId(): string {
+  return `${Date.now().toString(36)}${Math.floor(Math.random() * 36 ** 4)
+    .toString(36)
+    .padStart(4, '0')}`;
+}
+
+function toExecution(entry: StateEntry): StoredExecution {
+  return { record: JSON.parse(entry.value) as ExecutionRecord, version: entry.version };
+}
+
+/** The execution's state group, or a defect when its names cannot be stored. */
+function groupFor(workflowName: string, executionId: string): Effect.Effect<string> {
+  const group = groupOf(workflowName, executionId);
+  const invalid = invalidName(group, MAX_GROUP_LENGTH);
+  return invalid === undefined
+    ? Effect.succeed(group)
+    : Effect.die(new RangeError(`QueueWorkflowEngine: workflow name and execution id (${group}) ${invalid}`));
+}
+
+/** The state key built from a name, or a defect when the name cannot be stored. */
+function keyFor(kind: string, name: string, toKey: (name: string) => string): Effect.Effect<string> {
+  const invalid = invalidName(name, MAX_NAME_LENGTH);
+  return invalid === undefined
+    ? Effect.succeed(toKey(name))
+    : Effect.die(new RangeError(`QueueWorkflowEngine: ${kind} name (${name}) ${invalid}`));
+}
+
+/** Tells one execution from an earlier one of the same id that was forgotten. Records from before it existed have none. */
+function incarnationOf(record: ExecutionRecord): string {
+  return record.id ?? '';
+}
+
+/**
+ * Makes a run's instance count as abandoned whatever `Workflow.intoResult` sets afterwards, so that closing its scope
+ * releases what the run holds and skips its workflow finalizers and compensations.
+ */
+function discardRun(instance: WorkflowEngine.WorkflowInstance['Service']): void {
+  Object.defineProperty(instance, 'abandoned', { get: () => true, set: () => undefined, configurable: true });
+}
+
+/**
+ * Keeps trying until the store answers. Used inside a run, where a defect would be recorded as the workflow's
+ * outcome: while the store is down the run's lock lapses and the queue hands the job to whoever reaches it next.
+ */
+function durably<A>(effect: Effect.Effect<A, QueueBackendError>): Effect.Effect<A> {
+  return effect.pipe(
+    Effect.tapError((error) => Effect.logWarning('Workflow state is unreachable; retrying', error)),
+    Effect.retry(STORE_RETRY),
+    Effect.orDie,
+  );
+}
+
+/** A few quick tries, then a defect: a caller outside any workflow should hear that the store is down. */
+function briefly<A>(effect: Effect.Effect<A, QueueBackendError>): Effect.Effect<A> {
+  return effect.pipe(Effect.retry({ times: 2, schedule: Schedule.exponential('100 millis') }), Effect.orDie);
+}
+
+function persist<A>(effect: Effect.Effect<A, QueueBackendError>): Effect.Effect<A> {
+  return Effect.flatMap(Effect.serviceOption(WorkflowEngine.WorkflowInstance), (instance) =>
+    Option.isSome(instance) ? durably(effect) : briefly(effect),
+  );
+}
+
+/** `undefined` (a void success, an error of nothing) is stored as `null`: JSON has no other way to keep it. */
+function encodeExit(codec: ExitCodec, exit: Exit.Exit<unknown, unknown>): Effect.Effect<string> {
+  const storable = Exit.mapBoth(exit, { onSuccess: (value) => value ?? null, onFailure: (error) => error ?? null });
+  return Effect.orDie(Schema.encodeUnknownEffect(codec)(storable));
+}
+
+function decodeExit(codec: ExitCodec, text: string): Effect.Effect<Exit.Exit<unknown, unknown>> {
+  return Effect.orDie(Schema.decodeUnknownEffect(codec)(text)) as Effect.Effect<Exit.Exit<unknown, unknown>>;
+}
+
+/**
+ * A workflow's schemas may need services. They are in the context of whoever registered or called the workflow,
+ * which `WorkflowEngine.Encoded` does not show in its types.
+ */
+function withServices<A>(
+  effect: Effect.Effect<A, Schema.SchemaError, unknown>,
+  context?: Context.Context<never>,
+): Effect.Effect<A> {
+  const provided = context === undefined ? effect : Effect.provideContext(effect, context);
+  return Effect.orDie(provided as Effect.Effect<A, Schema.SchemaError>);
+}
+
+function cached<A>(compute: (workflow: Workflow.Any) => A): (workflow: Workflow.Any) => A {
+  const cache = new WeakMap<Workflow.Any, A>();
+  return (workflow) => {
+    let value = cache.get(workflow);
+    if (value === undefined) {
+      value = compute(workflow);
+      cache.set(workflow, value);
+    }
+    return value;
+  };
+}
+
+const payloadCodec = cached((workflow) => Schema.fromJsonString(Schema.toCodecJson(workflow.payloadSchema)));
+
+const resultCodec = cached((workflow) =>
+  Schema.toCodecJson(Workflow.Result({ success: workflow.successSchema, error: workflow.errorSchema })),
+);
+
+function encodePayload(workflow: Workflow.Any, payload: object): Effect.Effect<string> {
+  return withServices(Schema.encodeUnknownEffect(payloadCodec(workflow))(payload));
+}
+
+function decodePayload(registration: Registration, text: string): Effect.Effect<object> {
+  return withServices(
+    Schema.decodeUnknownEffect(payloadCodec(registration.workflow))(text) as Effect.Effect<
+      object,
+      Schema.SchemaError,
+      unknown
+    >,
+    registration.context,
+  );
+}
+
+function encodeResult(registration: Registration, result: Workflow.Result<unknown, unknown>): Effect.Effect<unknown> {
+  return withServices(Schema.encodeUnknownEffect(resultCodec(registration.workflow))(result), registration.context);
+}
+
+function decodeResult(workflow: Workflow.Any, encoded: unknown): Effect.Effect<Workflow.Result<unknown, unknown>> {
+  return withServices(Schema.decodeUnknownEffect(resultCodec(workflow))(encoded));
+}
+
+/**
+ * Ends a run that suspended. Whatever it holds in this process is released, but its workflow finalizers and
+ * compensations are skipped: the execution is not over, and the run that completes it rebuilds them by replaying.
+ */
+function releaseSuspended(instance: WorkflowEngine.WorkflowInstance['Service']): Effect.Effect<void> {
+  return Effect.suspend(() => {
+    instance.abandoned = true;
+    return Scope.close(instance.scope, Exit.void);
+  });
+}

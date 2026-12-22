@@ -8,15 +8,18 @@
     ".": "./src/index.ts",
     "./redis": "./src/redis.ts",
     "./postgres": "./src/postgres.ts",
-    "./sandbox": "./src/sandbox.ts"
+    "./sandbox": "./src/sandbox.ts",
+    "./workflow": "./src/workflow.ts"
   },
   "files": [
     "src"
   ],
   "scripts": {
     "test": "bun run --bun vitest run",
-    "test:unit": "bun run --bun vitest run src",
-    "test:e2e": "bun run --bun vitest run test",
+    "test:unit": "bun run --bun vitest run --project effect-queue src",
+    "test:e2e": "bun run --bun vitest run --project effect-queue --project workflow test",
+    "test:upstream": "bun run --bun vitest run --project upstream",
+    "test:upstream:baseline": "UPSTREAM_ENGINE=effect bun run --bun vitest run --project upstream",
     "test:watch": "bun run --bun vitest",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",

@@ -1,49 +1,33 @@
 {
-  "name": "effect-queue",
-  "version": "0.0.0",
-  "description": "Effect-native job queue with swappable backends and processor runtimes",
+  "name": "effect-queue-monorepo",
+  "private": true,
   "type": "module",
-  "license": "MIT",
-  "exports": {
-    ".": "./src/index.ts",
-    "./redis": "./src/redis.ts",
-    "./postgres": "./src/postgres.ts",
-    "./sandbox": "./src/sandbox.ts",
-    "./workflow": "./src/workflow.ts"
-  },
-  "files": [
-    "src"
+  "workspaces": [
+    "packages/*"
   ],
   "scripts": {
     "test": "bun run --bun vitest run",
-    "test:unit": "bun run --bun vitest run --project effect-queue src",
-    "test:e2e": "bun run --bun vitest run --project effect-queue --project workflow test",
+    "test:unit": "bun run --bun vitest run --project effect-queue packages/effect-queue/src",
+    "test:e2e": "bun run --bun vitest run --project effect-queue --project workflow packages/effect-queue/test",
     "test:upstream": "bun run --bun vitest run --project upstream",
     "test:upstream:baseline": "UPSTREAM_ENGINE=effect bun run --bun vitest run --project upstream",
     "test:watch": "bun run --bun vitest",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && bun run --filter './packages/*' typecheck",
     "lint": "eslint .",
     "lint:fix": "bun run lint --fix",
     "prettier": "prettier '**/*.ts' '**/*.mjs' '**/*.json' '**/*.md'",
     "prettier:write": "bun run prettier --write",
     "prettier:check": "bun run prettier --check",
-    "bench:stress": "bun bench/stress.bench.ts",
-    "bench:workflow": "bun bench/workflow.bench.ts",
+    "bench:stress": "bun run --cwd packages/effect-queue bench:stress",
+    "bench:workflow": "bun run --cwd packages/effect-queue bench:workflow",
     "redis:up": "docker compose up -d --wait",
     "redis:down": "docker compose down"
   },
-  "peerDependencies": {
-    "effect": "^4.2.0"
-  },
   "devDependencies": {
-    "@effect/platform-bun": "4.2.0",
-    "@effect/platform-node": "4.2.0",
-    "@effect/sql-pg": "4.2.0",
     "@effect/vitest": "4.2.0",
     "@eslint/js": "^9.39.5",
     "@types/bun": "latest",
     "@vitest/eslint-plugin": "1.6.27",
-    "effect": "^4.2.0",
     "eslint": "^9.39.5",
     "eslint-config-prettier": "^10.1.8",
     "eslint-import-resolver-typescript": "^4.4.5",
@@ -51,9 +35,9 @@
     "eslint-plugin-import": "^2.32.0",
     "globals": "^17.13.0",
     "prettier": "^3.9.10",
-    "redis": "^6.3.1",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.72.1",
+    "vite": "^8.4.1",
     "vitest": "5.1.2"
   }
 }

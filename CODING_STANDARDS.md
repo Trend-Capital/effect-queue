@@ -26,7 +26,8 @@ Conventions that lint and the type checker do not enforce.
 
 - **Declare top-level functions with `function`**, not `const x = () =>`.
 - **`Effect.gen` for doing, `pipe` for building.**
-- **The library imports only `effect`.** Platform packages (`@effect/platform-bun`, `@effect/platform-node`) are for
+- **The library (`packages/effect-queue`) imports only `effect`.** An adapter for a framework is a package of its own
+  that imports the library through its public entry points. Platform packages (`@effect/platform-bun`, `@effect/platform-node`) are for
   tests and examples. Anything platform-specific reaches the library as a layer: `Redis.Redis`,
   `Worker.WorkerPlatform`, `WorkerRunner.WorkerRunnerPlatform`.
 - **Bound every fan-out**: `Effect.forEach` with `concurrency` wherever a list has unknown length.
@@ -39,7 +40,7 @@ Conventions that lint and the type checker do not enforce.
 - **Settlements check the lock token** and fail with `LockLostError` when it no longer holds the job.
 - **Payloads are opaque strings in the store.** Never parse them in Lua.
 - **Numbers written from Lua go through `int()`**: Lua's default number format drops digits.
-- **A new backend passes `test/backend/backend.conformance.ts` unchanged.**
+- **A new backend passes `packages/effect-queue/test/backend/backend.conformance.ts` unchanged.**
 - **State writes are all or nothing.** `putState` checks every `ifVersion`, then writes and adds its jobs, in one
   atomic step. Code on top of it (the workflow engine) reads, decides in TypeScript and writes conditionally, starting
   over when the write is refused; it never assumes two calls happen together.
@@ -64,5 +65,5 @@ Conventions that lint and the type checker do not enforce.
   (hundreds of milliseconds) wherever a test does measure an interval. Workflow test files run in parallel, so a
   test there must also hold when two things happen in either order. The other files run one at a time because some
   of their tests still measure short intervals.
-- **Effect's own tests are not ours to edit.** `test/upstream/effect` is a verbatim copy; what differs here is listed,
-  with reasons, in `test/upstream/upstream-suite.util.ts`.
+- **Effect's own tests are not ours to edit.** `packages/effect-queue/test/upstream/effect` is a verbatim copy; what differs here is listed,
+  with reasons, in `packages/effect-queue/test/upstream/upstream-suite.util.ts`.

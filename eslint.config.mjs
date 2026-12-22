@@ -26,7 +26,7 @@ const restrictedSyntax = [
 export default defineConfig(
   { linterOptions: { reportUnusedDisableDirectives: 'off' } },
   {
-    ignores: ['eslint.config.mjs', 'dist/', 'research/', 'test/upstream/effect/'],
+    ignores: ['eslint.config.mjs', '**/dist/', 'research/', 'packages/*/test/upstream/effect/'],
   },
   js.configs.recommended,
   tseslint.configs.recommended,
@@ -104,11 +104,11 @@ export default defineConfig(
     rules: { '@typescript-eslint/consistent-type-definitions': 'off' },
   },
   {
-    files: ['src/**/*.ts', 'test/**/*.ts', 'examples/**/*.ts', 'bench/**/*.ts'],
+    files: ['packages/*/{src,test,examples,bench}/**/*.ts'],
     plugins: { 'check-file': checkFile },
     rules: {
       'check-file/filename-naming-convention': ['error', { '**/*.ts': 'KEBAB_CASE' }, { ignoreMiddleExtensions: true }],
-      'check-file/folder-naming-convention': ['error', { '{src,test,examples,bench}/**/': 'KEBAB_CASE' }],
+      'check-file/folder-naming-convention': ['error', { 'packages/*/{src,test,examples,bench}/**/': 'KEBAB_CASE' }],
       'check-file/filename-blocklist': [
         'error',
         {
@@ -121,7 +121,7 @@ export default defineConfig(
     },
   },
   {
-    files: ['test/**/*.ts', '**/*.spec.ts'],
+    files: ['packages/*/test/**/*.ts', '**/*.spec.ts'],
     plugins: { vitest },
     rules: {
       'no-console': 'off',

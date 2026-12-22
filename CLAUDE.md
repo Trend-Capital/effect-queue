@@ -1,7 +1,9 @@
 # effect-queue
 
-An Effect-native job queue with swappable backends and processor runtimes. Read `README.md` for the
-API, `docs/design.md` for the architecture and decisions, and `research/README.md` for the background research.
+An Effect-native job queue with swappable backends and processor runtimes. A Bun workspace: the library is in
+`packages/effect-queue`; tooling, tests' config and docs are shared at the root,
+and every command runs from there. Read `packages/effect-queue/README.md` for the API, `docs/design.md` for the
+architecture and decisions, and `research/README.md` for the background research.
 
 ## Coding standards
 

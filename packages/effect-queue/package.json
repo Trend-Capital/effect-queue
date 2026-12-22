@@ -1,0 +1,32 @@
+{
+  "name": "effect-queue",
+  "version": "0.0.0",
+  "description": "Effect-native job queue with swappable backends and processor runtimes",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./redis": "./src/redis.ts",
+    "./postgres": "./src/postgres.ts",
+    "./sandbox": "./src/sandbox.ts",
+    "./workflow": "./src/workflow.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "bench:stress": "bun bench/stress.bench.ts",
+    "bench:workflow": "bun bench/workflow.bench.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "effect": "^4.2.0"
+  },
+  "devDependencies": {
+    "@effect/platform-bun": "4.2.0",
+    "@effect/platform-node": "4.2.0",
+    "@effect/sql-pg": "4.2.0",
+    "effect": "^4.2.0",
+    "redis": "^6.3.1"
+  }
+}

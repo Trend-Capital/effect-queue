@@ -19,7 +19,7 @@ Research behind these decisions: [`research/README.md`](../research/README.md).
   | Worker entrypoint | `WorkerRunner.WorkerRunnerPlatform`                   | `BunWorkerRunner.layer` | `NodeWorkerRunner.layer`               | n/a                   |
 
   New backends (Postgres, for example) implement the `QueueBackend` service and pass the shared conformance suite in
-  `test/backend/`.
+  `packages/effect-queue/test/backend/`.
 
 - **Production-grade correctness core:**
   - at-least-once delivery;
@@ -79,7 +79,7 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   `effect-queue/postgres` and `effect-queue/sandbox` each pull in one area of `effect` (`persistence`, `sql`, `rpc` and
   `workers`), so an app only loads and type checks what it uses. The package ships `.ts` source, so a consumer's type
   checker checks every file it reaches; with one entry, a memory-only app type checked the Postgres backend against its
-  own `effect` and TypeScript. `test/queue/public-api.spec.ts` walks the root's import graph to keep it that way.
+  own `effect` and TypeScript. `packages/effect-queue/test/queue/public-api.spec.ts` walks the root's import graph to keep it that way.
 - **Time comes from the store.** Redis scripts read `TIME`, never the client clock. Effect's PersistedQueue scores
   delays with the client clock, so clock skew between hosts shifts delivery.
 - **Every claim gets a fresh lock token.** Complete, retry, fail, progress and lock extension all check it, so a
@@ -288,7 +288,7 @@ failures of Effect's own suite listed below, and 1 is skipped by Effect under Bu
 - `Sandbox` on BunWorker threads, Node worker_threads and Node child processes: outcomes, progress, typed payloads
   and results, pool concurrency and reuse, timeouts, exits, crashes, a killed child process and graceful shutdown.
 - `JobQueue`: typed round trips, option resolution and validation, ids and duplicates, and every control method.
-- `QueueWorkflowEngine`: 1,602 tests in 13 files under `test/workflow`, each scenario on memory, BunRedis, NodeRedis
+- `QueueWorkflowEngine`: 1,602 tests in 13 files under `packages/effect-queue/test/workflow`, each scenario on memory, BunRedis, NodeRedis
   and Postgres unless it needs `TestClock` or a fault hook (memory only). The scenarios were taken from two
   catalogues: Temporal's TypeScript SDK tests (v1.27.0, about 160 scenarios that have a counterpart here) and
   Effect's durable-engine tests beyond the file we run verbatim (`ClusterWorkflowEngine.test.ts`, the Cloudflare
@@ -335,12 +335,12 @@ failures of Effect's own suite listed below, and 1 is skipped by Effect under Bu
   - in `JobWorker`: a worker that claimed again a job it had lost never interrupted the earlier handler, which
     kept its slot, and whose end stopped the new claim's lock from being renewed.
 
-  Left as they are, and documented in the README: timers are not cancelled; a child started inside an activity is
+  Left as they are, and documented in the package README: timers are not cancelled; a child started inside an activity is
   not interrupted with its parent; there is no rule between wake-ups due together; a process that lacks a workflow
   can keep winning the claim for its run on memory.
 
 - Effect's own engine tests (`WorkflowEngine.test.ts` and `DurableQueue.test.ts` at 4.2.0, 51 tests) are copied
-  unchanged into `test/upstream` and run on this engine, over the memory backend, in every `bun run test`: **44 pass,
+  unchanged into `packages/effect-queue/test/upstream` and run on this engine, over the memory backend, in every `bun run test`: **44 pass,
   6 are expected failures, 1 is skipped by Effect itself under Bun**; Effect's in-memory engine passes 50 and skips
   the same one (`bun run test:upstream:baseline`). The six, all differences this engine chose:
 
@@ -353,7 +353,7 @@ failures of Effect's own suite listed below, and 1 is skipped by Effect under Bu
   | runs compensations when the engine is shut down                             | Shutdown hands the run to another process and compensates nothing.                                                                                      |
   | reruns an activity interrupted by replay preemption                         | Waits for a third run that only a timer's wake landing inside the replay's activity causes; the replay here reads the stored timer and finishes in two. |
 
-- `examples/email/main.ts` runs end to end on Redis, inline and sandboxed. `examples/order/main.ts` runs a workflow
+- `packages/effect-queue/examples/email/main.ts` runs end to end on Redis, inline and sandboxed. `packages/effect-queue/examples/order/main.ts` runs a workflow
   on Redis, and carries on after being killed mid-wait and started again.
 
 The suite was written against BullMQ 6.3.15's tests for every behaviour the two libraries share. It found six bugs,
@@ -395,7 +395,7 @@ defences:
 
 ## The workflow engine across hosts (2026-12-22)
 
-`bun run bench:workflow`, results in `bench/result/workflow-2026-12-22.md`. Every host is a container with one CPU and
+`bun run bench:workflow`, results in `packages/effect-queue/bench/result/workflow-2026-12-22.md`. Every host is a container with one CPU and
 its own network stack, so faults between hosts are real, but they share one machine, disk and kernel: the throughput
 is not that of a real cluster.
 

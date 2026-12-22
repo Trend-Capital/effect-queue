@@ -35,7 +35,9 @@ import { QueueBackend } from '../src/backend/queue-backend.service.ts';
 import * as RedisBackend from '../src/backend/redis.backend.ts';
 import * as QueueWorkflowEngine from '../src/workflow/queue-workflow.engine.ts';
 
-const ROOT = Path.resolve(import.meta.dirname, '..');
+/** The repository, which holds the dependencies too, and this package inside it. */
+const ROOT = Path.resolve(import.meta.dirname, '../../..');
+const PACKAGE = Path.relative(ROOT, Path.resolve(import.meta.dirname, '..'));
 const IMAGE = `oven/bun:${Bun.version}`;
 const REDIS_URL = 'redis://redis:6379';
 const POSTGRES_URL = 'postgres://postgres:postgres@postgres:5432/postgres';
@@ -425,7 +427,7 @@ async function docker(...args: ReadonlyArray<string>): Promise<string> {
 function containerArgs(config: Config, name: string, cpus: number, role: ReadonlyArray<string>): Array<string> {
   return [
     ...['run', '--detach', '--name', name, '--hostname', name, '--network', config.run, '--cpus', String(cpus)],
-    ...['--volume', `${ROOT}:/app:ro`, '--workdir', '/app', IMAGE],
+    ...['--volume', `${ROOT}:/app:ro`, '--workdir', `/app/${PACKAGE}`, IMAGE],
     ...['bun', 'bench/workflow.bench.ts', '--config', JSON.stringify(config), ...role],
   ];
 }

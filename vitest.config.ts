@@ -1,6 +1,6 @@
 import { loadEnv } from 'vite';
 import { defineConfig } from 'vitest/config';
-import { upstreamSuite } from './test/upstream/upstream-suite.util.ts';
+import { upstreamSuite } from './packages/effect-queue/test/upstream/upstream-suite.util.ts';
 
 if (process.versions.bun === undefined) {
   throw new Error('Run the tests with `bun run test`: BunRedis and BunWorker need the Bun runtime.');
@@ -9,7 +9,8 @@ if (process.versions.bun === undefined) {
 /** `UPSTREAM_ENGINE=effect` runs Effect's engine tests on Effect's own in-memory engine: the baseline. */
 const isBaseline = process.env['UPSTREAM_ENGINE'] === 'effect';
 
-const WORKFLOW_SPECS = 'test/workflow/**/*.spec.ts';
+const LIBRARY = 'packages/effect-queue';
+const WORKFLOW_SPECS = `${LIBRARY}/test/workflow/**/*.spec.ts`;
 
 export default defineConfig({
   test: {
@@ -20,7 +21,7 @@ export default defineConfig({
         extends: true,
         test: {
           name: 'effect-queue',
-          include: ['src/**/*.spec.ts', 'test/**/*.spec.ts'],
+          include: [`${LIBRARY}/{src,test}/**/*.spec.ts`],
           exclude: [WORKFLOW_SPECS],
           // One file at a time: several of these tests measure short real intervals (a 200 ms lock, a 100 ms
           // retention age) against a shared Redis and Postgres, and fail now and then when other files load the
@@ -39,7 +40,7 @@ export default defineConfig({
         plugins: isBaseline ? [] : [upstreamSuite()],
         test: {
           name: 'upstream',
-          include: ['test/upstream/effect/**/*.test.ts'],
+          include: [`${LIBRARY}/test/upstream/effect/**/*.test.ts`],
           // The longest of these tests takes about 50 ms. Three of the expected failures only end at the timeout.
           testTimeout: 2_000,
           sequence: { groupOrder: 2 },

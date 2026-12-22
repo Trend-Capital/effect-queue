@@ -1,6 +1,6 @@
-node_modules/*
-dist/*
+node_modules
+dist
 research/*
 bun.lock
-bench/result/
-test/upstream/effect/
+packages/*/bench/result/
+packages/*/test/upstream/effect/

@@ -1991,6 +1991,29 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expect(expectClaimed(yield* claim(other, 't2')).id).toBe('held');
         }));
 
+      test('obliterates more jobs and state groups than fit in one batch', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const range = Array.from({ length: 700 }, (_, i) => i);
+          yield* backend.add(
+            queue,
+            range.map((i) => newJob(`job-${i}`, { delayMs: i % 2 === 0 ? 0 : 60_000 })),
+          );
+          yield* backend.claim(queue, { token: 't1', lockMs: LOCK_MS, count: 30 });
+          yield* complete(queue, 'job-0', 't1');
+          yield* Effect.forEach(
+            range,
+            (i) => backend.putState(queue, `group-${i}`, { writes: [{ key: 'k', value: String(i) }] }),
+            { concurrency: 20, discard: true },
+          );
+          yield* backend.obliterate(queue);
+          expect(yield* backend.getCounts(queue)).toEqual(NO_JOBS);
+          for (const i of [0, 1, 2, 350, 699]) {
+            expect(yield* backend.getJob(queue, `job-${i}`)).toEqual(Option.none());
+            expect(yield* backend.getState(queue, `group-${i}`, ['k'])).toEqual([undefined]);
+          }
+        }));
+
       test('obliterates a queue that was never used', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;

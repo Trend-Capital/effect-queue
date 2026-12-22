@@ -97,6 +97,7 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
             'delayed',
             'events',
             'failed',
+            'groups',
             'job:active',
             'job:completed',
             'job:delayed',
@@ -126,7 +127,7 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
           ],
         });
         yield* backend.putState(queue, 'g', { writes: [{ key: 'a', value: 'three', ifVersion: 1 }] });
-        expect(yield* keysUnder(prefix)).toEqual(['state:g']);
+        expect(yield* keysUnder(prefix)).toEqual(['groups', 'state:g']);
         const fields = yield* send<ReadonlyArray<string | null>>(
           'HMGET',
           `${prefix}state:g`,
@@ -142,7 +143,7 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         expect(yield* backend.putState(queue, 'other', { writes: [{ key: 'a', value: 'x', ifVersion: 3 }] })).toBe(
           false,
         );
-        expect(yield* keysUnder(prefix)).toEqual(['state:g']);
+        expect(yield* keysUnder(prefix)).toEqual(['groups', 'state:g']);
 
         yield* backend.removeState(queue, 'g');
         expect(yield* keysUnder(prefix)).toEqual([]);

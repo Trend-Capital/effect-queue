@@ -23,6 +23,7 @@ import { Redis } from 'effect/persistence';
  *   stalled-check string  throttles the stalled sweep across workers
  *   events     stream  lifecycle events, capped
  *   state:<group> hash  a state group: `d:<key>` holds a value and `v:<key>` its version
+ *   groups     zset    the state groups, scored by when they were first written (microseconds, each unique)
  */
 const PRELUDE = `
 local prefix = ARGV[1]
@@ -208,6 +209,10 @@ end
 for i = 4, last, 3 do
   redis.call('HSET', stateKey, 'd:' .. ARGV[i], ARGV[i + 1])
   redis.call('HINCRBY', stateKey, 'v:' .. ARGV[i], 1)
+end
+if last > 3 and not redis.call('ZSCORE', key('groups'), ARGV[2]) then
+  local newest = redis.call('ZREVRANGE', key('groups'), 0, 0, 'WITHSCORES')
+  redis.call('ZADD', key('groups'), int(math.max(now * 1000, tonumber(newest[2] or '0') + 1)), ARGV[2])
 end
 addJobs(last + 1, #ARGV)
 return 1
@@ -607,21 +612,51 @@ return 1
 `,
 }).withReturnType<number>();
 
-/** ARGV: prefix. Deletes every key of the queue, in batches. */
-export const obliterate = Redis.script((prefix: string) => [prefix], {
+/** ARGV: prefix, group. Deletes a state group. */
+export const removeState = Redis.script((prefix: string, group: string) => [prefix, group], {
   numberOfKeys: 0,
   lua: `${PRELUDE}
-local pattern = prefix:gsub('([%*%?%[%]\\\\])', '\\\\%1') .. '*'
-local cursor = '0'
-repeat
-  local page = redis.call('SCAN', cursor, 'MATCH', pattern, 'COUNT', 1000)
-  cursor = page[1]
-  if #page[2] > 0 then
-    redis.call('UNLINK', unpack(page[2]))
-  end
-until cursor == '0'
+redis.call('UNLINK', key('state:' .. ARGV[2]))
+redis.call('ZREM', key('groups'), ARGV[2])
 `,
 });
+
+/**
+ * ARGV: prefix, limit. Deletes up to `limit` jobs and state groups, each of them whole. Returns 1 once none are left
+ * and the queue's own keys are deleted too, or 0 when it has to be called again.
+ */
+export const obliterate = Redis.script((prefix: string, limit: number) => [prefix, limit], {
+  numberOfKeys: 0,
+  lua: `${PRELUDE}
+local left = tonumber(ARGV[2])
+for _, id in ipairs(redis.call('SPOP', key('active'), left)) do
+  deleteJob(id)
+  left = left - 1
+end
+for _, list in ipairs({ 'ready', 'delayed', 'completed', 'failed' }) do
+  if left > 0 then
+    -- ZPOPMIN replies with each member followed by its score.
+    local popped = redis.call('ZPOPMIN', key(list), left)
+    for i = 1, #popped, 2 do
+      deleteJob(popped[i])
+      left = left - 1
+    end
+  end
+end
+if left > 0 then
+  local popped = redis.call('ZPOPMIN', key('groups'), left)
+  for i = 1, #popped, 2 do
+    redis.call('UNLINK', key('state:' .. popped[i]))
+    left = left - 1
+  end
+end
+if left <= 0 then
+  return 0
+end
+redis.call('UNLINK', key('meta'), key('marker'), key('limiter'), key('stalled-check'), key('events'))
+return 1
+`,
+}).withReturnType<number>();
 
 /** Retention as script arguments: mode ('keep', 'remove' or 'limit'), count, age; -1 when unset. */
 export type RetentionArgs = readonly [mode: string, count: number, age: number];

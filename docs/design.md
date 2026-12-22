@@ -428,8 +428,8 @@ What it showed:
 - **A host frozen inside a Postgres claim keeps its transaction open**, and the jobs it was claiming locked, until it
   comes back or Postgres drops the connection. With the default TCP keepalive that can be two hours for a host that
   vanishes. `idle_in_transaction_session_timeout` on the connection should bound it; not tested.
-- **`obliterate` on Redis blocks the server.** It scans every key of the database in one script: 110 ms at 546,000 keys,
-  even for an empty queue.
+- **`obliterate` on Redis blocked the server.** It scanned every key of the database in one script: 110 ms at 546,000
+  keys, even for an empty queue. Fixed since: it deletes in batches of 500 from the queue's own indexes (see below).
 
 Not measured: hosts on different machines, and runs of more than half a minute.
 

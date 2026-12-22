@@ -219,7 +219,10 @@ export type QueueBackendShape = {
   /** Deletes every key of a state group. */
   readonly removeState: (queue: string, group: string) => Effect.Effect<void, QueueBackendError>;
 
-  /** Deletes every job, lock, event, setting and state group of the queue. */
+  /**
+   * Deletes every job, lock, event, setting and state group of the queue. Not one atomic step on every backend: a big
+   * queue may go in batches, each deleting whole jobs. Stop what adds to the queue first.
+   */
   readonly obliterate: (queue: string) => Effect.Effect<void, QueueBackendError>;
 };
 

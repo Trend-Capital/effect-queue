@@ -9,6 +9,8 @@ import * as Lua from './redis.lua.ts';
 import type { RetentionArgs } from './redis.lua.ts';
 
 const EVENT_BLOCK_MS = 5_000;
+/** Jobs and state groups deleted by one `obliterate` script: about a millisecond of the server's time. */
+const OBLITERATE_BATCH = 500;
 const EVENT_BATCH = 100;
 const EVENT_RETRY_DELAY = Duration.seconds(1);
 /** A stream entry id: milliseconds, optionally with a sequence. */
@@ -68,6 +70,7 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
   const retryJobScript = redis.eval(Lua.retryJob);
   const obliterateScript = redis.eval(Lua.obliterate);
   const putStateScript = redis.eval(Lua.putState);
+  const removeStateScript = redis.eval(Lua.removeState);
 
   return {
     time: () =>
@@ -270,10 +273,14 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
         'write state',
       ).pipe(Effect.map((applied) => applied === 1)),
 
-    removeState: (queue, group) =>
-      run(redis.send('UNLINK', stateKeyOf(queue, group)), 'remove state').pipe(Effect.asVoid),
+    removeState: (queue, group) => run(removeStateScript(prefixOf(queue), group), 'remove state'),
 
-    obliterate: (queue) => run(obliterateScript(prefixOf(queue)), 'obliterate the queue'),
+    // In batches, so that a big queue never holds up the server's other clients for long.
+    obliterate: (queue) =>
+      run(obliterateScript(prefixOf(queue), OBLITERATE_BATCH), 'obliterate the queue').pipe(
+        Effect.repeat({ until: (isDone) => isDone === 1 }),
+        Effect.asVoid,
+      ),
   };
 
   function stateKeyOf(queue: string, group: string): string {

@@ -2,6 +2,13 @@ import { describe, expect, it } from '@effect/vitest';
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Option, Schema } from 'effect';
 import type { Scope } from 'effect';
 import { Activity, DurableClock, DurableDeferred, Workflow, WorkflowEngine } from 'effect/workflow';
+import * as MemoryBackend from '../../src/backend/memory.backend.ts';
+import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import type { QueueWorkflowEngineOptions } from '../../src/workflow/queue-workflow.engine.ts';
+import { childKeyOf, groupOf } from '../../src/workflow/workflow-state.util.ts';
+import { WakeMode } from '../../src/workflow/workflow.type.ts';
+import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
+import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
 import {
   awaitResult,
   countsOf,
@@ -14,13 +21,6 @@ import {
   storedValue,
   withBackend,
 } from './workflow-test.util.ts';
-import * as MemoryBackend from '../../src/backend/memory.backend.ts';
-import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import type { QueueWorkflowEngineOptions } from '../../src/workflow/queue-workflow.engine.ts';
-import { childKeyOf, groupOf } from '../../src/workflow/workflow-state.util.ts';
-import { WakeMode } from '../../src/workflow/workflow.type.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
 
 const NO_JOBS = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
 /** Long enough for a wake that should not happen to have happened. */
@@ -762,7 +762,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             Child.toLayer(({ id }) =>
               Effect.gen(function* () {
                 yield* durableSleep('think', '100 millis');
-                return yield* Effect.fail(new OutOfStock({ item: `widget ${id}` }));
+                return yield* new OutOfStock({ item: `widget ${id}` });
               }),
             ),
           );

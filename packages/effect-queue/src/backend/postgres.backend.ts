@@ -1,7 +1,10 @@
-import { Clock, Duration, Effect, Layer, Option, Queue, Stream } from 'effect';
+import { Clock, Duration, Effect, Formatter, Layer, Option, Queue, Stream } from 'effect';
 import type { Scope } from 'effect';
 import { SqlClient } from 'effect/sql';
 import type { SqlError, Statement } from 'effect/sql';
+import { toMillis } from '../job/job-options.util.ts';
+import type { JobRecord, QueueEvent, Retention, StoredJobOptions } from '../job/job.type.ts';
+import { JobState, QueueEventType } from '../job/job.type.ts';
 import { stalledReason } from './backend.util.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
 import type {
@@ -13,9 +16,6 @@ import type {
   StalledResult,
   Waiter,
 } from './queue-backend.service.ts';
-import { toMillis } from '../job/job-options.util.ts';
-import type { JobRecord, QueueEvent, Retention, StoredJobOptions } from '../job/job.type.ts';
-import { JobState, QueueEventType } from '../job/job.type.ts';
 
 const MAX_EVENTS = 10_000;
 /** Events are trimmed when an inserted event id is a multiple of this, so trimming stays approximate and cheap. */
@@ -136,7 +136,7 @@ export function layer(
   const pollMs = options.pollInterval === undefined ? DEFAULT_POLL_INTERVAL_MS : toMillis(options.pollInterval);
   if (pollMs === undefined || pollMs < 1) {
     throw new RangeError(
-      `PostgresBackend: pollInterval must be a finite duration of at least 1ms, got ${String(options.pollInterval)}`,
+      `PostgresBackend: pollInterval must be a finite duration of at least 1ms, got ${Formatter.format(options.pollInterval)}`,
     );
   }
   const names = tableNames(prefix);

@@ -1,12 +1,12 @@
 import { Effect, Option, Schedule } from 'effect';
 import type { Duration, Layer, Schema } from 'effect';
-import { MEMORY_BACKENDS } from './memory.util.ts';
-import { POSTGRES_BACKENDS } from './postgres.util.ts';
-import { REDIS_BACKENDS } from './redis.util.ts';
 import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import type { JobState } from '../../src/job/job.type.ts';
 import type { JobQueue } from '../../src/queue/job-queue.definition.ts';
 import type { JobWorkerOptions } from '../../src/worker/job.worker.ts';
+import { MEMORY_BACKENDS } from './memory.util.ts';
+import { POSTGRES_BACKENDS } from './postgres.util.ts';
+import { REDIS_BACKENDS } from './redis.util.ts';
 
 /** Every backend a worker-level behaviour has to hold on. */
 export const ALL_BACKENDS: Record<string, Layer.Layer<QueueBackend, unknown>> = {

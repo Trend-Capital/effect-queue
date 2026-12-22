@@ -2,8 +2,8 @@ import { Effect, Schema } from 'effect';
 import * as JobQueue from '../src/queue/job-queue.definition.ts';
 import type { JobContext } from '../src/worker/job.worker.ts';
 
-export const StressTask = Schema.Struct({ cpuMs: Schema.Number });
-export const StressResult = Schema.Struct({ spins: Schema.Number });
+export const StressTask = Schema.Struct({ cpuMs: Schema.Finite });
+export const StressResult = Schema.Struct({ spins: Schema.Finite });
 
 /** Keeps every finished job, so the runner can read their timestamps afterwards. */
 export function defineStressQueue(name: string) {

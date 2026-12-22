@@ -3,6 +3,14 @@ import { Cause, Effect, Exit, Fiber, Latch, Layer, Option, Schema } from 'effect
 import type { Duration, Scope } from 'effect';
 import { Activity, DurableClock, DurableDeferred, Workflow } from 'effect/workflow';
 import type { WorkflowEngine } from 'effect/workflow';
+import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import type { ClaimResult, QueueBackendShape } from '../../src/backend/queue-backend.service.ts';
+import { JobState } from '../../src/job/job.type.ts';
+import type { JobCounts } from '../../src/job/job.type.ts';
+import type { QueueWorkflowEngineOptions } from '../../src/workflow/queue-workflow.engine.ts';
+import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
+import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
+import { timed, wrapBackend } from '../support/worker-test.util.ts';
 import {
   awaitResult,
   countsOf,
@@ -16,14 +24,6 @@ import {
   storedValue,
   withBackend,
 } from './workflow-test.util.ts';
-import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import type { ClaimResult, QueueBackendShape } from '../../src/backend/queue-backend.service.ts';
-import { JobState } from '../../src/job/job.type.ts';
-import type { JobCounts } from '../../src/job/job.type.ts';
-import type { QueueWorkflowEngineOptions } from '../../src/workflow/queue-workflow.engine.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
-import { timed, wrapBackend } from '../support/worker-test.util.ts';
 
 const NO_JOBS = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
 

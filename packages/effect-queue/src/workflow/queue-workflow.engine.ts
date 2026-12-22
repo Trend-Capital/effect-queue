@@ -6,6 +6,7 @@ import {
   Effect,
   Exit,
   Fiber,
+  Formatter,
   Layer,
   Option,
   Schedule,
@@ -14,6 +15,16 @@ import {
   Stream,
 } from 'effect';
 import { Workflow, WorkflowEngine } from 'effect/workflow';
+import { QueueBackend } from '../backend/queue-backend.service.ts';
+import type { NewJob, QueueBackendError, StateEntry, StateWrite } from '../backend/queue-backend.service.ts';
+import { generateJobId } from '../job/job-id.util.ts';
+import { toMillis } from '../job/job-options.util.ts';
+import { RetryLaterError } from '../job/job.error.ts';
+import { QueueEventType } from '../job/job.type.ts';
+import { toTraceContext } from '../job/trace-context.util.ts';
+import * as JobQueue from '../queue/job-queue.definition.ts';
+import * as JobWorker from '../worker/job.worker.ts';
+import type { JobContext, JobWorkerOptions } from '../worker/job.worker.ts';
 import {
   activityKey,
   CHILD_STARTED,
@@ -35,16 +46,6 @@ import {
 } from './workflow-state.util.ts';
 import { InterruptMode, WakeMode } from './workflow.type.ts';
 import type { ExecutionRecord, ExecutionRef } from './workflow.type.ts';
-import { QueueBackend } from '../backend/queue-backend.service.ts';
-import type { NewJob, QueueBackendError, StateEntry, StateWrite } from '../backend/queue-backend.service.ts';
-import { generateJobId } from '../job/job-id.util.ts';
-import { toMillis } from '../job/job-options.util.ts';
-import { RetryLaterError } from '../job/job.error.ts';
-import { QueueEventType } from '../job/job.type.ts';
-import { toTraceContext } from '../job/trace-context.util.ts';
-import * as JobQueue from '../queue/job-queue.definition.ts';
-import * as JobWorker from '../worker/job.worker.ts';
-import type { JobContext, JobWorkerOptions } from '../worker/job.worker.ts';
 
 const DEFAULT_NAME = 'workflow';
 const DEFAULT_CONCURRENCY = 100;
@@ -66,7 +67,7 @@ const WorkflowJob = Schema.Union([
   Schema.TaggedStruct('Run', {
     workflowName: Schema.String,
     executionId: Schema.String,
-    generation: Schema.Number,
+    generation: Schema.Finite,
   }),
   Schema.TaggedStruct('Clock', {
     workflowName: Schema.String,
@@ -203,7 +204,7 @@ export function layer(
   const retentionMs = options.retention === undefined ? undefined : toMillis(options.retention);
   if (options.retention !== undefined && retentionMs === undefined) {
     throw new RangeError(
-      `QueueWorkflowEngine: retention must be a finite, non-negative duration, got ${String(options.retention)}`,
+      `QueueWorkflowEngine: retention must be a finite, non-negative duration, got ${Formatter.format(options.retention)}`,
     );
   }
   const queue = JobQueue.define({
@@ -235,6 +236,8 @@ function make(
     const backend = yield* QueueBackend;
     const scope = yield* Effect.scope;
     const voidExit = yield* encodeExit(DeferredExitJson, Exit.void);
+    // Jobs are built by plain functions, and one that does not encode is a bug here, not an error to handle.
+    // oxlint-disable-next-line effecttsgo/schema-sync-in-effect
     const encodeJob = Schema.encodeSync(Schema.fromJsonString(Schema.toCodecJson(WorkflowJob)));
 
     /** Registrations by workflow name, oldest first. The latest one runs the workflow. */
@@ -543,7 +546,7 @@ function make(
       const read = readExecution(group).pipe(
         Effect.tapError((error) => Effect.logWarning('Workflow state is unreachable; retrying', error)),
         Effect.retry({ schedule: EXIT_RETRY, while: () => !instance.abandoned }),
-        Effect.catch(() => Effect.succeed(undefined)),
+        Effect.orElseSucceed(() => undefined),
       );
       return Effect.flatMap(read, (execution) => {
         if (execution !== undefined && execution.record.run !== token) {
@@ -742,12 +745,10 @@ function make(
       return Effect.gen(function* () {
         const registration = registrations.get(ref.workflowName)?.at(-1);
         if (registration === undefined) {
-          return yield* Effect.fail(
-            new RetryLaterError({
-              delay: UNREGISTERED_DELAY,
-              reason: `workflow ${ref.workflowName} is not registered in this process`,
-            }),
-          );
+          return yield* new RetryLaterError({
+            delay: UNREGISTERED_DELAY,
+            reason: `workflow ${ref.workflowName} is not registered in this process`,
+          });
         }
         // Registered before the run begins, so an unsafe interrupt cannot fall between a run starting and being known.
         localJobs.set(group, local);
@@ -850,7 +851,7 @@ function make(
               ? []
               : yield* durably(backend.getState(queue.name, callerGroup, [childKey, EXECUTION_KEY]));
           if (noted !== undefined && (noted.value !== CHILD_STARTED || options.discard)) {
-            const known = noted.value === CHILD_STARTED ? undefined : JSON.parse(noted.value);
+            const known: unknown = noted.value === CHILD_STARTED ? undefined : JSON.parse(noted.value);
             return (options.discard ? undefined : yield* decodeResult(workflow, known)) as never;
           }
           // A pending interrupt replays the caller only to rebuild its compensations, so it starts no new child.
@@ -1142,7 +1143,7 @@ function incarnationOf(record: ExecutionRecord): string {
  * releases what the run holds and skips its workflow finalizers and compensations.
  */
 function discardRun(instance: WorkflowEngine.WorkflowInstance['Service']): void {
-  Object.defineProperty(instance, 'abandoned', { get: () => true, set: () => undefined, configurable: true });
+  Object.defineProperty(instance, 'abandoned', { get: () => true, set: () => {}, configurable: true });
 }
 
 /**
@@ -1175,7 +1176,7 @@ function encodeExit(codec: ExitCodec, exit: Exit.Exit<unknown, unknown>): Effect
 }
 
 function decodeExit(codec: ExitCodec, text: string): Effect.Effect<Exit.Exit<unknown, unknown>> {
-  return Effect.orDie(Schema.decodeUnknownEffect(codec)(text)) as Effect.Effect<Exit.Exit<unknown, unknown>>;
+  return Effect.orDie(Schema.decodeEffect(codec)(text)) as Effect.Effect<Exit.Exit<unknown, unknown>>;
 }
 
 /**
@@ -1187,6 +1188,7 @@ function withServices<A>(
   context?: Context.Context<never>,
 ): Effect.Effect<A> {
   const provided = context === undefined ? effect : Effect.provideContext(effect, context);
+  // oxlint-disable-next-line effecttsgo/unsafe-effect-type-assertion -- see above
   return Effect.orDie(provided as Effect.Effect<A, Schema.SchemaError>);
 }
 
@@ -1214,7 +1216,7 @@ function encodePayload(workflow: Workflow.Any, payload: object): Effect.Effect<s
 
 function decodePayload(registration: Registration, text: string): Effect.Effect<object> {
   return withServices(
-    Schema.decodeUnknownEffect(payloadCodec(registration.workflow))(text) as Effect.Effect<
+    Schema.decodeEffect(payloadCodec(registration.workflow))(text) as Effect.Effect<
       object,
       Schema.SchemaError,
       unknown

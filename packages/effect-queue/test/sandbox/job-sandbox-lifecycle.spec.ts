@@ -2,6 +2,14 @@ import { NodeWorker } from '@effect/platform-node';
 import { describe, expect, it } from '@effect/vitest';
 import { Effect, Exit, Layer, Option, Scope } from 'effect';
 import ChildProcess from 'node:child_process';
+import * as MemoryBackend from '../../src/backend/memory.backend.ts';
+import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import { JobState } from '../../src/job/job.type.ts';
+import * as Sandbox from '../../src/sandbox/job.sandbox.ts';
+import type { JobWorkerOptions } from '../../src/worker/job.worker.ts';
+import { GREETING_VARIABLE } from '../fixture/sandbox.fixture.ts';
+import { runTest } from '../support/effect-test.util.ts';
+import { eventually } from '../support/job-test.util.ts';
 import {
   awaitState,
   BROKEN_ENTRY,
@@ -12,14 +20,6 @@ import {
   sandboxLayer,
 } from './sandbox-platform.util.ts';
 import type { TaskQueue } from './sandbox-platform.util.ts';
-import * as MemoryBackend from '../../src/backend/memory.backend.ts';
-import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import { JobState } from '../../src/job/job.type.ts';
-import * as Sandbox from '../../src/sandbox/job.sandbox.ts';
-import type { JobWorkerOptions } from '../../src/worker/job.worker.ts';
-import { GREETING_VARIABLE } from '../fixture/sandbox.fixture.ts';
-import { runTest } from '../support/effect-test.util.ts';
-import { eventually } from '../support/job-test.util.ts';
 
 // Node threads and forked processes inherit the environment as it is when they are spawned.
 process.env[GREETING_VARIABLE] = 'inherited from the parent';

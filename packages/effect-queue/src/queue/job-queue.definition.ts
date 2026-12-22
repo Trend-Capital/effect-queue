@@ -1,5 +1,4 @@
-import { Clock, Data, Effect, Option, Schema, Stream } from 'effect';
-import { invalidQueueName } from './queue-name.util.ts';
+import { Clock, Data, Effect, Formatter, Option, Schema, Stream } from 'effect';
 import { QueueBackend } from '../backend/queue-backend.service.ts';
 import type { AddResult, NewJob, QueueBackendError, RemoveResult } from '../backend/queue-backend.service.ts';
 import { generateJobId, invalidJobId } from '../job/job-id.util.ts';
@@ -21,6 +20,7 @@ import type {
   StoredJobOptions,
 } from '../job/job.type.ts';
 import { toTraceContext } from '../job/trace-context.util.ts';
+import { invalidQueueName } from './queue-name.util.ts';
 
 export { MAX_PRIORITY } from '../job/job-priority.util.ts';
 export { DEFAULT_JOB_OPTIONS } from '../job/job.type.ts';
@@ -213,8 +213,8 @@ function make<P extends Schema.Constraint, R extends Schema.Constraint = typeof 
       withBackend((backend) => backend.getJob(name, id)).pipe(
         Effect.flatMap(
           Option.match({
-            onNone: () => Effect.succeed(Option.none()),
-            onSome: (record) => Effect.map(decodeJob(record), Option.some),
+            onNone: () => Effect.succeedNone,
+            onSome: (record) => Effect.asSome(decodeJob(record)),
           }),
         ),
       ),
@@ -416,7 +416,7 @@ function resolveOptions(
   }
   const delayMs = options.delay === undefined ? 0 : toMillis(options.delay);
   if (delayMs === undefined) {
-    return invalid(`delay must be a valid, finite, non-negative duration, got ${String(options.delay)}`);
+    return invalid(`delay must be a valid, finite, non-negative duration, got ${Formatter.format(options.delay)}`);
   }
   const invalidId = options.jobId === undefined ? undefined : invalidJobId(options.jobId);
   if (invalidId !== undefined) {

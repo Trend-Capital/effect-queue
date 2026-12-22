@@ -1,4 +1,4 @@
-import { Cron, Result } from 'effect';
+import { Cron, Formatter, Result } from 'effect';
 import type { Duration } from 'effect';
 import { toMillis } from '../job/job-options.util.ts';
 
@@ -26,7 +26,7 @@ export function nextFireTime(schedule: JobSchedule): (after: number) => number {
     const interval = toMillis(schedule.every);
     if (interval === undefined || interval < 1) {
       throw new RangeError(
-        `JobScheduler: every must be a finite duration of at least 1ms, got ${String(schedule.every)}`,
+        `JobScheduler: every must be a finite duration of at least 1ms, got ${Formatter.format(schedule.every)}`,
       );
     }
     return (after) => (Math.floor(after / interval) + 1) * interval;

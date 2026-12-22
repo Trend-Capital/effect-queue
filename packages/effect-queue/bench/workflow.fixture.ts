@@ -6,17 +6,17 @@ export const BenchWorkflow = Workflow.make('Bench', {
   payload: {
     id: Schema.String,
     /** Activities run one after another, before any wait. */
-    steps: Schema.Number,
+    steps: Schema.Finite,
     /** A durable sleep after them, or 0 for none. */
-    sleepMs: Schema.Number,
+    sleepMs: Schema.Finite,
     /** Whether it then waits for `Signal`. */
     hasSignal: Schema.Boolean,
   },
-  success: Schema.Struct({ values: Schema.Array(Schema.String), finishedAt: Schema.Number }),
+  success: Schema.Struct({ values: Schema.Array(Schema.String), finishedAt: Schema.Finite }),
   idempotencyKey: ({ id }) => id,
 });
 
-export const Signal = DurableDeferred.make('signal', { success: Schema.Number });
+export const Signal = DurableDeferred.make('signal', { success: Schema.Finite });
 
 /** Called inside every activity, with the value the activity is about to return. */
 export type RecordActivity = (entry: {

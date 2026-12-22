@@ -1,4 +1,6 @@
 import { Clock, Effect, Layer, Option, Queue, Stream } from 'effect';
+import type { JobCounts, JobRecord, QueueEvent, Retention } from '../job/job.type.ts';
+import { JobState, QueueEventType } from '../job/job.type.ts';
 import { stalledReason } from './backend.util.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
 import type {
@@ -12,8 +14,6 @@ import type {
   StalledResult,
   StateEntry,
 } from './queue-backend.service.ts';
-import type { JobCounts, JobRecord, QueueEvent, Retention } from '../job/job.type.ts';
-import { JobState, QueueEventType } from '../job/job.type.ts';
 
 const PRIORITY_SHIFT = 2 ** 32;
 const MAX_EVENTS = 10_000;
@@ -93,7 +93,7 @@ function makeMemoryBackend(): QueueBackendShape {
 
   /** Runs `f` with the queue's state and the current time, atomically: nothing else runs in between. */
   function withQueue<A>(name: string, f: (state: MemoryQueue, now: number) => A): Effect.Effect<A> {
-    return Effect.flatMap(queueState(name), (state) => Effect.map(Clock.currentTimeMillis, (now) => f(state, now)));
+    return Effect.zipWith(queueState(name), Clock.currentTimeMillis, f);
   }
 
   function withLock<A>(

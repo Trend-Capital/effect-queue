@@ -1,8 +1,6 @@
 import { describe, expect, it } from '@effect/vitest';
 import { Effect, Fiber, Layer, Option, Schedule, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
-import { awaitState, makeQueue, PLATFORMS, sandboxLayer } from './sandbox-platform.util.ts';
-import type { TaskQueue } from './sandbox-platform.util.ts';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import { JobState, QueueEventType } from '../../src/job/job.type.ts';
@@ -12,6 +10,8 @@ import * as Sandbox from '../../src/sandbox/job.sandbox.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { TaskResult } from '../fixture/sandbox.fixture.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
+import { awaitState, makeQueue, PLATFORMS, sandboxLayer } from './sandbox-platform.util.ts';
+import type { TaskQueue } from './sandbox-platform.util.ts';
 
 for (const [platformName, platform] of Object.entries(PLATFORMS)) {
   describe(`Sandbox on ${platformName}`, () => {

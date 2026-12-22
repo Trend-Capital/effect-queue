@@ -1,13 +1,16 @@
 import { Duration, Effect, Schema } from 'effect';
 import { Activity, DurableClock, DurableDeferred, Workflow } from 'effect/workflow';
 
-export class PaymentDeclined extends Schema.TaggedError<PaymentDeclined>()('PaymentDeclined', {
-  reason: Schema.String,
-}) {}
+export class PaymentDeclined extends Schema.TaggedError<PaymentDeclined, { readonly brand: unique symbol }>()(
+  'PaymentDeclined',
+  {
+    reason: Schema.String,
+  },
+) {}
 
 /** The workflow's name, payload, result and error. Anything that starts or reads an order needs only this. */
 export const OrderWorkflow = Workflow.make('Order', {
-  payload: { orderId: Schema.String, email: Schema.String, amount: Schema.Number },
+  payload: { orderId: Schema.String, email: Schema.String, amount: Schema.Finite },
   success: Schema.Struct({ trackingCode: Schema.String }),
   error: PaymentDeclined,
   // Executing the same order twice is one execution: the second call gets the first one's result.
@@ -15,7 +18,7 @@ export const OrderWorkflow = Workflow.make('Order', {
 });
 
 /** Completed from outside the workflow, by whoever packs the parcel. */
-export const Packed = DurableDeferred.make('packed', { success: Schema.Struct({ weightGrams: Schema.Number }) });
+export const Packed = DurableDeferred.make('packed', { success: Schema.Struct({ weightGrams: Schema.Finite }) });
 
 /**
  * The workflow itself, as a layer for the processes that run orders. It runs from the top every time the execution

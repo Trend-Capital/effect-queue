@@ -8,6 +8,7 @@ import {
   Exit,
   Fiber,
   FiberSet,
+  Formatter,
   Layer,
   Metric,
   Option,
@@ -464,7 +465,7 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
           }
           const delayMs = toMillis(input);
           if (delayMs === undefined) {
-            yield* Effect.logError(`The backoff function returned an invalid delay: ${String(input)}`);
+            yield* Effect.logError(`The backoff function returned an invalid delay: ${Formatter.format(input)}`);
           }
           return delayMs;
         }).pipe(
@@ -635,7 +636,7 @@ function resolveOptions<Payload>(options: JobWorkerOptions<Payload>): ResolvedOp
     const value = toMillis(input);
     if (value === undefined || value < minimum) {
       throw new RangeError(
-        `JobWorker: ${name} must be a finite duration of at least ${minimum}ms, got ${String(input)}`,
+        `JobWorker: ${name} must be a finite duration of at least ${minimum}ms, got ${Formatter.format(input)}`,
       );
     }
     return value;

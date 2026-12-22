@@ -3,6 +3,12 @@ import { Cause, Context, Deferred, Duration, Effect, Exit, Layer, Option, Schedu
 import type { Scope } from 'effect';
 import { Activity, DurableClock, DurableDeferred, Workflow } from 'effect/workflow';
 import type { WorkflowEngine } from 'effect/workflow';
+import * as MemoryBackend from '../../src/backend/memory.backend.ts';
+import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import { JobState } from '../../src/job/job.type.ts';
+import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
+import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
+import { timed } from '../support/worker-test.util.ts';
 import {
   awaitResult,
   clockJobIdOf,
@@ -14,12 +20,6 @@ import {
   storedValue,
   withBackend,
 } from './workflow-test.util.ts';
-import * as MemoryBackend from '../../src/backend/memory.backend.ts';
-import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import { JobState } from '../../src/job/job.type.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
-import { timed } from '../support/worker-test.util.ts';
 
 const NO_JOBS = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
 
@@ -549,7 +549,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         Effect.gen(function* () {
           let runs = 0;
           const seen: Array<boolean> = [];
-          const wrong: string = JSON.parse('42');
+          const wrong = JSON.parse('42') as string;
           const app = yield* startProcess(
             engineLayer(
               engine,
@@ -704,7 +704,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
                     yield* failing('date', Schema.Date, new Date(0)),
                   ]);
                   yield* durableSleep('pause', '100 millis');
-                  return yield* Effect.fail(declined);
+                  return yield* declined;
                 }),
               ),
             ),
@@ -1094,7 +1094,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
               error: Failure,
               execute: Effect.gen(function* () {
                 runs[name] = (runs[name] ?? 0) + 1;
-                return yield* Effect.fail(error(yield* Activity.CurrentAttempt));
+                return yield* error(yield* Activity.CurrentAttempt);
               }),
             });
           const seen: Array<ReadonlyArray<unknown>> = [];

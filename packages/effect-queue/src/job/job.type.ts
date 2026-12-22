@@ -40,7 +40,7 @@ export const DEFAULT_JOB_OPTIONS: StoredJobOptions = {
 
 export type JobDefaults = Partial<StoredJobOptions>;
 
-export type DispatchOptions = JobDefaults & {
+export type DispatchOptions = { readonly [K in keyof StoredJobOptions]?: StoredJobOptions[K] | undefined } & {
   /** Custom id. Dispatching an id that already exists is a no-op that returns the existing job's id. */
   readonly jobId?: string | undefined;
   readonly delay?: Duration.Input | undefined;

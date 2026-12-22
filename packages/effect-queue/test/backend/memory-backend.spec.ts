@@ -1,13 +1,13 @@
 import { describe, expect, it } from '@effect/vitest';
 import { Effect, Fiber, Option, Stream } from 'effect';
 import { TestClock } from 'effect/testing';
-import { backendConformance } from './backend.conformance.ts';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import type { NewJob } from '../../src/backend/queue-backend.service.ts';
 import { JobState, QueueEventType } from '../../src/job/job.type.ts';
 import type { StoredJobOptions } from '../../src/job/job.type.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
+import { backendConformance } from './backend.conformance.ts';
 
 backendConformance('memory', MemoryBackend.layer);
 

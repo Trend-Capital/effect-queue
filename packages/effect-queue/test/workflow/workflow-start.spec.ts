@@ -27,6 +27,13 @@ import {
   WorkflowProxy,
   WorkflowProxyServer,
 } from 'effect/workflow';
+import * as MemoryBackend from '../../src/backend/memory.backend.ts';
+import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import { JobState } from '../../src/job/job.type.ts';
+import { WakeMode } from '../../src/workflow/workflow.type.ts';
+import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
+import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
+import { timed, wrapBackend } from '../support/worker-test.util.ts';
 import {
   awaitResult,
   clockJobIdOf,
@@ -38,13 +45,6 @@ import {
   storedValue,
   withBackend,
 } from './workflow-test.util.ts';
-import * as MemoryBackend from '../../src/backend/memory.backend.ts';
-import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import { JobState } from '../../src/job/job.type.ts';
-import { WakeMode } from '../../src/workflow/workflow.type.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
-import { timed, wrapBackend } from '../support/worker-test.util.ts';
 
 const NO_JOBS = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
 
@@ -359,7 +359,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(Option.isNone(yield* client.run(Order.poll(executionId)))).toBe(true);
           expect(yield* jobIdsOf(engine, JobState.WAITING)).toEqual([`run/0/Order/${executionId}`]);
           expect(yield* storedExecution(engine, Order, executionId)).toEqual({
-            id: expect.any(String),
+            id: expect.any(String) as string,
             parents: [],
             wake: WakeMode.EXPLICIT,
             generation: 0,
@@ -473,7 +473,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
               Order.toLayer(() => Effect.sync(() => `run ${++runs}`)),
             ),
           );
-          const wrong: { id: string } = JSON.parse('{"id":42}');
+          const wrong = JSON.parse('{"id":42}') as { id: string };
           for (const start of [
             Order.execute(wrong),
             Order.execute(wrong, { discard: true }),
@@ -1393,7 +1393,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(yield* settledCounts(engine)).toEqual(NO_JOBS);
           yield* Effect.sleep('400 millis');
           expect(yield* storedExecution(engine, Order, yield* Order.executionId({ id: 'a' }))).toEqual({
-            id: expect.any(String),
+            id: expect.any(String) as string,
             parents: [],
             generation: 0,
             result: { _tag: 'Complete', exit: { _tag: 'Success', value: 'done a' } },

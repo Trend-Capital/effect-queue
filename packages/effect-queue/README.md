@@ -74,8 +74,8 @@ yield * EmailQueue.dispatchMany(users.map((user) => ({ payload: { to: user.email
 ## Process
 
 ```ts
-import { Effect, Layer } from 'effect';
 import { BunRedis } from '@effect/platform-bun';
+import { Effect, Layer } from 'effect';
 import { JobWorker, RetryLaterError, UnrecoverableError } from 'effect-queue';
 import { RedisBackend } from 'effect-queue/redis';
 
@@ -299,8 +299,8 @@ another. A workflow does not know which engine runs it.
 
 ```ts
 import { Effect, Layer, Schema } from 'effect';
-import { Activity, DurableClock, DurableDeferred, Workflow } from 'effect/workflow';
 import { QueueWorkflowEngine } from 'effect-queue/workflow';
+import { Activity, DurableClock, DurableDeferred, Workflow } from 'effect/workflow';
 
 const OrderWorkflow = Workflow.make('Order', {
   payload: { orderId: Schema.String, amount: Schema.Number },
@@ -550,7 +550,7 @@ bun run test       # Vitest on Bun, about 6 minutes: unit, backend conformance (
 bun run --bun vitest run --project workflow   # only the workflow tests
 bun run test:upstream           # only Effect's engine tests, on this engine
 bun run test:upstream:baseline  # the same tests on Effect's in-memory engine
-bun run lint && bun run typecheck && bun run prettier:check
+bun run lint && bun run typecheck && bun run format:check
 bun run bench:workflow          # the workflow engine across hosts (containers), with faults and under load
 bun packages/effect-queue/examples/email/main.ts [--sandbox]
 bun packages/effect-queue/examples/order/main.ts           # a durable workflow; stop it mid-way and start it again

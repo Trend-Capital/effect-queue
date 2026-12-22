@@ -14,7 +14,7 @@
 import { BunRedis, BunWorker } from '@effect/platform-bun';
 import { NodeRedis, NodeWorker } from '@effect/platform-node';
 import { PgClient } from '@effect/sql-pg';
-import { Duration, Effect, Layer, Metric, Redacted, Ref, References, Schedule } from 'effect';
+import { Data, Duration, Effect, Layer, Metric, Redacted, Ref, References, Schedule } from 'effect';
 import type { Worker } from 'effect/workers';
 import ChildProcess from 'node:child_process';
 import Fs from 'node:fs';
@@ -22,7 +22,6 @@ import Os from 'node:os';
 import Path from 'node:path';
 import Util from 'node:util';
 import WorkerThreads from 'node:worker_threads';
-import { defineStressQueue, handleStress } from './stress.fixture.ts';
 import * as MemoryBackend from '../src/backend/memory.backend.ts';
 import * as PostgresBackend from '../src/backend/postgres.backend.ts';
 import { QueueBackend } from '../src/backend/queue-backend.service.ts';
@@ -31,6 +30,7 @@ import { JobState } from '../src/job/job.type.ts';
 import type { JobRecord } from '../src/job/job.type.ts';
 import * as Sandbox from '../src/sandbox/job.sandbox.ts';
 import * as JobWorker from '../src/worker/job.worker.ts';
+import { defineStressQueue, handleStress } from './stress.fixture.ts';
 
 const REDIS_URL = process.env['REDIS_URL'] ?? 'redis://localhost:56390';
 const POSTGRES_URL = process.env['POSTGRES_URL'] ?? 'postgres://postgres:postgres@localhost:56391/postgres';
@@ -57,6 +57,8 @@ const SANDBOXES = {
 type BackendName = keyof typeof BACKENDS;
 type RuntimeName = 'inline' | keyof typeof SANDBOXES;
 type ScenarioName = 'drain' | 'cpu' | 'steady';
+
+class StressTimeout extends Data.TaggedError('StressTimeout')<{ readonly message: string }> {}
 
 const BACKEND_NAMES = Object.keys(BACKENDS) as Array<BackendName>;
 const RUNTIME_NAMES: Array<RuntimeName> = ['inline', 'bun-thread', 'node-thread', 'node-process'];
@@ -274,7 +276,7 @@ function awaitFinished(queue: StressQueue, total: number, config: Config) {
       duration: Duration.seconds(config.timeoutSeconds),
       orElse: () =>
         Effect.flatMap(queue.getCounts(), (counts) =>
-          Effect.fail(new Error(`timed out waiting for ${total} jobs: ${JSON.stringify(counts)}`)),
+          Effect.fail(new StressTimeout({ message: `timed out waiting for ${total} jobs: ${JSON.stringify(counts)}` })),
         ),
     }),
   );

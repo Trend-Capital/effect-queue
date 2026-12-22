@@ -2,12 +2,12 @@ import { describe, expect, it } from '@effect/vitest';
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Option, Schema } from 'effect';
 import type { Scope } from 'effect';
 import { Activity, DurableClock, DurableDeferred, Workflow, WorkflowEngine } from 'effect/workflow';
-import { awaitResult, countsOf, engineLayer, startProcess, storedExecution } from './workflow-test.util.ts';
 import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import type { QueueWorkflowEngineOptions } from '../../src/workflow/queue-workflow.engine.ts';
 import { WakeMode } from '../../src/workflow/workflow.type.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
+import { awaitResult, countsOf, engineLayer, startProcess, storedExecution } from './workflow-test.util.ts';
 
 const NO_JOBS = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
 /** Long enough for something that should not happen to have happened. */
@@ -132,7 +132,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             Effect.gen(function* () {
               runs++;
               yield* step(log, 'reserve');
-              return yield* Effect.fail(new Declined({ reason: `no funds for ${id}` }));
+              return yield* new Declined({ reason: `no funds for ${id}` });
             }),
           );
           const app = yield* startProcess(engineLayer(engine, workflows));
@@ -219,7 +219,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         Effect.gen(function* () {
           let runs = 0;
           const workflows = Order.toLayer(() =>
-            // eslint-disable-next-line require-yield
+            // oxlint-disable-next-line require-yield
             Effect.gen(function* () {
               runs++;
               throw new Error('expected 6 to be 7');
@@ -408,7 +408,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
                   return Effect.die(new Error('cleanup failed'));
                 }),
               );
-              return yield* Effect.fail(new Declined({ reason: 'refused' }));
+              return yield* new Declined({ reason: 'refused' });
             }),
           );
           const app = yield* startProcess(engineLayer(engine, workflows, { defectAttempts: 2 }));
@@ -463,7 +463,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
               runs++;
               yield* compensated(log, 'reserve');
               if (isBankDown) {
-                return yield* Effect.fail(new Declined({ reason: 'bank offline' }));
+                return yield* new Declined({ reason: 'bank offline' });
               }
               return 'paid';
             }),
@@ -872,7 +872,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
                 }),
               );
               yield* durableSleep('think', '100 millis');
-              return id === 'bad' ? yield* Effect.fail(new Declined({ reason: 'no funds' })) : `done ${id}`;
+              return id === 'bad' ? yield* new Declined({ reason: 'no funds' }) : `done ${id}`;
             }),
           );
           const app = yield* startProcess(engineLayer(engine, workflows));
@@ -894,7 +894,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
               yield* durableSleep('think', '100 millis');
               yield* Workflow.addFinalizer(() => Effect.sync(() => log.push('finalizer two')));
               yield* compensated(log, 'charge');
-              return yield* Effect.fail(new Declined({ reason: 'no funds' }));
+              return yield* new Declined({ reason: 'no funds' });
             }),
           );
           const app = yield* startProcess(engineLayer(engine, workflows));
@@ -939,7 +939,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             Effect.gen(function* () {
               runs++;
               yield* Workflow.addFinalizer(() => Effect.interrupt);
-              return yield* Effect.fail(new Declined({ reason: 'refused' }));
+              return yield* new Declined({ reason: 'refused' });
             }),
           );
           const app = yield* startProcess(engineLayer(engine, workflows));

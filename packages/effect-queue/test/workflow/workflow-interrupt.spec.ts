@@ -2,6 +2,13 @@ import { describe, expect, it } from '@effect/vitest';
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Option, Schema } from 'effect';
 import type { Scope } from 'effect';
 import { Activity, DurableClock, DurableDeferred, Workflow, WorkflowEngine } from 'effect/workflow';
+import * as MemoryBackend from '../../src/backend/memory.backend.ts';
+import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import type { QueueWorkflowEngineOptions } from '../../src/workflow/queue-workflow.engine.ts';
+import { activityKey, EXECUTION_KEY } from '../../src/workflow/workflow-state.util.ts';
+import { InterruptMode, WakeMode } from '../../src/workflow/workflow.type.ts';
+import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
+import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
 import {
   awaitResult,
   countsOf,
@@ -15,13 +22,6 @@ import {
   storeDown,
   withBackend,
 } from './workflow-test.util.ts';
-import * as MemoryBackend from '../../src/backend/memory.backend.ts';
-import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import type { QueueWorkflowEngineOptions } from '../../src/workflow/queue-workflow.engine.ts';
-import { activityKey, EXECUTION_KEY } from '../../src/workflow/workflow-state.util.ts';
-import { InterruptMode, WakeMode } from '../../src/workflow/workflow.type.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
 
 const NO_JOBS = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
 /** Long enough for something that should not happen to have happened. */
@@ -352,7 +352,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
                     }),
                   ),
                 );
-                return yield* Effect.fail(new PaymentDeclined({ reason: 'no funds' }));
+                return yield* new PaymentDeclined({ reason: 'no funds' });
               }),
             );
             const app = yield* startProcess(engineLayer(engine, workflows));
@@ -479,7 +479,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
                 yield* durableSleep('settle', '100 millis');
                 yield* undoable('label');
                 if (ending === 'fails') {
-                  return yield* Effect.fail(new PaymentDeclined({ reason: 'chargeback' }));
+                  return yield* new PaymentDeclined({ reason: 'chargeback' });
                 }
                 return yield* DurableDeferred.await(Approved);
               }),
@@ -577,7 +577,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
                 ),
               );
               yield* compensated(log, 'label');
-              return yield* Effect.fail(new PaymentDeclined({ reason: 'chargeback' }));
+              return yield* new PaymentDeclined({ reason: 'chargeback' });
             }),
           );
           const app = yield* startProcess(engineLayer(engine, workflows));
@@ -607,7 +607,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
                   ),
                 );
                 if (ending === 'fails') {
-                  return yield* Effect.fail(new PaymentDeclined({ reason: 'chargeback' }));
+                  return yield* new PaymentDeclined({ reason: 'chargeback' });
                 }
                 return yield* DurableDeferred.await(Approved);
               }),
@@ -640,7 +640,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
               ),
             );
             if (ending === 'fails') {
-              return yield* Effect.fail(new PaymentDeclined({ reason: 'chargeback' }));
+              return yield* new PaymentDeclined({ reason: 'chargeback' });
             }
             return yield* DurableDeferred.await(Approved);
           }),
@@ -748,7 +748,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
                     Order.withCompensation((chargeId) => Effect.sync(() => log.push(`${label} refund ${chargeId}`))),
                   );
                   const reason = yield* DurableDeferred.await(Approved);
-                  return yield* Effect.fail(new PaymentDeclined({ reason }));
+                  return yield* new PaymentDeclined({ reason });
                 }),
               ),
               { worker: QUICK_SHUTDOWN },
@@ -879,7 +879,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
                 execute: Effect.gen(function* () {
                   log.push('second');
                   yield* Deferred.succeed(isSecondRunning, undefined);
-                  yield* Effect.never;
+                  return yield* Effect.never;
                 }),
               });
               return yield* step(log, 'third');

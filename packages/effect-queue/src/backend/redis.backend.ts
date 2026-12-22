@@ -1,12 +1,12 @@
 import { Duration, Effect, Exit, Layer, Option, Scope, Stream } from 'effect';
 import { Redis } from 'effect/persistence';
+import type { JobRecord, QueueEvent, QueueEventType, Retention, StoredJobOptions } from '../job/job.type.ts';
+import { JobState } from '../job/job.type.ts';
 import { stalledReason } from './backend.util.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
 import type { ClaimResult, NewJob, QueueBackendShape, RemoveResult } from './queue-backend.service.ts';
 import * as Lua from './redis.lua.ts';
 import type { RetentionArgs } from './redis.lua.ts';
-import type { JobRecord, QueueEvent, QueueEventType, Retention, StoredJobOptions } from '../job/job.type.ts';
-import { JobState } from '../job/job.type.ts';
 
 const EVENT_BLOCK_MS = 5_000;
 const EVENT_BATCH = 100;
@@ -192,7 +192,7 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
         Effect.gen(function* () {
           const after = options?.after;
           if (after !== undefined && !EVENT_ID.test(after)) {
-            return yield* Effect.fail(new QueueBackendError({ message: `Redis backend: invalid event id ${after}` }));
+            return yield* new QueueBackendError({ message: `Redis backend: invalid event id ${after}` });
           }
           let lastId = after ?? (yield* latestEventId(streamKey));
           const connection = yield* makeReplaceableConnection();
@@ -283,7 +283,7 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
   function latestEventId(streamKey: string): Effect.Effect<string, QueueBackendError> {
     return run(redis.send<unknown>('XREVRANGE', streamKey, '+', '-', 'COUNT', '1'), 'read the last event').pipe(
       Effect.map((reply) => {
-        const [entry] = Array.isArray(reply) ? reply : [];
+        const entry: unknown = Array.isArray(reply) ? reply[0] : undefined;
         return Array.isArray(entry) && typeof entry[0] === 'string' ? entry[0] : '0-0';
       }),
     );

@@ -250,7 +250,7 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
 
 ## Conventions
 
-The coding standards (see `eslint.config.mjs` and `CLAUDE.md`):
+The coding standards (see `oxlint.config.ts` and `CLAUDE.md`):
 
 - kebab-case files with a role suffix (`job-worker.service.ts`, `job.type.ts`, `redis-backend.lua.ts`);
 - data shapes are `type`s;

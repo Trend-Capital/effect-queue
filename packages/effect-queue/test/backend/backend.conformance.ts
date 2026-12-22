@@ -137,6 +137,7 @@ function collectEvents(queue: string, count: number, options?: { readonly after?
     const backend = yield* QueueBackend;
     const fiber = yield* backend.events(queue, options).pipe(Stream.take(count), Stream.runCollect, Effect.forkChild);
     yield* Effect.sleep('100 millis');
+    // oxlint-disable-next-line effecttsgo/return-effect-in-gen -- the caller emits first, then waits with this
     return Fiber.join(fiber).pipe(Effect.timeout(Duration.seconds(5)));
   });
 }

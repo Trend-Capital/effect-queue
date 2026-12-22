@@ -2,7 +2,6 @@ import { describe, expect, it } from '@effect/vitest';
 import { Duration, Effect, Exit, Metric, Option, References, Schema } from 'effect';
 import type { Layer, Scope, Tracer } from 'effect';
 import { Activity, DurableClock, DurableDeferred, Workflow } from 'effect/workflow';
-import { awaitResult, countsOf, engineLayer, startProcess } from './workflow-test.util.ts';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import { JobState } from '../../src/job/job.type.ts';
@@ -11,6 +10,7 @@ import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { eventually } from '../support/job-test.util.ts';
 import { POSTGRES_BACKENDS } from '../support/postgres.util.ts';
 import { REDIS_BACKENDS } from '../support/redis.util.ts';
+import { awaitResult, countsOf, engineLayer, startProcess } from './workflow-test.util.ts';
 
 const NO_JOBS = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
 

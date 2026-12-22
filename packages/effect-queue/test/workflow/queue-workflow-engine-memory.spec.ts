@@ -3,12 +3,12 @@ import { Cause, Clock, Effect, Exit, Layer, Option, Schema } from 'effect';
 import type { Scope } from 'effect';
 import { TestClock } from 'effect/testing';
 import { Activity, DurableClock, Workflow } from 'effect/workflow';
-import { engineLayer, startProcess } from './workflow-test.util.ts';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
 import type { QueueBackendShape } from '../../src/backend/queue-backend.service.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { timed, wrapBackend } from '../support/worker-test.util.ts';
+import { engineLayer, startProcess } from './workflow-test.util.ts';
 
 const Order = Workflow.make('Order', {
   payload: { id: Schema.String },
@@ -118,7 +118,7 @@ describe('QueueWorkflowEngine when the store fails', () => {
           const real = yield* QueueBackend;
           for (;;) {
             const [entry] = yield* real.getState(engine, `Order/${executionId}`, ['execution']);
-            const stored: { readonly result?: { readonly _tag?: string } } = JSON.parse(entry?.value ?? '{}');
+            const stored = JSON.parse(entry?.value ?? '{}') as { readonly result?: { readonly _tag?: string } };
             if (stored.result?._tag === 'Complete') {
               return yield* app.run(Order.poll(executionId));
             }

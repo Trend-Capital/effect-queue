@@ -1,6 +1,6 @@
 export const MAX_QUEUE_NAME_LENGTH = 255;
 
-// eslint-disable-next-line no-control-regex -- control characters are what this looks for
+// oxlint-disable-next-line no-control-regex -- control characters are what this looks for
 const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/;
 
 /**

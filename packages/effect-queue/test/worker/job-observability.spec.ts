@@ -186,7 +186,7 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
         yield* awaitState(queue, 'broken', JobState.FAILED);
         yield* awaitState(queue, 'exhausted', JobState.FAILED);
 
-        const byJob = Object.fromEntries(reports.map((report) => [report.annotations['jobId'], report]));
+        const byJob = Object.fromEntries(reports.map((report) => [String(report.annotations['jobId']), report]));
         expect(reports).toHaveLength(2);
         expect(byJob['broken']?.message).toBe('broken for good');
         expect(byJob['broken']?.annotations['queue']).toBe(queue.name);

@@ -2,13 +2,13 @@ import { describe, expect, it } from '@effect/vitest';
 import { Cause, Duration, Effect, Exit, Layer, Option, Schedule, Schema } from 'effect';
 import type { Scope } from 'effect';
 import { Activity, DurableClock, DurableDeferred, Workflow, WorkflowEngine } from 'effect/workflow';
-import { awaitResult, countsOf, engineLayer, startProcess } from './workflow-test.util.ts';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import * as QueueWorkflowEngine from '../../src/workflow/queue-workflow.engine.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
 import { timed } from '../support/worker-test.util.ts';
+import { awaitResult, countsOf, engineLayer, startProcess } from './workflow-test.util.ts';
 
 const NO_JOBS = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
 
@@ -428,7 +428,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             Invoice.toLayer(() =>
               Effect.gen(function* () {
                 yield* durableSleep('think', '100 millis');
-                return yield* Effect.fail(new Declined({ reason: 'no funds' }));
+                return yield* new Declined({ reason: 'no funds' });
               }),
             ),
           );
@@ -716,10 +716,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             );
           const one = yield* startProcess(process('one'));
           const executionId = yield* one.run(Order.execute({ id: 'a' }, { discard: true }));
-          yield* eventually(
-            Effect.sync(() => log),
-            (entries) => entries.includes('one slow'),
-          );
+          yield* eventually(Effect.succeed(log), (entries) => entries.includes('one slow'));
           yield* one.stop;
 
           const two = yield* startProcess(process('two'));

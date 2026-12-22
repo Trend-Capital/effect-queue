@@ -126,7 +126,7 @@ describe('JobWorker resilience', () => {
       const queue = makeQueue();
       let sweeps = 0;
       const flaky = yield* wrapBackend(() => ({
-        recoverStalled: () => Effect.suspend(() => Effect.fail(outage(`sweep ${++sweeps} failed`))),
+        recoverStalled: () => Effect.failSync(() => outage(`sweep ${++sweeps} failed`)),
       }));
       yield* JobWorker.run(queue, ({ payload }) => Effect.succeed(payload.label), {
         ...FAST,

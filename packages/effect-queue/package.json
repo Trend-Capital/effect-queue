@@ -17,7 +17,7 @@
   "scripts": {
     "bench:stress": "bun bench/stress.bench.ts",
     "bench:workflow": "bun bench/workflow.bench.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "effect-tsgo tsc --noEmit"
   },
   "peerDependencies": {
     "effect": "^4.2.0"

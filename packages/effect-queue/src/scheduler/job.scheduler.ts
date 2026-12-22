@@ -1,11 +1,11 @@
 import { Duration, Effect, Layer } from 'effect';
 import type { Schema } from 'effect';
-import { nextFireTime } from './job-schedule.util.ts';
-import type { JobSchedule } from './job-schedule.util.ts';
 import { QueueBackend } from '../backend/queue-backend.service.ts';
 import { invalidJobId } from '../job/job-id.util.ts';
 import type { DispatchOptions } from '../job/job.type.ts';
 import type { JobProducer } from '../queue/job-queue.definition.ts';
+import { nextFireTime } from './job-schedule.util.ts';
+import type { JobSchedule } from './job-schedule.util.ts';
 
 const ERROR_RETRY_DELAY = Duration.seconds(1);
 /** The latest time a Date can hold. */
@@ -69,6 +69,8 @@ export function run<P extends Schema.Constraint>(
       const firesAt = next(Math.max(now, lastFiresAt));
       const delay = Duration.millis(firesAt - now);
       // Effect.try, so a payload function that throws is logged and retried below instead of killing the scheduler.
+      // Whatever it throws is only logged.
+      // oxlint-disable-next-line effecttsgo/unknown-in-effect-catch
       const payload = yield* Effect.try({ try: () => payloadAt(firesAt), catch: (cause) => cause });
       yield* queue.dispatch(payload, { ...options.options, jobId: `${options.id}:${firesAt}`, delay });
       lastFiresAt = firesAt;

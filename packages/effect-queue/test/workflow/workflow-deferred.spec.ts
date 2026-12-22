@@ -3,6 +3,14 @@ import { Cause, Deferred, Duration, Effect, Exit, Fiber, Option, Schema } from '
 import type { Scope } from 'effect';
 import { TestClock } from 'effect/testing';
 import { Activity, DurableClock, DurableDeferred, Workflow, WorkflowEngine } from 'effect/workflow';
+import * as MemoryBackend from '../../src/backend/memory.backend.ts';
+import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import { JobState } from '../../src/job/job.type.ts';
+import { activityKey, deferredKey } from '../../src/workflow/workflow-state.util.ts';
+import { WakeMode } from '../../src/workflow/workflow.type.ts';
+import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
+import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
+import { timed } from '../support/worker-test.util.ts';
 import {
   awaitResult,
   clockJobIdOf,
@@ -19,14 +27,6 @@ import {
   withBackend,
 } from './workflow-test.util.ts';
 import type { StateWriteCall } from './workflow-test.util.ts';
-import * as MemoryBackend from '../../src/backend/memory.backend.ts';
-import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import { JobState } from '../../src/job/job.type.ts';
-import { activityKey, deferredKey } from '../../src/workflow/workflow-state.util.ts';
-import { WakeMode } from '../../src/workflow/workflow.type.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
-import { timed } from '../support/worker-test.util.ts';
 
 const NO_JOBS = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
 
@@ -1806,6 +1806,7 @@ describe('durable deferreds on memory: names and tokens the engine cannot take',
       const exit = yield* Effect.exit(
         client.run(
           DurableDeferred.succeed(Approved, {
+            // oxlint-disable-next-line effecttsgo/schema-sync-in-effect -- it throws on purpose, for a defect
             token: Schema.decodeSync(DurableDeferred.Token)('not a token'),
             value: 'x',
           }),

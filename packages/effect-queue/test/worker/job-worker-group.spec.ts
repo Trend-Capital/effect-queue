@@ -104,7 +104,10 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             peak = Math.max(peak, ++running);
           }),
           () => Effect.sleep('10 millis'),
-          () => Effect.sync(() => void running--),
+          () =>
+            Effect.sync(() => {
+              running--;
+            }),
         );
         const errors: Array<unknown> = [];
         yield* JobWorker.runGroup(
@@ -269,6 +272,7 @@ describe('JobWorker.runGroup', () => {
     const needsBuyer = { handler: () => Effect.map(Effect.service(Buyer), ({ soldAt }) => ({ soldAt })) };
     const worker = JobWorker.runGroup(work, { 'lead-process': needsBuyer, 'click-check': check });
     // @ts-expect-error -- Buyer is still needed
+    // oxlint-disable-next-line effecttsgo/missing-effect-context -- the same error, from Effect's side
     const incomplete: Effect.Effect<never, never, QueueBackend> = worker;
     const complete: Effect.Effect<never, never, QueueBackend | Buyer> = worker;
     expect(incomplete).toBe(complete);

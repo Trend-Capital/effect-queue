@@ -7,9 +7,9 @@
 import { BunRedis, BunRuntime } from '@effect/platform-bun';
 import { Effect, Layer, Option, Schedule } from 'effect';
 import { DurableDeferred } from 'effect/workflow';
-import { OrderWorkflow, OrderWorkflowLive, Packed } from './order.workflow.ts';
 import { RedisBackend } from '../../src/redis.ts';
 import { QueueWorkflowEngine } from '../../src/workflow.ts';
+import { OrderWorkflow, OrderWorkflowLive, Packed } from './order.workflow.ts';
 
 const REDIS_URL = process.env['REDIS_URL'] ?? 'redis://localhost:56390';
 

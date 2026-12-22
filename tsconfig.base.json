@@ -1,4 +1,5 @@
 {
+  "$schema": "./node_modules/@effect/tsgo/schema.json",
   "compilerOptions": {
     "lib": ["ESNext"],
     "target": "ESNext",
@@ -11,13 +12,36 @@
     "types": ["bun"],
     "strict": true,
     "skipLibCheck": true,
+    "exactOptionalPropertyTypes": true,
     "noUncheckedIndexedAccess": true,
     "noImplicitOverride": true,
+    "noImplicitReturns": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noPropertyAccessFromIndexSignature": true,
     "noFallthroughCasesInSwitch": true,
     "allowUnreachableCode": false,
-    "forceConsistentCasingInFileNames": true
+    "forceConsistentCasingInFileNames": true,
+    "plugins": [
+      {
+        "name": "@effect/language-service",
+        // Oxlint reports Effect's diagnostics, so the editor shows each one once.
+        "diagnostics": false,
+        // The parts of Effect this library is built on, and the packages its tests run on.
+        "allowedUnstableApis": [
+          "effect/ErrorReporter",
+          "effect/http",
+          "effect/persistence",
+          "effect/rpc",
+          "effect/sql",
+          "effect/workers",
+          "effect/workflow",
+          "@effect/platform-bun",
+          "@effect/platform-node",
+          "@effect/sql-pg",
+          "@effect/vitest"
+        ]
+      }
+    ]
   }
 }

@@ -53,6 +53,7 @@ export class QueueWorker<T extends AnyJobType> implements OnApplicationBootstrap
     const byName = Object.fromEntries(handlers) as never;
     const worker = JobWorker.runGroup<T, GroupHandlers<T>>(this.group, byName, options);
     // The handlers above need no services, and neither do an `AnyJobType`'s schemas.
+    // oxlint-disable-next-line effecttsgo/unsafe-effect-type-assertion
     this.worker = this.runtime.fork(worker as Effect.Effect<never, never, QueueBackend>);
   }
 
@@ -71,6 +72,8 @@ export class QueueWorker<T extends AnyJobType> implements OnApplicationBootstrap
   ): GroupHandler<AnyJobType, unknown, never> {
     return {
       handler: (context) =>
+        // The job fails with exactly what the processor threw, which `backoff` is then given.
+        // oxlint-disable-next-line effecttsgo/unknown-in-effect-catch
         Effect.tryPromise({
           try: async (signal) => {
             const job = this.toProcessorJob(context, signal);

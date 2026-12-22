@@ -163,6 +163,8 @@ describe('JobQueue', () => {
           Effect.map(Effect.flip(queue.dispatch({ n: 1 }, options)), (error) => (error as Error).message);
         expect(yield* message({ priority: -1 })).toContain('priority');
         expect(yield* message({ delay: -1 })).toContain('delay');
+        // A duration may be an object, which has to be readable in the message too.
+        expect(yield* message({ delay: { minutes: -5 } })).toContain('{"minutes":-5}');
         expect(yield* message({ jobId: '' })).toContain('jobId');
         expect(yield* message({ attempts: 0 })).toContain('attempts');
         expect(yield* message({ backoff: { type: 'fixed', delay: 1, jitter: 2 } })).toContain('backoff.jitter');

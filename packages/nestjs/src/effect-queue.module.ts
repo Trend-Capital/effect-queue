@@ -17,7 +17,7 @@ export type EffectQueueOptions = {
 export type EffectQueueAsyncOptions = Pick<ModuleMetadata, 'imports'> & {
   readonly inject?: FactoryProvider['inject'];
   // The arguments are whatever `inject` lists, which Nest's own types do not relate either.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  // oxlint-disable-next-line typescript/no-explicit-any
   readonly useFactory: (...args: Array<any>) => EffectQueueOptions | Promise<EffectQueueOptions>;
 };
 

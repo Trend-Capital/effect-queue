@@ -1,0 +1,21 @@
+{
+  "languages": {
+    "TypeScript": {
+      "language_servers": ["effect-tsgo", "oxlint", "oxfmt", "!vtsls", "!typescript-language-server", "!tsgo"],
+      "format_on_save": "on",
+      "formatter": [{ "code_action": "source.fixAll.oxc" }, { "language_server": { "name": "oxfmt" } }]
+    },
+    "JSON": {
+      "format_on_save": "on",
+      "formatter": { "language_server": { "name": "oxfmt" } }
+    },
+    "JSONC": {
+      "format_on_save": "on",
+      "formatter": { "language_server": { "name": "oxfmt" } }
+    }
+  },
+  "lsp": {
+    "effect-tsgo": { "settings": { "package_version": "0.79.0" } },
+    "oxlint": { "initialization_options": { "settings": { "fixKind": "safe_fix", "typeAware": true } } }
+  }
+}

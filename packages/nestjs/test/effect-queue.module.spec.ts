@@ -1,4 +1,5 @@
 import { NodeRedis } from '@effect/platform-node';
+import { afterEach, describe, expect, it, vi } from '@effect/vitest';
 import { Inject, Injectable, Logger, Module, Scope } from '@nestjs/common';
 import type { DynamicModule, OnModuleDestroy, Provider } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
@@ -15,7 +16,6 @@ import {
 } from 'effect-queue';
 import type { JobQueueGroup } from 'effect-queue';
 import { RedisBackend } from 'effect-queue/redis';
-import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EffectQueueModule, getQueueToken, InjectQueue, Processor } from '../src/index.ts';
 import type { AnyJobType, JobProcessor, JobWrapper, ProcessorJob, PromiseQueue } from '../src/index.ts';
 

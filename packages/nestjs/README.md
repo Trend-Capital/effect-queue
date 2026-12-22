@@ -24,9 +24,9 @@ The adapter works with groups. For a single kind of job, make a group of one.
 ## Connect and dispatch
 
 ```ts
-import { NodeRedis } from '@effect/platform-node';
 import { EffectQueueModule, InjectQueue } from '@effect-queue/nestjs';
 import type { PromiseQueue } from '@effect-queue/nestjs';
+import { NodeRedis } from '@effect/platform-node';
 import { RedisBackend } from 'effect-queue/redis';
 
 @Module({

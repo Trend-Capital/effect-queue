@@ -3,7 +3,6 @@ import { Context, Data, Deferred, Effect, Exit, Fiber, Layer, Option, Ref, Sched
 import type { Scope } from 'effect';
 import { SqlClient } from 'effect/sql';
 import { TestClock } from 'effect/testing';
-import { backendConformance } from './backend.conformance.ts';
 import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
 import { QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
 import type { NewJob } from '../../src/backend/queue-backend.service.ts';
@@ -14,6 +13,7 @@ import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { awaitState, eventually, FAST } from '../support/job-test.util.ts';
 import { namedPostgresClient, POSTGRES_BACKENDS, POSTGRES_CLIENT } from '../support/postgres.util.ts';
+import { backendConformance } from './backend.conformance.ts';
 
 for (const [client, layer] of Object.entries(POSTGRES_BACKENDS)) {
   backendConformance(client, layer);

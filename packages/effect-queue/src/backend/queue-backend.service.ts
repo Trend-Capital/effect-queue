@@ -2,15 +2,21 @@ import { Context, Schema } from 'effect';
 import type { Effect, Option, Scope, Stream } from 'effect';
 import type { JobCounts, JobRecord, JobState, QueueEvent, Retention, StoredJobOptions } from '../job/job.type.ts';
 
-export class QueueBackendError extends Schema.TaggedError<QueueBackendError>()('QueueBackendError', {
-  message: Schema.String,
-  cause: Schema.optional(Schema.Defect()),
-}) {}
+export class QueueBackendError extends Schema.TaggedError<QueueBackendError, { readonly brand: unique symbol }>()(
+  'QueueBackendError',
+  {
+    message: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
 
 /** The job's lock expired or was taken over by another worker, so this worker may no longer settle it. */
-export class LockLostError extends Schema.TaggedError<LockLostError>()('LockLostError', {
-  jobId: Schema.String,
-}) {}
+export class LockLostError extends Schema.TaggedError<LockLostError, { readonly brand: unique symbol }>()(
+  'LockLostError',
+  {
+    jobId: Schema.String,
+  },
+) {}
 
 export type NewJob = {
   readonly id: string;

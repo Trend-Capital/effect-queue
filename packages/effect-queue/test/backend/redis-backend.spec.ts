@@ -3,7 +3,6 @@ import { Effect, Fiber, Layer, Option, Schedule, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
 import { Redis } from 'effect/persistence';
 import { TestClock } from 'effect/testing';
-import { backendConformance } from './backend.conformance.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import type { NewJob } from '../../src/backend/queue-backend.service.ts';
 import * as RedisBackend from '../../src/backend/redis.backend.ts';
@@ -20,6 +19,7 @@ import {
   REDIS_ISOLATED_DB,
   REDIS_ISOLATED_URL,
 } from '../support/redis.util.ts';
+import { backendConformance } from './backend.conformance.ts';
 
 for (const [client, layer] of Object.entries(REDIS_BACKENDS)) {
   backendConformance(`redis over ${client}`, layer);

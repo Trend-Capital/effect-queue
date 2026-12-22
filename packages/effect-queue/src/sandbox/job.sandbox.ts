@@ -18,11 +18,14 @@ export class SandboxError extends Data.TaggedError('SandboxError')<{
   readonly cause?: unknown;
 }> {}
 
-class SandboxJobError extends Schema.TaggedError<SandboxJobError>()('SandboxJobError', {
-  kind: Schema.Literals(['retryable', 'unrecoverable', 'retryLater', 'interrupted']),
-  message: Schema.String,
-  delayMs: Schema.optional(Schema.Number),
-}) {}
+class SandboxJobError extends Schema.TaggedError<SandboxJobError, { readonly brand: unique symbol }>()(
+  'SandboxJobError',
+  {
+    kind: Schema.Literals(['retryable', 'unrecoverable', 'retryLater', 'interrupted']),
+    message: Schema.String,
+    delayMs: Schema.optional(Schema.Finite),
+  },
+) {}
 
 const SandboxEvent = Schema.Union([
   Schema.TaggedStruct('Progress', { value: Schema.String }),
@@ -107,7 +110,7 @@ export function handler<P extends Schema.Constraint, Res extends Schema.Constrai
           () => Option.none<string>(),
           (result, event: SandboxEvent) =>
             event._tag === 'Done'
-              ? Effect.succeed(Option.some(event.result))
+              ? Effect.succeedSome(event.result)
               : context.updateProgress(JSON.parse(event.value)).pipe(Effect.ignore, Effect.as(result)),
         ),
         Effect.flatMap(

@@ -20,7 +20,7 @@
 //
 // Containers share this machine's kernel, disk and store, so this shows the engine's behaviour between hosts, not
 // the capacity of a real cluster. Writes bench/result/workflow-<timestamp>.json and .md.
-/* eslint-disable no-console */
+/* oxlint-disable no-console */
 import { BunRedis, BunRuntime } from '@effect/platform-bun';
 import { PgClient } from '@effect/sql-pg';
 import { Deferred, Duration, Effect, Fiber, Layer, Option, Redacted, References, Schedule } from 'effect';
@@ -29,11 +29,11 @@ import Fs from 'node:fs';
 import Os from 'node:os';
 import Path from 'node:path';
 import Util from 'node:util';
-import { BenchWorkflow, benchWorkflowLayer, Signal } from './workflow.fixture.ts';
 import * as PostgresBackend from '../src/backend/postgres.backend.ts';
 import { QueueBackend } from '../src/backend/queue-backend.service.ts';
 import * as RedisBackend from '../src/backend/redis.backend.ts';
 import * as QueueWorkflowEngine from '../src/workflow/queue-workflow.engine.ts';
+import { BenchWorkflow, benchWorkflowLayer, Signal } from './workflow.fixture.ts';
 
 /** The repository, which holds the dependencies too, and this package inside it. */
 const ROOT = Path.resolve(import.meta.dirname, '../../..');
@@ -126,7 +126,7 @@ function runHost(config: Config, host: string, skewMs: number): void {
   const workflows = benchWorkflowLayer((entry) =>
     isRecorded
       ? Effect.promise(
-          async () =>
+          async (): Promise<unknown> =>
             await ledger.send('RPUSH', [
               keyOf(config, 'ledger'),
               JSON.stringify({ host, ...entry } satisfies LedgerEntry),
@@ -138,7 +138,7 @@ function runHost(config: Config, host: string, skewMs: number): void {
       : Effect.void,
   );
   const ready = Layer.effectDiscard(
-    Effect.promise(async () => await ledger.send('SADD', [keyOf(config, 'ready'), host])),
+    Effect.promise(async (): Promise<unknown> => await ledger.send('SADD', [keyOf(config, 'ready'), host])),
   );
   Layer.launch(ready.pipe(Layer.provideMerge(workflows), Layer.provide(engineLayer(config)))).pipe(
     Effect.provideService(References.MinimumLogLevel, config.isLogged ? 'Warn' : 'Error'),
@@ -445,15 +445,18 @@ async function breakHost({ run, scenario }: Config, name: string): Promise<void>
   const awayMs = Duration.toMillis(FAULT_LOCK) * 3;
   switch (scenario) {
     case 'crash':
-      return void (await docker('kill', name));
+      await docker('kill', name);
+      return;
     case 'freeze':
       await docker('pause', name);
       await Bun.sleep(awayMs);
-      return void (await docker('unpause', name));
+      await docker('unpause', name);
+      return;
     case 'split':
       await docker('network', 'disconnect', run, name);
       await Bun.sleep(awayMs);
-      return void (await docker('network', 'connect', run, name));
+      await docker('network', 'connect', run, name);
+      return;
   }
 }
 
@@ -476,7 +479,8 @@ async function startStores({ backend, run }: Config): Promise<void> {
 async function waitFor(container: string, ...command: ReadonlyArray<string>): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     try {
-      return void (await docker('exec', container, ...command));
+      await docker('exec', container, ...command);
+      return;
     } catch (error) {
       if (attempt === 100) {
         throw error;

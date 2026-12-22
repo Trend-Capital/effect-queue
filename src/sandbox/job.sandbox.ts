@@ -136,7 +136,7 @@ export function handler<P extends Schema.Constraint, Res extends Schema.Constrai
  */
 export function layer<P extends Schema.Constraint, Res extends Schema.Constraint>(
   queue: JobQueue<P, Res>,
-  options: SandboxOptions & JobWorkerOptions,
+  options: SandboxOptions & JobWorkerOptions<P['Type']>,
 ): Layer.Layer<
   never,
   WorkerError.WorkerError,

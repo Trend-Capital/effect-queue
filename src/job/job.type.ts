@@ -31,13 +31,20 @@ export type StoredJobOptions = {
   readonly removeOnFail: Retention;
 };
 
+export const DEFAULT_JOB_OPTIONS: StoredJobOptions = {
+  attempts: 3,
+  backoff: { type: 'exponential', delay: 1_000, maxDelay: 5 * 60_000, jitter: 0.25 },
+  removeOnComplete: { count: 1_000 },
+  removeOnFail: { count: 5_000 },
+};
+
 export type JobDefaults = Partial<StoredJobOptions>;
 
 export type DispatchOptions = JobDefaults & {
   /** Custom id. Dispatching an id that already exists is a no-op that returns the existing job's id. */
   readonly jobId?: string | undefined;
   readonly delay?: Duration.Input | undefined;
-  /** Integer in `[0, 2^20]`. Lower runs first. Defaults to `0`. */
+  /** Integer in `[0, 2^21 - 1]`. Lower runs first. Defaults to `0`. */
   readonly priority?: number | undefined;
 };
 

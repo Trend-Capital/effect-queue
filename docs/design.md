@@ -93,11 +93,19 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   the job id and the token together. Under a limiter a batch gets what is left of the window. The alternative, having the
   completing call claim the next job, would touch every settlement of every backend.
 - **Retry decisions are made in TypeScript, settlements in the store**: the worker computes the backoff
-  and the backend applies the move atomically.
+  and the backend applies the move atomically. So a worker can also take a `backoff` function, for curves the stored
+  options cannot express. It is a worker option and not a job option because a function cannot be stored with a job.
 - **Payloads are opaque strings in the store.** They are JSON-encoded with `Schema.toCodecJson` and never parsed in
   Lua (Redis cjson rejects lone surrogates). Custom job ids must be well-formed UTF-16 strings.
+- **A group is a plain queue whose payload carries the job type's name.** `JobQueue.group` stores
+  `{"name": ..., "payload": ...}`, so several job types share a queue's workers and priority order with no change to any
+  backend and no Postgres migration. The cost: a store cannot count or filter by type without reading the jobs. Storing
+  the name as a field of its own would allow that, at the price of changing every backend and the Postgres schema.
+- **A worker puts back a job type it does not know**, instead of failing it like any payload it cannot decode. In a
+  rolling deploy, new producers and old workers run side by side.
 - **Single ready set ordered by `priority * 2^32 + sequence`.** Lower priority values run first; equal priorities are
-  FIFO. Priority is an integer in `[0, 2^20]`, default `0`.
+  FIFO. Priority is an integer in `[0, 2^21 - 1]`, default `0`. That is the most a double can hold exactly next to
+  2^32 sequence numbers, and it is BullMQ's limit too.
 - **Blocking wake-ups, not polling.** Producers push a token onto a marker list. Idle workers block on it with `BLPOP`
   over a connection from `Redis.reserve`, so the shared connection is never stalled. A claim that leaves more work
   re-arms the marker, so one wake-up chains through every idle worker.

@@ -19,13 +19,13 @@ bun add effect-queue effect @effect/platform-bun
 
 ### Entry points
 
-| Import                  | Exports                                                                                              | Loads                          |
-| ----------------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------ |
-| `effect-queue`          | `JobQueue`, `JobWorker`, `JobScheduler`, `JobMetric`, `MemoryBackend`, `QueueBackend`, errors, types | `effect`, `effect/http`        |
-| `effect-queue/redis`    | `RedisBackend`                                                                                       | `effect/persistence`           |
-| `effect-queue/postgres` | `PostgresBackend`, `PostgresBackendOptions`                                                          | `effect/sql`                   |
-| `effect-queue/sandbox`  | `Sandbox`, `SandboxError`                                                                            | `effect/rpc`, `effect/workers` |
-| `effect-queue/workflow` | `QueueWorkflowEngine`, `QueueWorkflowEngineOptions`                                                  | `effect/workflow`              |
+| Import                  | Exports                                                                                                         | Loads                          |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| `effect-queue`          | `JobQueue`, `JobType`, `JobWorker`, `JobScheduler`, `JobMetric`, `MemoryBackend`, `QueueBackend`, errors, types | `effect`, `effect/http`        |
+| `effect-queue/redis`    | `RedisBackend`                                                                                                  | `effect/persistence`           |
+| `effect-queue/postgres` | `PostgresBackend`, `PostgresBackendOptions`                                                                     | `effect/sql`                   |
+| `effect-queue/sandbox`  | `Sandbox`, `SandboxError`                                                                                       | `effect/rpc`, `effect/workers` |
+| `effect-queue/workflow` | `QueueWorkflowEngine`, `QueueWorkflowEngineOptions`                                                             | `effect/workflow`              |
 
 The root never imports a subpath, so an app on `MemoryBackend` alone never loads or type checks the Redis, Postgres,
 sandbox or workflow code.
@@ -60,7 +60,7 @@ const { id, isDuplicate } =
     {
       jobId: 'welcome:ada', // optional; dispatching an existing id is a no-op
       delay: '10 minutes',
-      priority: 0, // integer in [0, 2^20]; lower runs first
+      priority: 0, // integer in [0, 2^21 - 1]; lower runs first
       attempts: 3,
       backoff: { type: 'exponential', delay: 1_000, maxDelay: 60_000, jitter: 0.25 },
       removeOnComplete: { count: 1_000 },
@@ -125,6 +125,63 @@ What the handler's outcome does to the job:
 
 Without this, every rejection counts as an attempt, and jobs fail without ever reaching the provider. See
 `research/effect-circuit-breaker.md` §7.
+
+### Custom retry delays
+
+A job's `backoff` is `fixed` or `exponential`, which doubles. For any other curve, give the worker a function:
+
+```ts
+JobWorker.layer(EmailQueue, handler, {
+  // `attempt` is the one that failed, from 1. Here: 4 s, 16 s, 64 s, ...
+  backoff: ({ attempt }, error) => (error instanceof MailboxFullError ? '1 hour' : 1_000 * 4 ** attempt),
+});
+```
+
+Return `undefined` to use the job's own `backoff`. That is also what happens, with an error logged, if the function
+throws or returns an invalid delay. It is only asked about attempts that will be retried, so not after the last one, nor
+for `UnrecoverableError` or `RetryLaterError`. With sandboxed handlers `error` is a `SandboxError`: the original error
+stays in its thread.
+
+## Several job types in one queue
+
+A queue normally holds one kind of job. When many kinds should share workers, one concurrency limit and one priority
+order, define each as a `JobType` and put them in a group:
+
+```ts
+import { JobQueue, JobType, JobWorker } from 'effect-queue';
+
+const LeadProcess = JobType.define({
+  name: 'lead-process',
+  payload: Schema.Struct({ leadId: Schema.Number }),
+  defaults: { attempts: 4, priority: 100 },
+});
+const ClickCheck = JobType.define({ name: 'click-check', payload: Schema.Struct({ clickId: Schema.String }) });
+
+const Work = JobQueue.group({ name: 'work', jobs: [LeadProcess, ClickCheck], defaults: { priority: 500 } });
+
+yield * Work.dispatch(LeadProcess, { leadId: 1 }, { jobId: 'lead-1' });
+
+const Worker = JobWorker.layerGroup(
+  Work,
+  {
+    'lead-process': { handler: processLead, backoff: ({ attempt }) => 5_000 * 3 ** attempt },
+    'click-check': { handler: ({ payload }) => checkClick(payload.clickId) },
+  },
+  { concurrency: 6 },
+);
+```
+
+- Every type needs a handler: a missing or misspelled one is a type error, and a `RangeError` before the worker starts.
+- Options come from the dispatch, then the type's `defaults`, then the group's.
+- `getJob` and `getJobs` return jobs with a `name` that narrows `payload` and `result`. Counts, pausing, removing and
+  events work on the whole group.
+- `Work.producer(LeadProcess)` dispatches one type only. Pass it to `JobScheduler` to schedule that type.
+- Metrics carry the type's name as `job`; logs and spans carry it as `jobName`.
+- A worker puts back a job whose type it does not know for 5 seconds, without counting an attempt, and logs a warning.
+  So during a rolling deploy an old worker does not fail a new type's jobs. A type that no worker handles any more is
+  put back until its jobs are removed. `getJob` and `getJobs` do fail on a job of an unknown type.
+- The name is stored inside the job's payload, so a group and a plain queue cannot share a queue name.
+- Sandboxed handlers do not support groups yet.
 
 ## Sandboxed handlers
 

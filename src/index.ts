@@ -2,10 +2,25 @@
 // subpaths `effect-queue/redis`, `effect-queue/postgres` and `effect-queue/sandbox`, so a consumer only loads (and
 // type checks) `effect/persistence`, `effect/sql`, `effect/rpc` or `effect/workers` when it imports one of them.
 export * as JobQueue from './queue/job-queue.definition.ts';
-export type { DispatchItem } from './queue/job-queue.definition.ts';
+export type {
+  DispatchItem,
+  GroupDispatchItem,
+  GroupJob,
+  JobProducer,
+  JobQueueGroup,
+} from './queue/job-queue.definition.ts';
+export * as JobType from './job/job-type.definition.ts';
+export type { JobTypeDefaults } from './job/job-type.definition.ts';
 export * as JobWorker from './worker/job.worker.ts';
 export { JobStalledError, JobTimeoutError } from './worker/job.worker.ts';
-export type { JobContext, JobHandler, JobWorkerOptions } from './worker/job.worker.ts';
+export type {
+  GroupHandler,
+  GroupHandlers,
+  GroupJobContext,
+  JobContext,
+  JobHandler,
+  JobWorkerOptions,
+} from './worker/job.worker.ts';
 export * as JobScheduler from './scheduler/job.scheduler.ts';
 export type { JobSchedulerOptions } from './scheduler/job.scheduler.ts';
 export type { JobSchedule } from './scheduler/job-schedule.util.ts';

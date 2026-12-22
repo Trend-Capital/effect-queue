@@ -276,7 +276,7 @@ describe('JobQueue', () => {
     onMemory(
       Effect.gen(function* () {
         const queue = makeQueue();
-        expect(MAX_PRIORITY).toBe(2 ** 20);
+        expect(MAX_PRIORITY).toBe(2 ** 21 - 1);
         expect((yield* dispatched(queue, { priority: 0 })).priority).toBe(0);
         expect((yield* dispatched(queue, { priority: 1 })).priority).toBe(1);
         expect((yield* dispatched(queue, { priority: MAX_PRIORITY })).priority).toBe(MAX_PRIORITY);

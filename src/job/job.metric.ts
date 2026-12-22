@@ -1,3 +1,4 @@
+// Every metric below except `jobsStalled` also carries `job`, the job type's name, when the queue is a group.
 import { Metric } from 'effect';
 
 /** How a worker settled a job, the `outcome` attribute of `jobsSettled`. */

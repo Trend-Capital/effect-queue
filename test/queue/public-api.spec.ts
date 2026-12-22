@@ -10,6 +10,7 @@ import {
   JobStalledError,
   JobState,
   JobTimeoutError,
+  JobType,
   JobWorker,
   LockLostError,
   MemoryBackend,
@@ -66,6 +67,7 @@ describe('public API', () => {
       'JobStalledError',
       'JobState',
       'JobTimeoutError',
+      'JobType',
       'JobWorker',
       'LockLostError',
       'MemoryBackend',
@@ -103,8 +105,12 @@ describe('public API', () => {
   it('exposes the functions of each module', () => {
     for (const fn of [
       JobQueue.define,
+      JobQueue.group,
+      JobType.define,
       JobWorker.run,
       JobWorker.layer,
+      JobWorker.runGroup,
+      JobWorker.layerGroup,
       JobScheduler.run,
       JobScheduler.layer,
       Sandbox.layer,
@@ -118,7 +124,7 @@ describe('public API', () => {
       expect(typeof fn).toBe('function');
     }
     expect(Layer.isLayer(MemoryBackend.layer)).toBe(true);
-    expect(JobQueue.MAX_PRIORITY).toBe(2 ** 20);
+    expect(JobQueue.MAX_PRIORITY).toBe(2 ** 21 - 1);
     expect(JobQueue.DEFAULT_JOB_OPTIONS.attempts).toBe(3);
     expect(typeof JobQueue.InvalidJobOptionsError).toBe('function');
     expect(Object.keys(JobMetric).sort()).toEqual([

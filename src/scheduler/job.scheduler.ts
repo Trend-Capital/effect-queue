@@ -5,7 +5,7 @@ import type { JobSchedule } from './job-schedule.util.ts';
 import { QueueBackend } from '../backend/queue-backend.service.ts';
 import { invalidJobId } from '../job/job-id.util.ts';
 import type { DispatchOptions } from '../job/job.type.ts';
-import type { JobQueue } from '../queue/job-queue.definition.ts';
+import type { JobProducer } from '../queue/job-queue.definition.ts';
 
 const ERROR_RETRY_DELAY = Duration.seconds(1);
 /** The latest time a Date can hold. */
@@ -39,10 +39,12 @@ export type JobSchedulerOptions<Payload> = JobSchedule & {
  * after it finished and was removed. Keep any other retention (the default keeps the newest 1000) when several
  * processes run the scheduler.
  *
+ * To schedule one job type of a group, pass `group.producer(type)` as the queue.
+ *
  * Throws a RangeError for an invalid schedule or id, before it starts.
  */
-export function run<P extends Schema.Constraint, Res extends Schema.Constraint>(
-  queue: JobQueue<P, Res>,
+export function run<P extends Schema.Constraint>(
+  queue: Pick<JobProducer<P>, 'name' | 'payload' | 'dispatch'>,
   options: JobSchedulerOptions<P['Type']>,
 ): Effect.Effect<never, never, QueueBackend | P['EncodingServices']> {
   const next = nextFireTime(options);
@@ -84,8 +86,8 @@ export function run<P extends Schema.Constraint, Res extends Schema.Constraint>(
 }
 
 /** `run` as a layer: the scheduler starts when the layer is built and stops when it is released. */
-export function layer<P extends Schema.Constraint, Res extends Schema.Constraint>(
-  queue: JobQueue<P, Res>,
+export function layer<P extends Schema.Constraint>(
+  queue: Pick<JobProducer<P>, 'name' | 'payload' | 'dispatch'>,
   options: JobSchedulerOptions<P['Type']>,
 ): Layer.Layer<never, never, QueueBackend | P['EncodingServices']> {
   return Layer.effectDiscard(Effect.forkScoped(run(queue, options)));

@@ -201,6 +201,23 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         yield* backend.obliterate(queue);
       }));
 
+    test('keeps insertion order at the highest priority after four billion jobs', (queue, prefix) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        // The score is priority * 2^32 + sequence: the last sequences below 2^32 give the largest scores there are.
+        yield* send('HSET', `${prefix}meta`, 'sequence', String(2 ** 32 - 4));
+        const top = JobQueue.MAX_PRIORITY;
+        // Ids sort opposite to insertion order, so scores that rounded to the same double would fall back to id order.
+        yield* backend.add(queue, [
+          newJob('zz', { priority: top }),
+          newJob('mm', { priority: top }),
+          newJob('aa', { priority: top }),
+        ]);
+        expect(yield* send('HGET', `${prefix}job:aa`, 'score')).toBe(String(Number.MAX_SAFE_INTEGER));
+        const waiting = yield* backend.getJobs(queue, JobState.WAITING, { offset: 0, limit: 10 });
+        expect(waiting.map((job) => job.id)).toEqual(['zz', 'mm', 'aa']);
+      }));
+
     test('never leaves more than one wake-up token on the marker', (queue, prefix) =>
       Effect.gen(function* () {
         const backend = yield* QueueBackend;

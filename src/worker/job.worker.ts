@@ -30,13 +30,17 @@ import { describeCause } from '../job/job-failure.util.ts';
 import { generateJobId } from '../job/job-id.util.ts';
 import { count } from '../job/job-metric.util.ts';
 import { toMillis } from '../job/job-options.util.ts';
+import type { Any as AnyJobType } from '../job/job-type.definition.ts';
 import { RetryLaterError, UnrecoverableError } from '../job/job.error.ts';
 import { jobDuration, JobOutcome, jobsSettled, jobsStalled, jobWait, StalledOutcome } from '../job/job.metric.ts';
 import type { JobRecord } from '../job/job.type.ts';
 import { fromTraceContext } from '../job/trace-context.util.ts';
-import type { JobQueue } from '../queue/job-queue.definition.ts';
+import { envelopeName } from '../queue/job-envelope.util.ts';
+import type { JobQueue, JobQueueGroup } from '../queue/job-queue.definition.ts';
 
 const BACKEND_RETRY_DELAY = Duration.seconds(1);
+/** How long a job of a type this worker does not know is put back for, so that a worker that knows it can take it. */
+const UNKNOWN_JOB_DELAY_MS = 5_000;
 
 /** What a handler sees for the job it is processing. */
 export type JobContext<Payload> = {
@@ -52,7 +56,7 @@ export type JobContext<Payload> = {
 
 export type JobHandler<Payload, Result, E, R> = (job: JobContext<Payload>) => Effect.Effect<Result, E, R>;
 
-export type JobWorkerOptions = {
+export type JobWorkerOptions<Payload = unknown> = {
   /** Jobs processed at once by this worker. Defaults to 1. */
   readonly concurrency?: number | undefined;
   /** How long a claim holds its lock without renewal. Defaults to 30 seconds. */
@@ -75,12 +79,54 @@ export type JobWorkerOptions = {
    */
   readonly timeout?: Duration.Input | undefined;
   /**
+   * How long to wait before retrying a failed attempt, for delays the job's own `backoff` cannot express. `job.attempt`
+   * is the attempt that failed, and `error` its failure or defect. Return undefined to use the job's `backoff`; that
+   * also happens, with an error logged, if this throws or returns an invalid delay. It is not called when there is no
+   * attempt left, or for `UnrecoverableError` and `RetryLaterError`.
+   */
+  readonly backoff?: ((job: JobContext<Payload>, error: unknown) => Duration.Input | undefined) | undefined;
+  /**
    * How each attempt's `effect-queue.process` span relates to the span that dispatched the job. `'link'` (the
    * default) starts a new trace with a link back to the dispatcher, as OpenTelemetry recommends for messaging: a
    * delayed or retried job may run long after the request that dispatched it. `'parent'` continues the
    * dispatcher's trace instead.
    */
   readonly trace?: 'link' | 'parent' | undefined;
+};
+
+/** What a group's handler sees: the job, with its type's name. `record.data` is the group's stored form. */
+export type GroupJobContext<T extends AnyJobType> = JobContext<T['payload']['Type']> & { readonly name: T['name'] };
+
+export type GroupHandler<T extends AnyJobType, E, R> = {
+  readonly handler: (job: GroupJobContext<T>) => Effect.Effect<T['result']['Type'], E, R>;
+  /** `JobWorkerOptions.backoff`, for this job type. */
+  readonly backoff?: ((job: GroupJobContext<T>, error: unknown) => Duration.Input | undefined) | undefined;
+};
+
+/** A handler for every job type of a group, by name. */
+export type GroupHandlers<T extends AnyJobType> = {
+  readonly [Name in T['name']]: GroupHandler<Extract<T, { readonly name: Name }>, unknown, unknown>;
+};
+
+/** Makes a handler for a name that is not in the group a type error. */
+type NoOtherHandlers<T extends AnyJobType, Handlers> = {
+  readonly [Name in Exclude<keyof Handlers, T['name']>]: never;
+};
+
+type HandlerServices<Handlers> = {
+  readonly [Name in keyof Handlers]: Handlers[Name] extends {
+    readonly handler: (job: never) => Effect.Effect<unknown, unknown, infer R>;
+  }
+    ? R
+    : never;
+}[keyof Handlers];
+
+/** What a group adds to processing its queue. */
+type JobNaming<Payload> = {
+  /** The job type's name, for metrics, logs and spans. */
+  readonly nameOf: (payload: Payload) => string;
+  /** The name of the job type in `data`, if it is one this worker has no handler for. */
+  readonly unknownNameOf: (data: string) => string | undefined;
 };
 
 /** The handler ran longer than the worker's `timeout`. */
@@ -113,6 +159,8 @@ type InFlight = {
   readonly token: string;
   /** Set when the lock was lost, so the job is abandoned rather than settled. */
   isLockLost: boolean;
+  /** The job type's name, once the payload is decoded. Undefined for a queue that is not a group. */
+  name: string | undefined;
   fiber: Fiber.Fiber<void> | undefined;
 };
 
@@ -134,7 +182,75 @@ type InFlight = {
 export function run<P extends Schema.Constraint, Res extends Schema.Constraint, E, R>(
   queue: JobQueue<P, Res>,
   handler: JobHandler<P['Type'], Res['Type'], E, R>,
-  options: JobWorkerOptions = {},
+  options: JobWorkerOptions<P['Type']> = {},
+): Effect.Effect<never, never, QueueBackend | R | P['DecodingServices'] | Res['EncodingServices']> {
+  return processQueue(queue, handler, options, undefined);
+}
+
+/**
+ * `run` for a group: each job goes to the handler for its type, and all types share this worker's concurrency. The
+ * group's metrics, logs and spans carry the job type's name.
+ *
+ * A job of a type that is not in the group is put back for 5 seconds without counting an attempt, with a warning:
+ * during a rolling deploy, a newer process may have dispatched it for a newer worker.
+ *
+ * Throws a RangeError, before it starts, if `handlers` does not have exactly one handler per job type.
+ */
+export function runGroup<T extends AnyJobType, Handlers extends GroupHandlers<T>>(
+  group: JobQueueGroup<T>,
+  handlers: Handlers & NoOtherHandlers<T, Handlers>,
+  options: Omit<JobWorkerOptions, 'backoff'> = {},
+): Effect.Effect<
+  never,
+  never,
+  QueueBackend | HandlerServices<Handlers> | T['payload']['DecodingServices'] | T['result']['EncodingServices']
+> {
+  type Services = HandlerServices<Handlers>;
+  const byName = new Map(Object.entries(handlers) as ReadonlyArray<[string, GroupHandler<T, unknown, Services>]>);
+  const names = new Set<string>(group.jobs.map((type) => type.name));
+  const missing = [...names].filter((name) => !byName.has(name));
+  const extra = [...byName.keys()].filter((name) => !names.has(name));
+  if (missing.length + extra.length > 0) {
+    const problems = [
+      ...missing.map((name) => `no handler for ${name}`),
+      ...extra.map((name) => `${name} is not one of its job types`),
+    ];
+    throw new RangeError(`JobWorker.runGroup(${group.name}): ${problems.join(', ')}`);
+  }
+  const queue: JobQueue<(typeof group.queue)['payload'], (typeof group.queue)['result']> = group.queue;
+  type Payload = (typeof group.queue)['payload']['Type'];
+  type Result = (typeof group.queue)['result']['Type'];
+  const toGroupContext = (job: JobContext<Payload>): GroupJobContext<T> => ({
+    ...job,
+    name: job.payload.name,
+    payload: job.payload.payload,
+  });
+  const handle = (job: JobContext<Payload>): Effect.Effect<Result, unknown, Services> => {
+    const { name } = job.payload;
+    const entry = byName.get(name);
+    return entry === undefined
+      ? Effect.die(new Error(`no handler for ${name}`))
+      : Effect.map(entry.handler(toGroupContext(job)), (result) => ({ name, result }) as Result);
+  };
+  return processQueue(
+    queue,
+    handle,
+    { ...options, backoff: (job, error) => byName.get(job.payload.name)?.backoff?.(toGroupContext(job), error) },
+    {
+      nameOf: (payload) => payload.name,
+      unknownNameOf: (data) => {
+        const name = envelopeName(data);
+        return name === undefined || names.has(name) ? undefined : name;
+      },
+    },
+  );
+}
+
+function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint, E, R>(
+  queue: JobQueue<P, Res>,
+  handler: JobHandler<P['Type'], Res['Type'], E, R>,
+  options: JobWorkerOptions<P['Type']>,
+  naming: JobNaming<P['Type']> | undefined,
 ): Effect.Effect<never, never, QueueBackend | R | P['DecodingServices'] | Res['EncodingServices']> {
   const config = resolveOptions(options);
   return Effect.scoped(
@@ -207,26 +323,35 @@ export function run<P extends Schema.Constraint, Res extends Schema.Constraint, 
         }).pipe(Effect.annotateLogs(annotations)),
       );
 
-      const metricAttributes = { queue: queue.name };
+      const metricAttributes = (job: InFlight): Record<string, string> =>
+        job.name === undefined ? { queue: queue.name } : { queue: queue.name, job: job.name };
 
       const processJob = (record: JobRecord, token: string, job: InFlight) =>
         Effect.uninterruptibleMask((restore) =>
           Effect.gen(function* () {
+            const decoded = yield* Effect.exit(restore(queue.decodePayload(record.data)));
+            if (Exit.isSuccess(decoded)) {
+              job.name = naming?.nameOf(decoded.value);
+            }
             if (record.attemptsStarted === 1 && record.processedAt !== undefined) {
               const dueAt = record.processAt ?? record.createdAt;
               yield* Metric.update(
-                Metric.withAttributes(jobWait, metricAttributes),
+                Metric.withAttributes(jobWait, metricAttributes(job)),
                 Math.max(0, record.processedAt - dueAt),
               );
             }
-            const decoded = yield* Effect.exit(restore(queue.decodePayload(record.data)));
             if (Exit.isFailure(decoded)) {
               if (Cause.hasInterruptsOnly(decoded.cause)) {
-                return yield* settle(record, token, job, decoded);
+                return yield* settle(record, token, job, decoded, undefined);
+              }
+              const unknownName = naming?.unknownNameOf(record.data);
+              if (unknownName !== undefined) {
+                return yield* releaseUnknown(record, token, job, unknownName);
               }
               return yield* settleFailure(
                 record,
                 token,
+                job,
                 `invalid payload: ${describeCause(decoded.cause)}`,
                 decoded.cause,
               );
@@ -251,12 +376,15 @@ export function run<P extends Schema.Constraint, Res extends Schema.Constraint, 
                 withTimeout(
                   Effect.suspend(() => handler(context)),
                   config.timeout,
-                ).pipe(Effect.withSpan('effect-queue.process', processSpanOptions(record, context.attempt))),
+                ).pipe(
+                  Effect.withSpan('effect-queue.process', processSpanOptions(record, context.attempt, job.name)),
+                  annotateJobName(job),
+                ),
               ),
             );
             const finishedAt = yield* Clock.currentTimeMillis;
-            yield* Metric.update(Metric.withAttributes(jobDuration, metricAttributes), finishedAt - startedAt);
-            yield* settle(record, token, job, exit);
+            yield* Metric.update(Metric.withAttributes(jobDuration, metricAttributes(job)), finishedAt - startedAt);
+            yield* settle(record, token, job, exit, context).pipe(annotateJobName(job));
           }),
         ).pipe(
           Effect.annotateLogs({ ...annotations, jobId: record.id }),
@@ -276,6 +404,7 @@ export function run<P extends Schema.Constraint, Res extends Schema.Constraint, 
         token: string,
         job: InFlight,
         exit: Exit.Exit<unknown, unknown>,
+        context: JobContext<P['Type']> | undefined,
       ): Effect.Effect<void, never, Res['EncodingServices']> =>
         Effect.gen(function* () {
           if (job.isLockLost) {
@@ -288,18 +417,19 @@ export function run<P extends Schema.Constraint, Res extends Schema.Constraint, 
               return yield* settleFailure(
                 record,
                 token,
+                job,
                 `invalid result: ${describeCause(encoded.cause)}`,
                 encoded.cause,
               );
             }
             return yield* backend
               .complete(queue.name, { ...lock, result: encoded.value, retention: record.options.removeOnComplete })
-              .pipe(countSettled(JobOutcome.COMPLETED));
+              .pipe(countSettled(job, JobOutcome.COMPLETED));
           }
           if (Cause.hasInterruptsOnly(exit.cause)) {
             return yield* backend
               .retry(queue.name, { ...lock, delayMs: 0, reason: undefined, isAttempt: false })
-              .pipe(countSettled(JobOutcome.RELEASED));
+              .pipe(countSettled(job, JobOutcome.RELEASED));
           }
           const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
           if (error instanceof RetryLaterError) {
@@ -311,37 +441,83 @@ export function run<P extends Schema.Constraint, Res extends Schema.Constraint, 
                 reason: error.reason,
                 isAttempt: false,
               })
-              .pipe(countSettled(JobOutcome.RELEASED));
+              .pipe(countSettled(job, JobOutcome.RELEASED));
           }
           const reason = describeCause(exit.cause);
           const attempt = record.attemptsMade + 1;
           if (error instanceof UnrecoverableError || attempt >= record.options.attempts) {
-            return yield* settleFailure(record, token, reason, exit.cause);
+            return yield* settleFailure(record, token, job, reason, exit.cause);
           }
-          const delayMs = backoffDelay(record.options.backoff, attempt, yield* Random.next);
+          const customMs = context === undefined ? undefined : yield* customBackoff(context, exit.cause);
+          const delayMs = customMs ?? backoffDelay(record.options.backoff, attempt, yield* Random.next);
           return yield* backend
             .retry(queue.name, { ...lock, delayMs, reason, isAttempt: true })
-            .pipe(countSettled(JobOutcome.RETRIED));
+            .pipe(countSettled(job, JobOutcome.RETRIED));
         }).pipe(logSettlementError);
 
+      /** Milliseconds from the worker's `backoff` option, or undefined when the job's own backoff applies. */
+      const customBackoff = (context: JobContext<P['Type']>, cause: Cause.Cause<unknown>) =>
+        Effect.gen(function* () {
+          const input = options.backoff?.(context, Cause.squash(cause));
+          if (input === undefined) {
+            return undefined;
+          }
+          const delayMs = toMillis(input);
+          if (delayMs === undefined) {
+            yield* Effect.logError(`The backoff function returned an invalid delay: ${String(input)}`);
+          }
+          return delayMs;
+        }).pipe(
+          // A bug in it must not leave the job unsettled.
+          Effect.catchDefect((defect) => Effect.as(Effect.logError('The backoff function threw', defect), undefined)),
+        );
+
       const countSettled =
-        (outcome: JobOutcome) =>
+        (job: InFlight, outcome: JobOutcome) =>
         <E>(effect: Effect.Effect<void, E>): Effect.Effect<void, E> =>
-          Effect.tap(effect, () => count(jobsSettled, { ...metricAttributes, outcome }));
+          Effect.tap(effect, () => count(jobsSettled, { ...metricAttributes(job), outcome }));
 
       /** Fails the job for good. Only once the store accepts it is the cause reported: a lost lock means it is not ours. */
-      const settleFailure = (record: JobRecord, token: string, reason: string, cause: Cause.Cause<unknown>) =>
+      const settleFailure = (
+        record: JobRecord,
+        token: string,
+        job: InFlight,
+        reason: string,
+        cause: Cause.Cause<unknown>,
+      ) =>
         backend.fail(queue.name, { id: record.id, token, reason, retention: record.options.removeOnFail }).pipe(
-          countSettled(JobOutcome.FAILED),
+          countSettled(job, JobOutcome.FAILED),
           Effect.tap(() => ErrorReporter.report(cause)),
           logSettlementError,
         );
 
-      const processSpanOptions = (record: JobRecord, attempt: number) => {
+      /** Puts back a job of a type that is not in the group, for a worker that has its handler. */
+      const releaseUnknown = (record: JobRecord, token: string, job: InFlight, jobName: string) =>
+        Effect.logWarning('No handler for this type of job; putting it back').pipe(
+          Effect.annotateLogs({ jobName }),
+          Effect.andThen(
+            backend.retry(queue.name, {
+              id: record.id,
+              token,
+              delayMs: UNKNOWN_JOB_DELAY_MS,
+              reason: `no handler for job type ${jobName}`,
+              isAttempt: false,
+            }),
+          ),
+          countSettled(job, JobOutcome.RELEASED),
+          logSettlementError,
+        );
+
+      const annotateJobName =
+        (job: InFlight) =>
+        <A, E2, R2>(effect: Effect.Effect<A, E2, R2>): Effect.Effect<A, E2, R2> =>
+          job.name === undefined ? effect : Effect.annotateLogs(effect, { jobName: job.name });
+
+      const processSpanOptions = (record: JobRecord, attempt: number, jobName: string | undefined) => {
         const dispatcher = Option.getOrUndefined(fromTraceContext(record.traceContext));
         return {
           kind: 'consumer' as const,
-          attributes: { queue: queue.name, jobId: record.id, attempt },
+          attributes: { queue: queue.name, jobId: record.id, attempt, ...(jobName === undefined ? {} : { jobName }) },
           ...(dispatcher === undefined
             ? {}
             : config.trace === 'parent'
@@ -364,7 +540,7 @@ export function run<P extends Schema.Constraint, Res extends Schema.Constraint, 
               yield* Fiber.interrupt(earlier.fiber).pipe(Effect.forkDetach);
             }
           }
-          const job: InFlight = { id: record.id, token, isLockLost: false, fiber: undefined };
+          const job: InFlight = { id: record.id, token, isLockLost: false, name: undefined, fiber: undefined };
           inFlight.set(record.id, job);
           job.fiber = yield* FiberSet.run(jobFibers, processJob(record, token, job));
         });
@@ -432,13 +608,26 @@ export function run<P extends Schema.Constraint, Res extends Schema.Constraint, 
 export function layer<P extends Schema.Constraint, Res extends Schema.Constraint, E, R>(
   queue: JobQueue<P, Res>,
   handler: JobHandler<P['Type'], Res['Type'], E, R>,
-  options: JobWorkerOptions = {},
+  options: JobWorkerOptions<P['Type']> = {},
 ): Layer.Layer<never, never, QueueBackend | R | P['DecodingServices'] | Res['EncodingServices']> {
   return Layer.effectDiscard(Effect.forkScoped(run(queue, handler, options)));
 }
 
+/** `runGroup` as a layer: the worker starts when the layer is built and shuts down gracefully when it is released. */
+export function layerGroup<T extends AnyJobType, Handlers extends GroupHandlers<T>>(
+  group: JobQueueGroup<T>,
+  handlers: Handlers & NoOtherHandlers<T, Handlers>,
+  options: Omit<JobWorkerOptions, 'backoff'> = {},
+): Layer.Layer<
+  never,
+  never,
+  QueueBackend | HandlerServices<Handlers> | T['payload']['DecodingServices'] | T['result']['EncodingServices']
+> {
+  return Layer.effectDiscard(Effect.forkScoped(runGroup(group, handlers, options)));
+}
+
 /** Validates worker options. Throws a RangeError for a misconfigured worker, before it starts. */
-function resolveOptions(options: JobWorkerOptions): ResolvedOptions {
+function resolveOptions<Payload>(options: JobWorkerOptions<Payload>): ResolvedOptions {
   const millis = (name: string, input: Duration.Input | undefined, fallback: number, minimum = 1): number => {
     if (input === undefined) {
       return fallback;

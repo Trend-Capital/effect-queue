@@ -45,7 +45,7 @@ function getJobOrFail(queue: string, id: string) {
 }
 
 const NO_JOBS: JobCounts = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
-const MAX_PRIORITY = 2 ** 20;
+const MAX_PRIORITY = 2 ** 21 - 1;
 
 function claimMany(queue: string, token: string, count: number, lockMs = LOCK_MS) {
   return Effect.flatMap(Effect.service(QueueBackend), (backend) => backend.claim(queue, { token, lockMs, count }));

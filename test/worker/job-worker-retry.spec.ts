@@ -1,7 +1,7 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Data, Effect, Option, Schema } from 'effect';
+import { Data, Duration, Effect, Option, Schema } from 'effect';
 import type { Scope } from 'effect';
-import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import { RetryLaterError, UnrecoverableError } from '../../src/job/job.error.ts';
 import { JobState } from '../../src/job/job.type.ts';
 import type { JobDefaults } from '../../src/job/job.type.ts';
@@ -10,7 +10,7 @@ import * as JobWorker from '../../src/worker/job.worker.ts';
 import type { JobContext } from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { ALL_BACKENDS, awaitState, eventually, FAST } from '../support/job-test.util.ts';
-import { timed } from '../support/worker-test.util.ts';
+import { timed, wrapBackend } from '../support/worker-test.util.ts';
 
 const Task = Schema.Struct({ kind: Schema.String });
 type Task = typeof Task.Type;
@@ -44,6 +44,20 @@ function makeRunLog() {
       return runs.slice(1).map((at, i) => at - (runs[i] ?? 0));
     },
   };
+}
+
+/** The backend in context, and the delay in milliseconds of every retry a worker given it asks for, by job id. */
+function recordRetryDelays() {
+  const delays = new Map<string, Array<number>>();
+  return Effect.map(
+    wrapBackend((backend) => ({
+      retry: (queue, retry) => {
+        delays.set(retry.id, [...(delays.get(retry.id) ?? []), retry.delayMs]);
+        return backend.retry(queue, retry);
+      },
+    })),
+    (backend) => ({ backend, delays }),
+  );
 }
 
 for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
@@ -473,6 +487,109 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         expect(job.attemptsStarted).toBe(2);
         expect(job.failedReason).toBeUndefined();
         expect(log.runs(id)).toBe(2);
+      }),
+    );
+
+    test(
+      'waits as long as the worker backoff function says, and as the job says when it returns undefined',
+      Effect.gen(function* () {
+        const queue = makeQueue({ attempts: 4 });
+        const { backend, delays } = yield* recordRetryDelays();
+        yield* JobWorker.run(queue, () => Effect.fail(new PaymentDeclinedError({ message: 'no' })), {
+          ...FAST,
+          backoff: ({ attempt, payload }) => (payload.kind === 'report' ? 4 ** attempt : undefined),
+        }).pipe(Effect.provideService(QueueBackend, backend), Effect.forkScoped);
+        const [report, other] = yield* queue.dispatchMany([
+          { payload: { kind: 'report' } },
+          { payload: { kind: 'other' } },
+        ]);
+        yield* awaitState(queue, report?.id ?? '', JobState.FAILED);
+        yield* awaitState(queue, other?.id ?? '', JobState.FAILED);
+        expect(delays.get(report?.id ?? '')).toEqual([4, 16, 64]);
+        expect(delays.get(other?.id ?? '')).toEqual([20, 20, 20]);
+      }),
+    );
+
+    test(
+      'gives the backoff function the error, and only asks it about attempts that will be retried',
+      Effect.gen(function* () {
+        const queue = makeQueue({ attempts: 2 });
+        const asked: Array<readonly [string, number, unknown]> = [];
+        const defect = new TypeError('not a function');
+        yield* JobWorker.run(
+          queue,
+          ({
+            attempt,
+            payload,
+          }): Effect.Effect<string, PaymentDeclinedError | UnrecoverableError | RetryLaterError> => {
+            switch (payload.kind) {
+              case 'declined':
+                return Effect.fail(new PaymentDeclinedError({ message: 'no' }));
+              case 'defect':
+                return Effect.die(defect);
+              case 'unrecoverable':
+                return Effect.fail(new UnrecoverableError({ message: 'never' }));
+              default:
+                return attempt === 1 && asked.length < 2
+                  ? Effect.fail(new RetryLaterError({ delay: 10 }))
+                  : Effect.succeed('ok');
+            }
+          },
+          {
+            ...FAST,
+            backoff: ({ attempt, payload }, error) => {
+              asked.push([payload.kind, attempt, error]);
+              return '5 millis';
+            },
+          },
+        ).pipe(Effect.forkScoped);
+        const { id: later } = yield* queue.dispatch({ kind: 'later' });
+        const failing = yield* queue.dispatchMany(
+          ['declined', 'defect', 'unrecoverable'].map((kind) => ({ payload: { kind } })),
+        );
+        for (const { id } of failing) {
+          yield* awaitState(queue, id, JobState.FAILED);
+        }
+        yield* awaitState(queue, later, JobState.COMPLETED);
+        expect(asked.map(([kind, attempt]) => [kind, attempt]).sort()).toEqual([
+          ['declined', 1],
+          ['defect', 1],
+        ]);
+        expect(asked.find(([kind]) => kind === 'declined')?.[2]).toBeInstanceOf(PaymentDeclinedError);
+        expect(asked.find(([kind]) => kind === 'defect')?.[2]).toBe(defect);
+      }),
+    );
+
+    test(
+      "uses the job's own backoff when the backoff function throws or returns an invalid delay",
+      Effect.gen(function* () {
+        const queue = makeQueue({ attempts: 2 });
+        const { backend, delays } = yield* recordRetryDelays();
+        yield* JobWorker.run(queue, () => Effect.fail(new Error('boom')), {
+          ...FAST,
+          backoff: ({ payload }) => {
+            switch (payload.kind) {
+              case 'nan':
+                return Number.NaN;
+              case 'negative':
+                return -1;
+              case 'infinite':
+                return Duration.infinity;
+              default:
+                throw new Error('bug in the backoff function');
+            }
+          },
+        }).pipe(Effect.provideService(QueueBackend, backend), Effect.forkScoped);
+        const added = yield* queue.dispatchMany(
+          ['nan', 'negative', 'infinite', 'throws'].map((kind) => ({ payload: { kind } })),
+        );
+        for (const { id } of added) {
+          const job = yield* awaitState(queue, id, JobState.FAILED);
+          expect(job.attemptsMade).toBe(2);
+          expect(job.stalledCount).toBe(0);
+          expect(job.failedReason).toContain('boom');
+        }
+        expect(added.map(({ id }) => delays.get(id))).toEqual([[20], [20], [20], [20]]);
       }),
     );
 

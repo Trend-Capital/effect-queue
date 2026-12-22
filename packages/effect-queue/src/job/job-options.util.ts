@@ -1,5 +1,8 @@
-import { Duration, Option } from 'effect';
-import type { Backoff, Retention, StoredJobOptions } from './job.type.ts';
+import { Duration, Formatter, Option } from 'effect';
+import { invalidJobId } from './job-id.util.ts';
+import type { Backoff, Deduplication, DeduplicationMode, Retention, StoredJobOptions } from './job.type.ts';
+
+const DEDUPLICATION_MODES: ReadonlyArray<DeduplicationMode> = ['until-finished', 'throttle', 'debounce', 'keep-last'];
 
 /**
  * Why `options` cannot be stored, or undefined when they can. Backends receive these values as Redis arguments that
@@ -14,6 +17,25 @@ export function invalidJobOptions(options: StoredJobOptions): string | undefined
     invalidRetention('removeOnComplete', options.removeOnComplete) ??
     invalidRetention('removeOnFail', options.removeOnFail)
   );
+}
+
+/** Why `deduplication` cannot be used, or undefined when it can. */
+export function invalidDeduplication(deduplication: Deduplication): string | undefined {
+  const invalidId = invalidJobId(deduplication.id);
+  if (invalidId !== undefined) {
+    return `deduplication.id: ${invalidId.replace('jobId', 'it')}`;
+  }
+  const { mode = 'until-finished' } = deduplication;
+  if (!DEDUPLICATION_MODES.includes(mode)) {
+    return `deduplication.mode must be one of ${DEDUPLICATION_MODES.join(', ')}, got ${Formatter.format(mode)}`;
+  }
+  if (deduplication.mode === 'throttle') {
+    const ttlMs = toMillis(deduplication.ttl);
+    if (ttlMs === undefined || ttlMs < 1) {
+      return `deduplication.ttl must be a finite duration of at least 1ms, got ${Formatter.format(deduplication.ttl)}`;
+    }
+  }
+  return undefined;
 }
 
 function invalidBackoff(backoff: Backoff): string | undefined {

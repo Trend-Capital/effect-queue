@@ -144,6 +144,7 @@ describe('public API', () => {
       'active',
       'added',
       'completed',
+      'deduplicated',
       'delayed',
       'failed',
       'paused',

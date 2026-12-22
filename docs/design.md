@@ -41,7 +41,7 @@ Research behind these decisions: [`research/README.md`](../research/README.md).
 
 ## Non-goals (for now)
 
-- Flows (parent/child) and deduplication modes beyond idempotent custom ids. The data model leaves room for them.
+- Flows (parent/child). The data model leaves room for them.
 - Redis Cluster. Bun's client doesn't support it.
 
 ## Architecture
@@ -109,6 +109,17 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
 - **Single ready set ordered by `priority * 2^32 + sequence`.** Lower priority values run first; equal priorities are
   FIFO. Priority is an integer in `[0, 2^21 - 1]`, default `0`. That is the most a double can hold exactly next to
   2^32 sequence numbers, and it is BullMQ's limit too.
+- **Deduplication keys are records of their own, not job ids.** A key names the job that holds it and how it is let go
+  (`until-finished`, `throttle`, `debounce`, `keep-last`), so it can be freed before the job is gone and can outlive it.
+  Every decision is made inside the store's own transition: the claim frees a `debounce` key, and whatever ends a job
+  (completing, failing, removal, the stalled sweep) frees its key and adds the dispatch that `keep-last` put aside. A
+  crash cannot come between the two, so the last dispatch is never lost. Replacing a job that has not started changes it
+  in place, so it keeps its id and its place in line; adding a new one would let a busy key push its own job back for
+  ever.
+- **On Postgres a dispatch locks its keys first, and never waits for a job while it holds one.** Settling a job locks
+  the job and then its key. A dispatch goes the other way round, so it takes the job with `SKIP LOCKED` and treats one
+  that is locked as started. A bulk dispatch locks its keys in sorted order. Dispatches without a key are still one
+  statement.
 - **Blocking wake-ups, not polling.** Producers push a token onto a marker list. Idle workers block on it with `BLPOP`
   over a connection from `Redis.reserve`, so the shared connection is never stalled. A claim that leaves more work
   re-arms the marker, so one wake-up chains through every idle worker.
@@ -429,13 +440,13 @@ What it showed:
   comes back or Postgres drops the connection. With the default TCP keepalive that can be two hours for a host that
   vanishes. `idle_in_transaction_session_timeout` on the connection should bound it; not tested.
 - **`obliterate` on Redis blocked the server.** It scanned every key of the database in one script: 110 ms at 546,000
-  keys, even for an empty queue. Fixed since: it deletes in batches of 500 from the queue's own indexes (see below).
+  keys, even for an empty queue. Fixed since: it deletes in batches of 500 from the queue's own indexes. With 945,000 keys in
+  the database an empty queue now takes 1.4 ms, and deleting 200,000 jobs delays other clients by 4.2 ms at most.
 
 Not measured: hosts on different machines, and runs of more than half a minute.
 
 Next, in rough order of value:
 
-1. Deduplication modes (TTL, extend, keep-last-if-active).
-2. Flows: parent/child dependencies, with failure policies. Child workflows cover the cases that need durability.
-3. Workflows: listing executions, and running activities as jobs of their own (per-activity rate limits and
+1. Flows: parent/child dependencies, with failure policies. Child workflows cover the cases that need durability.
+2. Workflows: listing executions, and running activities as jobs of their own (per-activity rate limits and
    sandboxing).

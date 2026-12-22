@@ -40,12 +40,38 @@ export const DEFAULT_JOB_OPTIONS: StoredJobOptions = {
 
 export type JobDefaults = Partial<StoredJobOptions>;
 
+/**
+ * Keeps jobs that share a key from piling up. While a job holds `id`, dispatching another with it adds nothing. The
+ * modes differ in how long the key is held, and in what becomes of the payload of the later dispatch:
+ *
+ * - `until-finished` (the default): held until the job completes or fails for good. Later payloads are dropped.
+ * - `throttle`: held for `ttl` from the dispatch that took it, whatever becomes of the job; with `extend`, every later
+ *   dispatch starts the `ttl` again. Later payloads are dropped.
+ * - `debounce`: held until the job starts. Until then a later dispatch replaces its payload and options and starts its
+ *   `delay` again, so a burst becomes one job with the last payload.
+ * - `keep-last`: `debounce` until the job starts. While it runs, and between its attempts, the latest dispatch is kept
+ *   aside and added when the job finishes. So one job per key runs at a time, and the last payload always gets its run.
+ *
+ * The dispatch that takes the key decides how long it is held. Keys belong to one queue, across its job types.
+ */
+export type Deduplication =
+  | { readonly id: string; readonly mode?: 'until-finished' | 'debounce' | 'keep-last' | undefined }
+  | {
+      readonly id: string;
+      readonly mode: 'throttle';
+      readonly ttl: Duration.Input;
+      readonly extend?: boolean | undefined;
+    };
+
+export type DeduplicationMode = NonNullable<Deduplication['mode']>;
+
 export type DispatchOptions = { readonly [K in keyof StoredJobOptions]?: StoredJobOptions[K] | undefined } & {
   /** Custom id. Dispatching an id that already exists is a no-op that returns the existing job's id. */
   readonly jobId?: string | undefined;
   readonly delay?: Duration.Input | undefined;
   /** Integer in `[0, 2^21 - 1]`. Lower runs first. Defaults to `0`. */
   readonly priority?: number | undefined;
+  readonly deduplication?: Deduplication | undefined;
 };
 
 /** A job as the backend stores it. `data`, `result` and `progress` are JSON strings. */
@@ -68,6 +94,8 @@ export type JobRecord = {
   readonly progress: string | undefined;
   /** W3C `traceparent` of the span that dispatched the job, if it was dispatched inside one. */
   readonly traceContext: string | undefined;
+  /** The deduplication key the job was dispatched with. The job may no longer hold it. */
+  readonly deduplicationId: string | undefined;
 };
 
 /** A job as application code sees it: payload and result decoded. */
@@ -91,6 +119,8 @@ export enum QueueEventType {
   REMOVED = 'removed',
   PAUSED = 'paused',
   RESUMED = 'resumed',
+  /** A dispatch was absorbed by the job in `jobId`. `detail` is the deduplication key. */
+  DEDUPLICATED = 'deduplicated',
 }
 
 export type QueueEvent = {

@@ -32,6 +32,7 @@ export type {
   ClaimResult,
   Limiter,
   Lock,
+  NewDeduplication,
   NewJob,
   QueueBackendShape,
   RemoveResult,
@@ -42,6 +43,7 @@ export { RetryLaterError, UnrecoverableError } from './job/job.error.ts';
 export { JobState, QueueEventType } from './job/job.type.ts';
 export type {
   Backoff,
+  Deduplication,
   DispatchOptions,
   Job,
   JobCounts,

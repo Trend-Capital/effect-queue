@@ -258,6 +258,22 @@ describe('EffectQueueModule', () => {
     await expect(queue.dispatch(LeadProcess, { clickId: 'c' })).rejects.toMatchObject({ _tag: 'SchemaError' });
   });
 
+  it('finds and frees the job that holds a deduplication key', async () => {
+    const work = makeWork();
+    const { queueOf } = await startApp({ imports: [EffectQueueModule.forFeature([work])] });
+    const queue = queueOf(work);
+    const deduplication = { id: 'lead-1', mode: 'keep-last' } as const;
+    const first = await queue.dispatch(LeadProcess, { leadId: 1 }, { deduplication });
+    expect(await queue.dispatch(LeadProcess, { leadId: 1 }, { deduplication })).toEqual({
+      id: first.id,
+      isDuplicate: true,
+    });
+    expect(await queue.getDeduplicationJob('lead-1')).toBe(first.id);
+    expect(await queue.releaseDeduplication('lead-1')).toBe(true);
+    expect(await queue.releaseDeduplication('lead-1')).toBe(false);
+    expect(await queue.getDeduplicationJob('lead-1')).toBeUndefined();
+  });
+
   it('takes its backend from a factory with injected providers', async () => {
     const URL = Symbol('url');
     class ConfigModule {}

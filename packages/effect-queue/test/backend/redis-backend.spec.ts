@@ -77,7 +77,7 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
           newJob('failed'),
           newJob('active'),
           newJob('waiting'),
-          newJob('delayed', { delayMs: 60_000 }),
+          newJob('delayed', { delayMs: 60_000, deduplication: { id: 'key', mode: 'until-finished' } }),
         ]);
         yield* backend.claim(queue, { token: 't1', lockMs: LOCK_MS, limiter, count: 3 });
         yield* backend.complete(queue, { id: 'completed', token: 't1', result: 'null', retention: false });
@@ -94,6 +94,8 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
           [
             'active',
             'completed',
+            'dedup:key',
+            'dedups',
             'delayed',
             'events',
             'failed',
@@ -115,6 +117,33 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
 
         yield* backend.obliterate(queue);
         expect(yield* keysUnder(prefix)).toEqual([]);
+      }));
+
+    test('leaves no key behind for a deduplication key that is free again', (queue, prefix) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const dedupKeys = Effect.map(keysUnder(prefix), (keys) => keys.filter((key) => key.startsWith('dedup')));
+        const settle = { token: 't1', retention: true } as const;
+        yield* backend.add(queue, [
+          newJob('finished', { deduplication: { id: 'a', mode: 'until-finished' } }),
+          newJob('failed', { deduplication: { id: 'b', mode: 'keep-last' } }),
+          newJob('started', { deduplication: { id: 'c', mode: 'debounce' } }),
+          newJob('removed', { delayMs: 60_000, deduplication: { id: 'd', mode: 'keep-last' } }),
+          newJob('released', { delayMs: 60_000, deduplication: { id: 'e', mode: 'throttle', ttlMs: 60_000 } }),
+          newJob('expired', { delayMs: 60_000, deduplication: { id: 'f', mode: 'throttle', ttlMs: 1 } }),
+        ]);
+        yield* backend.claim(queue, { token: 't1', lockMs: LOCK_MS, count: 3 });
+        yield* backend.complete(queue, { ...settle, id: 'finished', result: 'null' });
+        yield* backend.fail(queue, { ...settle, id: 'failed', reason: 'boom' });
+        yield* backend.remove(queue, 'removed');
+        yield* backend.releaseDeduplication(queue, 'e');
+        yield* Effect.sleep('20 millis');
+        // A key past its ttl goes with the next dispatch that uses one.
+        yield* backend.add(queue, [newJob('last', { deduplication: { id: 'g', mode: 'until-finished' } })]);
+        expect(yield* dedupKeys).toEqual(['dedup:g', 'dedups']);
+        yield* backend.remove(queue, 'last');
+        expect(yield* dedupKeys).toEqual([]);
+        yield* backend.obliterate(queue);
       }));
 
     test('keeps a state group in one hash, a value and a version per key, and deletes it with the group', (queue, prefix) =>

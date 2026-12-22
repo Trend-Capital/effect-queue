@@ -71,6 +71,32 @@ const { id, isDuplicate } =
 yield * EmailQueue.dispatchMany(users.map((user) => ({ payload: { to: user.email, subject: 'Hi' } }))); // atomic
 ```
 
+### Deduplication
+
+Give dispatches a key, and those that share it become one job while a job holds the key:
+
+```ts
+yield * SyncQueue.dispatch({ userId }, { deduplication: { id: `sync-${userId}`, mode: 'keep-last' } });
+```
+
+| `mode`                       | The key is held                            | A dispatch meanwhile                                                                           |
+| ---------------------------- | ------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| `until-finished` _(default)_ | until the job completes or fails for good  | is dropped                                                                                     |
+| `throttle`                   | for `ttl`, even if the job finishes before | is dropped; with `extend: true` it starts the `ttl` again                                      |
+| `debounce`                   | until the job starts                       | replaces the job's payload and options, restarts its `delay`                                   |
+| `keep-last`                  | until the job finishes                     | as `debounce` before the start; after it, the last one is kept and added when the job finishes |
+
+- `dispatch` returns the id of the job that stands for the dispatch, and `isDuplicate: true` if it added none. The
+  first dispatch that `keep-last` keeps for later gets the id of the job to come, with `isDuplicate: false`. That job
+  does not exist until the running one finishes.
+- The dispatch that takes the key decides how long it is held. Keys belong to one queue, across its job types.
+- A replaced job keeps its id and its place in line. A dispatch with the `jobId` of an existing job stays a no-op,
+  whatever its key.
+- `SyncQueue.getDeduplicationJob(key)` returns the id of the job that holds a key, and
+  `SyncQueue.releaseDeduplication(key)` frees it early. Removing the job frees it too.
+- `retryJob` does not take the key back: the retried job can run next to a newer one with the same key.
+- An absorbed dispatch emits a `deduplicated` event.
+
 ## Process
 
 ```ts
@@ -239,7 +265,7 @@ const NightlyReport = JobScheduler.layer(ReportQueue, {
   cron: '0 3 * * *', // 5 fields, or 6 with seconds
   timeZone: 'Europe/Berlin', // optional; defaults to UTC
   payload: (firesAt) => ({ day: firesAt.toISOString().slice(0, 10) }), // or a fixed payload
-  options: { attempts: 5 }, // optional, any dispatch option except jobId and delay
+  options: { attempts: 5 }, // optional, any dispatch option except jobId, delay and deduplication
 });
 // or { id: 'heartbeat', every: '30 seconds', payload: {} }: intervals aligned to the Unix epoch
 ```
@@ -517,11 +543,13 @@ yield *
 - Use the same `SqlClient` the backend was built from.
 - A failing `dispatch` aborts your transaction, as any failing statement does in Postgres. Wrap it in a nested
   `withTransaction` (a savepoint) if you want to recover from that.
-- Tables (`eq_job`, `eq_queue`, `eq_event`, `eq_state`, `eq_sequence`; change the prefix with
-  `PostgresBackend.layer({ prefix })`) are created at layer build when missing, so a database from before `eq_state`
-  existed gets it on the next start.
+- Tables (`eq_job`, `eq_queue`, `eq_event`, `eq_state`, `eq_deduplication`, `eq_sequence`; change the prefix with
+  `PostgresBackend.layer({ prefix })`) are created at layer build when missing, and so are columns that a
+  newer version adds. A database made by an earlier version is upgraded on the next start.
 - `putState` joins your transaction like `dispatch` does. Writers of one state group take turns (an advisory lock
   held to the end of the transaction), so keep a transaction that writes state short.
+- A dispatch with a deduplication key locks the key to the end of your transaction. Until then, other dispatches with
+  the key wait, and so does settling the job that holds it. Keep such a transaction short.
 - Idle workers `LISTEN` for wake-ups when the client supports it (`PgClient` does), each holding one pooled
   connection. Size `PgClient`'s `maxConnections` to cover your workers. Other `SqlClient`s poll every `pollInterval`
   (500 ms).
@@ -533,7 +561,6 @@ yield *
 
 - **Not built yet:**
   - flows (parent/child jobs); a workflow with child workflows covers the same ground;
-  - deduplication beyond custom ids;
   - listing or searching workflow executions: the engine reads one by its id.
 
   The `QueueBackend` interface and its conformance suite (`test/backend/backend.conformance.ts`) are the contract a

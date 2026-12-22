@@ -20,7 +20,7 @@ export type JobSchedulerOptions<Payload> = JobSchedule & {
   /** The payload of every run, or a function from the run's fire time to its payload. */
   readonly payload: Payload | ((firesAt: Date) => Payload);
   /** Options for every run's job. The scheduler sets `jobId` and `delay`. */
-  readonly options?: Omit<DispatchOptions, 'jobId' | 'delay'> | undefined;
+  readonly options?: Omit<DispatchOptions, 'jobId' | 'delay' | 'deduplication'> | undefined;
 };
 
 /**

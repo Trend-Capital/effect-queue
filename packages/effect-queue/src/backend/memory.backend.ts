@@ -1,5 +1,5 @@
 import { Clock, Effect, Layer, Option, Queue, Stream } from 'effect';
-import type { JobCounts, JobRecord, QueueEvent, Retention } from '../job/job.type.ts';
+import type { DeduplicationMode, JobCounts, JobRecord, QueueEvent, Retention } from '../job/job.type.ts';
 import { JobState, QueueEventType } from '../job/job.type.ts';
 import { stalledReason } from './backend.util.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
@@ -8,6 +8,7 @@ import type {
   ClaimResult,
   Limiter,
   Lock,
+  NewDeduplication,
   NewJob,
   QueueBackendShape,
   RemoveResult,
@@ -17,6 +18,7 @@ import type {
 
 const PRIORITY_SHIFT = 2 ** 32;
 const MAX_EVENTS = 10_000;
+const MIN_KEY_SWEEP = 1_000;
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
@@ -24,6 +26,16 @@ type StoredJob = Mutable<JobRecord> & {
   score: number;
   lockToken: string | undefined;
   lockExpiresAt: number;
+};
+
+/** A deduplication key. */
+type StoredKey = {
+  jobId: string;
+  mode: DeduplicationMode;
+  /** Only for `throttle`; `Infinity` otherwise. */
+  expiresAt: number;
+  /** The dispatch that `keep-last` adds once the job finishes. */
+  next: NewJob | undefined;
 };
 
 type EventListener = (event: QueueEvent) => void;
@@ -48,6 +60,9 @@ type MemoryQueue = {
   readonly events: Array<QueueEvent>;
   nextEventId: number;
   readonly listeners: Set<EventListener>;
+  readonly keys: Map<string, StoredKey>;
+  /** How many keys there may be before the expired ones are looked for. */
+  keySweepSize: number;
   /** State groups: group, then key. */
   readonly state: Map<string, Map<string, StateEntry>>;
 };
@@ -84,6 +99,8 @@ function makeMemoryBackend(): QueueBackendShape {
         events: [],
         nextEventId: 1,
         listeners: new Set(),
+        keys: new Map(),
+        keySweepSize: MIN_KEY_SWEEP,
         state: new Map(),
       };
       queues.set(name, state);
@@ -143,6 +160,10 @@ function makeMemoryBackend(): QueueBackendShape {
           job.lockToken = token;
           job.lockExpiresAt = now + lockMs;
           state.active.add(job.id);
+          const held = heldKey(state, job);
+          if (held?.key.mode === 'debounce') {
+            state.keys.delete(held.id);
+          }
           emit(state, QueueEventType.ACTIVE, job.id, undefined, now);
           return toRecord(job);
         });
@@ -167,6 +188,7 @@ function makeMemoryBackend(): QueueBackendShape {
         job.result = lock.result;
         state.completed.push(job.id);
         emit(state, QueueEventType.COMPLETED, job.id, undefined, now);
+        settleKey(state, job, now);
         applyRetention(state, 'completed', lock.retention, now);
       }),
 
@@ -291,6 +313,19 @@ function makeMemoryBackend(): QueueBackendShape {
 
     isPaused: (name) => withQueue(name, (state) => state.isPaused),
 
+    getDeduplicationJob: (name, id) => withQueue(name, (state, now) => liveKey(state, id, now)?.jobId),
+
+    releaseDeduplication: (name, id) =>
+      withQueue(name, (state, now) => {
+        const key = liveKey(state, id, now);
+        state.keys.delete(id);
+        if (key?.next !== undefined && !state.jobs.has(key.next.id)) {
+          storeJob(state, key.next, now);
+          wake(state);
+        }
+        return key !== undefined;
+      }),
+
     remove: (name, id) =>
       withQueue(name, (state, now): RemoveResult => {
         const job = state.jobs.get(id);
@@ -301,6 +336,7 @@ function makeMemoryBackend(): QueueBackendShape {
           return 'active';
         }
         detach(state, job);
+        settleKey(state, job, now, true);
         state.jobs.delete(id);
         emit(state, QueueEventType.REMOVED, id, undefined, now);
         return 'removed';
@@ -381,6 +417,7 @@ function makeMemoryBackend(): QueueBackendShape {
       withQueue(name, (state) => {
         state.jobs.clear();
         state.state.clear();
+        state.keys.clear();
         state.ready = [];
         state.delayed = [];
         state.active.clear();
@@ -397,24 +434,142 @@ function makeMemoryBackend(): QueueBackendShape {
 }
 
 function addJobs(state: MemoryQueue, newJobs: ReadonlyArray<NewJob>, now: number): ReadonlyArray<AddResult> {
-  const results = newJobs.map((newJob) => {
+  const results = newJobs.map((newJob): AddResult => {
     if (state.jobs.has(newJob.id)) {
       return { id: newJob.id, isDuplicate: true };
     }
-    const job = createJob(state, newJob, now);
-    state.jobs.set(job.id, job);
-    if (job.state === JobState.DELAYED) {
-      insertDelayed(state, job);
-      emit(state, QueueEventType.DELAYED, job.id, String(newJob.delayMs), now);
-      wake(state);
-    } else {
-      insertReady(state, job);
-      emit(state, QueueEventType.ADDED, job.id, undefined, now);
+    const { deduplication } = newJob;
+    if (deduplication !== undefined) {
+      const absorbed = absorb(state, newJob, deduplication, now);
+      if (absorbed !== undefined) {
+        return absorbed;
+      }
+      takeKey(state, newJob.id, deduplication, now);
     }
-    return { id: job.id, isDuplicate: false };
+    storeJob(state, newJob, now);
+    return { id: newJob.id, isDuplicate: false };
   });
   wakeIfReady(state);
   return results;
+}
+
+/** Stores a new job and puts it in line. */
+function storeJob(state: MemoryQueue, newJob: NewJob, now: number): void {
+  const job = createJob(state, newJob, now);
+  state.jobs.set(job.id, job);
+  if (job.state === JobState.DELAYED) {
+    insertDelayed(state, job);
+    emit(state, QueueEventType.DELAYED, job.id, String(newJob.delayMs), now);
+    wake(state);
+  } else {
+    insertReady(state, job);
+    emit(state, QueueEventType.ADDED, job.id, undefined, now);
+  }
+}
+
+function takeKey(state: MemoryQueue, jobId: string, { id, mode, ttlMs = 0 }: NewDeduplication, now: number): void {
+  if (state.keys.size >= state.keySweepSize) {
+    for (const [other, key] of state.keys) {
+      if (key.expiresAt <= now) {
+        state.keys.delete(other);
+      }
+    }
+    state.keySweepSize = Math.max(MIN_KEY_SWEEP, state.keys.size * 2);
+  }
+  state.keys.set(id, { jobId, mode, expiresAt: mode === 'throttle' ? now + ttlMs : Infinity, next: undefined });
+}
+
+/** The key, if a job holds it. Drops it if it expired. */
+function liveKey(state: MemoryQueue, id: string, now: number): StoredKey | undefined {
+  const key = state.keys.get(id);
+  if (key !== undefined && key.expiresAt <= now) {
+    state.keys.delete(id);
+    return undefined;
+  }
+  return key;
+}
+
+/** The key this job was dispatched with, if it still holds it. */
+function heldKey(state: MemoryQueue, job: StoredJob): { readonly id: string; readonly key: StoredKey } | undefined {
+  const id = job.deduplicationId;
+  const key = id === undefined ? undefined : state.keys.get(id);
+  return id === undefined || key?.jobId !== job.id ? undefined : { id, key };
+}
+
+/** What a dispatch comes to when another job holds its key, or undefined when it may take the key. */
+function absorb(
+  state: MemoryQueue,
+  newJob: NewJob,
+  { id, isExtended, mode, ttlMs = 0 }: NewDeduplication,
+  now: number,
+): AddResult | undefined {
+  const key = liveKey(state, id, now);
+  if (key === undefined) {
+    return undefined;
+  }
+  const duplicateOf = (jobId: string): AddResult => {
+    emit(state, QueueEventType.DEDUPLICATED, jobId, id, now);
+    return { id: jobId, isDuplicate: true };
+  };
+  if (mode === 'until-finished' || mode === 'throttle') {
+    if (isExtended === true && key.mode === 'throttle') {
+      key.expiresAt = now + ttlMs;
+    }
+    return duplicateOf(key.jobId);
+  }
+  const holder = state.jobs.get(key.jobId);
+  if (holder?.attemptsStarted === 0) {
+    replaceJob(state, holder, newJob, now);
+    return duplicateOf(holder.id);
+  }
+  const isUnfinished = holder !== undefined && holder.finishedAt === undefined;
+  const kept = key.next;
+  // A dispatch kept for later has not started either, so `debounce` replaces it like `keep-last` does.
+  if ((mode === 'debounce' && kept === undefined) || !isUnfinished) {
+    return undefined;
+  }
+  key.mode = 'keep-last';
+  key.expiresAt = Infinity;
+  key.next = { ...newJob, id: kept?.id ?? newJob.id };
+  return kept === undefined ? { id: newJob.id, isDuplicate: false } : duplicateOf(kept.id);
+}
+
+/** Puts a dispatch in the place of a job that has not started. Its id, age and place in line stay. */
+function replaceJob(state: MemoryQueue, job: StoredJob, newJob: NewJob, now: number): void {
+  detach(state, job);
+  job.data = newJob.data;
+  job.options = newJob.options;
+  job.score = newJob.priority * PRIORITY_SHIFT + (job.score % PRIORITY_SHIFT);
+  job.priority = newJob.priority;
+  job.traceContext = newJob.traceContext;
+  if (newJob.delayMs > 0) {
+    job.state = JobState.DELAYED;
+    job.processAt = now + newJob.delayMs;
+    insertDelayed(state, job);
+  } else {
+    job.state = JobState.WAITING;
+    job.processAt = undefined;
+    insertReady(state, job);
+  }
+  wake(state);
+}
+
+/**
+ * Frees the key of a job that finished or was removed, and adds the dispatch that `keep-last` set aside, which takes
+ * the key over. A throttle key outlives a job that finished.
+ */
+function settleKey(state: MemoryQueue, job: StoredJob, now: number, isRemoved = false): void {
+  const held = heldKey(state, job);
+  if (held === undefined || (held.key.mode === 'throttle' && !isRemoved)) {
+    return;
+  }
+  state.keys.delete(held.id);
+  const { next } = held.key;
+  if (next !== undefined && !state.jobs.has(next.id)) {
+    storeJob(state, next, now);
+    takeKey(state, next.id, { id: held.id, mode: 'keep-last' }, now);
+    wake(state);
+  }
 }
 
 function createJob(state: MemoryQueue, newJob: NewJob, now: number): StoredJob {
@@ -437,6 +592,7 @@ function createJob(state: MemoryQueue, newJob: NewJob, now: number): StoredJob {
     failedReason: undefined,
     progress: undefined,
     traceContext: newJob.traceContext,
+    deduplicationId: newJob.deduplication?.id,
     score: newJob.priority * PRIORITY_SHIFT + sequence,
     lockToken: undefined,
     lockExpiresAt: 0,
@@ -470,6 +626,7 @@ function failJob(state: MemoryQueue, job: StoredJob, reason: string, retention: 
   job.failedReason = reason;
   state.failed.push(job.id);
   emit(state, QueueEventType.FAILED, job.id, reason, now);
+  settleKey(state, job, now);
   applyRetention(state, 'failed', retention, now);
 }
 

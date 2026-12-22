@@ -123,5 +123,7 @@ Use the memory backend, or replace a queue: `overrideProvider(getQueueToken(Work
 
 - The library's own logs go to Nest's `Logger`, under the context `EffectQueue`.
 - Dispatches are not linked to spans made with OpenTelemetry outside Effect.
+- To keep jobs with the same subject from piling up, dispatch with `deduplication: { id, mode }`. The library's README
+  describes the modes.
 - For cron, dispatch from `@nestjs/schedule` with a fixed `jobId`. A tick is then skipped while the last job still
   exists, so give the job type `removeOnComplete: true` and `removeOnFail: true`.

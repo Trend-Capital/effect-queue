@@ -1,15 +1,22 @@
 import { Clock, Data, Effect, Formatter, Option, Schema, Stream } from 'effect';
 import { QueueBackend } from '../backend/queue-backend.service.ts';
-import type { AddResult, NewJob, QueueBackendError, RemoveResult } from '../backend/queue-backend.service.ts';
+import type {
+  AddResult,
+  NewDeduplication,
+  NewJob,
+  QueueBackendError,
+  RemoveResult,
+} from '../backend/queue-backend.service.ts';
 import { generateJobId, invalidJobId } from '../job/job-id.util.ts';
 import { count } from '../job/job-metric.util.ts';
-import { invalidJobOptions, toMillis } from '../job/job-options.util.ts';
+import { invalidDeduplication, invalidJobOptions, toMillis } from '../job/job-options.util.ts';
 import { invalidPriority } from '../job/job-priority.util.ts';
 import { invalidJobTypeDefaults, withDefaults } from '../job/job-type.definition.ts';
 import type { Any as AnyJobType, JobTypeDefaults } from '../job/job-type.definition.ts';
 import { jobsDispatched } from '../job/job.metric.ts';
 import { DEFAULT_JOB_OPTIONS } from '../job/job.type.ts';
 import type {
+  Deduplication,
   DispatchOptions,
   Job,
   JobCounts,
@@ -44,7 +51,10 @@ export type JobQueue<P extends Schema.Constraint, R extends Schema.Constraint> =
   readonly result: R;
   readonly defaults: StoredJobOptions;
 
-  /** Adds a job. With a custom `jobId` that already exists, nothing is added and `isDuplicate` is true. */
+  /**
+   * Adds a job. With a custom `jobId` that already exists, or a `deduplication` key that another job holds, nothing is
+   * added and `isDuplicate` is true.
+   */
   readonly dispatch: (
     payload: P['Type'],
     options?: DispatchOptions,
@@ -84,7 +94,15 @@ export type JobQueue<P extends Schema.Constraint, R extends Schema.Constraint> =
   readonly pause: () => Effect.Effect<void, QueueBackendError, QueueBackend>;
   readonly resume: () => Effect.Effect<void, QueueBackendError, QueueBackend>;
   readonly isPaused: () => Effect.Effect<boolean, QueueBackendError, QueueBackend>;
+  /** Removes a job that is not active, and frees its deduplication key. */
   readonly remove: (id: string) => Effect.Effect<RemoveResult, QueueBackendError, QueueBackend>;
+  /** The id of the job that holds a deduplication key. */
+  readonly getDeduplicationJob: (id: string) => Effect.Effect<Option.Option<string>, QueueBackendError, QueueBackend>;
+  /**
+   * Frees a deduplication key before its time, and returns whether a job held it. A `keep-last` dispatch that was
+   * waiting for the running job is added at once.
+   */
+  readonly releaseDeduplication: (id: string) => Effect.Effect<boolean, QueueBackendError, QueueBackend>;
   /** Moves a failed job back to waiting with its attempts reset. */
   readonly retryJob: (id: string) => Effect.Effect<boolean, QueueBackendError, QueueBackend>;
   readonly events: (options?: {
@@ -230,6 +248,12 @@ function make<P extends Schema.Constraint, R extends Schema.Constraint = typeof 
     resume: () => withBackend((backend) => backend.resume(name)),
     isPaused: () => withBackend((backend) => backend.isPaused(name)),
     remove: (id) => withBackend((backend) => backend.remove(name, id)),
+    getDeduplicationJob: (id) =>
+      Effect.map(
+        withBackend((backend) => backend.getDeduplicationJob(name, id)),
+        Option.fromUndefinedOr,
+      ),
+    releaseDeduplication: (id) => withBackend((backend) => backend.releaseDeduplication(name, id)),
     retryJob: (id) => withBackend((backend) => backend.retryJob(name, id)),
     events: (options) =>
       Stream.unwrap(Effect.map(Effect.service(QueueBackend), (backend) => backend.events(name, options))),
@@ -278,7 +302,17 @@ type GroupQueue<T extends AnyJobType> = JobQueue<
  */
 export type JobQueueGroup<T extends AnyJobType> = Pick<
   GroupQueue<T>,
-  'name' | 'getCounts' | 'pause' | 'resume' | 'isPaused' | 'remove' | 'retryJob' | 'events' | 'obliterate'
+  | 'name'
+  | 'getCounts'
+  | 'pause'
+  | 'resume'
+  | 'isPaused'
+  | 'remove'
+  | 'retryJob'
+  | 'getDeduplicationJob'
+  | 'releaseDeduplication'
+  | 'events'
+  | 'obliterate'
 > & {
   readonly jobs: ReadonlyArray<T>;
   /** The queue underneath, whose payloads and results carry the job type's name. `JobWorker.runGroup` processes it. */
@@ -384,6 +418,7 @@ export function group<const Jobs extends ReadonlyArray<AnyJobType>>(config: {
   });
 
   const { name, getCounts, isPaused, pause, resume, remove, retryJob, events, obliterate } = queue;
+  const { getDeduplicationJob, releaseDeduplication } = queue;
   return {
     name,
     getCounts,
@@ -392,6 +427,8 @@ export function group<const Jobs extends ReadonlyArray<AnyJobType>>(config: {
     resume,
     remove,
     retryJob,
+    getDeduplicationJob,
+    releaseDeduplication,
     events,
     obliterate,
     jobs: config.jobs,
@@ -432,7 +469,22 @@ function resolveOptions(
   if (reason !== undefined) {
     return invalid(reason);
   }
-  return Effect.succeed({ priority, delayMs, options: stored });
+  const { deduplication } = options;
+  if (deduplication === undefined) {
+    return Effect.succeed({ priority, delayMs, options: stored });
+  }
+  const badDeduplication = invalidDeduplication(deduplication);
+  if (badDeduplication !== undefined) {
+    return invalid(badDeduplication);
+  }
+  return Effect.succeed({ priority, delayMs, options: stored, deduplication: resolveDeduplication(deduplication) });
+}
+
+function resolveDeduplication(deduplication: Deduplication): NewDeduplication {
+  const { id, mode = 'until-finished' } = deduplication;
+  return deduplication.mode === 'throttle'
+    ? { id, mode, ttlMs: toMillis(deduplication.ttl), isExtended: deduplication.extend }
+    : { id, mode };
 }
 
 function safeParse(data: string): unknown {

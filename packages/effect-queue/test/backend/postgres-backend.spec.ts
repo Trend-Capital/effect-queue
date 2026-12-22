@@ -324,7 +324,7 @@ function tablesUnder(sql: SqlClient.SqlClient, prefix: string) {
 function dropTablesAfterwards(sql: SqlClient.SqlClient, prefix: string) {
   return Effect.addFinalizer(() =>
     Effect.gen(function* () {
-      for (const table of ['job', 'event', 'queue', 'state']) {
+      for (const table of ['job', 'event', 'queue', 'state', 'deduplication']) {
         yield* sql`DROP TABLE IF EXISTS ${sql(`${prefix}${table}`)}`.unprepared;
       }
       yield* sql`DROP SEQUENCE IF EXISTS ${sql(`${prefix}sequence`)}`.unprepared;
@@ -463,7 +463,68 @@ describe('postgres backend events', () => {
   );
 });
 
+describe('postgres backend deduplication locks', () => {
+  function test(title: string, body: (queue: string) => Effect.Effect<void, unknown, QueueBackend | Scope.Scope>) {
+    it.live(title, () => runTest(TRANSACTIONAL, body(uniqueQueueName('pg-dedup-lock'))), 30_000);
+  }
+
+  test('a bulk dispatch and a stalled sweep over the same keys do not deadlock', (queue) =>
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      const keys = Array.from({ length: 40 }, (_, i) => `key-${i}`);
+      const dispatches = Effect.forEach(
+        Array.from({ length: 60 }),
+        () =>
+          backend.add(
+            queue,
+            keys.map((id) =>
+              // Claimed, and so swept, in another order than the keys are locked in.
+              newJob(crypto.randomUUID(), {
+                priority: Math.floor(Math.random() * 50),
+                deduplication: { id, mode: 'keep-last' },
+              }),
+            ),
+          ),
+        { discard: true },
+      );
+      const sweeps = Effect.gen(function* () {
+        yield* backend.claim(queue, { token: crypto.randomUUID(), lockMs: 1, count: keys.length });
+        yield* Effect.sleep('3 millis');
+        yield* backend.recoverStalled(queue, { maxStalledCount: 0, intervalMs: 0 });
+      }).pipe(Effect.repeat({ times: 40 }));
+      yield* Effect.all([dispatches, dispatches, sweeps], { concurrency: 'unbounded', discard: true });
+      yield* backend.obliterate(queue);
+    }));
+
+  test('a dispatch with the id of a job that is being completed does not deadlock over their expired key', (queue) =>
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      yield* Effect.forEach(
+        Array.from({ length: 300 }, (_, i) => `job-${i}`),
+        (token) =>
+          Effect.gen(function* () {
+            const jobWithKey = (id: string) => newJob(id, { deduplication: { id, mode: 'throttle', ttlMs: 1 } });
+            yield* backend.add(queue, [jobWithKey(token)]);
+            const claim = yield* backend.claim(queue, { token, lockMs: 60_000, count: 1 });
+            const id = claim._tag === 'Claimed' ? claim.jobs[0].id : 'none';
+            yield* Effect.sleep('3 millis');
+            yield* Effect.all(
+              [
+                backend.add(queue, [jobWithKey(id)]),
+                backend.complete(queue, { id, token, result: 'null', retention: true }),
+              ],
+              { concurrency: 'unbounded' },
+            );
+          }),
+        { concurrency: 8, discard: true },
+      );
+      yield* backend.obliterate(queue);
+    }));
+});
+
 describe('postgres backend schema', () => {
+  const TABLES = ['deduplication', 'event', 'event_id_seq', 'job', 'queue', 'sequence', 'state'];
+
   function test(title: string, body: Effect.Effect<void, unknown, SqlClient.SqlClient | Scope.Scope>) {
     it.live(title, () => runTest(POSTGRES_CLIENT, body), 30_000);
   }
@@ -477,7 +538,7 @@ describe('postgres backend schema', () => {
       expect(yield* tablesUnder(sql, prefix)).toEqual([]);
 
       const backends = yield* Effect.forEach([1, 2, 3, 4], () => backendUnder(prefix), { concurrency: 'unbounded' });
-      expect(yield* tablesUnder(sql, prefix)).toEqual(['event', 'event_id_seq', 'job', 'queue', 'sequence', 'state']);
+      expect(yield* tablesUnder(sql, prefix)).toEqual(TABLES);
       const queue = uniqueQueueName('pg-build');
       yield* Effect.forEach(backends, (backend, i) => backend.add(queue, [newJob(`job-${i}`)]), {
         concurrency: 'unbounded',
@@ -486,7 +547,7 @@ describe('postgres backend schema', () => {
       // A later start finds everything in place and keeps the data.
       const later = yield* backendUnder(prefix);
       expect(yield* later.getCounts(queue)).toEqual({ waiting: 4, delayed: 0, active: 0, completed: 0, failed: 0 });
-      expect(yield* tablesUnder(sql, prefix)).toEqual(['event', 'event_id_seq', 'job', 'queue', 'sequence', 'state']);
+      expect(yield* tablesUnder(sql, prefix)).toEqual(TABLES);
     }),
   );
 
@@ -501,9 +562,32 @@ describe('postgres backend schema', () => {
       yield* sql`DROP TABLE ${sql(`${prefix}state`)}`.unprepared;
 
       const upgraded = yield* backendUnder(prefix);
-      expect(yield* tablesUnder(sql, prefix)).toEqual(['event', 'event_id_seq', 'job', 'queue', 'sequence', 'state']);
+      expect(yield* tablesUnder(sql, prefix)).toEqual(TABLES);
       expect(yield* upgraded.putState(queue, 'g', { writes: [{ key: 'a', value: '1', ifVersion: 0 }] })).toBe(true);
       expect((yield* upgraded.getCounts(queue)).waiting).toBe(1);
+    }),
+  );
+
+  test(
+    'adds deduplication to a schema created before it existed, and keeps the jobs',
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const prefix = uniquePrefix('dedup');
+      yield* dropTablesAfterwards(sql, prefix);
+      const queue = uniqueQueueName('pg-dedup');
+      yield* (yield* backendUnder(prefix)).add(queue, [newJob('old')]);
+      yield* sql`DROP TABLE ${sql(`${prefix}deduplication`)}`.unprepared;
+      yield* sql`ALTER TABLE ${sql(`${prefix}job`)} DROP COLUMN deduplication_id`.unprepared;
+
+      const upgrades = Effect.all([backendUnder(prefix), backendUnder(prefix)], { concurrency: 'unbounded' });
+      const [upgraded] = yield* upgrades;
+      expect(yield* tablesUnder(sql, prefix)).toEqual(TABLES);
+      const deduplication = { id: 'key', mode: 'until-finished' } as const;
+      yield* upgraded.add(queue, [newJob('a', { deduplication })]);
+      expect(yield* upgraded.add(queue, [newJob('b', { deduplication })])).toEqual([{ id: 'a', isDuplicate: true }]);
+      expect(Option.getOrThrow(yield* upgraded.getJob(queue, 'old')).deduplicationId).toBeUndefined();
+      expect(yield* upgraded.getDeduplicationJob(queue, 'key')).toBe('a');
+      expect((yield* upgraded.getCounts(queue)).waiting).toBe(2);
     }),
   );
 

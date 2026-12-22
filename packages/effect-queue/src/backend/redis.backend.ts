@@ -71,6 +71,8 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
   const obliterateScript = redis.eval(Lua.obliterate);
   const putStateScript = redis.eval(Lua.putState);
   const removeStateScript = redis.eval(Lua.removeState);
+  const getDeduplicationJobScript = redis.eval(Lua.getDeduplicationJob);
+  const releaseDeduplicationScript = redis.eval(Lua.releaseDeduplication);
 
   return {
     time: () =>
@@ -83,7 +85,9 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
         return Effect.succeed([]);
       }
       return run(addScript(prefixOf(queue), jobArgs(jobs)), 'add jobs').pipe(
-        Effect.map((duplicates) => jobs.map((job, i) => ({ id: job.id, isDuplicate: Number(duplicates[i]) === 1 }))),
+        Effect.map((reply) =>
+          jobs.map((_, i) => ({ id: String(reply[i * 2]), isDuplicate: Number(reply[i * 2 + 1]) === 1 })),
+        ),
       );
     },
 
@@ -181,6 +185,16 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
     isPaused: (queue) =>
       run(redis.send<string | null>('HGET', `${prefixOf(queue)}meta`, 'paused'), 'read the paused flag').pipe(
         Effect.map((paused) => paused === '1'),
+      ),
+
+    getDeduplicationJob: (queue, id) =>
+      run(getDeduplicationJobScript(prefixOf(queue), id), 'read a deduplication key').pipe(
+        Effect.map((job) => job ?? undefined),
+      ),
+
+    releaseDeduplication: (queue, id) =>
+      run(releaseDeduplicationScript(prefixOf(queue), id), 'release a deduplication key').pipe(
+        Effect.map((released) => released === 1),
       ),
 
     remove: (queue, id) =>
@@ -334,7 +348,7 @@ function whole(value: number): number {
   return Number.isFinite(value) ? Math.max(0, Math.ceil(value)) : 0;
 }
 
-/** Six script arguments per job, in the order the `addJobs` Lua function reads them. */
+/** Ten script arguments per job, in the order the `addJobs` Lua function reads them. */
 function jobArgs(jobs: ReadonlyArray<NewJob>): ReadonlyArray<string | number> {
   return jobs.flatMap((job) => [
     job.id,
@@ -343,6 +357,10 @@ function jobArgs(jobs: ReadonlyArray<NewJob>): ReadonlyArray<string | number> {
     Math.floor(job.priority),
     whole(job.delayMs),
     job.traceContext ?? '',
+    job.deduplication?.id ?? '',
+    job.deduplication?.mode ?? '',
+    whole(job.deduplication?.ttlMs ?? 0),
+    job.deduplication?.isExtended === true ? 1 : 0,
   ]);
 }
 
@@ -408,6 +426,7 @@ function parseJob(fields: ReadonlyArray<string | number>): JobRecord {
     failedReason: text('failedReason'),
     progress: text('progress'),
     traceContext: text('trace'),
+    deduplicationId: text('dedup'),
   };
 }
 

@@ -10,6 +10,7 @@ import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.
 import type {
   AddResult,
   ClaimResult,
+  NewDeduplication,
   NewJob,
   QueueBackendShape,
   RemoveResult,
@@ -46,7 +47,11 @@ const JOB_COLUMNS = [
   'failed_reason',
   'progress',
   'trace_context',
+  'deduplication_id',
 ];
+
+/** Columns the job table gained after its first version. */
+const ADDED_JOB_COLUMNS = ['deduplication_id'];
 
 export type PostgresBackendOptions = {
   /** Prepended to every table, index, sequence and notification channel. Defaults to `eq_`. */
@@ -78,6 +83,17 @@ type JobRow = {
   readonly failed_reason: string | null;
   readonly progress: string | null;
   readonly trace_context: string | null;
+  readonly deduplication_id: string | null;
+};
+
+/** A deduplication key. `job_id` is empty in a row that was only added to lock the key. */
+type KeyRow = {
+  readonly id: string;
+  readonly job_id: string;
+  readonly mode: string;
+  readonly expires_at: Int | null;
+  /** The dispatch `keep-last` adds once the job finishes: a `NewJob` as JSON. */
+  readonly next: string | null;
 };
 
 type EventRow = {
@@ -107,6 +123,7 @@ type Names = {
   readonly job: string;
   readonly event: string;
   readonly state: string;
+  readonly key: string;
   readonly indexes: {
     readonly jobWaiting: string;
     readonly jobDelayed: string;
@@ -114,6 +131,7 @@ type Names = {
     readonly jobFinished: string;
     readonly eventRead: string;
     readonly eventTrim: string;
+    readonly keyExpiry: string;
   };
 };
 
@@ -161,6 +179,7 @@ function makePostgresBackend(
   const queueTable = sql(names.queue);
   const eventTable = sql(names.event);
   const stateTable = sql(names.state);
+  const keyTable = sql(names.key);
   const sequence = quoteIdentifier(names.sequence);
   const now = sql.literal(NOW_MS);
   const columns = (alias: string) => sql.literal(JOB_COLUMNS.map((column) => `${alias}.${column}`).join(', '));
@@ -284,15 +303,16 @@ function makePostgresBackend(
     const { id, reason, result, retention, state, token } = options;
     return Effect.gen(function* () {
       const at = yield* readNow;
-      const finished = yield* sql`
+      const finished = yield* sql<Pick<JobRow, 'id' | 'deduplication_id'>>`
         UPDATE ${jobTable}
         SET state = ${state}, result = COALESCE(${result}, result), failed_reason = COALESCE(${reason}, failed_reason),
           lock_token = NULL, lock_expires_at = NULL, attempts_made = attempts_made + 1, finished_at = ${at},
           finish_sequence = nextval(${sequence}::regclass)
         WHERE queue = ${queue} AND id = ${id} AND ${held(token, at)}
-        RETURNING id
+        RETURNING id, deduplication_id
       `;
-      if (finished.length === 0) {
+      const [job] = finished;
+      if (job === undefined) {
         return false;
       }
       yield* emit(queue, at, [
@@ -300,6 +320,7 @@ function makePostgresBackend(
           ? { type: QueueEventType.COMPLETED, jobId: id }
           : { type: QueueEventType.FAILED, jobId: id, detail: reason ?? undefined },
       ]);
+      yield* settleKey(queue, job, at);
       yield* applyRetention(queue, state, id, retention, at);
       return true;
     });
@@ -389,6 +410,200 @@ function makePostgresBackend(
     queue: string,
     jobs: ReadonlyArray<NewJob>,
   ): Effect.Effect<ReadonlyArray<AddResult>, SqlError.SqlError> {
+    return jobs.some((job) => job.deduplication !== undefined)
+      ? sql.withTransaction(addDeduplicated(queue, jobs))
+      : insertJobs(queue, jobs);
+  }
+
+  /**
+   * `addJobs` for jobs with deduplication keys, one at a time. It locks their keys first and all together, in the
+   * order of `lockKeys`, so two dispatches cannot wait for each other. A settlement locks its job and then its key, so
+   * nothing here waits for a job's row while it holds a key: a row that is locked is a job being claimed or settled.
+   */
+  function addDeduplicated(
+    queue: string,
+    jobs: ReadonlyArray<NewJob>,
+  ): Effect.Effect<ReadonlyArray<AddResult>, SqlError.SqlError> {
+    return Effect.gen(function* () {
+      const at = yield* readNow;
+      yield* sql`
+        DELETE FROM ${keyTable} WHERE ctid IN (
+          SELECT ctid FROM ${keyTable} WHERE queue = ${queue} AND expires_at <= ${at} LIMIT 100 FOR UPDATE SKIP LOCKED
+        )
+      `;
+      const ids = [...new Set(jobs.flatMap((job) => job.deduplication?.id ?? []))];
+      const rows = yield* sql<KeyRow>`
+        INSERT INTO ${keyTable} AS k (queue, id, job_id, mode)
+        SELECT ${queue}, value, '', '' FROM json_array_elements_text(${JSON.stringify(ids)}::json) ORDER BY value
+        ON CONFLICT (queue, id) DO UPDATE SET job_id = k.job_id
+        RETURNING id, job_id, mode, expires_at, next
+      `;
+      const isHeld = (row: KeyRow) => row.job_id !== '' && (row.expires_at === null || Number(row.expires_at) > at);
+      const keys = new Map(rows.filter(isHeld).map((row) => [row.id, row]));
+      const results = yield* Effect.forEach(jobs, (job) =>
+        Effect.gen(function* (): Effect.fn.Return<AddResult, SqlError.SqlError> {
+          const { deduplication } = job;
+          // Not left to the insert, which waits for a row with this id that is being settled.
+          const [existing] = yield* sql`SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND id = ${job.id}`;
+          if (existing !== undefined) {
+            return { id: job.id, isDuplicate: true };
+          }
+          const holder = deduplication === undefined ? undefined : keys.get(deduplication.id);
+          if (deduplication !== undefined && holder !== undefined) {
+            const absorbed = yield* absorb(queue, job, deduplication, holder, at);
+            if (absorbed !== undefined) {
+              keys.set(deduplication.id, absorbed.key);
+              return absorbed.result;
+            }
+          }
+          const [result] = yield* insertJobs(queue, [job]);
+          if (deduplication !== undefined && result?.isDuplicate === false) {
+            keys.set(deduplication.id, yield* takeKey(queue, job.id, deduplication, at));
+          }
+          return result ?? { id: job.id, isDuplicate: true };
+        }),
+      );
+      // The keys that were only locked, because no job of this call came to hold them.
+      yield* sql`DELETE FROM ${keyTable} WHERE queue = ${queue} AND job_id = '' AND ${inIds(ids)}`;
+      return results;
+    });
+  }
+
+  function inIds(ids: ReadonlyArray<string>): Statement.Fragment {
+    return sql`id IN (SELECT json_array_elements_text(${JSON.stringify(ids)}::json))`;
+  }
+
+  /** Locks the keys of several jobs, in one order for every caller, so that no two wait for each other. */
+  function lockKeys(
+    queue: string,
+    jobs: ReadonlyArray<Pick<JobRow, 'deduplication_id'>>,
+  ): Effect.Effect<ReadonlyArray<string>, SqlError.SqlError> {
+    const ids = jobs.flatMap((job) => job.deduplication_id ?? []);
+    if (ids.length === 0) {
+      return Effect.succeed(ids);
+    }
+    return sql`SELECT 1 FROM ${keyTable} WHERE queue = ${queue} AND ${inIds(ids)} ORDER BY id FOR UPDATE`.pipe(
+      Effect.as(ids),
+    );
+  }
+
+  /** What a dispatch comes to when another job holds its key, or undefined when it may take the key. */
+  function absorb(
+    queue: string,
+    job: NewJob,
+    { id, isExtended, mode, ttlMs }: NewDeduplication,
+    key: KeyRow,
+    at: number,
+  ): Effect.Effect<{ readonly key: KeyRow; readonly result: AddResult } | undefined, SqlError.SqlError> {
+    return Effect.gen(function* () {
+      const duplicateOf = (jobId: string, next: KeyRow = key) =>
+        Effect.as(emit(queue, at, [{ type: QueueEventType.DEDUPLICATED, jobId, detail: id }]), {
+          key: next,
+          result: { id: jobId, isDuplicate: true },
+        });
+      if (mode === 'until-finished' || mode === 'throttle') {
+        if (isExtended === true && key.expires_at !== null) {
+          const expiresAt = at + whole(ttlMs ?? 0);
+          yield* sql`UPDATE ${keyTable} SET expires_at = ${expiresAt} WHERE queue = ${queue} AND id = ${id}`;
+          return yield* duplicateOf(key.job_id, { ...key, expires_at: expiresAt });
+        }
+        return yield* duplicateOf(key.job_id);
+      }
+      const delay = whole(job.delayMs);
+      const replaced = yield* sql`
+        UPDATE ${jobTable}
+        SET data = ${job.data}, options = ${JSON.stringify(job.options)}, priority = ${Math.floor(job.priority)},
+          trace_context = ${job.traceContext ?? null}, state = ${delay > 0 ? 'delayed' : 'waiting'},
+          process_at = ${delay > 0 ? at + delay : null}
+        WHERE queue = ${queue} AND id = (
+          SELECT id FROM ${jobTable}
+          WHERE queue = ${queue} AND id = ${key.job_id} AND attempts_started = 0
+          FOR UPDATE SKIP LOCKED
+        )
+        RETURNING id
+      `;
+      if (replaced.length > 0) {
+        yield* wake(queue);
+        return yield* duplicateOf(key.job_id);
+      }
+      // A dispatch kept for later has not started either, so `debounce` replaces it like `keep-last` does.
+      if (mode === 'debounce' && key.next === null) {
+        return undefined;
+      }
+      const [holder] = yield* sql<{ readonly state: string }>`
+        SELECT state FROM ${jobTable} WHERE queue = ${queue} AND id = ${key.job_id} AND finished_at IS NULL
+      `;
+      if (holder === undefined) {
+        return undefined;
+      }
+      const kept = key.next === null ? undefined : parseNext(key.next);
+      const next = JSON.stringify({ ...job, id: kept?.id ?? job.id } satisfies NewJob);
+      yield* sql`
+        UPDATE ${keyTable} SET mode = 'keep-last', expires_at = NULL, next = ${next} WHERE queue = ${queue} AND id = ${id}
+      `;
+      const updated: KeyRow = { ...key, mode: 'keep-last', expires_at: null, next };
+      return kept === undefined
+        ? { key: updated, result: { id: job.id, isDuplicate: false } }
+        : yield* duplicateOf(kept.id, updated);
+    });
+  }
+
+  function takeKey(
+    queue: string,
+    jobId: string,
+    { id, mode, ttlMs }: NewDeduplication,
+    at: number,
+  ): Effect.Effect<KeyRow, SqlError.SqlError> {
+    const expiresAt = mode === 'throttle' ? at + whole(ttlMs ?? 0) : null;
+    return sql`
+      INSERT INTO ${keyTable} (queue, id, job_id, mode, expires_at) VALUES (${queue}, ${id}, ${jobId}, ${mode}, ${expiresAt})
+      ON CONFLICT (queue, id) DO UPDATE SET job_id = ${jobId}, mode = ${mode}, expires_at = ${expiresAt}, next = NULL
+    `.pipe(Effect.as({ id, job_id: jobId, mode, expires_at: expiresAt, next: null }));
+  }
+
+  /** Deletes a key and adds the dispatch that `keep-last` set aside, if there is one. It takes the key over if `isKept`. */
+  function freeKey(queue: string, key: KeyRow, at: number, isKept: boolean): Effect.Effect<void, SqlError.SqlError> {
+    return Effect.gen(function* () {
+      yield* sql`DELETE FROM ${keyTable} WHERE queue = ${queue} AND id = ${key.id}`;
+      if (key.next === null) {
+        return;
+      }
+      const next = parseNext(key.next);
+      const [added] = yield* insertJobs(queue, [next]);
+      if (isKept && added?.isDuplicate === false) {
+        yield* takeKey(queue, next.id, { id: key.id, mode: 'keep-last' }, at);
+      }
+    });
+  }
+
+  /**
+   * Frees the key of a job that finished or was removed, if the job still holds it. A throttle key outlives a job that
+   * finished.
+   */
+  function settleKey(
+    queue: string,
+    job: Pick<JobRow, 'id' | 'deduplication_id'>,
+    at: number,
+    isRemoved = false,
+  ): Effect.Effect<void, SqlError.SqlError> {
+    if (job.deduplication_id === null) {
+      return Effect.void;
+    }
+    return sql<KeyRow>`
+      SELECT id, job_id, mode, expires_at, next FROM ${keyTable}
+      WHERE queue = ${queue} AND id = ${job.deduplication_id}
+      FOR UPDATE
+    `.pipe(
+      Effect.flatMap(([key]) =>
+        key?.job_id !== job.id || (key.mode === 'throttle' && !isRemoved) ? Effect.void : freeKey(queue, key, at, true),
+      ),
+    );
+  }
+
+  function insertJobs(
+    queue: string,
+    jobs: ReadonlyArray<NewJob>,
+  ): Effect.Effect<ReadonlyArray<AddResult>, SqlError.SqlError> {
     if (jobs.length === 0) {
       return Effect.succeed([]);
     }
@@ -401,6 +616,7 @@ function makePostgresBackend(
         priority: Math.floor(job.priority),
         delay_ms: whole(job.delayMs),
         trace_context: job.traceContext ?? null,
+        deduplication_id: job.deduplication?.id ?? null,
       })),
     );
     // One statement, so `add` is atomic on its own and joins the caller's transaction without a savepoint. It never
@@ -410,14 +626,17 @@ function makePostgresBackend(
       input AS (
         SELECT i.*, clock.now
         FROM json_to_recordset(${input}::json)
-          AS i(ord integer, id text, data text, options text, priority integer, delay_ms bigint, trace_context text)
+          AS i(ord integer, id text, data text, options text, priority integer, delay_ms bigint, trace_context text,
+            deduplication_id text)
         CROSS JOIN clock
         ORDER BY i.ord
       ),
       inserted AS (
-        INSERT INTO ${jobTable} (queue, id, state, data, options, priority, sequence, created_at, process_at, trace_context)
+        INSERT INTO ${jobTable} (queue, id, state, data, options, priority, sequence, created_at, process_at, trace_context,
+          deduplication_id)
         SELECT ${queue}, id, CASE WHEN delay_ms > 0 THEN 'delayed' ELSE 'waiting' END, data, options, priority,
-          nextval(${sequence}::regclass), now, CASE WHEN delay_ms > 0 THEN now + delay_ms END, trace_context
+          nextval(${sequence}::regclass), now, CASE WHEN delay_ms > 0 THEN now + delay_ms END, trace_context,
+          deduplication_id
         FROM input
         ON CONFLICT (queue, id) DO NOTHING
         RETURNING id, state, sequence, created_at, process_at
@@ -526,6 +745,14 @@ function makePostgresBackend(
             });
             if (first === undefined) {
               return { _tag: 'Empty', nextDelayedInMs: 0 };
+            }
+            const held = yield* lockKeys(queue, rows);
+            if (held.length > 0) {
+              yield* sql`
+                DELETE FROM ${keyTable}
+                WHERE queue = ${queue} AND mode = 'debounce' AND ${inIds(held)}
+                AND job_id IN (SELECT json_array_elements_text(${JSON.stringify(ids)}::json))
+              `;
             }
             yield* emit(
               queue,
@@ -668,7 +895,7 @@ function makePostgresBackend(
             const max = Math.max(0, Math.floor(maxStalledCount));
             const reason = stalledReason(maxStalledCount);
             const isOverLimit = sql`j.stalled_count + 1 > ${max}`;
-            const stalled = yield* sql<{ readonly id: string; readonly state: string; readonly options: string }>`
+            const stalled = yield* sql<Pick<JobRow, 'id' | 'state' | 'options' | 'deduplication_id'>>`
               UPDATE ${jobTable} AS j
               SET stalled_count = j.stalled_count + 1, lock_token = NULL, lock_expires_at = NULL,
                 state = CASE WHEN ${isOverLimit} THEN 'failed' ELSE 'waiting' END,
@@ -684,7 +911,7 @@ function makePostgresBackend(
                 FOR UPDATE SKIP LOCKED
               ) AS expired
               WHERE j.queue = ${queue} AND j.id = expired.id
-              RETURNING j.id, j.state, j.options
+              RETURNING j.id, j.state, j.options, j.deduplication_id
             `;
             const failed = stalled.filter((job) => job.state === JobState.FAILED);
             const requeued = stalled.filter((job) => job.state !== JobState.FAILED).map((job) => job.id);
@@ -698,11 +925,15 @@ function makePostgresBackend(
                   : []),
               ]),
             );
+            yield* lockKeys(queue, failed);
             yield* Effect.forEach(
               failed,
               (job) => {
                 const options = JSON.parse(job.options) as StoredJobOptions;
-                return applyRetention(queue, JobState.FAILED, job.id, options.removeOnFail, at);
+                return Effect.andThen(
+                  settleKey(queue, job, at),
+                  applyRetention(queue, JobState.FAILED, job.id, options.removeOnFail, at),
+                );
               },
               { discard: true },
             );
@@ -801,12 +1032,41 @@ function makePostgresBackend(
         'read the paused flag',
       ).pipe(Effect.map(([row]) => row?.is_paused === true)),
 
+    getDeduplicationJob: (queue, id) =>
+      run(
+        sql<{ readonly job_id: string }>`
+          SELECT job_id FROM ${keyTable}
+          WHERE queue = ${queue} AND id = ${id} AND (expires_at IS NULL OR expires_at > ${now})
+        `,
+        'read a deduplication key',
+      ).pipe(Effect.map(([row]) => row?.job_id)),
+
+    releaseDeduplication: (queue, id) =>
+      run(
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const at = yield* readNow;
+            const [key] = yield* sql<KeyRow>`
+              SELECT id, job_id, mode, expires_at, next FROM ${keyTable}
+              WHERE queue = ${queue} AND id = ${id} AND (expires_at IS NULL OR expires_at > ${at})
+              FOR UPDATE
+            `;
+            if (key === undefined) {
+              return false;
+            }
+            yield* freeKey(queue, key, at, false);
+            return true;
+          }),
+        ),
+        'release a deduplication key',
+      ),
+
     remove: (queue, id) =>
       run(
         sql.withTransaction(
           Effect.gen(function* (): Effect.fn.Return<RemoveResult, SqlError.SqlError> {
-            const [job] = yield* sql<{ readonly state: string }>`
-              SELECT state FROM ${jobTable} WHERE queue = ${queue} AND id = ${id} FOR UPDATE
+            const [job] = yield* sql<Pick<JobRow, 'id' | 'state' | 'deduplication_id'>>`
+              SELECT id, state, deduplication_id FROM ${jobTable} WHERE queue = ${queue} AND id = ${id} FOR UPDATE
             `;
             if (job === undefined) {
               return 'not-found';
@@ -815,6 +1075,7 @@ function makePostgresBackend(
               return 'active';
             }
             const at = yield* readNow;
+            yield* settleKey(queue, job, at, true);
             yield* sql`DELETE FROM ${jobTable} WHERE queue = ${queue} AND id = ${id}`;
             yield* emit(queue, at, [{ type: QueueEventType.REMOVED, jobId: id }]);
             return 'removed';
@@ -946,6 +1207,7 @@ function makePostgresBackend(
         sql.withTransaction(
           Effect.gen(function* () {
             yield* sql`DELETE FROM ${stateTable} WHERE queue = ${queue}`;
+            yield* sql`DELETE FROM ${keyTable} WHERE queue = ${queue}`;
             yield* sql`DELETE FROM ${jobTable} WHERE queue = ${queue}`;
             yield* sql`DELETE FROM ${eventTable} WHERE queue = ${queue}`;
             yield* sql`DELETE FROM ${queueTable} WHERE name = ${queue}`;
@@ -957,12 +1219,20 @@ function makePostgresBackend(
 }
 
 /**
- * Creates the tables, sequence and indexes that are missing. It only takes locks when something is missing:
+ * Creates the tables, columns, sequence and indexes that are missing. It only takes locks when something is missing:
  * `CREATE INDEX IF NOT EXISTS` locks its table against writes even when the index exists, which would stall a
  * running queue behind any long transaction.
  */
 function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<void, SqlError.SqlError> {
-  const all = [names.sequence, names.queue, names.job, names.event, names.state, ...Object.values(names.indexes)];
+  const all = [
+    names.sequence,
+    names.queue,
+    names.job,
+    names.event,
+    names.state,
+    names.key,
+    ...Object.values(names.indexes),
+  ];
   const job = sql(names.job);
   const event = sql(names.event);
   const index = names.indexes;
@@ -970,6 +1240,12 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
     const missing = yield* sql<{ readonly name: string }>`
       SELECT value AS name FROM json_array_elements_text(${JSON.stringify(all)}::json)
       WHERE to_regclass(quote_ident(value)) IS NULL
+      UNION ALL
+      SELECT value AS name FROM json_array_elements_text(${JSON.stringify(ADDED_JOB_COLUMNS)}::json)
+      WHERE NOT EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = to_regclass(quote_ident(${names.job})) AND attname = value AND NOT attisdropped
+      )
     `;
     if (missing.length === 0) {
       return;
@@ -1011,6 +1287,7 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
             failed_reason text,
             progress text,
             trace_context text,
+            deduplication_id text,
             lock_token text,
             lock_expires_at bigint,
             PRIMARY KEY (queue, id)
@@ -1036,6 +1313,23 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
             version bigint NOT NULL,
             PRIMARY KEY (queue, grp, key)
           )
+        `.unprepared;
+        // For tables made by an earlier version.
+        yield* sql`ALTER TABLE ${job} ADD COLUMN IF NOT EXISTS deduplication_id text`.unprepared;
+        yield* sql`
+          CREATE TABLE IF NOT EXISTS ${sql(names.key)} (
+            queue text NOT NULL,
+            id text NOT NULL,
+            job_id text NOT NULL,
+            mode text NOT NULL,
+            expires_at bigint,
+            next text,
+            PRIMARY KEY (queue, id)
+          )
+        `.unprepared;
+        yield* sql`
+          CREATE INDEX IF NOT EXISTS ${sql(index.keyExpiry)} ON ${sql(names.key)} (queue, expires_at)
+          WHERE expires_at IS NOT NULL
         `.unprepared;
         yield* sql`
           CREATE INDEX IF NOT EXISTS ${sql(index.jobWaiting)} ON ${job} (queue, priority, sequence)
@@ -1066,6 +1360,7 @@ function tableNames(prefix: string): Names {
     job: `${prefix}job`,
     event: `${prefix}event`,
     state: `${prefix}state`,
+    key: `${prefix}deduplication`,
     indexes: {
       jobWaiting: `${prefix}job_waiting`,
       jobDelayed: `${prefix}job_delayed`,
@@ -1073,6 +1368,7 @@ function tableNames(prefix: string): Names {
       jobFinished: `${prefix}job_finished`,
       eventRead: `${prefix}event_read`,
       eventTrim: `${prefix}event_trim`,
+      keyExpiry: `${prefix}deduplication_expiry`,
     },
   };
 }
@@ -1142,6 +1438,10 @@ function storable(text: string): string {
   return text.includes('\u0000') ? text.replaceAll('\u0000', '\ufffd') : text;
 }
 
+function parseNext(next: string): NewJob {
+  return JSON.parse(next) as NewJob;
+}
+
 function optionalNumber(value: Int | null): number | undefined {
   return value === null ? undefined : Number(value);
 }
@@ -1164,6 +1464,7 @@ function toRecord(row: JobRow): JobRecord {
     failedReason: row.failed_reason ?? undefined,
     progress: row.progress ?? undefined,
     traceContext: row.trace_context ?? undefined,
+    deduplicationId: row.deduplication_id ?? undefined,
   };
 }
 

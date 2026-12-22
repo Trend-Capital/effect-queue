@@ -1,6 +1,14 @@
 import { Context, Schema } from 'effect';
 import type { Effect, Option, Scope, Stream } from 'effect';
-import type { JobCounts, JobRecord, JobState, QueueEvent, Retention, StoredJobOptions } from '../job/job.type.ts';
+import type {
+  DeduplicationMode,
+  JobCounts,
+  JobRecord,
+  JobState,
+  QueueEvent,
+  Retention,
+  StoredJobOptions,
+} from '../job/job.type.ts';
 
 export class QueueBackendError extends Schema.TaggedError<QueueBackendError, { readonly brand: unique symbol }>()(
   'QueueBackendError',
@@ -26,11 +34,24 @@ export type NewJob = {
   readonly delayMs: number;
   /** W3C `traceparent` of the span that dispatched the job. Opaque to the backend: stored and returned as is. */
   readonly traceContext?: string | undefined;
+  readonly deduplication?: NewDeduplication | undefined;
+};
+
+/** `Deduplication`, resolved. `ttlMs` and `isExtended` are only for `throttle`. */
+export type NewDeduplication = {
+  readonly id: string;
+  readonly mode: DeduplicationMode;
+  readonly ttlMs?: number | undefined;
+  readonly isExtended?: boolean | undefined;
 };
 
 export type AddResult = {
+  /**
+   * The job that stands for this dispatch: the new one, or the one that was already there. With `keep-last`
+   * deduplication it may be a job that is only added when the running one finishes.
+   */
   readonly id: string;
-  /** The id already existed, so nothing was added. */
+  /** The dispatch led to no job of its own: its job id existed, or another job holds its deduplication key. */
   readonly isDuplicate: boolean;
 };
 
@@ -97,6 +118,10 @@ export type QueueBackendShape = {
   /** The store's clock, in epoch milliseconds: the clock that delays and due times are measured against. */
   readonly time: (queue: string) => Effect.Effect<number, QueueBackendError>;
 
+  /**
+   * Adds jobs in order, in one atomic step. A job with a `deduplication` whose key is held is absorbed as
+   * `Deduplication` describes. The key is checked, taken and freed in the same step as the job it belongs to changes.
+   */
   readonly add: (
     queue: string,
     jobs: ReadonlyArray<NewJob>,
@@ -182,7 +207,16 @@ export type QueueBackendShape = {
   readonly resume: (queue: string) => Effect.Effect<void, QueueBackendError>;
   readonly isPaused: (queue: string) => Effect.Effect<boolean, QueueBackendError>;
 
-  /** Removes a job that is not active. */
+  /** The id of the job that holds a deduplication key, if any does. */
+  readonly getDeduplicationJob: (queue: string, id: string) => Effect.Effect<string | undefined, QueueBackendError>;
+
+  /**
+   * Frees a deduplication key, so that the next dispatch with it adds a job. A `keep-last` dispatch that was waiting
+   * for the running job is added at once. Returns false if no job held the key.
+   */
+  readonly releaseDeduplication: (queue: string, id: string) => Effect.Effect<boolean, QueueBackendError>;
+
+  /** Removes a job that is not active, and frees its deduplication key, in every mode. */
   readonly remove: (queue: string, id: string) => Effect.Effect<RemoveResult, QueueBackendError>;
 
   /** Moves a failed job back to waiting with its attempts reset. Returns false if the job is not failed. */

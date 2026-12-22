@@ -42,6 +42,10 @@ export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>,
   readonly isPaused: () => Promise<boolean>;
   readonly remove: (id: string) => Promise<RemoveResult>;
   readonly retryJob: (id: string) => Promise<boolean>;
+  /** The id of the job that holds a deduplication key. */
+  readonly getDeduplicationJob: (id: string) => Promise<string | undefined>;
+  /** Frees a deduplication key before its time. Returns whether a job held it. */
+  readonly releaseDeduplication: (id: string) => Promise<boolean>;
   /** The queue's events from now on, or from after an event id. Leaving the `for await` loop ends the stream. */
   readonly events: (options?: { readonly after?: string | undefined }) => AsyncIterable<QueueEvent>;
   /** Deletes every job and setting of this queue. */
@@ -65,6 +69,8 @@ export function makePromiseQueue<T extends AnyJobType>(
     isPaused: async () => await run(group.isPaused()),
     remove: async (id) => await run(group.remove(id)),
     retryJob: async (id) => await run(group.retryJob(id)),
+    getDeduplicationJob: async (id) => await run(Effect.map(group.getDeduplicationJob(id), Option.getOrUndefined)),
+    releaseDeduplication: async (id) => await run(group.releaseDeduplication(id)),
     events: (options) => Stream.toAsyncIterableWith(group.events(options), runtime.context),
     obliterate: async () => await run(group.obliterate()),
   };

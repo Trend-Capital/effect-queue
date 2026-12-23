@@ -840,9 +840,9 @@ describe('QueueWorkflowEngine during a read outage', () => {
         const client = yield* startProcess(withBackend(engineLayer(engine), deaf));
         const [waited, result] = yield* timed(client.run(Patient.execute({ id: 'a' })));
         expect(result).toBe('done a');
-        // Told of the run's end, it would have answered within the second.
-        expect(waited).toBeGreaterThan(2_000);
-        expect(waited).toBeLessThan(12_000);
+        // It looks again after half as long as it has waited, so soon after the 500 ms the run takes.
+        expect(waited).toBeGreaterThanOrEqual(500);
+        expect(waited).toBeLessThan(2_000);
       }));
   });
 });

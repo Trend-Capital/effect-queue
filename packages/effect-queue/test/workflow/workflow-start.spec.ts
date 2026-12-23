@@ -1555,7 +1555,7 @@ describe('Starting workflows on memory with TestClock', () => {
   );
 
   it.effect(
-    'shows a caller that missed the event of the first run its result five seconds later',
+    'shows a caller that missed the event of a short run its result at once',
     () => {
       const program = Effect.gen(function* () {
         const engine = uniqueQueueName('workflow');
@@ -1570,11 +1570,59 @@ describe('Starting workflows on memory with TestClock', () => {
         const waiting = yield* client.run(Order.execute({ id: 'a' })).pipe(Effect.forkScoped);
         yield* settle;
         const startedAt = yield* Clock.currentTimeMillis;
-        yield* advanceUntil(() => waiting.pollUnsafe() !== undefined, '1 second', 10);
+        yield* advanceUntil(() => waiting.pollUnsafe() !== undefined, '1 millis', 100);
         expect(yield* Fiber.join(waiting)).toBe('done a');
         const waited = (yield* Clock.currentTimeMillis) - startedAt;
-        // Without the event, it reads the store again every five seconds.
-        expect(waited).toBe(5_000);
+        // Without the event, its first look at the store is after ten milliseconds.
+        expect(waited).toBe(10);
+      });
+      return runTest(MemoryBackend.layer, program);
+    },
+    20_000,
+  );
+
+  it.effect(
+    'looks less and less often for the result of a long run, but at least every five seconds',
+    () => {
+      const program = Effect.gen(function* () {
+        const engine = uniqueQueueName('workflow');
+        const finish = yield* Deferred.make<string>();
+        yield* startProcess(
+          engineLayer(
+            engine,
+            Order.toLayer(() =>
+              Activity.make({ name: 'long', success: Schema.String, execute: Deferred.await(finish) }),
+            ),
+          ),
+        );
+        let reads = 0;
+        const deaf = yield* wrapBackend((backend) => ({
+          events: () => Stream.never,
+          getState: (...args) => Effect.suspend(() => (reads++, backend.getState(...args))),
+        }));
+        const client = yield* startProcess(withBackend(engineLayer(engine), deaf));
+        const waiting = yield* client.run(Order.execute({ id: 'a' })).pipe(Effect.forkScoped);
+        yield* settle;
+        const readsAtFirst = reads;
+        const startedAt = yield* Clock.currentTimeMillis;
+        const isPast = (ms: number) => Effect.map(Clock.currentTimeMillis, (now) => now - startedAt >= ms);
+        while (!(yield* isPast(15_000))) {
+          yield* TestClock.adjust('100 millis');
+          yield* settle;
+        }
+        // Ten milliseconds and then half as long again each time comes to five seconds after 16 looks.
+        expect(reads - readsAtFirst).toBeGreaterThan(8);
+        expect(reads - readsAtFirst).toBeLessThanOrEqual(17);
+        const readsSoFar = reads;
+        while (!(yield* isPast(65_000))) {
+          yield* TestClock.adjust('1 second');
+          yield* settle;
+        }
+        expect(reads - readsSoFar).toBeGreaterThanOrEqual(9);
+        expect(reads - readsSoFar).toBeLessThanOrEqual(11);
+        yield* Deferred.succeed(finish, 'done');
+        yield* advanceUntil(() => waiting.pollUnsafe() !== undefined, '1 second', 6);
+        expect(yield* Fiber.join(waiting)).toBe('done');
       });
       return runTest(MemoryBackend.layer, program);
     },

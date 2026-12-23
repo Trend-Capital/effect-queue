@@ -62,8 +62,12 @@ const UNREGISTERED_DELAY = Duration.seconds(1);
 const EVENT_RETRY_DELAY = Duration.seconds(1);
 /** How often a busy run looks in the store for a deferred it waits on. */
 const PREEMPT_INTERVAL = Duration.millis(250);
-/** How often a caller waiting for a run looks at the store without being told to, in case it missed the event. */
-const SETTLE_RECHECK = Duration.seconds(5);
+/**
+ * How a caller waiting for a run looks at the store without being told that the run ended: soon at first, then less and
+ * less often. Postgres reads its events by polling, and later still while a long transaction is open on the server.
+ * This way a caller waits no more than about half as long again as the run took, on any store, for a few reads.
+ */
+const SETTLE_RECHECK = { firstMs: 10, growth: 1.5, maxMs: 5_000 } as const;
 const PARENT_WAKE_CONCURRENCY = 10;
 const LIST_PAGE_SIZE = 100;
 
@@ -555,15 +559,16 @@ function make(
 
     /**
      * Waits until `read` finds what it looks for in the store, looking again each time a run of the execution ends,
-     * here or in another process, and every `recheckEvery` if given.
+     * here or in another process, and by `SETTLE_RECHECK` if `isRechecked`.
      */
     function awaitExecution<A>(
       group: string,
       read: Effect.Effect<Option.Option<A>>,
-      recheckEvery?: Duration.Duration,
+      isRechecked = false,
     ): Effect.Effect<A> {
       return Effect.gen(function* () {
         yield* watch;
+        let recheckMs: number = SETTLE_RECHECK.firstMs;
         for (;;) {
           const signal = Deferred.makeUnsafe<void>();
           const waiting = waiters.get(group) ?? new Set();
@@ -572,9 +577,9 @@ function make(
             Effect.tap((value) =>
               Option.isSome(value)
                 ? Effect.void
-                : recheckEvery === undefined
-                  ? Deferred.await(signal)
-                  : Effect.timeoutOption(Deferred.await(signal), recheckEvery),
+                : isRechecked
+                  ? Effect.timeoutOption(Deferred.await(signal), recheckMs)
+                  : Deferred.await(signal),
             ),
             Effect.ensuring(
               Effect.sync(() => {
@@ -588,6 +593,7 @@ function make(
           if (Option.isSome(found)) {
             return found.value;
           }
+          recheckMs = Math.min(recheckMs * SETTLE_RECHECK.growth, SETTLE_RECHECK.maxMs);
         }
       }).pipe(Effect.raceFirst(Deferred.await(shutdown)));
     }
@@ -1017,7 +1023,7 @@ function make(
                       (record.wake === undefined && record.run === undefined);
                     return isSettled ? Option.some(record?.result) : Option.none();
                   }),
-                  SETTLE_RECHECK,
+                  true,
                 );
           const result = latest === undefined ? new Workflow.Suspended({}) : yield* decodeResult(workflow, latest);
           return result as never;

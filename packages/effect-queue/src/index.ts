@@ -1,6 +1,7 @@
-// The root entry: the core that every consumer needs. The Redis and Postgres backends and the sandbox are the
-// subpaths `effect-queue/redis`, `effect-queue/postgres` and `effect-queue/sandbox`, so a consumer only loads (and
-// type checks) `effect/persistence`, `effect/sql`, `effect/rpc` or `effect/workers` when it imports one of them.
+// The root entry: the core that every consumer needs. The Redis and Postgres backends, the sandbox and the workflow
+// engine are the subpaths `effect-queue/redis`, `/postgres`, `/sandbox` and `/workflow`, so a consumer only loads (and
+// type checks) `effect/persistence`, `effect/sql`, `effect/rpc`, `effect/workers` or `effect/workflow` when it imports
+// one of them.
 export * as JobQueue from './queue/job-queue.definition.ts';
 export type {
   DispatchItem,

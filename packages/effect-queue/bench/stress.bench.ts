@@ -1,7 +1,7 @@
 // Stress test of every backend × handler runtime. Each (variant, scenario) runs in a fresh child process, so CPU and
 // memory figures are its own and no JIT or metric state leaks between runs.
 //
-//   bun run redis:up
+//   bun run services:up
 //   bun run bench:stress                                       # everything
 //   bun run bench:stress --backend memory,postgres --runtime inline --scenario drain
 //

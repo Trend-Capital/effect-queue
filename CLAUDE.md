@@ -7,15 +7,15 @@ architecture and decisions, and `research/README.md` for the background research
 
 ## Coding standards
 
-Before writing or reviewing code, read `CODING_STANDARDS.md`. Lint (`oxlint.config.ts`) and formatting
-(`.oxfmtrc.json`) have their own files.
+Before writing or reviewing code, read `CODING_STANDARDS.md`. Lint is configured in `oxlint.config.ts` and
+formatting in `.oxfmtrc.json`.
 
 ## Checks
 
 Run all of these before calling work done:
 
 ```sh
-bun run redis:up    # e2e tests need Redis on localhost:56390 and Postgres on localhost:56391
+bun run services:up # e2e tests need Redis on localhost:56390 and Postgres on localhost:56391
 bun run test        # Vitest on the Bun runtime; not `bun test`, which is Bun's own runner and cannot run these files
 bun run lint
 bun run typecheck

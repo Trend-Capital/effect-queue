@@ -11,5 +11,6 @@
     ],
     "newlinesBetween": false
   },
+  "overrides": [{ "files": ["**/*.md"], "options": { "embeddedLanguageFormatting": "off" } }],
   "ignorePatterns": ["dist/", "research/", "bun.lock", "packages/*/bench/result/", "packages/*/test/upstream/effect/"]
 }

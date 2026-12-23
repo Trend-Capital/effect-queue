@@ -65,7 +65,8 @@ Sandbox                                                -- effect-queue/sandbox; 
   └─ Sandbox.serve(queue, handler)    -- worker side; layer for the worker entry file
 QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow; Effect's WorkflowEngine on a QueueBackend
   ├─ one queue `<name>`: run jobs (`run/<generation>/<workflow>/<execution>`), timers (delayed `clock/...` jobs),
-  │    `step/...` jobs that wait for a `JobStep`'s job on another queue, and retention (`expire/...`), processed by a JobWorker that starts with the first registered workflow
+  │    `step/...` jobs that wait for a `JobStep`'s job on another queue, and retention (`expire/...`), processed by a
+  │    JobWorker that starts with the first registered workflow
   └─ one state group per execution (`<workflow>/<execution>`) in QueueBackend's state store:
        `execution` (parents, pending wake, run token, generation, latest result), `payload`,
        `activity/<name>/<attempt>`, `deferred/<name>`, `child/<child group>`
@@ -78,7 +79,8 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   `effect-queue/postgres` and `effect-queue/sandbox` each pull in one area of `effect` (`persistence`, `sql`, `rpc` and
   `workers`), so an app only loads and type checks what it uses. The package ships `.ts` source, so a consumer's type
   checker checks every file it reaches; with one entry, a memory-only app type checked the Postgres backend against its
-  own `effect` and TypeScript. `packages/effect-queue/test/queue/public-api.spec.ts` walks the root's import graph to keep it that way.
+  own `effect` and TypeScript. `packages/effect-queue/test/queue/public-api.spec.ts` walks the root's import graph to
+  keep it that way.
 - **Time comes from the store.** Redis scripts read `TIME`, never the client clock. Effect's PersistedQueue scores
   delays with the client clock, so clock skew between hosts shifts delivery.
 - **Every claim gets a fresh lock token.** Complete, retry, fail, progress and lock extension all check it, so a
@@ -189,7 +191,7 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   if a request arrived meanwhile. When it ends with nothing requested it moves the generation on in the write that
   stores the result, so a wake that arrives after that write gets a job with a new id instead of being deduplicated
   against the one about to be removed. That closes the lost-wake window without a "re-run if active" mode in every
-  backend's `complete`, which the spike had expected to need. Two processes cannot replay one execution at once
+  backend's `complete`. Two processes cannot replay one execution at once
   short of a lost lock, and a run that was taken over finds another token on the record and discards its result.
 - **A wake that depends on a state write re-checks the record; one that does not may skip it.** Completing a
   deferred always writes the execution record, even when it already asks for a run, so the write fails and starts
@@ -221,8 +223,8 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   - Dispatching counts as a running activity (`Workflow.wrapActivityResult`), so a sibling that suspends the run waits
     for it. Otherwise the second of two concurrent steps would only start once the first had finished.
 - **A parent does not hold its job while a child runs.** `execute` from inside a workflow registers the parent on the
-  child and reports `Suspended`; the child's completion wakes it. So the run worker needs ordinary concurrency (the
-  spike needed 10,000 slots).
+  child and reports `Suspended`; the child's completion wakes it. So the run worker needs only
+  ordinary concurrency.
 - **A parent notes its children in its own state.** `child/<child group>` in the parent's group holds "started",
   then the child's result once the parent has read it, and a replay reads the note before it looks at the child.
   Without it a parent that replays after a child's `retention` has passed would find no child and start it again.
@@ -232,8 +234,8 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   releases process-local resources and skips `Workflow.addFinalizer` callbacks and compensations; the run that
   completes the execution rebuilds them by replaying. Effect's in-memory engine keeps every suspended run's scope
   until completion, which cannot hold when the next run may be in another process; the cluster engine does the same
-  as this one whenever an entity is passivated or moved (`closeRuns(pending, true)`, `cluster/ClusterWorkflowEngine.ts:543`). The same flag is set when a
-  job is taken away (shutdown, a lost lock), so stopping a process compensates nothing.
+  as this one whenever an entity is passivated or moved (`closeRuns(pending, true)`,
+  `cluster/ClusterWorkflowEngine.ts:543`). The same flag is set when a job is taken away (shutdown, a lost lock), so stopping a process compensates nothing.
 - **Store failures inside a run are retried forever; outside, a few times.** The engine contract has no error
   channel, so a failed read would otherwise become a defect that `Workflow.intoResult` records as the workflow's
   failure. `ClusterWorkflowEngine` makes the same split (`retryPersistence`, `cluster/ClusterWorkflowEngine.ts:1060`).
@@ -294,162 +296,27 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   - stalled sweep every 30 s;
   - `maxStalledCount: 1`.
 
-## Conventions
+## Testing
 
-The coding standards (see `oxlint.config.ts` and `CLAUDE.md`):
-
-- kebab-case files with a role suffix (`job-worker.service.ts`, `job.type.ts`, `redis-backend.lua.ts`);
-- data shapes are `type`s;
-- `function` declarations at the top level;
-- string-valued `enum`s with UPPER_CASE members;
-- `is`/`has`/`can` prefixes on booleans;
-- present-tense test names.
-
-## Status (2026-12-22)
-
-Built and verified (`bun run test`: 3,822 tests across 52 files, about 6 minutes; 3,815 pass, 6 are the expected
-failures of Effect's own suite listed below, and 1 is skipped by Effect under Bun):
-
-- `QueueBackend` conformance suite: 144 tests, passing on memory, Redis over BunRedis, Redis over NodeRedis, Postgres
-  over `PgClient` (LISTEN wake-ups), and Postgres over a `SqlClient` without `listen` (polling). It covers adding and
-  duplicate ids, claim order, getters and paging, fencing, retention, retrying on request, stalled jobs, the rate
-  limiter, pausing, isolation between queues, obliterate, waiters, every event type, and the state store
-  (conditional and multi-key writes, jobs added with a write, concurrent writers, groups, listing, removal).
-- Memory: delays, lock expiry, the stalled sweep, the limiter window and retention age all run on `TestClock`.
-- Redis (both clients): key layout and no leaked keys after settlement, removal, retention or obliterate; the marker
-  and event stream caps; prefix isolation; timestamps from Redis `TIME` under a skewed client clock; a worker
-  recovering after `CLIENT KILL`, and an event stream resuming after it without losing or repeating an event.
-- Postgres: transactional dispatch (rolled back means never seen or run; committed wakes a blocked worker at once),
-  events delivered in transaction order, idempotent table creation, prefix isolation, a dropped LISTEN connection
-  surfacing as an error, and a worker and an event stream recovering after `pg_terminate_backend`.
-- `JobWorker` on all four backends:
-  - processing, result and progress types, bulk dispatch;
-  - retries, backoff timing, `UnrecoverableError`, `RetryLaterError`, interruption, handlers that throw or die;
-  - ordering by priority and delay, pause, the rate limiter, retention;
-  - lock renewal, lost locks and fencing, stalled recovery, graceful shutdown;
-  - on memory with a faulty backend: surviving failing claims, waits, sweeps and settlements, and option
-    validation.
-- Observability (memory, BunRedis, Postgres): span links and parents, span attributes per attempt, dispatch,
-  settlement and stalled counters, the duration and wait histograms, and one `ErrorReporter` report per job that
-  fails for good.
-- `JobScheduler`: fire-time maths (intervals, cron, time zones, DST); on memory with `TestClock`, hours of fire times
-  each run exactly once; on every backend, several schedulers with one id run each fire time once.
-- `Sandbox` on BunWorker threads, Node worker_threads and Node child processes: outcomes, progress, typed payloads
-  and results, pool concurrency and reuse, timeouts, exits, crashes, a killed child process and graceful shutdown.
-- `JobQueue`: typed round trips, option resolution and validation, ids and duplicates, and every control method.
-- `JobFlow`: 87 tests over the four backends. Order and results across queues, nested flows, both failure policies, retrying,
-  removing and stalling children and parents, and many changes to one flow at once.
-- `QueueWorkflowEngine`: 1,660 tests in 15 files under `packages/effect-queue/test/workflow`, each scenario on memory, BunRedis, NodeRedis
-  and Postgres unless it needs `TestClock` or a fault hook (memory only). The scenarios were taken from two
-  catalogues: Temporal's TypeScript SDK tests (v1.27.0, about 160 scenarios that have a counterpart here) and
-  Effect's durable-engine tests beyond the file we run verbatim (`ClusterWorkflowEngine.test.ts`, the Cloudflare
-  engine's, and the node cluster integration tests, about 110 cases), plus what neither covers (retention, crash
-  takeover, one run at a time, compensation order, double completion, concurrent starts).
-
-  | File                             | Tests | What it covers                                                                                                                                          |
-  | -------------------------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-  | `queue-workflow-engine*.spec.ts` | 121   | The end-to-end scenarios, a six-hour sleep under `TestClock`, a store outage mid-run.                                                                   |
-  | `workflow-start.spec.ts`         | 173   | Starting, idempotency, concurrent starts, clients, waiting and polling, retention, replay from stored state, `WorkflowProxy`.                           |
-  | `workflow-activity.spec.ts`      | 145   | Results and errors of every shape through the store, defects, concurrency, `Activity.retry`, `Activity.raceAll`.                                        |
-  | `workflow-timer.spec.ts`         | 152   | Deadlines, rounding, the in-memory threshold, many timers, timers that outlive their execution, exact wake times under `TestClock`.                     |
-  | `workflow-deferred.spec.ts`      | 221   | Completion by token, first completion wins, `into`, `raceAll`, and the windows around a suspension being stored (with fault hooks).                     |
-  | `workflow-child.spec.ts`         | 143   | Awaited, discarded and detached children, fan-out, shared children, failures, interrupt cascade, the parent's note of its children.                     |
-  | `workflow-interrupt.spec.ts`     | 134   | Interrupt at every point (before the first run, in an activity, a timer, a child, cleanup), `interruptUnsafe`, compensation order and failures.         |
-  | `workflow-failure.spec.ts`       | 128   | Typed failures, defects and their retries, `SuspendOnFailure` and resume, finalizers and scopes at each suspension and at completion.                   |
-  | `workflow-recovery.spec.ts`      | 164   | Graceful stop, crash, lost locks, takeover, three competing processes, rolling restart, concurrency limits.                                             |
-  | `workflow-store-failure.spec.ts` | 168   | Every kind of write failing once before and once after it happens; read outages inside a run and for an outside caller.                                 |
-  | `workflow-durable-queue.spec.ts` | 35    | `DurableQueue` with `PersistedQueue` on its memory, Redis and SQL stores.                                                                               |
-  | `workflow-job-step.spec.ts`      | 46    | Steps as jobs: results, job and workflow retries, groups, concurrent steps, a stopped process, interrupts, retention, races, lost replies of the store. |
-  | `workflow-list.spec.ts`          | 12    | Listing in every status, by workflow, from a cursor, over several pages.                                                                                |
-  | `workflow-observability.spec.ts` | 18    | Log annotations, spans, trace context on the engine's jobs, job metrics.                                                                                |
-
-  Writing them found 18 defects, all fixed. Each has a test now, and all but one of those tests were seen failing
-  before the fix (the exception is the parent that still started a child, where a test that pinned the old
-  behaviour was replaced):
-  - a store outage as a run ended was recorded as the workflow's failure;
-  - with `CaptureDefects` off, compensations and finalizers ran once per retried try;
-  - a compensation that slept durably during an interrupt was cut short;
-  - a timer outlived its execution's retention and shortened, or ended at once, the same sleep of the next
-    execution of that payload;
-  - a typed error of `null` came back as `undefined` on replay and failed to decode;
-  - a deferred that died with an `Error` reached the workflow as a schema error;
-  - a workflow saw a defect's class on the run that hit it and not on replays;
-  - the name limit applied to the state key, so a 255-character activity name was rejected (and a 244-character
-    one at its tenth retry);
-  - a deferred completed from another process did not reach a busy run: a race against `Effect.never` never ended;
-  - a preempt computed for one run could land on its replacement and leave it suspended with nothing to wake it;
-  - on memory, a run's own completion of a deferred asked for a needless replay;
-  - a sleep beside an awaited deferred could miss its timer until a later run;
-  - a parent being interrupted still started a new child;
-  - a final result whose write was applied but whose answer was lost never woke the parents;
-  - a "suspended, run again" write whose answer was lost dropped the pending run;
-  - a run that had been taken over still compensated when it failed;
-  - the jobs the engine adds carried no trace context;
-  - in `JobWorker`: a worker that claimed again a job it had lost never interrupted the earlier handler, which
-    kept its slot, and whose end stopped the new claim's lock from being renewed.
-
-  Left as they are, and documented in the package README: timers are not cancelled; a child started inside an activity is
-  not interrupted with its parent; there is no rule between wake-ups due together; a process that lacks a workflow
-  can keep winning the claim for its run on memory.
-
-- Effect's own engine tests (`WorkflowEngine.test.ts` and `DurableQueue.test.ts` at 4.2.0, 51 tests) are copied
-  unchanged into `packages/effect-queue/test/upstream` and run on this engine, over the memory backend, in every `bun run test`: **44 pass,
-  6 are expected failures, 1 is skipped by Effect itself under Bun**; Effect's in-memory engine passes 50 and skips
-  the same one (`bun run test:upstream:baseline`). The six, all differences this engine chose:
-
-  | Test (`layerMemory …`)                                                      | Why it fails here                                                                                                                                       |
-  | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-  | closes finalizers registered before suspension                              | A suspended run's finalizers are skipped, not kept for completion.                                                                                      |
-  | closes every suspended run scope and wakes its parent when a finalizer dies | Same: the suspended run's dying finalizer never runs.                                                                                                   |
-  | does not wake a caller from a run that died before a resume                 | Expects the first run's defect to reach the caller at once; here the run is retried.                                                                    |
-  | defers finalizers of a replay after a defect until completion               | Same, and kept finalizers.                                                                                                                              |
-  | runs compensations when the engine is shut down                             | Shutdown hands the run to another process and compensates nothing.                                                                                      |
-  | reruns an activity interrupted by replay preemption                         | Waits for a third run that only a timer's wake landing inside the replay's activity causes; the replay here reads the stored timer and finishes in two. |
-
-- `packages/effect-queue/examples/email/main.ts` runs end to end on Redis, inline and sandboxed. `packages/effect-queue/examples/order/main.ts` runs a workflow
-  on Redis, and carries on after being killed mid-wait and started again.
-
-The suite was written against BullMQ 6.3.15's tests for every behaviour the two libraries share. It found six bugs,
-all fixed with regression tests:
-
-- a handler that throws before returning its Effect was never settled, and sat until its lock expired;
-- a scheduler `payload` function that throws killed the scheduler;
-- a `NaN` delay or timeout was read as zero;
-- a schedule with neither `cron` nor `every` was not rejected up front;
-- a sandboxed handler's invalid result was retried instead of failing at once;
-- on Redis, the finish order of jobs wrapped once per thousand finishes.
-
-A second pass closed what the first left open, again with regression tests:
-
-- a Bun sandbox thread that exits (`process.exit`) kept its pool slot, so every later job on it hung. Effect's
-  `BunWorker` only listens for `error`; `Sandbox.layerPool` now re-emits the thread's `close` as an `error`, and the
-  pool replaces the thread as it does on Node;
-- queue names were not validated: an empty name worked, and on Redis `a}:job:{x` shared keys with queue `a`;
-- on Postgres, a NUL character in a custom `jobId` failed the dispatch, and one in a failure reason made the job
-  impossible to settle, so it ended up stalled. Ids with NUL are rejected on every backend, ids and names are capped
-  below the Postgres index row limit, and Postgres stores a NUL in a reason as U+FFFD;
-- an event stream failed when its connection dropped. Redis and Postgres streams now reconnect and resume from
-  their cursor, and every backend rejects an `after` that is not an event id;
-- `getJobs` order differed between backends for active jobs and for delayed jobs due at the same millisecond (the
-  memory backend ignored priority there). All three now agree; the order is in the `QueueBackend` doc comment.
-
-`failedReason` staying on a job that later completes was left as it is: BullMQ behaves the same, and it is now
-documented.
-
-Before that, an independent review found nine bugs, all fixed with regression tests. Most came from one root cause: a Redis script
-that errors partway is not rolled back, and some numeric options reached integer-only commands unvalidated. The
-defences:
-
-- validate at the edges;
-- round every number at the Redis boundary;
-- retry transient settlement failures while the lock is still renewed;
-- keep finish order for jobs finishing in the same millisecond;
-- wake idle workers when delayed work arrives.
+- **One conformance suite defines a backend.** `test/backend/backend.conformance.ts` runs unchanged on memory, Redis over
+  BunRedis and NodeRedis, and Postgres with and without `LISTEN`. A new store has to pass it. What only one store has
+  (key layout, transactional dispatch, dropped connections, schema upgrades) has a spec of its own next to it.
+- **Queue and workflow scenarios run on every backend**, except those that need `TestClock` or an injected store failure,
+  which run on memory.
+- **Scenarios come from the tests of mature systems.** The queue's from BullMQ 6.3.15, for every behaviour the two
+  share. The workflow engine's from Temporal's TypeScript SDK (v1.27.0) and Effect's own durable engines, plus what
+  those leave out: retention, a host taking over after a crash, one run at a time, compensation order, and a store that
+  fails before or after each write.
+- **Effect's own engine tests run on this engine**, unchanged. Six fail on purpose, because they pin the behaviour of a
+  single process; `test/upstream/README.md` and the list it points to say which and why.
+- **Failures seen once become a test.** Most early bugs had one of two causes, and these are the defences: a Redis script
+  that errors partway is not rolled back, so options are validated at the edges and numbers rounded before they reach
+  one; and a write can be applied while its answer is lost, so everything that is retried recognises its own work.
 
 ## The workflow engine across hosts (2026-12-22)
 
-`bun run bench:workflow`, results in `packages/effect-queue/bench/result/workflow-2026-12-22.md`. Every host is a container with one CPU and
-its own network stack, so faults between hosts are real, but they share one machine, disk and kernel: the throughput
+`bun run bench:workflow`, results in `packages/effect-queue/bench/result/workflow-2026-12-22.md`. Every host is a
+container with one CPU and its own network stack, so faults between hosts are real, but they share one machine, disk and kernel: the throughput
 is not that of a real cluster.
 
 **Losing a host.** Three hosts, 1,000 executions of four activities and a sleep; one host is killed, frozen for 9 s or
@@ -484,5 +351,6 @@ What it showed:
 
 Not measured: hosts on different machines, and runs of more than half a minute.
 
-Next: packaging. The packages ship `.ts` source and are not published. Every feature planned for the library itself is
-built.
+## Next
+
+Packaging. The packages ship `.ts` source and are not published.

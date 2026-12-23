@@ -27,11 +27,11 @@ Conventions that lint and the type checker do not enforce.
 - **Declare top-level functions with `function`**, not `const x = () =>`.
 - **`Effect.gen` for doing, `pipe` for building.**
 - **The library (`packages/effect-queue`) imports only `effect`.** An adapter for a framework is a package of its own
-  that imports the library through its public entry points. Platform packages (`@effect/platform-bun`, `@effect/platform-node`) are for
-  tests and examples. Anything platform-specific reaches the library as a layer: `Redis.Redis`,
-  `Worker.WorkerPlatform`, `WorkerRunner.WorkerRunnerPlatform`.
+  that imports the library through its public entry points. Platform packages (`@effect/platform-bun`,
+  `@effect/platform-node`) are for tests and examples. Anything platform-specific reaches the library as a layer:
+  `Redis.Redis`, `Worker.WorkerPlatform`, `WorkerRunner.WorkerRunnerPlatform`.
 - **Bound every fan-out**: `Effect.forEach` with `concurrency` wherever a list has unknown length.
-- **Read the source of Effect for the installed version** before relying on an API (see `~/.claude/CLAUDE.md`).
+- **Read the source of Effect for the installed version** before relying on an API.
 
 ## Backends
 
@@ -65,5 +65,5 @@ Conventions that lint and the type checker do not enforce.
   (hundreds of milliseconds) wherever a test does measure an interval. Workflow test files run in parallel, so a
   test there must also hold when two things happen in either order. The other files run one at a time because some
   of their tests still measure short intervals.
-- **Effect's own tests are not ours to edit.** `packages/effect-queue/test/upstream/effect` is a verbatim copy; what differs here is listed,
-  with reasons, in `packages/effect-queue/test/upstream/upstream-suite.util.ts`.
+- **Effect's own tests are not ours to edit.** `packages/effect-queue/test/upstream/effect` is a verbatim copy;
+  what differs here is listed, with reasons, in `packages/effect-queue/test/upstream/upstream-suite.util.ts`.

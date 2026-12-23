@@ -1,7 +1,7 @@
 import { recommended as effectRecommended } from '@effect/tsgo/oxlint-presets';
 import { defineConfig } from 'oxlint';
 
-// Effect's recommended rules, plus the rules of this repo.
+// Effect's recommended rules, plus this repo's own.
 export default defineConfig({
   extends: [effectRecommended],
   plugins: ['typescript', 'import', 'unicorn', 'oxc'],

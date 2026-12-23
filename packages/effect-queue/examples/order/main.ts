@@ -1,14 +1,17 @@
-// A durable workflow on Redis: an order that charges, waits, is packed by someone else, and ships.
+// A durable workflow on Redis: an order that charges, waits, is packed by someone else, ships, and
+// sends its email as a job on another queue.
 //
-//   bun run redis:up
+//   bun run services:up
 //   bun examples/order/main.ts
 //
 // Stop it with Ctrl-C while the order waits and start it again: the order carries on where it was.
 import { BunRedis, BunRuntime } from '@effect/platform-bun';
 import { Effect, Layer, Option, Schedule } from 'effect';
 import { DurableDeferred } from 'effect/workflow';
+import { JobWorker } from '../../src/index.ts';
 import { RedisBackend } from '../../src/redis.ts';
 import { QueueWorkflowEngine } from '../../src/workflow.ts';
+import { EmailQueue, sendEmail } from '../email/email.queue.ts';
 import { OrderWorkflow, OrderWorkflowLive, Packed } from './order.workflow.ts';
 
 const REDIS_URL = process.env['REDIS_URL'] ?? 'redis://localhost:56390';
@@ -16,9 +19,13 @@ const REDIS_URL = process.env['REDIS_URL'] ?? 'redis://localhost:56390';
 // Swap RedisBackend for PostgresBackend, or for MemoryBackend.layer in tests: the workflow does not change.
 const Backend = RedisBackend.layer().pipe(Layer.provide(BunRedis.layer({ url: REDIS_URL })));
 
-// The engine, and the workflows this process runs. A process that only starts or signals workflows provides the
+// The engine, the workflows this process runs, and a worker for the emails they send. A process that only starts or signals workflows provides the
 // engine alone.
-const Workflows = OrderWorkflowLive.pipe(Layer.provideMerge(QueueWorkflowEngine.layer()), Layer.provide(Backend));
+const Workflows = OrderWorkflowLive.pipe(
+  Layer.merge(JobWorker.layer(EmailQueue, sendEmail)),
+  Layer.provideMerge(QueueWorkflowEngine.layer()),
+  Layer.provide(Backend),
+);
 
 const program = Effect.gen(function* () {
   const order = { orderId: process.argv[2] ?? 'order-1', email: 'ada@example.com', amount: 120 };

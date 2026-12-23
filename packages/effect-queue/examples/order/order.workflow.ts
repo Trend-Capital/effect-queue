@@ -1,5 +1,7 @@
 import { Duration, Effect, Schema } from 'effect';
 import { Activity, DurableClock, DurableDeferred, Workflow } from 'effect/workflow';
+import { JobStep } from '../../src/workflow.ts';
+import { EmailQueue } from '../email/email.queue.ts';
 
 export class PaymentDeclined extends Schema.TaggedError<PaymentDeclined, { readonly brand: unique symbol }>()(
   'PaymentDeclined',
@@ -12,7 +14,7 @@ export class PaymentDeclined extends Schema.TaggedError<PaymentDeclined, { reado
 export const OrderWorkflow = Workflow.make('Order', {
   payload: { orderId: Schema.String, email: Schema.String, amount: Schema.Finite },
   success: Schema.Struct({ trackingCode: Schema.String }),
-  error: PaymentDeclined,
+  error: Schema.Union([PaymentDeclined, JobStep.JobStepError]),
   // Executing the same order twice is one execution: the second call gets the first one's result.
   idempotencyKey: ({ orderId }) => orderId,
 });
@@ -56,6 +58,12 @@ export const OrderWorkflowLive = OrderWorkflow.toLayer(({ amount, email, orderId
         yield* Effect.log(`Shipping ${weightGrams} g for ${chargeId}`);
         return `track_${orderId}`;
       }),
+    });
+
+    // A job on the queue that sends every email of the app, with that queue's workers, rate limit and retries.
+    yield* JobStep.run(EmailQueue, {
+      name: 'confirmation',
+      payload: { to: email, subject: `Your parcel is on its way: ${trackingCode}` },
     });
     return { trackingCode };
   }),

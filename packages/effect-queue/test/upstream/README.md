@@ -19,6 +19,6 @@ the suite, as does any other test that stops passing.
 `bun run test:upstream:baseline` runs the same files on Effect's own engine, to tell a difference of this engine from
 a test that does not pass in this setup at all. One test is skipped by Effect itself under Bun.
 
-The files are outside lint, Prettier and type checking. To update them, copy the three files again from the Effect
+The files are outside lint, formatting and type checking. To update them, copy the three files again from the Effect
 version the project installs and run both scripts; the plugin throws if a file no longer has the import or a test
 name it rewrites.

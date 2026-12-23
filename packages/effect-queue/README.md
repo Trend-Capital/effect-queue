@@ -19,13 +19,13 @@ bun add effect-queue effect @effect/platform-bun
 
 ### Entry points
 
-| Import                  | Exports                                                                                                         | Loads                          |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------ |
-| `effect-queue`          | `JobQueue`, `JobType`, `JobWorker`, `JobScheduler`, `JobMetric`, `MemoryBackend`, `QueueBackend`, errors, types | `effect`, `effect/http`        |
-| `effect-queue/redis`    | `RedisBackend`                                                                                                  | `effect/persistence`           |
-| `effect-queue/postgres` | `PostgresBackend`, `PostgresBackendOptions`                                                                     | `effect/sql`                   |
-| `effect-queue/sandbox`  | `Sandbox`, `SandboxError`                                                                                       | `effect/rpc`, `effect/workers` |
-| `effect-queue/workflow` | `QueueWorkflowEngine`, `QueueWorkflowEngineOptions`                                                             | `effect/workflow`              |
+| Import                  | Exports                                                                                                                    | Loads                          |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| `effect-queue`          | `JobQueue`, `JobType`, `JobFlow`, `JobWorker`, `JobScheduler`, `JobMetric`, `MemoryBackend`, `QueueBackend`, errors, types | `effect`, `effect/http`        |
+| `effect-queue/redis`    | `RedisBackend`                                                                                                             | `effect/persistence`           |
+| `effect-queue/postgres` | `PostgresBackend`, `PostgresBackendOptions`                                                                                | `effect/sql`                   |
+| `effect-queue/sandbox`  | `Sandbox`, `SandboxError`                                                                                                  | `effect/rpc`, `effect/workers` |
+| `effect-queue/workflow` | `QueueWorkflowEngine`, `JobStep`, types                                                                                    | `effect/workflow`              |
 
 The root never imports a subpath, so an app on `MemoryBackend` alone never loads or type checks the Redis, Postgres,
 sandbox or workflow code.
@@ -53,22 +53,20 @@ otherwise. A custom `jobId` is 1 to 512 characters and may not contain a NUL cha
 ## Dispatch
 
 ```ts
-const { id, isDuplicate } =
-  yield *
-  EmailQueue.dispatch(
-    { to: 'ada@example.com', subject: 'Welcome' },
-    {
-      jobId: 'welcome:ada', // optional; dispatching an existing id is a no-op
-      delay: '10 minutes',
-      priority: 0, // integer in [0, 2^21 - 1]; lower runs first
-      attempts: 3,
-      backoff: { type: 'exponential', delay: 1_000, maxDelay: 60_000, jitter: 0.25 },
-      removeOnComplete: { count: 1_000 },
-      removeOnFail: { age: 7 * 24 * 3_600_000 },
-    },
-  );
+const { id, isDuplicate } = yield* EmailQueue.dispatch(
+  { to: 'ada@example.com', subject: 'Welcome' },
+  {
+    jobId: 'welcome:ada', // optional; dispatching an existing id is a no-op
+    delay: '10 minutes',
+    priority: 0, // integer in [0, 2^21 - 1]; lower runs first
+    attempts: 3,
+    backoff: { type: 'exponential', delay: 1_000, maxDelay: 60_000, jitter: 0.25 },
+    removeOnComplete: { count: 1_000 },
+    removeOnFail: { age: 7 * 24 * 3_600_000 },
+  },
+);
 
-yield * EmailQueue.dispatchMany(users.map((user) => ({ payload: { to: user.email, subject: 'Hi' } }))); // atomic
+yield* EmailQueue.dispatchMany(users.map((user) => ({ payload: { to: user.email, subject: 'Hi' } }))); // atomic
 ```
 
 ### Deduplication
@@ -76,7 +74,7 @@ yield * EmailQueue.dispatchMany(users.map((user) => ({ payload: { to: user.email
 Give dispatches a key, and those that share it become one job while a job holds the key:
 
 ```ts
-yield * SyncQueue.dispatch({ userId }, { deduplication: { id: `sync-${userId}`, mode: 'keep-last' } });
+yield* SyncQueue.dispatch({ userId }, { deduplication: { id: `sync-${userId}`, mode: 'keep-last' } });
 ```
 
 | `mode`                       | The key is held                            | A dispatch meanwhile                                                                           |
@@ -185,7 +183,7 @@ const ClickCheck = JobType.define({ name: 'click-check', payload: Schema.Struct(
 
 const Work = JobQueue.group({ name: 'work', jobs: [LeadProcess, ClickCheck], defaults: { priority: 500 } });
 
-yield * Work.dispatch(LeadProcess, { leadId: 1 }, { jobId: 'lead-1' });
+yield* Work.dispatch(LeadProcess, { leadId: 1 }, { jobId: 'lead-1' });
 
 const Worker = JobWorker.layerGroup(
   Work,
@@ -216,20 +214,19 @@ const Worker = JobWorker.layerGroup(
 ```ts
 import { JobFlow } from 'effect-queue';
 
-yield *
-  JobFlow.dispatch(
-    JobFlow.job(
-      ReportQueue,
-      { month: '2026-12' },
-      {
-        options: { jobId: 'report:2026-12' }, // any dispatch option except deduplication
-        children: [
-          JobFlow.job(ExportQueue, { table: 'orders' }),
-          JobFlow.job(ExportQueue, { table: 'refunds' }, { onFailure: 'ignore' }),
-        ],
-      },
-    ),
-  );
+yield* JobFlow.dispatch(
+  JobFlow.job(
+    ReportQueue,
+    { month: '2026-12' },
+    {
+      options: { jobId: 'report:2026-12' }, // any dispatch option except deduplication
+      children: [
+        JobFlow.job(ExportQueue, { table: 'orders' }),
+        JobFlow.job(ExportQueue, { table: 'refunds' }, { onFailure: 'ignore' }),
+      ],
+    },
+  ),
+);
 
 const handleReport = (job: JobContext<Report>) =>
   Effect.gen(function* () {
@@ -281,17 +278,17 @@ The sandbox behaves like an inline handler:
 ## Inspect and control
 
 ```ts
-yield * EmailQueue.getJob(id); // Option<Job>: decoded payload and result, state, attempts, timestamps, progress
-yield * EmailQueue.getJobs(JobState.FAILED, { offset: 0, limit: 50 });
-yield * EmailQueue.getCounts(); // { waiting, delayed, active, completed, failed, 'waiting-children' }
-yield * EmailQueue.retryJob(id); // failed -> waiting, attempts reset
-yield * EmailQueue.remove(id); // any state but active
-yield * EmailQueue.pause(); // and resume(), isPaused()
-yield * EmailQueue.events().pipe(Stream.runForEach(Effect.log)); // added, active, progress, completed, failed, ...
+yield* EmailQueue.getJob(id); // Option<Job>: decoded payload and result, state, attempts, timestamps, progress
+yield* EmailQueue.getJobs(JobState.FAILED, { offset: 0, limit: 50 });
+yield* EmailQueue.getCounts(); // { waiting, delayed, active, completed, failed, 'waiting-children' }
+yield* EmailQueue.retryJob(id); // failed -> waiting, attempts reset
+yield* EmailQueue.remove(id); // any state but active
+yield* EmailQueue.pause(); // and resume(), isPaused()
+yield* EmailQueue.events().pipe(Stream.runForEach(Effect.log)); // added, active, progress, completed, failed, ...
 ```
 
-- `getJobs` order: waiting (and waiting-children) in the order jobs will be claimed, delayed by due time, active by claim time (oldest first),
-  completed and failed newest first. Every backend returns the same order.
+- `getJobs` order: waiting (and waiting-children) in the order jobs will be claimed, delayed by due time, active by
+  claim time (oldest first), completed and failed newest first. Every backend returns the same order.
 - `failedReason` is the reason of the job's latest failed or released attempt. It stays on a job that later completes,
   so a completed job with `attemptsMade` above 1 still shows what its retries were for.
 - An `events()` stream that loses its connection logs the error, reconnects and resumes after the last event it
@@ -406,16 +403,16 @@ const Workflows = OrderWorkflowLive.pipe(Layer.provideMerge(QueueWorkflowEngine.
 ```
 
 ```ts
-const { trackingCode } = yield * OrderWorkflow.execute({ orderId: 'o-1', amount: 120 }); // waits for the result
-const executionId = yield * OrderWorkflow.execute({ orderId: 'o-2', amount: 80 }, { discard: true }); // returns at once
+const { trackingCode } = yield* OrderWorkflow.execute({ orderId: 'o-1', amount: 120 }); // waits for the result
+const executionId = yield* OrderWorkflow.execute({ orderId: 'o-2', amount: 80 }, { discard: true }); // returns at once
 
-yield * OrderWorkflow.poll(executionId); // Option of Suspended or Complete
-yield * OrderWorkflow.interrupt(executionId); // runs its compensations
-yield * OrderWorkflow.resume(executionId);
+yield* OrderWorkflow.poll(executionId); // Option of Suspended or Complete
+yield* OrderWorkflow.interrupt(executionId); // runs its compensations
+yield* OrderWorkflow.resume(executionId);
 
 // From anywhere that holds the token: a webhook, another service.
 const token = DurableDeferred.tokenFromExecutionId(Packed, { workflow: OrderWorkflow, executionId });
-yield * DurableDeferred.succeed(Packed, { token, value: { weightGrams: 450 } });
+yield* DurableDeferred.succeed(Packed, { token, value: { weightGrams: 450 } });
 ```
 
 The rest of `effect/workflow` is used as documented there, and is covered by this repo's tests: `Activity.retry` and
@@ -467,21 +464,19 @@ takes a queue or a job type of a group (`Work.producer(LeadProcess)`), and retur
 - Steps run together with `Effect.all(..., { concurrency: 'unbounded' })` are all dispatched before the workflow suspends.
 - Interrupting the workflow does not stop the job, and retrying a failed job by hand does not change what the workflow
   got.
-- The job is stored together with one on the engine's queue that waits for it (a [flow](#flows-a-job-that-waits-for-other-jobs)). That one shows up as
-  `waiting-children` in the engine's counts.
+- The job is stored together with one on the engine's queue that waits for it (a
+  [flow](#flows-a-job-that-waits-for-other-jobs)). That one shows up as `waiting-children` in the engine's counts.
 
 **Listing executions.** `QueueWorkflowEngine.listExecutions` streams an engine's executions, newest first. It reads a
 page at a time as the stream is consumed and needs only the backend, so an admin process can call it without the
 engine:
 
 ```ts
-const latest =
-  yield *
-  QueueWorkflowEngine.listExecutions({ workflow: OrderWorkflow }).pipe(
-    Stream.filter((execution) => execution.status === 'failed'),
-    Stream.take(20),
-    Stream.runCollect,
-  );
+const latest = yield* QueueWorkflowEngine.listExecutions({ workflow: OrderWorkflow }).pipe(
+  Stream.filter((execution) => execution.status === 'failed'),
+  Stream.take(20),
+  Stream.runCollect,
+);
 // [{ workflowName, executionId, status: 'failed', startedAt, cursor }, ...]
 ```
 
@@ -556,16 +551,14 @@ for. They are listed with reasons in `test/upstream/upstream-suite.util.ts`.
 The engine is built on four `QueueBackend` methods that any code can use to remember something between jobs:
 
 ```ts
-const backend = yield * QueueBackend;
-const [entry] = yield * backend.getState('email-send', 'campaign-42', ['cursor']); // { value, version } | undefined
-const isWritten =
-  yield *
-  backend.putState('email-send', 'campaign-42', {
-    writes: [{ key: 'cursor', value: '1500', ifVersion: entry?.version ?? 0 }], // only if nobody wrote since
-    jobs: [nextBatchJob], // added in the same atomic step, or not at all
-  });
-const page = yield * backend.listState('email-send', { key: 'cursor', prefix: 'campaign-', limit: 50 });
-yield * backend.removeState('email-send', 'campaign-42');
+const backend = yield* QueueBackend;
+const [entry] = yield* backend.getState('email-send', 'campaign-42', ['cursor']); // { value, version } | undefined
+const isWritten = yield* backend.putState('email-send', 'campaign-42', {
+  writes: [{ key: 'cursor', value: '1500', ifVersion: entry?.version ?? 0 }], // only if nobody wrote since
+  jobs: [nextBatchJob], // added in the same atomic step, or not at all
+});
+const page = yield* backend.listState('email-send', { key: 'cursor', prefix: 'campaign-', limit: 50 });
+yield* backend.removeState('email-send', 'campaign-42');
 ```
 
 Values are strings in named groups under a queue. A write with `ifVersion` only happens while the key is at that
@@ -626,13 +619,12 @@ const Backend = PostgresBackend.layer().pipe(Layer.provide(PgClient.layer({ url:
 and workers are only woken on commit. This is the transactional outbox, with no outbox table.
 
 ```ts
-yield *
-  sql.withTransaction(
-    Effect.gen(function* () {
-      yield* sql`INSERT INTO users ${sql.insert(user)}`;
-      yield* EmailQueue.dispatch({ to: user.email, subject: 'Welcome' }); // only if the insert commits
-    }),
-  );
+yield* sql.withTransaction(
+  Effect.gen(function* () {
+    yield* sql`INSERT INTO users ${sql.insert(user)}`;
+    yield* EmailQueue.dispatch({ to: user.email, subject: 'Welcome' }); // only if the insert commits
+  }),
+);
 ```
 
 - Use the same `SqlClient` the backend was built from.
@@ -654,6 +646,8 @@ yield *
 
 ## Known limitations
 
+- **No Redis Cluster.** Bun's Redis client has no support for it, and a flow's script touches the keys of several queues.
+- **Sandboxed handlers do not support groups.** A queue with several job types runs its handlers inline.
 - **Workflow executions are listed, not searched.** There is no index by status, payload or time.
 - **Another store needs a backend of its own.** The `QueueBackend` interface and its conformance suite
   (`test/backend/backend.conformance.ts`) are the contract it has to meet.
@@ -662,7 +656,7 @@ yield *
 
 ```sh
 bun install
-bun run redis:up   # Redis 7 on localhost:56390 and Postgres 17 on localhost:56391 for the e2e tests
+bun run services:up   # Redis 7 on localhost:56390 and Postgres 17 on localhost:56391 for the e2e tests
 bun run test       # Vitest on Bun, about 6 minutes: unit, backend conformance (memory, BunRedis, NodeRedis, Postgres),
                    # worker, scheduler, sandbox (one file at a time), workflow (files in parallel), and Effect's
                    # own engine tests
@@ -672,6 +666,7 @@ bun run test:upstream:baseline  # the same tests on Effect's in-memory engine
 bun run lint && bun run typecheck && bun run format:check
 bun run bench:workflow          # the workflow engine across hosts (containers), with faults and under load
 bun packages/effect-queue/examples/email/main.ts [--sandbox]
+bun packages/effect-queue/examples/report/main.ts          # a flow: a job that waits for others
 bun packages/effect-queue/examples/order/main.ts           # a durable workflow; stop it mid-way and start it again
 ```
 

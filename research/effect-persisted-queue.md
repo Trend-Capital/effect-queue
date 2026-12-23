@@ -305,7 +305,7 @@ Other Redis behaviour:
 
 ## 9. Minimal working example (Bun 1.4.4 + effect 4.0.5, in-memory). Ran successfully
 
-I ran this as `bun pq.ts` from `.scratch/`. It also type-checked with the project's `tsc` 7.0.2 (`--strict --noUncheckedIndexedAccess`, bundler resolution, no errors). The scratch dir has been deleted.
+I ran this as `bun pq.ts` from a scratch directory in this repo. It also type-checked with the project's `tsc` 7.0.2 (`--strict --noUncheckedIndexedAccess`, bundler resolution, no errors). The scratch dir has been deleted.
 
 ```ts
 import { Effect, Layer, Schedule, Schema } from "effect"

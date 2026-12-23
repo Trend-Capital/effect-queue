@@ -19,8 +19,8 @@
     "format:check": "oxfmt --check",
     "bench:stress": "bun run --cwd packages/effect-queue bench:stress",
     "bench:workflow": "bun run --cwd packages/effect-queue bench:workflow",
-    "redis:up": "docker compose up -d --wait",
-    "redis:down": "docker compose down",
+    "services:up": "docker compose up -d --wait",
+    "services:down": "docker compose down",
     "prepare": "effect-tsgo patch --typescript --oxlint"
   },
   "devDependencies": {

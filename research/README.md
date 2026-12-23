@@ -22,7 +22,8 @@ DurableQueue, Redis and Workers files were written against 4.0.5. Read them toge
 with `effect-4.0.5-vs-4.1.3.md`. Their architecture descriptions still hold, but
 several bugs they describe are fixed, and `Redis.reserve` / `deduplicate` now exist.
 
-Source trees (read-only): `~/reference-repos/Effect-TS/effect-4.2.0` (current), `~/reference-repos/Effect-TS/effect-4.1.5`,
+Source trees: checkouts of the libraries on the machine these files were written on, one per version, under
+`~/reference-repos`. A cited path is relative to the repository named by its folder. They were `~/reference-repos/Effect-TS/effect-4.2.0` (current), `~/reference-repos/Effect-TS/effect-4.1.5`,
 `~/reference-repos/Effect-TS/effect-4.1.3` (what the 4.1.3 files cite),
 `~/reference-repos/Effect-TS/effect-4.0.5`, `~/reference-repos/oven-sh/bun`.
 

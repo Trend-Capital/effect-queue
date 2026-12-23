@@ -82,6 +82,7 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
   const removeScript = redis.eval(Lua.remove);
   const retryJobScript = redis.eval(Lua.retryJob);
   const obliterateScript = redis.eval(Lua.obliterate);
+  const getStateGroupScript = redis.eval(Lua.getStateGroup);
   const putStateScript = redis.eval(Lua.putState);
   const listStateScript = redis.eval(Lua.listState);
   const removeStateScript = redis.eval(Lua.removeState);
@@ -304,6 +305,24 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
               }),
             ),
           ),
+
+    getStateGroup: (queue, group) =>
+      run(getStateGroupScript(prefixOf(queue), group), 'read a state group').pipe(
+        Effect.map((fields) => {
+          const values = new Map<string, string>();
+          const versions = new Map<string, number>();
+          for (let i = 0; i < fields.length; i += 2) {
+            const field = fields[i] ?? '';
+            const content = fields[i + 1] ?? '';
+            if (field.startsWith('d:')) {
+              values.set(field.slice(2), content);
+            } else {
+              versions.set(field.slice(2), Number(content));
+            }
+          }
+          return new Map([...values].map(([key, value]) => [key, { value, version: versions.get(key) ?? 0 }]));
+        }),
+      ),
 
     putState: (queue, group, { jobs = [], writes }) =>
       run(

@@ -222,6 +222,9 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
     compile. The engine's contract has no place for it.
   - Dispatching counts as a running activity (`Workflow.wrapActivityResult`), so a sibling that suspends the run waits
     for it. Otherwise the second of two concurrent steps would only start once the first had finished.
+- **A replay reads its history in one call.** Before a run that is not the first, the engine reads the execution's whole
+  state group and answers finished steps from it. Results never change once stored, so what is found there is right;
+  what is not found is looked for in the store, as it may have been stored since.
 - **A parent does not hold its job while a child runs.** `execute` from inside a workflow registers the parent on the
   child and reports `Suspended`; the child's completion wakes it. So the run worker needs only
   ordinary concurrency.
@@ -241,7 +244,11 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   failure. `ClusterWorkflowEngine` makes the same split (`retryPersistence`, `cluster/ClusterWorkflowEngine.ts:1060`).
 - **Callers wait on runs through the queue's events.** A run ends as a completed job, so one `events()` stream per
   engine tells a caller in any process to look at the store again; this is what makes `execute` return promptly
-  from a client-only process. The caller also re-reads every 5 seconds, so a missed event only delays it.
+  from a client-only process. The caller also looks by itself, after 10 ms and then half as long again each time, up to
+  every 5 seconds. So it waits at most about half as long again as the run took, whatever becomes of the event: on
+  Postgres events are polled every 500 ms, and held back while any long transaction is open on the server. `LISTEN`
+  would not help with the second, and a `NOTIFY` for each finished run would add to the lock that already limits
+  Postgres (see the measurements below).
 - **A run that completes its own deferred asks for no replay.** `DurableDeferred.raceAll` and `into` record their
   result as a deferred of the running execution; treating that like a completion from outside made every such
   workflow replay once more at its next suspension. The wake is skipped only when the caller is the run's own
@@ -316,8 +323,8 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
 ## The workflow engine across hosts (2026-12-22)
 
 `bun run bench:workflow`, results in `packages/effect-queue/bench/result/workflow-2026-12-22.md`. Every host is a
-container with one CPU and its own network stack, so faults between hosts are real, but they share one machine, disk and kernel: the throughput
-is not that of a real cluster.
+container with one CPU and its own network stack, so faults between hosts are real, but they share one machine, disk
+and kernel: the throughput is not that of a real cluster.
 
 **Losing a host.** Three hosts, 1,000 executions of four activities and a sleep; one host is killed, frozen for 9 s or
 cut off the network for 9 s, and another host's clock is an hour fast. In every run each execution completed, and every
@@ -338,10 +345,12 @@ What it showed:
 
 - **Postgres does not scale with hosts.** Commits that call `pg_notify` take one lock for the whole server, held while
   the commit reaches the disk; sampling showed up to 25 commits queued on it.
-- **`execute` is slow to return on Postgres**: p50 263 ms and p99 507 ms at 100 a second, against 4 ms and 8 ms on Redis.
-  Callers wait on `events()`, which polls every 500 ms there.
-- **Replay time grows with the activities**, one read after another: with 1 ms packet delay, 1,000 finished activities
-  take 3.0 s to replay on Redis and 4.8 s on Postgres. Reading an execution's whole state once would remove this.
+- **`execute` was slow to return on Postgres**: p50 262 ms at 100 a second, against 4 ms on Redis, because callers
+  waited for events that are polled every 500 ms. Fixed since: callers also look by themselves, soon at first. Now p50
+  is 13 ms on Postgres, in three pairs of runs, and unchanged on Redis.
+- **Replay time grew with the activities**, one read after another. Fixed since: a replay reads the execution's whole
+  state once. With 1 ms packet delay, replaying 1,000 finished activities went from 3.1 s to 0.08 s on Redis, and from
+  5.0 s to between 0.14 and 0.23 s on Postgres.
 - **A host frozen inside a Postgres claim keeps its transaction open**, and the jobs it was claiming locked, until it
   comes back or Postgres drops the connection. With the default TCP keepalive that can be two hours for a host that
   vanishes. `idle_in_transaction_session_timeout` on the connection should bound it; not tested.

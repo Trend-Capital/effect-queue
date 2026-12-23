@@ -2063,6 +2063,31 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expect(yield* read(queue, 'g', 'missing', 'a')).toEqual([undefined, { value: '1', version: 1 }]);
         }));
 
+      test('reads every key of a group at once, and none of another', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          expect([...(yield* backend.getStateGroup(queue, 'g'))]).toEqual([]);
+          yield* backend.putState(queue, 'g', {
+            writes: Array.from({ length: 300 }, (_, i) => ({ key: `k/${i}`, value: `é${i}` })),
+          });
+          yield* backend.putState(queue, 'g', {
+            writes: [
+              { key: 'k/7', value: '' },
+              { key: 'v:d:', value: 'odd name' },
+            ],
+          });
+          yield* backend.putState(queue, 'g2', { writes: [{ key: 'other', value: '1' }] });
+          const entries = yield* backend.getStateGroup(queue, 'g');
+          expect(entries.size).toBe(301);
+          expect(entries.get('k/299')).toEqual({ value: 'é299', version: 1 });
+          expect(entries.get('k/7')).toEqual({ value: '', version: 2 });
+          expect(entries.get('v:d:')).toEqual({ value: 'odd name', version: 1 });
+          // What was read does not change with the group.
+          yield* backend.removeState(queue, 'g');
+          expect(entries.size).toBe(301);
+          expect((yield* backend.getStateGroup(queue, 'g')).size).toBe(0);
+        }));
+
       test("writes several keys at once and counts each key's writes", (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;

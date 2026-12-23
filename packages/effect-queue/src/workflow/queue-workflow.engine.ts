@@ -170,6 +170,12 @@ type LocalRun = {
   readonly activityAwaits: Map<string, number>;
   /** Deferred names the run looked for and did not find. One of them completing elsewhere must cut the run short. */
   readonly pending: Set<string>;
+  /**
+   * What the execution had stored when the run began, read in one call, so that a replay does not ask the store for
+   * each step it repeats. A step's result never changes, so one found here is right; one that is not may have been
+   * stored since, and is looked for in the store.
+   */
+  readonly history: ReadonlyMap<string, StateEntry>;
 };
 
 /** A job performing an execution's runs in this process. */
@@ -197,7 +203,7 @@ type Change<A> = {
 type Begun =
   | { readonly _tag: 'Skip' }
   | { readonly _tag: 'Complete'; readonly parents: ReadonlyArray<ExecutionRef> }
-  | { readonly _tag: 'Run'; readonly payload: string };
+  | { readonly _tag: 'Run'; readonly payload: string; readonly isReplay: boolean };
 
 type Finished =
   | { readonly _tag: 'Superseded' | 'Done' | 'Rerun' }
@@ -401,6 +407,18 @@ function make(
       return Effect.map(backend.getState(queue.name, group, [EXECUTION_KEY]), ([entry]) =>
         entry === undefined ? undefined : toExecution(entry),
       );
+    }
+
+    /** Reads the result of a step from the run's history or the store. Of a known step nothing else is read. */
+    function readStep(
+      group: string,
+      key: string,
+      ...others: ReadonlyArray<string>
+    ): Effect.Effect<ReadonlyArray<StateEntry | undefined>> {
+      const known = localJobs.get(group)?.run?.history.get(key);
+      return known === undefined
+        ? durably(backend.getState(queue.name, group, [key, ...others]))
+        : Effect.succeed([known]);
     }
 
     /**
@@ -650,12 +668,19 @@ function make(
       job: JobContext<WorkflowJob>,
       local: LocalJob,
       token: string,
+      isReplay: boolean,
     ): Effect.Effect<unknown> =>
       Effect.gen(function* () {
         const group = groupOf(ref.workflowName, ref.executionId);
         const workflow = registration.workflow;
         const instance = WorkflowEngine.WorkflowInstance.initial(workflow, ref.executionId);
-        const run: LocalRun = { instance, fiber: undefined, activityAwaits: new Map(), pending: new Set() };
+        const run: LocalRun = {
+          instance,
+          fiber: undefined,
+          activityAwaits: new Map(),
+          pending: new Set(),
+          history: isReplay ? yield* durably(backend.getStateGroup(queue.name, group)) : new Map(),
+        };
         local.run = run;
         const isRetried = (exit: Exit.Exit<unknown, unknown>): boolean =>
           Exit.isFailure(exit) &&
@@ -778,7 +803,12 @@ function make(
             };
           }
           return {
-            result: { _tag: 'Run', payload: payload.value },
+            result: {
+              _tag: 'Run',
+              payload: payload.value,
+              // The first run of an execution has nothing to read back.
+              isReplay: record.generation > 0 || record.result !== undefined || record.run !== undefined,
+            },
             record: { ...record, wake: undefined, run: token },
           };
         },
@@ -832,8 +862,8 @@ function make(
         if (begun._tag === 'Complete') {
           return yield* wakeParents(begun.parents);
         }
-        for (;;) {
-          const result = yield* runOnce(registration, ref, begun.payload, job, local, token);
+        for (let { isReplay } = begun; ; isReplay = true) {
+          const result = yield* runOnce(registration, ref, begun.payload, job, local, token, isReplay);
           const finished = yield* durably(finishRun(ref, token, result));
           if (finished._tag === 'Complete') {
             return yield* wakeParents(finished.parents);
@@ -942,9 +972,7 @@ function make(
           const callerGroup = caller === undefined ? undefined : groupOf(caller.workflow._tag, caller.executionId);
           const childKey = childKeyOf(group);
           const [noted, callerExecution] =
-            callerGroup === undefined
-              ? []
-              : yield* durably(backend.getState(queue.name, callerGroup, [childKey, EXECUTION_KEY]));
+            callerGroup === undefined ? [] : yield* readStep(callerGroup, childKey, EXECUTION_KEY);
           if (noted !== undefined && (noted.value !== CHILD_STARTED || options.discard)) {
             const known: unknown = noted.value === CHILD_STARTED ? undefined : JSON.parse(noted.value);
             return (options.discard ? undefined : yield* decodeResult(workflow, known)) as never;
@@ -1091,7 +1119,7 @@ function make(
           const instance = yield* WorkflowEngine.WorkflowInstance;
           const group = yield* groupFor(instance.workflow._tag, instance.executionId);
           const key = yield* keyFor('activity', activity.name, (name) => activityKey(name, attempt));
-          const [stored, execution] = yield* durably(backend.getState(queue.name, group, [key, EXECUTION_KEY]));
+          const [stored, execution] = yield* readStep(group, key, EXECUTION_KEY);
           if (stored !== undefined) {
             return new Workflow.Complete({ exit: yield* decodeExit(ActivityExitJson, stored.value) });
           }
@@ -1133,7 +1161,7 @@ function make(
           const instance = yield* WorkflowEngine.WorkflowInstance;
           const group = yield* groupFor(instance.workflow._tag, instance.executionId);
           const key = yield* keyFor('deferred', deferred.name, deferredKey);
-          const [stored] = yield* durably(backend.getState(queue.name, group, [key]));
+          const [stored] = yield* readStep(group, key);
           const pending = localJobs.get(group)?.run?.pending;
           if (stored === undefined) {
             pending?.add(deferred.name);
@@ -1174,7 +1202,7 @@ function make(
           const deferredName = options.clock.deferred.name;
           const key = yield* keyFor('clock', deferredName, deferredKey);
           const delayMs = Duration.toMillis(options.clock.duration);
-          const [fired, execution] = yield* durably(backend.getState(queue.name, group, [key, EXECUTION_KEY]));
+          const [fired, execution] = yield* readStep(group, key, EXECUTION_KEY);
           // An endless sleep needs no timer. Otherwise the job id keeps the first deadline when a replay asks again.
           if (fired !== undefined || execution === undefined || !Number.isFinite(delayMs)) {
             return;
@@ -1204,9 +1232,7 @@ function make(
           const { executionId } = instance;
           const workflowName = instance.workflow._tag;
           const group = yield* groupFor(workflowName, executionId);
-          const [stored, execution] = yield* durably(
-            backend.getState(queue.name, group, [deferredKey(deferredName), EXECUTION_KEY]),
-          );
+          const [stored, execution] = yield* readStep(group, deferredKey(deferredName), EXECUTION_KEY);
           if (stored !== undefined) {
             return Option.some(yield* Effect.orDie(Schema.decodeEffect(StepExitJson)(stored.value)));
           }

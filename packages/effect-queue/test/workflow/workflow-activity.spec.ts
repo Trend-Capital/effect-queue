@@ -17,6 +17,7 @@ import {
   hookedBackend,
   jobIdsOf,
   startProcess,
+  storeDown,
   storedValue,
   withBackend,
 } from './workflow-test.util.ts';
@@ -1610,4 +1611,63 @@ describe('Workflow activities on memory, with the store held back', () => {
     },
     20_000,
   );
+});
+
+describe('Workflow activities on memory, counting the reads of the store', () => {
+  /** A process whose first `outages` reads of a whole group fail, and what it reads of its executions' steps. */
+  const countedProcess = (engine: string, outages: number, names: ReadonlyArray<string>, log: Array<string>) =>
+    Effect.gen(function* () {
+      const reads = { groups: 0, steps: new Array<string>() };
+      const counted = yield* hookedBackend({
+        beforeGetStateGroup: () =>
+          Effect.suspend(() => (reads.groups++ < outages ? Effect.fail(storeDown()) : Effect.void)),
+        beforeGetState: ({ keys }) =>
+          Effect.sync(() => {
+            reads.steps.push(...keys.filter((key) => key.startsWith('activity/')));
+          }),
+      });
+      const app = yield* startProcess(
+        withBackend(
+          engineLayer(
+            engine,
+            Order.toLayer(() =>
+              Effect.gen(function* () {
+                const results = yield* Effect.forEach(names, (name) => step(log, name));
+                yield* DurableDeferred.await(Approved);
+                results.push(yield* step(log, 'last'));
+                return results.join();
+              }),
+            ),
+          ),
+          counted,
+        ),
+      );
+      return { app, reads };
+    });
+
+  for (const outages of [0, 2]) {
+    it.live(
+      `a replay reads every finished activity in one call (${outages} of which fail)`,
+      () =>
+        runTest(
+          MemoryBackend.layer,
+          Effect.gen(function* () {
+            const names = Array.from({ length: 50 }, (_, i) => `step ${i}`);
+            const log: Array<string> = [];
+            const { app, reads } = yield* countedProcess(uniqueQueueName('workflow'), outages, names, log);
+            const executionId = yield* app.run(Order.execute({ id: 'a' }, { discard: true }));
+            yield* awaitResult(app.run(Order.poll(executionId)), 'Suspended');
+            // The first run has nothing to read back.
+            expect(reads.groups).toBe(0);
+            reads.steps.length = 0;
+
+            yield* app.run(approve(Order, executionId, 'grace'));
+            expect(yield* app.run(Order.execute({ id: 'a' }))).toBe([...names, 'last'].join());
+            expect(reads).toEqual({ groups: outages + 1, steps: ['activity/last/1'] });
+            expect(log).toEqual([...names, 'last']);
+          }),
+        ),
+      20_000,
+    );
+  }
 });

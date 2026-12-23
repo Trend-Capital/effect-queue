@@ -548,11 +548,12 @@ for. They are listed with reasons in `test/upstream/upstream-suite.util.ts`.
 
 ### The state store
 
-The engine is built on four `QueueBackend` methods that any code can use to remember something between jobs:
+The engine is built on five `QueueBackend` methods that any code can use to remember something between jobs:
 
 ```ts
 const backend = yield* QueueBackend;
 const [entry] = yield* backend.getState('email-send', 'campaign-42', ['cursor']); // { value, version } | undefined
+const everything = yield* backend.getStateGroup('email-send', 'campaign-42'); // Map of key to { value, version }
 const isWritten = yield* backend.putState('email-send', 'campaign-42', {
   writes: [{ key: 'cursor', value: '1500', ifVersion: entry?.version ?? 0 }], // only if nobody wrote since
   jobs: [nextBatchJob], // added in the same atomic step, or not at all

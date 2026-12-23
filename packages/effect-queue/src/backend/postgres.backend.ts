@@ -1490,6 +1490,18 @@ function makePostgresBackend(
             }),
           ),
 
+    getStateGroup: (queue, group) =>
+      run(
+        sql<{ readonly key: string; readonly value: string; readonly version: Int }>`
+          SELECT key, value, version FROM ${stateTable} WHERE queue = ${queue} AND grp = ${group}
+        `,
+        'read a state group',
+      ).pipe(
+        Effect.map(
+          (rows) => new Map(rows.map(({ key, value, version }) => [key, { value, version: Number(version) }])),
+        ),
+      ),
+
     putState: (queue, group, { jobs = [], writes }) =>
       run(
         sql.withTransaction(

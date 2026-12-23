@@ -137,6 +137,8 @@ export type BackendHooks = {
   /** After the store has applied a write: fail it for a write that happened and whose answer was lost. */
   readonly afterPutState?: (call: StateWriteCall, isWritten: boolean) => Effect.Effect<void, QueueBackendError>;
   readonly beforeGetState?: (call: StateReadCall) => Effect.Effect<void, QueueBackendError>;
+  /** Before the read of everything an execution has stored, which starts a replay. */
+  readonly beforeGetStateGroup?: (call: Omit<StateReadCall, 'keys'>) => Effect.Effect<void, QueueBackendError>;
   /** Before jobs are added outside a state write (timers). */
   readonly beforeAdd?: (queue: string, jobs: ReadonlyArray<NewJob>) => Effect.Effect<void, QueueBackendError>;
   /** Before held locks are renewed: fail it, or return every id as lost, to take a run's job away. */
@@ -159,6 +161,11 @@ export function hookedBackend(hooks: BackendHooks): Effect.Effect<QueueBackendSh
       Effect.andThen(
         run(() => hooks.beforeGetState?.({ queue, group, keys })),
         backend.getState(queue, group, keys),
+      ),
+    getStateGroup: (queue, group) =>
+      Effect.andThen(
+        run(() => hooks.beforeGetStateGroup?.({ queue, group })),
+        backend.getStateGroup(queue, group),
       ),
     putState: (queue, group, options) => {
       const call: StateWriteCall = { queue, group, writes: options.writes, jobs: options.jobs ?? [] };

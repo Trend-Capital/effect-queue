@@ -304,6 +304,12 @@ export type QueueBackendShape = {
     keys: ReadonlyArray<string>,
   ) => Effect.Effect<ReadonlyArray<StateEntry | undefined>, QueueBackendError>;
 
+  /** Reads every key of one state group in one call. A group that was never written is empty. */
+  readonly getStateGroup: (
+    queue: string,
+    group: string,
+  ) => Effect.Effect<ReadonlyMap<string, StateEntry>, QueueBackendError>;
+
   /**
    * Writes keys of one state group and adds `jobs` to the queue, all in one atomic step. If any write's `ifVersion`
    * does not match, nothing is written, no job is added and the result is false. So a reader can change a value it

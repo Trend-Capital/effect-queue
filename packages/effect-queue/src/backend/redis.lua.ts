@@ -1014,6 +1014,17 @@ return result
   },
 ).withReturnType<ReadonlyArray<string>>();
 
+/**
+ * ARGV: prefix, group. Returns every field of a state group and its value in turn. A script, because clients turn the
+ * reply of a plain HGETALL into different things.
+ */
+export const getStateGroup = Redis.script((prefix: string, group: string) => [prefix, group], {
+  numberOfKeys: 0,
+  lua: `${PRELUDE}
+return redis.call('HGETALL', key('state:' .. ARGV[2]))
+`,
+}).withReturnType<ReadonlyArray<string>>();
+
 /** ARGV: prefix, group. Deletes a state group. */
 export const removeState = Redis.script((prefix: string, group: string) => [prefix, group], {
   numberOfKeys: 0,

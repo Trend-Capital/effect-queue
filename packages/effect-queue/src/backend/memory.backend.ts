@@ -430,6 +430,8 @@ function makeMemoryBackend(): QueueBackendShape {
         return keys.map((key) => entries?.get(key));
       }),
 
+    getStateGroup: (name, group) => withQueue(name, (state) => new Map(state.state.get(group)?.entries)),
+
     putState: (name, group, { jobs = [], writes }) =>
       withQueue(name, (state, now) => {
         const stored = state.state.get(group);

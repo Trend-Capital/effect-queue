@@ -176,6 +176,13 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   rather than workflow-shaped so the three backends stay small (one Lua script, one transaction under an advisory
   lock, one synchronous block) and the conformance suite can pin it down. The Lua for adding jobs is shared between
   `add` and `putState`.
+- **Listing executions is a scan of the state store, newest first.** `listState` pages through the groups that have a
+  key, so the engine keeps no second list that could disagree with the records. The order is that of creation, which
+  never changes, so a page boundary stays put while executions run and new ones start; ordering by last change would
+  move them between pages. Redis already had an index of groups (for `obliterate`) scored by a counter, and one script
+  looks at no more than 1,000 of them, which is why a page may be short. Postgres gets a `sequence` column and an
+  index; groups from before the column are listed last. Statuses are worked out from the record on reading. An index
+  by status would add a write to every transition, for a query a dashboard makes now and then.
 - **One job per execution and generation; the wake request lives in the state.** A wake sets `wake` on the execution
   record and adds the job `run/<generation>/…` in the same write. Custom-id dedup makes any number of wakes one job.
   The job's handler takes the request (and marks a run token), runs the workflow, stores the result, and runs again
@@ -459,5 +466,4 @@ Not measured: hosts on different machines, and runs of more than half a minute.
 
 Next, in rough order of value:
 
-1. Workflows: listing executions, and running activities as jobs of their own (per-activity rate limits and
-   sandboxing).
+1. Workflows: running activities as jobs of their own (per-activity rate limits and sandboxing).

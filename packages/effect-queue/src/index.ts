@@ -44,6 +44,8 @@ export type {
   QueueBackendShape,
   RemoveResult,
   StalledResult,
+  StateGroup,
+  StateGroupPage,
   Waiter,
 } from './backend/queue-backend.service.ts';
 export { RetryLaterError, UnrecoverableError } from './job/job.error.ts';

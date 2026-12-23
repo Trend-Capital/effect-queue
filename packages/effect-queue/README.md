@@ -441,6 +441,26 @@ over RPC). `examples/order` is a complete program.
   signal, interrupt and wait for executions. A caller waiting in `execute` is woken by the run finishing, in
   whichever process that happens.
 
+**Listing executions.** `QueueWorkflowEngine.listExecutions` streams an engine's executions, newest first. It reads a
+page at a time as the stream is consumed and needs only the backend, so an admin process can call it without the
+engine:
+
+```ts
+const latest =
+  yield *
+  QueueWorkflowEngine.listExecutions({ workflow: OrderWorkflow }).pipe(
+    Stream.filter((execution) => execution.status === 'failed'),
+    Stream.take(20),
+    Stream.runCollect,
+  );
+// [{ workflowName, executionId, status: 'failed', startedAt, cursor }, ...]
+```
+
+`status` is `running` (also when a run is only asked for), `suspended`, `suspended-on-failure`, `succeeded`, `failed` or
+`interrupted`. Pass the `cursor` of the last execution you showed as `after` to go on from there. Leave `workflow` out
+to list every workflow's, and pass the engine's `name` if it has one. Statuses are not indexed: a filter reads past
+every execution it rejects.
+
 **Options** (`QueueWorkflowEngine.layer(options)`)
 
 | Option           | Default    | Meaning                                                                                                                                                             |
@@ -504,7 +524,7 @@ for. They are listed with reasons in `test/upstream/upstream-suite.util.ts`.
 
 ### The state store
 
-The engine is built on three `QueueBackend` methods that any code can use to remember something between jobs:
+The engine is built on four `QueueBackend` methods that any code can use to remember something between jobs:
 
 ```ts
 const backend = yield * QueueBackend;
@@ -515,11 +535,14 @@ const isWritten =
     writes: [{ key: 'cursor', value: '1500', ifVersion: entry?.version ?? 0 }], // only if nobody wrote since
     jobs: [nextBatchJob], // added in the same atomic step, or not at all
   });
+const page = yield * backend.listState('email-send', { key: 'cursor', prefix: 'campaign-', limit: 50 });
 yield * backend.removeState('email-send', 'campaign-42');
 ```
 
 Values are strings in named groups under a queue. A write with `ifVersion` only happens while the key is at that
-version (`0`: it must not exist), and when any condition fails nothing is written and no job is added.
+version (`0`: it must not exist), and when any condition fails nothing is written and no job is added. `listState`
+returns the groups that have a key, newest first, with that key's value. Go on with `after: page.next` until it is
+undefined; a page before that can be short or empty.
 
 ## Guarantees
 
@@ -602,8 +625,8 @@ yield *
 
 ## Known limitations
 
-- **Not built yet:**
-  - listing or searching workflow executions: the engine reads one by its id.
+- **Workflow executions are listed, not searched.** There is no index by status, payload or time.
+- **Not built yet:** running a workflow's activity as a job on a queue of its own.
 
   The `QueueBackend` interface and its conformance suite (`test/backend/backend.conformance.ts`) are the contract a
   new backend has to meet.

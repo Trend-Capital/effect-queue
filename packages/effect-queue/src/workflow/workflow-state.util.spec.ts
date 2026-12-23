@@ -4,9 +4,11 @@ import {
   childKeyOf,
   clockJobId,
   deferredKey,
+  executionOf,
   expireJobId,
   groupOf,
   groupOfRunJob,
+  incarnationId,
   invalidName,
   isComplete,
   isUnwakeable,
@@ -14,6 +16,8 @@ import {
   MAX_NAME_LENGTH,
   mergeWake,
   runJobId,
+  startedAtOf,
+  statusOf,
 } from './workflow-state.util.ts';
 import { WakeMode } from './workflow.type.ts';
 
@@ -51,6 +55,43 @@ describe('workflow state names', () => {
 
   it('gives each generation of an execution its own job id', () => {
     expect(runJobId('Order/abc', 0)).not.toBe(runJobId('Order/abc', 1));
+  });
+});
+
+describe('execution summaries', () => {
+  const record = { parents: [], generation: 0 };
+  const complete = (exit: object) => ({ ...record, result: { _tag: 'Complete', exit } });
+  const failure = (...reasons: ReadonlyArray<string>) =>
+    complete({ _tag: 'Failure', cause: reasons.map((reason) => ({ _tag: reason })) });
+
+  it("splits a group by the workflow's name, or at the first slash when the record has none", () => {
+    expect(executionOf('ns/Order/a/b', { ...record, workflowName: 'ns/Order' })).toEqual({
+      workflowName: 'ns/Order',
+      executionId: 'a/b',
+    });
+    expect(executionOf('Order/a/b', record)).toEqual({ workflowName: 'Order', executionId: 'a/b' });
+  });
+
+  it('tells the status from the latest result and what is asked for', () => {
+    expect(statusOf(record)).toBe('running');
+    const suspended = { ...record, result: { _tag: 'Suspended' } };
+    expect(statusOf(suspended)).toBe('suspended');
+    expect(statusOf({ ...suspended, wake: WakeMode.AUTOMATIC })).toBe('running');
+    expect(statusOf({ ...suspended, run: 'token' })).toBe('running');
+    expect(statusOf({ ...record, result: { _tag: 'Suspended', failed: true } })).toBe('suspended-on-failure');
+    expect(statusOf(complete({ _tag: 'Success' }))).toBe('succeeded');
+    expect(statusOf(failure('Fail'))).toBe('failed');
+    expect(statusOf(failure('Interrupt'))).toBe('interrupted');
+    expect(statusOf(failure('Interrupt', 'Die'))).toBe('failed');
+    expect(statusOf(failure())).toBe('failed');
+  });
+
+  it('reads the start time back from an incarnation id', () => {
+    const now = 1_798_000_000_123;
+    expect(startedAtOf(incarnationId(now, 0))).toBe(now);
+    expect(startedAtOf(incarnationId(now, 0.999_999))).toBe(now);
+    expect(incarnationId(now, 0)).toHaveLength(12);
+    expect(startedAtOf(undefined)).toBeUndefined();
   });
 });
 

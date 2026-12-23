@@ -1,4 +1,5 @@
 import { WakeMode } from './workflow.type.ts';
+import type { ExecutionRecord, ExecutionRef, ExecutionStatus } from './workflow.type.ts';
 
 export const EXECUTION_KEY = 'execution';
 export const PAYLOAD_KEY = 'payload';
@@ -10,6 +11,8 @@ export const PAYLOAD_KEY = 'payload';
  */
 export const MAX_GROUP_LENGTH = 200;
 export const MAX_NAME_LENGTH = 300;
+
+const INCARNATION_SUFFIX_LENGTH = 4;
 
 const RUN_JOB = /^run\/(\d+)\/(.+)$/s;
 
@@ -85,6 +88,45 @@ export function isUnwakeable(result: unknown, mode: WakeMode): boolean {
     return true;
   }
   return mode === WakeMode.AUTOMATIC && tagOf(result) === 'Suspended' && Reflect.get(Object(result), 'failed') === true;
+}
+
+/**
+ * The execution a state group is for. A workflow's name may contain the `/` that ends it, so the record says which it
+ * is; without that, it is taken to end at the first.
+ */
+export function executionOf(group: string, record: ExecutionRecord): ExecutionRef {
+  const workflowName = record.workflowName ?? group.slice(0, group.indexOf('/'));
+  return { workflowName, executionId: group.slice(workflowName.length + 1) };
+}
+
+export function statusOf({ result, run, wake }: ExecutionRecord): ExecutionStatus {
+  if (!isComplete(result)) {
+    if (run !== undefined || wake !== undefined || result === undefined) {
+      return 'running';
+    }
+    return isUnwakeable(result, WakeMode.AUTOMATIC) ? 'suspended-on-failure' : 'suspended';
+  }
+  const exit: unknown = Reflect.get(Object(result), 'exit');
+  if (tagOf(exit) === 'Success') {
+    return 'succeeded';
+  }
+  const cause: unknown = Reflect.get(Object(exit), 'cause');
+  const isInterrupted =
+    Array.isArray(cause) && cause.length > 0 && cause.every((reason) => tagOf(reason) === 'Interrupt');
+  return isInterrupted ? 'interrupted' : 'failed';
+}
+
+/** An execution record's id: short, and unique among the executions that ever had one execution id. */
+export function incarnationId(now: number, random: number): string {
+  return `${now.toString(36)}${Math.floor(random * 36 ** INCARNATION_SUFFIX_LENGTH)
+    .toString(36)
+    .padStart(INCARNATION_SUFFIX_LENGTH, '0')}`;
+}
+
+/** The time an execution record's id was made. */
+export function startedAtOf(id: string | undefined): number | undefined {
+  const startedAt = Number.parseInt((id ?? '').slice(0, -INCARNATION_SUFFIX_LENGTH), 36);
+  return Number.isNaN(startedAt) ? undefined : startedAt;
 }
 
 function tagOf(result: unknown): unknown {

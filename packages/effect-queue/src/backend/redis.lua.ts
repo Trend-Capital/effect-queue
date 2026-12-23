@@ -967,6 +967,53 @@ return 1
 `,
 }).withReturnType<number>();
 
+/**
+ * ARGV: prefix, key, group prefix (or empty), the score to start below (or empty), limit, how many groups to look at.
+ * Returns the score to go on below (or empty when no group is left), then four values per group: name, score, value
+ * and version.
+ */
+export const listState = Redis.script(
+  (prefix: string, stateKey: string, groupPrefix: string, after: string, limit: number, scan: number) => [
+    prefix,
+    stateKey,
+    groupPrefix,
+    after,
+    limit,
+    scan,
+  ],
+  {
+    numberOfKeys: 0,
+    lua: `${PRELUDE}
+local max = '+inf'
+if ARGV[4] ~= '' then
+  max = '(' .. ARGV[4]
+end
+local limit, scan = tonumber(ARGV[5]), tonumber(ARGV[6])
+local page = redis.call('ZREVRANGEBYSCORE', key('groups'), max, '-inf', 'WITHSCORES', 'LIMIT', 0, scan)
+local result = { '' }
+local found = 0
+for i = 1, #page, 2 do
+  local group = page[i]
+  if string.sub(group, 1, #ARGV[3]) == ARGV[3] then
+    local entry = redis.call('HMGET', key('state:' .. group), 'd:' .. ARGV[2], 'v:' .. ARGV[2])
+    if entry[1] then
+      found = found + 1
+      table.insert(result, group)
+      table.insert(result, int(tonumber(page[i + 1])))
+      table.insert(result, entry[1])
+      table.insert(result, entry[2])
+    end
+  end
+  if found == limit or i + 1 == scan * 2 then
+    result[1] = int(tonumber(page[i + 1]))
+    break
+  end
+end
+return result
+`,
+  },
+).withReturnType<ReadonlyArray<string>>();
+
 /** ARGV: prefix, group. Deletes a state group. */
 export const removeState = Redis.script((prefix: string, group: string) => [prefix, group], {
   numberOfKeys: 0,

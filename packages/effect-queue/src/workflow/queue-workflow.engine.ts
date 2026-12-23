@@ -32,9 +32,11 @@ import {
   clockJobId,
   deferredKey,
   EXECUTION_KEY,
+  executionOf,
   expireJobId,
   groupOf,
   groupOfRunJob,
+  incarnationId,
   invalidName,
   isComplete,
   isUnwakeable,
@@ -43,9 +45,11 @@ import {
   mergeWake,
   PAYLOAD_KEY,
   runJobId,
+  startedAtOf,
+  statusOf,
 } from './workflow-state.util.ts';
 import { InterruptMode, WakeMode } from './workflow.type.ts';
-import type { ExecutionRecord, ExecutionRef } from './workflow.type.ts';
+import type { ExecutionRecord, ExecutionRef, ExecutionSummary } from './workflow.type.ts';
 
 const DEFAULT_NAME = 'workflow';
 const DEFAULT_CONCURRENCY = 100;
@@ -57,6 +61,7 @@ const PREEMPT_INTERVAL = Duration.millis(250);
 /** How often a caller waiting for a run looks at the store without being told to, in case it missed the event. */
 const SETTLE_RECHECK = Duration.seconds(5);
 const PARENT_WAKE_CONCURRENCY = 10;
+const LIST_PAGE_SIZE = 100;
 
 /** How long the engine keeps trying to reach the store from inside a run, where giving up would fail the workflow. */
 const STORE_RETRY = Schedule.min([Schedule.exponential('200 millis', 1.5), Schedule.spaced('30 seconds')]);
@@ -225,6 +230,54 @@ export function layer(
   // Building a worker validates its options, so a bad one throws here and not when the first workflow registers.
   void JobWorker.run(queue, () => Effect.void, workerOptions);
   return Layer.effect(WorkflowEngine.WorkflowEngine, make(queue, workerOptions, retentionMs));
+}
+
+/**
+ * The executions of an engine, newest first, read from the store a page at a time as the stream is consumed. It needs
+ * only the backend, so any process can list them. Leave `workflow` out to list every workflow's. An execution that is
+ * deleted by the engine's `retention` is no longer listed.
+ *
+ * `after` is the `cursor` of an execution to go on from, for the next page of a dashboard.
+ */
+export function listExecutions(
+  options: {
+    /** The engine's `name`. Defaults to `workflow`. */
+    readonly name?: string | undefined;
+    readonly workflow?: Workflow.Any | undefined;
+    readonly after?: string | undefined;
+  } = {},
+): Stream.Stream<ExecutionSummary, QueueBackendError, QueueBackend> {
+  const { after, name = DEFAULT_NAME, workflow } = options;
+  return Stream.unwrap(
+    Effect.map(Effect.service(QueueBackend), (backend) =>
+      Stream.paginate(after, (cursor) =>
+        Effect.map(
+          backend.listState(name, {
+            key: EXECUTION_KEY,
+            prefix: workflow === undefined ? undefined : groupOf(workflow._tag, ''),
+            after: cursor,
+            limit: LIST_PAGE_SIZE,
+          }),
+          ({ groups, next }) =>
+            [
+              groups
+                .map((entry): ExecutionSummary => {
+                  const { record } = toExecution(entry);
+                  return {
+                    ...executionOf(entry.group, record),
+                    status: statusOf(record),
+                    startedAt: startedAtOf(record.id),
+                    cursor: entry.cursor,
+                  };
+                })
+                // `Order/1` as a workflow's name and `Order` with the id `1/...` start the same.
+                .filter((execution) => workflow === undefined || execution.workflowName === workflow._tag),
+              Option.fromUndefinedOr(next),
+            ] as const,
+        ),
+      ),
+    ),
+  );
 }
 
 function make(
@@ -871,7 +924,8 @@ function make(
                 return {
                   result: undefined,
                   record: {
-                    id: incarnationId(),
+                    id: incarnationId(Date.now(), Math.random()),
+                    workflowName: ref.workflowName,
                     parents: parent === undefined ? [] : [parent],
                     wake: WakeMode.EXPLICIT,
                     generation: 0,
@@ -1103,13 +1157,6 @@ function make(
 
     return engine;
   });
-}
-
-/** Short, and unique among the executions that ever had one id: the time it was made, and a random part. */
-function incarnationId(): string {
-  return `${Date.now().toString(36)}${Math.floor(Math.random() * 36 ** 4)
-    .toString(36)
-    .padStart(4, '0')}`;
 }
 
 function toExecution(entry: StateEntry): StoredExecution {

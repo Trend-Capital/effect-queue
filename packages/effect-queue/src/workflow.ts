@@ -2,3 +2,4 @@
 // `effect-queue` never loads `effect/workflow`.
 export * as QueueWorkflowEngine from './workflow/queue-workflow.engine.ts';
 export type { QueueWorkflowEngineOptions } from './workflow/queue-workflow.engine.ts';
+export type { ExecutionStatus, ExecutionSummary } from './workflow/workflow.type.ts';

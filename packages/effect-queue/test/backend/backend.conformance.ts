@@ -2247,6 +2247,95 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expect(yield* read(other, 'g1', 'a')).toEqual([{ value: 'other queue', version: 1 }]);
         }));
 
+      describe('listing', () => {
+        /** Every group with the key `a`, page by page, and how many pages it took. */
+        const listAll = (queue: string, limit: number, prefix?: string) =>
+          Effect.gen(function* () {
+            const backend = yield* QueueBackend;
+            const groups: Array<string> = [];
+            let after: string | undefined;
+            let pageCount = 0;
+            do {
+              const page = yield* backend.listState(queue, { key: 'a', limit, prefix, after });
+              expect(page.groups.length).toBeLessThanOrEqual(limit);
+              groups.push(...page.groups.map((entry) => entry.group));
+              after = page.next;
+              pageCount += 1;
+            } while (after !== undefined);
+            return { groups, pageCount };
+          });
+
+        const write = (queue: string, group: string, key = 'a', value = group) =>
+          Effect.flatMap(Effect.service(QueueBackend), (backend) =>
+            backend.putState(queue, group, { writes: [{ key, value }] }),
+          );
+
+        test('lists the groups that have a key, newest first, with its value and version', (queue) =>
+          Effect.gen(function* () {
+            const backend = yield* QueueBackend;
+            expect(yield* backend.listState(queue, { key: 'a', limit: 10 })).toEqual({ groups: [], next: undefined });
+            yield* write(queue, 'one');
+            yield* write(queue, 'two', 'b');
+            yield* write(queue, 'three');
+            yield* write(`${queue}-other`, 'four');
+            // Writing a group again does not move it.
+            yield* write(queue, 'one', 'a', 'changed');
+            const { groups } = yield* backend.listState(queue, { key: 'a', limit: 10 });
+            expect(groups.map(({ cursor: _, ...entry }) => entry)).toEqual([
+              { group: 'three', value: 'three', version: 1 },
+              { group: 'one', value: 'changed', version: 2 },
+            ]);
+            yield* backend.removeState(queue, 'three');
+            expect((yield* listAll(queue, 10)).groups).toEqual(['one']);
+            yield* write(queue, 'three');
+            expect((yield* listAll(queue, 10)).groups).toEqual(['three', 'one']);
+            yield* backend.obliterate(`${queue}-other`);
+          }));
+
+        test('pages through every group once, also while groups are added, and from any of them', (queue) =>
+          Effect.gen(function* () {
+            const backend = yield* QueueBackend;
+            const names = Array.from({ length: 23 }, (_, i) => `g${i}`);
+            yield* Effect.forEach(names, (name) => write(queue, name));
+            for (const limit of [1, 5, 23, 100]) {
+              expect((yield* listAll(queue, limit)).groups).toEqual(names.toReversed());
+            }
+            const first = yield* backend.listState(queue, { key: 'a', limit: 5 });
+            yield* write(queue, 'late');
+            const second = yield* backend.listState(queue, { key: 'a', limit: 5, after: first.next });
+            expect(second.groups.map((entry) => entry.group)).toEqual(['g17', 'g16', 'g15', 'g14', 'g13']);
+            const fromThird = yield* backend.listState(queue, { key: 'a', limit: 2, after: first.groups[2]?.cursor });
+            expect(fromThird.groups.map((entry) => entry.group)).toEqual(['g19', 'g18']);
+          }));
+
+        test('filters by the start of the name, taken literally', (queue) =>
+          Effect.gen(function* () {
+            for (const name of ['a%/1', 'ab/2', 'a%/3', 'A%/4', 'a_/5', 'é/6', 'é/7']) {
+              yield* write(queue, name);
+            }
+            expect((yield* listAll(queue, 1, 'a%/')).groups).toEqual(['a%/3', 'a%/1']);
+            expect((yield* listAll(queue, 10, 'a_')).groups).toEqual(['a_/5']);
+            expect((yield* listAll(queue, 10, 'é/')).groups).toEqual(['é/7', 'é/6']);
+            expect((yield* listAll(queue, 10, 'nothing')).groups).toEqual([]);
+          }));
+
+        test('finds a few groups among many others, and rejects a cursor it did not give', (queue) =>
+          Effect.gen(function* () {
+            const backend = yield* QueueBackend;
+            yield* write(queue, 'rare/1');
+            yield* Effect.forEach(
+              Array.from({ length: 2_500 }, (_, i) => i),
+              (i) => write(queue, `common/${i}`, i % 2 === 0 ? 'a' : 'b'),
+              { concurrency: 50, discard: true },
+            );
+            yield* write(queue, 'rare/2');
+            expect((yield* listAll(queue, 100, 'rare/')).groups).toEqual(['rare/2', 'rare/1']);
+            expect((yield* listAll(queue, 100)).groups).toHaveLength(1_252);
+            const error = yield* Effect.flip(backend.listState(queue, { key: 'a', limit: 1, after: 'nonsense' }));
+            expect(error.message).toContain('invalid state cursor nonsense');
+          }));
+      });
+
       test('removes one group and leaves the rest', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;

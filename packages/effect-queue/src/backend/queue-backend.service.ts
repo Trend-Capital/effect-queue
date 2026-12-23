@@ -133,6 +133,19 @@ export type StateWrite = {
   readonly ifVersion?: number | undefined;
 };
 
+/** A state group found by one of its keys. */
+export type StateGroup = StateEntry & {
+  readonly group: string;
+  /** Pass it back as `after` to go on from this group. */
+  readonly cursor: string;
+};
+
+export type StateGroupPage = {
+  readonly groups: ReadonlyArray<StateGroup>;
+  /** Where the next page starts, or undefined after the last one. */
+  readonly next: string | undefined;
+};
+
 /** Blocks until work may be available. Each waiter owns a connection, so it never delays other commands. */
 export type Waiter = {
   readonly await: (timeoutMs: number) => Effect.Effect<void, QueueBackendError>;
@@ -301,6 +314,21 @@ export type QueueBackendShape = {
     group: string,
     options: { readonly writes: ReadonlyArray<StateWrite>; readonly jobs?: ReadonlyArray<NewJob> | undefined },
   ) => Effect.Effect<boolean, QueueBackendError>;
+
+  /**
+   * A page of the state groups that have `key`, with its value, optionally only those whose name starts with
+   * `prefix`. Newest first, by when the group was first written; a store may go by when `key` was. A page can hold
+   * fewer than `limit` groups, or none, and still have a `next`: a store looks at a bounded number of groups at once.
+   */
+  readonly listState: (
+    queue: string,
+    options: {
+      readonly key: string;
+      readonly prefix?: string | undefined;
+      readonly after?: string | undefined;
+      readonly limit: number;
+    },
+  ) => Effect.Effect<StateGroupPage, QueueBackendError>;
 
   /** Deletes every key of a state group. */
   readonly removeState: (queue: string, group: string) => Effect.Effect<void, QueueBackendError>;

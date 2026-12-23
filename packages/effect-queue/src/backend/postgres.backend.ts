@@ -67,6 +67,9 @@ const ADDED_JOB_COLUMNS = {
   release_delay: 'bigint NOT NULL DEFAULT 0',
 } as const;
 
+/** The same for the state table. Groups written before it was added are listed last. */
+const ADDED_STATE_COLUMNS = { sequence: 'bigint NOT NULL DEFAULT 0' } as const;
+
 export type PostgresBackendOptions = {
   /** Prepended to every table, index, sequence and notification channel. Defaults to `eq_`. */
   readonly prefix?: string | undefined;
@@ -180,6 +183,7 @@ type Names = {
     readonly eventTrim: string;
     readonly keyExpiry: string;
     readonly jobWaitingChildren: string;
+    readonly stateList: string;
   };
 };
 
@@ -1512,8 +1516,8 @@ function makePostgresBackend(
               const input = JSON.stringify(writes.map((write, ord) => ({ ord, key: write.key, value: write.value })));
               // A key written twice in one call keeps its last value and moves two versions on, as on other backends.
               yield* sql`
-                INSERT INTO ${stateTable} (queue, grp, key, value, version)
-                SELECT ${queue}, ${group}, last.key, last.value, last.writes
+                INSERT INTO ${stateTable} (queue, grp, key, value, version, sequence)
+                SELECT ${queue}, ${group}, last.key, last.value, last.writes, nextval(${sequence}::regclass)
                 FROM (
                   SELECT DISTINCT ON (key) key, value, count(*) OVER (PARTITION BY key) AS writes
                   FROM json_to_recordset(${input}::json) AS w(ord integer, key text, value text)
@@ -1529,6 +1533,33 @@ function makePostgresBackend(
         ),
         'write state',
       ),
+
+    listState: (queue, { after, key, limit, prefix = '' }) =>
+      Effect.gen(function* () {
+        const [, sequenceText, groupText] = after === undefined ? [] : (/^(\d+)\/(.*)$/s.exec(after) ?? []);
+        if (after !== undefined && sequenceText === undefined) {
+          return yield* new QueueBackendError({ message: `Postgres backend: invalid state cursor ${after}` });
+        }
+        const size = Math.max(1, Math.floor(limit));
+        const rows = yield* run(
+          sql<{ readonly grp: string; readonly value: string; readonly version: Int; readonly sequence: Int }>`
+            SELECT grp, value, version, sequence FROM ${stateTable}
+            WHERE queue = ${queue} AND key = ${key}
+            ${prefix === '' ? sql`` : sql`AND starts_with(grp, ${prefix})`}
+            ${sequenceText === undefined ? sql`` : sql`AND (sequence, grp) < (${sequenceText}::bigint, ${groupText ?? ''})`}
+            ORDER BY sequence DESC, grp DESC
+            LIMIT ${size + 1}
+          `,
+          'list state',
+        );
+        const groups = rows.slice(0, size).map((row) => ({
+          group: row.grp,
+          cursor: `${String(row.sequence)}/${row.grp}`,
+          value: row.value,
+          version: Number(row.version),
+        }));
+        return { groups, next: rows.length > size ? groups.at(-1)?.cursor : undefined };
+      }),
 
     removeState: (queue, group) =>
       run(sql`DELETE FROM ${stateTable} WHERE queue = ${queue} AND grp = ${group}`, 'remove state').pipe(Effect.asVoid),
@@ -1592,6 +1623,12 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
       WHERE NOT EXISTS (
         SELECT 1 FROM pg_attribute
         WHERE attrelid = to_regclass(quote_ident(${names.job})) AND attname = value AND NOT attisdropped
+      )
+      UNION ALL
+      SELECT value AS name FROM json_array_elements_text(${JSON.stringify(Object.keys(ADDED_STATE_COLUMNS))}::json)
+      WHERE NOT EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = to_regclass(quote_ident(${names.state})) AND attname = value AND NOT attisdropped
       )
       UNION ALL
       ${checkConstraints}
@@ -1665,6 +1702,14 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
         for (const [column, type] of Object.entries(ADDED_JOB_COLUMNS)) {
           yield* sql`ALTER TABLE ${job} ADD COLUMN IF NOT EXISTS ${sql(column)} ${sql.literal(type)}`.unprepared;
         }
+        for (const [column, type] of Object.entries(ADDED_STATE_COLUMNS)) {
+          yield* sql`
+            ALTER TABLE ${sql(names.state)} ADD COLUMN IF NOT EXISTS ${sql(column)} ${sql.literal(type)}
+          `.unprepared;
+        }
+        yield* sql`
+          CREATE INDEX IF NOT EXISTS ${sql(index.stateList)} ON ${sql(names.state)} (queue, key, sequence, grp)
+        `.unprepared;
         for (const constraint of yield* sql<{ readonly name: string }>`${checkConstraints}`) {
           yield* sql`ALTER TABLE ${job} DROP CONSTRAINT IF EXISTS ${sql(constraint.name)}`.unprepared;
         }
@@ -1740,6 +1785,7 @@ function tableNames(prefix: string): Names {
       eventTrim: `${prefix}event_trim`,
       keyExpiry: `${prefix}deduplication_expiry`,
       jobWaitingChildren: `${prefix}job_waiting_children`,
+      stateList: `${prefix}state_list`,
     },
   };
 }

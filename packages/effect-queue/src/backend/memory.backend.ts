@@ -46,6 +46,12 @@ type StoredKey = {
   next: NewJob | undefined;
 };
 
+type StoredGroup = {
+  /** Increases with every new group, so the map, which keeps insertion order, is sorted by it. */
+  readonly sequence: number;
+  readonly entries: Map<string, StateEntry>;
+};
+
 type EventListener = (event: QueueEvent) => void;
 
 type MemoryQueue = {
@@ -76,8 +82,8 @@ type MemoryQueue = {
   readonly keys: Map<string, StoredKey>;
   /** How many keys there may be before the expired ones are looked for. */
   keySweepSize: number;
-  /** State groups: group, then key. */
-  readonly state: Map<string, Map<string, StateEntry>>;
+  readonly state: Map<string, StoredGroup>;
+  nextGroupSequence: number;
 };
 
 /**
@@ -118,6 +124,7 @@ function makeMemoryBackend(): QueueBackendShape {
         keys: new Map(),
         keySweepSize: MIN_KEY_SWEEP,
         state: new Map(),
+        nextGroupSequence: 1,
       };
       queues.set(name, state);
       return state;
@@ -419,13 +426,14 @@ function makeMemoryBackend(): QueueBackendShape {
 
     getState: (name, group, keys) =>
       withQueue(name, (state) => {
-        const entries = state.state.get(group);
+        const entries = state.state.get(group)?.entries;
         return keys.map((key) => entries?.get(key));
       }),
 
     putState: (name, group, { jobs = [], writes }) =>
       withQueue(name, (state, now) => {
-        const entries = state.state.get(group) ?? new Map<string, StateEntry>();
+        const stored = state.state.get(group);
+        const entries = stored?.entries ?? new Map<string, StateEntry>();
         const isCurrent = writes.every(
           (write) => write.ifVersion === undefined || (entries.get(write.key)?.version ?? 0) === write.ifVersion,
         );
@@ -435,12 +443,27 @@ function makeMemoryBackend(): QueueBackendShape {
         for (const write of writes) {
           entries.set(write.key, { value: write.value, version: (entries.get(write.key)?.version ?? 0) + 1 });
         }
-        if (entries.size > 0) {
-          state.state.set(group, entries);
+        if (stored === undefined && entries.size > 0) {
+          state.state.set(group, { sequence: state.nextGroupSequence++, entries });
         }
         addJobs(state, jobs, now);
         return true;
       }),
+
+    listState: (name, { after, key, limit, prefix = '' }) =>
+      after !== undefined && !/^\d+$/.test(after)
+        ? Effect.fail(new QueueBackendError({ message: `Memory backend: invalid state cursor ${after}` }))
+        : withQueue(name, (state) => {
+            const before = after === undefined ? Infinity : Number(after);
+            const found = [...state.state].toReversed().flatMap(([group, { entries, sequence }]) => {
+              const entry = entries.get(key);
+              return entry === undefined || sequence >= before || !group.startsWith(prefix)
+                ? []
+                : [{ ...entry, group, cursor: String(sequence) }];
+            });
+            const groups = found.slice(0, Math.max(1, Math.floor(limit)));
+            return { groups, next: groups.length < found.length ? groups.at(-1)?.cursor : undefined };
+          }),
 
     removeState: (name, group) =>
       withQueue(name, (state) => {

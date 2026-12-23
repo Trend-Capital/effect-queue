@@ -358,6 +358,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(yield* jobIdsOf(engine, JobState.WAITING)).toEqual([`run/0/Order/${executionId}`]);
           expect(yield* storedExecution(engine, Order, executionId)).toEqual({
             id: expect.any(String) as string,
+            workflowName: 'Order',
             parents: [],
             wake: WakeMode.EXPLICIT,
             generation: 0,
@@ -1392,6 +1393,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           yield* Effect.sleep('400 millis');
           expect(yield* storedExecution(engine, Order, yield* Order.executionId({ id: 'a' }))).toEqual({
             id: expect.any(String) as string,
+            workflowName: 'Order',
             parents: [],
             generation: 0,
             result: { _tag: 'Complete', exit: { _tag: 'Success', value: 'done a' } },

@@ -18,6 +18,22 @@ export type ExecutionRef = {
   readonly executionId: string;
 };
 
+/**
+ * - `running`: a run is in progress, or asked for and not started yet.
+ * - `suspended`: it waits for a timer, a deferred, a child or a job.
+ * - `suspended-on-failure`: a `Workflow.SuspendOnFailure` workflow failed. It waits for a `resume`.
+ * - `succeeded`, `failed`, `interrupted`: it is over.
+ */
+export type ExecutionStatus = 'running' | 'suspended' | 'suspended-on-failure' | 'succeeded' | 'failed' | 'interrupted';
+
+export type ExecutionSummary = ExecutionRef & {
+  readonly status: ExecutionStatus;
+  /** When it was started, in epoch milliseconds by the clock of the process that did. */
+  readonly startedAt: number | undefined;
+  /** Pass it back as `after` to list the executions that were started before this one. */
+  readonly cursor: string;
+};
+
 /** What the engine stores for one execution, under the `execution` key of its state group. */
 export type ExecutionRecord = {
   /**
@@ -25,6 +41,8 @@ export type ExecutionRecord = {
    * how a timer set for the earlier one is told apart. Optional only for records stored before it existed.
    */
   readonly id?: string | undefined;
+  /** Tells where the workflow's name ends in the group's. Optional only for records stored before it existed. */
+  readonly workflowName?: string | undefined;
   /** Executions woken when this one completes. */
   readonly parents: ReadonlyArray<ExecutionRef>;
   readonly interrupt?: InterruptMode | undefined;

@@ -12,6 +12,7 @@ import type {
   NewJob,
   QueueBackendShape,
   RemoveResult,
+  StateGroupPage,
 } from './queue-backend.service.ts';
 import * as Lua from './redis.lua.ts';
 import type { RetentionArgs } from './redis.lua.ts';
@@ -20,6 +21,8 @@ const EVENT_BLOCK_MS = 5_000;
 /** Jobs and state groups deleted by one `obliterate` script: about a millisecond of the server's time. */
 const OBLITERATE_BATCH = 500;
 const EVENT_BATCH = 100;
+/** State groups looked at by one `listState` script. */
+const STATE_SCAN = 1_000;
 const EVENT_RETRY_DELAY = Duration.seconds(1);
 /** A stream entry id: milliseconds, optionally with a sequence. */
 const EVENT_ID = /^\d+(-\d+)?$/;
@@ -80,6 +83,7 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
   const retryJobScript = redis.eval(Lua.retryJob);
   const obliterateScript = redis.eval(Lua.obliterate);
   const putStateScript = redis.eval(Lua.putState);
+  const listStateScript = redis.eval(Lua.listState);
   const removeStateScript = redis.eval(Lua.removeState);
   const getDeduplicationJobScript = redis.eval(Lua.getDeduplicationJob);
   const releaseDeduplicationScript = redis.eval(Lua.releaseDeduplication);
@@ -316,6 +320,14 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
         'write state',
       ).pipe(Effect.map((applied) => applied === 1)),
 
+    listState: (queue, { after, key, limit, prefix = '' }) =>
+      after !== undefined && !/^\d+$/.test(after)
+        ? Effect.fail(new QueueBackendError({ message: `Redis backend: invalid state cursor ${after}` }))
+        : run(
+            listStateScript(prefixOf(queue), key, prefix, after ?? '', Math.max(1, Math.floor(limit)), STATE_SCAN),
+            'list state',
+          ).pipe(Effect.map(parseStatePage)),
+
     removeState: (queue, group) => run(removeStateScript(prefixOf(queue), group), 'remove state'),
 
     // In batches, so that a big queue never holds up the server's other clients for long.
@@ -423,6 +435,14 @@ function parseChildren(reply: ReadonlyArray<string>): ReadonlyArray<ChildRecord>
       failedReason: state === 'failed' ? value : undefined,
     };
   });
+}
+
+function parseStatePage([next, ...fields]: ReadonlyArray<string>): StateGroupPage {
+  const groups = Array.from({ length: fields.length / 4 }, (_, i) => {
+    const [group = '', cursor = '', value = '', version] = fields.slice(i * 4, i * 4 + 4).map(String);
+    return { group, cursor, value, version: Number(version) };
+  });
+  return { groups, next: next === '' ? undefined : String(next) };
 }
 
 function retentionArgs(retention: Retention): RetentionArgs {

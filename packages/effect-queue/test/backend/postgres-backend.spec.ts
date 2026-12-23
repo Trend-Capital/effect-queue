@@ -652,7 +652,7 @@ describe('postgres backend schema', () => {
   );
 
   test(
-    'adds flows to a schema whose job states were fixed by a constraint, and keeps the jobs',
+    'adds flows and state listing to a schema made before them, and keeps the jobs and state',
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const prefix = uniquePrefix('flow');
@@ -660,6 +660,8 @@ describe('postgres backend schema', () => {
       const queue = uniqueQueueName('pg-flow');
       yield* (yield* backendUnder(prefix)).add(queue, [newJob('old')]);
       const table = sql(`${prefix}job`);
+      yield* (yield* backendUnder(prefix)).putState(queue, 'before', { writes: [{ key: 'a', value: '1' }] });
+      yield* sql`ALTER TABLE ${sql(`${prefix}state`)} DROP COLUMN sequence`.unprepared;
       yield* sql`DROP TABLE ${sql(`${prefix}child`)}`.unprepared;
       for (const column of ['parent_queue', 'parent_id', 'child_position', 'child_count', 'release_delay']) {
         yield* sql`ALTER TABLE ${table} DROP COLUMN ${sql(column)}`.unprepared;
@@ -675,6 +677,10 @@ describe('postgres backend schema', () => {
       const child = { queue, job: newJob('child'), children: [], onFailure: 'fail' } as const;
       expect(yield* upgraded.addFlow({ queue, job: newJob('parent'), children: [child] })).toEqual({ _tag: 'Added' });
       expect(yield* upgraded.getCounts(queue)).toEqual({ ...NO_JOBS, waiting: 2, 'waiting-children': 1 });
+      yield* upgraded.putState(queue, 'after', { writes: [{ key: 'a', value: '2' }] });
+      const first = yield* upgraded.listState(queue, { key: 'a', limit: 1 });
+      const second = yield* upgraded.listState(queue, { key: 'a', limit: 1, after: first.next });
+      expect([...first.groups, ...second.groups].map((entry) => entry.group)).toEqual(['after', 'before']);
     }),
   );
 

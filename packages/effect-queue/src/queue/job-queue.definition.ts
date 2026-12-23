@@ -292,12 +292,15 @@ function make<P extends Schema.Constraint, R extends Schema.Constraint = typeof 
 }
 
 /** What dispatches one kind of job: a queue, or one job type of a group (`JobQueueGroup.producer`). */
-export type JobProducer<P extends Schema.Constraint> = {
+export type JobProducer<P extends Schema.Constraint, R extends Schema.Constraint = Schema.Constraint> = {
   readonly name: string;
   readonly payload: P;
+  readonly result: R;
   readonly dispatch: JobQueue<P, Schema.Constraint>['dispatch'];
   readonly dispatchMany: JobQueue<P, Schema.Constraint>['dispatchMany'];
   readonly prepare: JobQueue<P, Schema.Constraint>['prepare'];
+  /** Decodes the stored result of one of its jobs. Fails for a job of another type. */
+  readonly decodeResult: JobQueue<P, R>['decodeResult'];
 };
 
 /** A group's job as application code sees it: a job with its type's name, payload and result. */
@@ -366,7 +369,7 @@ export type JobQueueGroup<T extends AnyJobType> = Pick<
   >;
 
   /** `dispatch` and `dispatchMany` for one job type, for `JobScheduler` or anything else that needs only that type. */
-  readonly producer: <U extends T>(type: U) => JobProducer<U['payload']>;
+  readonly producer: <U extends T>(type: U) => JobProducer<U['payload'], U['result']>;
 
   readonly getJob: (
     id: string,
@@ -434,9 +437,10 @@ export function group<const Jobs extends ReadonlyArray<AnyJobType>>(config: {
   const toGroupJob = ({ payload, result, ...job }: Job<GroupPayload<T>, GroupResult<T>>) =>
     ({ ...job, name: payload.name, payload: payload.payload, result: result?.result }) as GroupJob<T>;
 
-  const producer = <U extends T>(type: U): JobProducer<U['payload']> => ({
+  const producer = <U extends T>(type: U): JobProducer<U['payload'], U['result']> => ({
     name: queue.name,
     payload: type.payload,
+    result: type.result,
     dispatch: (payload, options) => {
       const item = toItem({ type, payload, options });
       return queue.dispatch(item.payload, item.options);
@@ -446,6 +450,7 @@ export function group<const Jobs extends ReadonlyArray<AnyJobType>>(config: {
       const item = toItem({ type, payload, options });
       return queue.prepare(item.payload, item.options);
     },
+    decodeResult: (data) => decodeResultOf(type, data),
   });
 
   const { name, getCounts, isPaused, pause, resume, remove, retryJob, events, obliterate } = queue;
@@ -470,6 +475,18 @@ export function group<const Jobs extends ReadonlyArray<AnyJobType>>(config: {
     getJob: (id) => Effect.map(queue.getJob(id), Option.map(toGroupJob)),
     getJobs: (state, page) => Effect.map(queue.getJobs(state, page), (jobs) => jobs.map(toGroupJob)),
   };
+}
+
+/** Decodes a group's stored result, which carries the name of its job type, as the result of `type`. */
+function decodeResultOf<U extends AnyJobType>(
+  type: U,
+  data: string,
+): Effect.Effect<U['result']['Type'], Schema.SchemaError, U['result']['DecodingServices']> {
+  const stored: Schema.Constraint = Schema.Struct({ name: Schema.Literal(type.name), result: type.result });
+  const decode = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.toCodecJson(stored))) as (
+    text: string,
+  ) => Effect.Effect<{ readonly result: U['result']['Type'] }, Schema.SchemaError, U['result']['DecodingServices']>;
+  return Effect.map(decode(data), ({ result }) => result);
 }
 
 function resolveOptions(

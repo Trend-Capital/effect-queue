@@ -441,6 +441,35 @@ over RPC). `examples/order` is a complete program.
   signal, interrupt and wait for executions. A caller waiting in `execute` is woken by the run finishing, in
   whichever process that happens.
 
+**Steps that run as jobs.** An activity runs inside the workflow's own run, in whichever process has it.
+`JobStep.run` dispatches a job to one of your queues instead, and suspends the workflow until that job has finished:
+
+```ts
+import { JobStep } from 'effect-queue/workflow';
+
+const InvoiceWorkflowLive = InvoiceWorkflow.toLayer(({ email, orderId }) =>
+  Effect.gen(function* () {
+    const { invoiceUrl } = yield* JobStep.run(InvoiceQueue, { name: 'invoice', payload: { orderId } });
+    yield* JobStep.run(EmailQueue, { name: 'receipt', payload: { to: email, subject: invoiceUrl } });
+  }),
+);
+```
+
+So the step gets what the queue has: its workers and their concurrency, its rate limit, retries, priority and sandbox. It
+takes a queue or a job type of a group (`Work.producer(LeadProcess)`), and returns the job's decoded result.
+
+- `name` identifies the step in its execution, as an activity's does: a replay finds the job it dispatched by it. Two
+  steps with one name are one step. It can be 255 characters.
+- `options` are those of `dispatch`, without `jobId` and `deduplication`. The job is retried by its own `attempts`. When
+  they run out, or the job is removed before it has finished, the step fails with a `JobStepError` (`queue`, `jobId`,
+  `reason`), which is a schema, so it can be in the workflow's `error`. `Activity.retry` dispatches a new job for each
+  attempt.
+- Steps run together with `Effect.all(..., { concurrency: 'unbounded' })` are all dispatched before the workflow suspends.
+- Interrupting the workflow does not stop the job, and retrying a failed job by hand does not change what the workflow
+  got.
+- The job is stored together with one on the engine's queue that waits for it (a [flow](#flows-a-job-that-waits-for-other-jobs)). That one shows up as
+  `waiting-children` in the engine's counts.
+
 **Listing executions.** `QueueWorkflowEngine.listExecutions` streams an engine's executions, newest first. It reads a
 page at a time as the stream is consumed and needs only the backend, so an admin process can call it without the
 engine:
@@ -626,10 +655,8 @@ yield *
 ## Known limitations
 
 - **Workflow executions are listed, not searched.** There is no index by status, payload or time.
-- **Not built yet:** running a workflow's activity as a job on a queue of its own.
-
-  The `QueueBackend` interface and its conformance suite (`test/backend/backend.conformance.ts`) are the contract a
-  new backend has to meet.
+- **Another store needs a backend of its own.** The `QueueBackend` interface and its conformance suite
+  (`test/backend/backend.conformance.ts`) are the contract it has to meet.
 
 ## Development
 

@@ -64,8 +64,8 @@ Sandbox                                                -- effect-queue/sandbox; 
   ├─ Sandbox.handler(queue)           -- parent side; a drop-in handler that forwards over Effect RPC
   └─ Sandbox.serve(queue, handler)    -- worker side; layer for the worker entry file
 QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow; Effect's WorkflowEngine on a QueueBackend
-  ├─ one queue `<name>`: run jobs (`run/<generation>/<workflow>/<execution>`), timers (delayed `clock/...` jobs)
-  │    and retention (`expire/...`), processed by a JobWorker that starts with the first registered workflow
+  ├─ one queue `<name>`: run jobs (`run/<generation>/<workflow>/<execution>`), timers (delayed `clock/...` jobs),
+  │    `step/...` jobs that wait for a `JobStep`'s job on another queue, and retention (`expire/...`), processed by a JobWorker that starts with the first registered workflow
   └─ one state group per execution (`<workflow>/<execution>`) in QueueBackend's state store:
        `execution` (parents, pending wake, run token, generation, latest result), `payload`,
        `activity/<name>/<attempt>`, `deferred/<name>`, `child/<child group>`
@@ -204,6 +204,22 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   closure in the workflow body, so it can only run inside a replay. A finished activity's exit is stored with
   `ifVersion: 0`; a run that lost the race (it was taken over while still executing) adopts the stored exit, so every
   replay sees one result.
+- **A step can be a job on a queue: `JobStep.run`, not an option of `Activity`.** Per-activity rate limits,
+  concurrency and sandboxing are what a queue already has, but an activity's effect cannot leave the process its run is
+  in, so the work has to be a handler that a worker has, named by a queue and a payload. Effect's `DurableQueue` has the
+  same split, with a `PersistedQueue` of its own that has none of those features; a failed item there never completes
+  its deferred, so the workflow waits for ever.
+  - It is a flow: the user's job is the child of a `step/...` job on the engine's queue, with `onFailure: 'ignore'`. The
+    parent runs once the child has finished, failed for good or been removed, on any process with the engine, and
+    completes a deferred the way a timer does. So the user's worker needs no knowledge of workflows, and there is no
+    window in which the outcome of a job can be lost: that was the reason to build flows first.
+  - Both jobs have an id made of the execution record's id, the step's name and the attempt. A replay adds the flow
+    again, which does nothing while either exists, and the outcome is stored before the parent is removed. No note of
+    "dispatched" is kept: it would save a write on replay, and strand the workflow if the job was ever lost.
+  - `run` needs a `JobStepRunner`, which only this engine's layer provides, so using it with another engine does not
+    compile. The engine's contract has no place for it.
+  - Dispatching counts as a running activity (`Workflow.wrapActivityResult`), so a sibling that suspends the run waits
+    for it. Otherwise the second of two concurrent steps would only start once the first had finished.
 - **A parent does not hold its job while a child runs.** `execute` from inside a workflow registers the parent on the
   child and reports `Suspended`; the child's completion wakes it. So the run worker needs ordinary concurrency (the
   spike needed 10,000 slots).
@@ -289,16 +305,16 @@ The coding standards (see `oxlint.config.ts` and `CLAUDE.md`):
 - `is`/`has`/`can` prefixes on booleans;
 - present-tense test names.
 
-## Status (2026-12-03)
+## Status (2026-12-22)
 
-Built and verified (`bun run test`: 3,288 tests across 42 files, about 6 minutes; 3,281 pass, 6 are the expected
+Built and verified (`bun run test`: 3,822 tests across 52 files, about 6 minutes; 3,815 pass, 6 are the expected
 failures of Effect's own suite listed below, and 1 is skipped by Effect under Bun):
 
-- `QueueBackend` conformance suite: 139 tests, passing on memory, Redis over BunRedis, Redis over NodeRedis, Postgres
+- `QueueBackend` conformance suite: 144 tests, passing on memory, Redis over BunRedis, Redis over NodeRedis, Postgres
   over `PgClient` (LISTEN wake-ups), and Postgres over a `SqlClient` without `listen` (polling). It covers adding and
   duplicate ids, claim order, getters and paging, fencing, retention, retrying on request, stalled jobs, the rate
   limiter, pausing, isolation between queues, obliterate, waiters, every event type, and the state store
-  (conditional and multi-key writes, jobs added with a write, concurrent writers, groups, removal).
+  (conditional and multi-key writes, jobs added with a write, concurrent writers, groups, listing, removal).
 - Memory: delays, lock expiry, the stalled sweep, the limiter window and retention age all run on `TestClock`.
 - Redis (both clients): key layout and no leaked keys after settlement, removal, retention or obliterate; the marker
   and event stream caps; prefix isolation; timestamps from Redis `TIME` under a skewed client clock; a worker
@@ -321,27 +337,31 @@ failures of Effect's own suite listed below, and 1 is skipped by Effect under Bu
 - `Sandbox` on BunWorker threads, Node worker_threads and Node child processes: outcomes, progress, typed payloads
   and results, pool concurrency and reuse, timeouts, exits, crashes, a killed child process and graceful shutdown.
 - `JobQueue`: typed round trips, option resolution and validation, ids and duplicates, and every control method.
-- `QueueWorkflowEngine`: 1,602 tests in 13 files under `packages/effect-queue/test/workflow`, each scenario on memory, BunRedis, NodeRedis
+- `JobFlow`: 87 tests over the four backends. Order and results across queues, nested flows, both failure policies, retrying,
+  removing and stalling children and parents, and many changes to one flow at once.
+- `QueueWorkflowEngine`: 1,660 tests in 15 files under `packages/effect-queue/test/workflow`, each scenario on memory, BunRedis, NodeRedis
   and Postgres unless it needs `TestClock` or a fault hook (memory only). The scenarios were taken from two
   catalogues: Temporal's TypeScript SDK tests (v1.27.0, about 160 scenarios that have a counterpart here) and
   Effect's durable-engine tests beyond the file we run verbatim (`ClusterWorkflowEngine.test.ts`, the Cloudflare
   engine's, and the node cluster integration tests, about 110 cases), plus what neither covers (retention, crash
   takeover, one run at a time, compensation order, double completion, concurrent starts).
 
-  | File                             | Tests | What it covers                                                                                                                                  |
-  | -------------------------------- | ----- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-  | `queue-workflow-engine*.spec.ts` | 121   | The end-to-end scenarios, a six-hour sleep under `TestClock`, a store outage mid-run.                                                           |
-  | `workflow-start.spec.ts`         | 173   | Starting, idempotency, concurrent starts, clients, waiting and polling, retention, replay from stored state, `WorkflowProxy`.                   |
-  | `workflow-activity.spec.ts`      | 145   | Results and errors of every shape through the store, defects, concurrency, `Activity.retry`, `Activity.raceAll`.                                |
-  | `workflow-timer.spec.ts`         | 152   | Deadlines, rounding, the in-memory threshold, many timers, timers that outlive their execution, exact wake times under `TestClock`.             |
-  | `workflow-deferred.spec.ts`      | 221   | Completion by token, first completion wins, `into`, `raceAll`, and the windows around a suspension being stored (with fault hooks).             |
-  | `workflow-child.spec.ts`         | 143   | Awaited, discarded and detached children, fan-out, shared children, failures, interrupt cascade, the parent's note of its children.             |
-  | `workflow-interrupt.spec.ts`     | 134   | Interrupt at every point (before the first run, in an activity, a timer, a child, cleanup), `interruptUnsafe`, compensation order and failures. |
-  | `workflow-failure.spec.ts`       | 128   | Typed failures, defects and their retries, `SuspendOnFailure` and resume, finalizers and scopes at each suspension and at completion.           |
-  | `workflow-recovery.spec.ts`      | 164   | Graceful stop, crash, lost locks, takeover, three competing processes, rolling restart, concurrency limits.                                     |
-  | `workflow-store-failure.spec.ts` | 168   | Every kind of write failing once before and once after it happens; read outages inside a run and for an outside caller.                         |
-  | `workflow-durable-queue.spec.ts` | 35    | `DurableQueue` with `PersistedQueue` on its memory, Redis and SQL stores.                                                                       |
-  | `workflow-observability.spec.ts` | 18    | Log annotations, spans, trace context on the engine's jobs, job metrics.                                                                        |
+  | File                             | Tests | What it covers                                                                                                                                          |
+  | -------------------------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `queue-workflow-engine*.spec.ts` | 121   | The end-to-end scenarios, a six-hour sleep under `TestClock`, a store outage mid-run.                                                                   |
+  | `workflow-start.spec.ts`         | 173   | Starting, idempotency, concurrent starts, clients, waiting and polling, retention, replay from stored state, `WorkflowProxy`.                           |
+  | `workflow-activity.spec.ts`      | 145   | Results and errors of every shape through the store, defects, concurrency, `Activity.retry`, `Activity.raceAll`.                                        |
+  | `workflow-timer.spec.ts`         | 152   | Deadlines, rounding, the in-memory threshold, many timers, timers that outlive their execution, exact wake times under `TestClock`.                     |
+  | `workflow-deferred.spec.ts`      | 221   | Completion by token, first completion wins, `into`, `raceAll`, and the windows around a suspension being stored (with fault hooks).                     |
+  | `workflow-child.spec.ts`         | 143   | Awaited, discarded and detached children, fan-out, shared children, failures, interrupt cascade, the parent's note of its children.                     |
+  | `workflow-interrupt.spec.ts`     | 134   | Interrupt at every point (before the first run, in an activity, a timer, a child, cleanup), `interruptUnsafe`, compensation order and failures.         |
+  | `workflow-failure.spec.ts`       | 128   | Typed failures, defects and their retries, `SuspendOnFailure` and resume, finalizers and scopes at each suspension and at completion.                   |
+  | `workflow-recovery.spec.ts`      | 164   | Graceful stop, crash, lost locks, takeover, three competing processes, rolling restart, concurrency limits.                                             |
+  | `workflow-store-failure.spec.ts` | 168   | Every kind of write failing once before and once after it happens; read outages inside a run and for an outside caller.                                 |
+  | `workflow-durable-queue.spec.ts` | 35    | `DurableQueue` with `PersistedQueue` on its memory, Redis and SQL stores.                                                                               |
+  | `workflow-job-step.spec.ts`      | 46    | Steps as jobs: results, job and workflow retries, groups, concurrent steps, a stopped process, interrupts, retention, races, lost replies of the store. |
+  | `workflow-list.spec.ts`          | 12    | Listing in every status, by workflow, from a cursor, over several pages.                                                                                |
+  | `workflow-observability.spec.ts` | 18    | Log annotations, spans, trace context on the engine's jobs, job metrics.                                                                                |
 
   Writing them found 18 defects, all fixed. Each has a test now, and all but one of those tests were seen failing
   before the fix (the exception is the parent that still started a child, where a test that pinned the old
@@ -464,6 +484,5 @@ What it showed:
 
 Not measured: hosts on different machines, and runs of more than half a minute.
 
-Next, in rough order of value:
-
-1. Workflows: running activities as jobs of their own (per-activity rate limits and sandboxing).
+Next: packaging. The packages ship `.ts` source and are not published. Every feature planned for the library itself is
+built.

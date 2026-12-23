@@ -21,13 +21,16 @@ export const FAST_ENGINE: QueueWorkflowEngineOptions = {
  */
 export function engineLayer<R>(
   name: string,
-  workflows: Layer.Layer<never, never, R | WorkflowEngine.WorkflowEngine> = Layer.empty,
+  workflows: Layer.Layer<never, never, R | Engine> = Layer.empty,
   options: QueueWorkflowEngineOptions = {},
-): Layer.Layer<WorkflowEngine.WorkflowEngine, never, QueueBackend | Exclude<R, WorkflowEngine.WorkflowEngine>> {
+): EngineLayer<R> {
   return workflows.pipe(
     Layer.provideMerge(QueueWorkflowEngine.layer({ ...FAST_ENGINE, ...options, name })),
-  ) as Layer.Layer<WorkflowEngine.WorkflowEngine, never, QueueBackend | Exclude<R, WorkflowEngine.WorkflowEngine>>;
+  ) as EngineLayer<R>;
 }
+
+type Engine = Layer.Success<ReturnType<typeof QueueWorkflowEngine.layer>>;
+type EngineLayer<R> = Layer.Layer<Engine, never, QueueBackend | Exclude<R, Engine>>;
 
 /** A process that can be stopped: its layer is built in a scope of its own, which `stop` closes. */
 export function startProcess<E>(layer: Layer.Layer<WorkflowEngine.WorkflowEngine, E, QueueBackend>) {

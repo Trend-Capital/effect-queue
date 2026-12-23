@@ -82,7 +82,7 @@ describe('public API', () => {
     expect(Object.keys(RedisApi)).toEqual(['RedisBackend']);
     expect(Object.keys(PostgresApi)).toEqual(['PostgresBackend']);
     expect(Object.keys(SandboxApi).sort()).toEqual(['Sandbox', 'SandboxError']);
-    expect(Object.keys(WorkflowApi)).toEqual(['QueueWorkflowEngine']);
+    expect(Object.keys(WorkflowApi)).toEqual(['QueueWorkflowEngine', 'JobStep']);
   });
 
   it('keeps the Redis, Postgres, sandbox and workflow modules out of the root entry', async () => {

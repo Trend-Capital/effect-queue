@@ -51,6 +51,11 @@ export function clockJobId(group: string, clockName: string, incarnation: string
   return `clock/${group}/${clockName}/${incarnation}`;
 }
 
+/** The id of a step's job, and of the engine's job that waits for it: they are on different queues. */
+export function stepJobId(group: string, stepName: string, attempt: number, incarnation: string): string {
+  return `step/${group}/${stepName}/${attempt}/${incarnation}`;
+}
+
 export function expireJobId(group: string): string {
   return `expire/${group}`;
 }

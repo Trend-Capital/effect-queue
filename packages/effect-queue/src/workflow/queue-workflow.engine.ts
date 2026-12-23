@@ -18,13 +18,16 @@ import { Workflow, WorkflowEngine } from 'effect/workflow';
 import { QueueBackend } from '../backend/queue-backend.service.ts';
 import type { NewJob, QueueBackendError, StateEntry, StateWrite } from '../backend/queue-backend.service.ts';
 import { generateJobId } from '../job/job-id.util.ts';
+import { count } from '../job/job-metric.util.ts';
 import { toMillis } from '../job/job-options.util.ts';
 import { RetryLaterError } from '../job/job.error.ts';
+import { jobsDispatched } from '../job/job.metric.ts';
 import { QueueEventType } from '../job/job.type.ts';
 import { toTraceContext } from '../job/trace-context.util.ts';
 import * as JobQueue from '../queue/job-queue.definition.ts';
 import * as JobWorker from '../worker/job.worker.ts';
 import type { JobContext, JobWorkerOptions } from '../worker/job.worker.ts';
+import { JobStepError, JobStepRunner } from './job-step.service.ts';
 import {
   activityKey,
   CHILD_STARTED,
@@ -47,6 +50,7 @@ import {
   runJobId,
   startedAtOf,
   statusOf,
+  stepJobId,
 } from './workflow-state.util.ts';
 import { InterruptMode, WakeMode } from './workflow.type.ts';
 import type { ExecutionRecord, ExecutionRef, ExecutionSummary } from './workflow.type.ts';
@@ -81,6 +85,13 @@ const WorkflowJob = Schema.Union([
     /** The `id` of the execution record the timer was set for. */
     incarnation: Schema.String,
   }),
+  /** The parent of a step's job, so it runs once that has finished. */
+  Schema.TaggedStruct('Step', {
+    workflowName: Schema.String,
+    executionId: Schema.String,
+    deferredName: Schema.String,
+    incarnation: Schema.String,
+  }),
   Schema.TaggedStruct('Expire', { workflowName: Schema.String, executionId: Schema.String }),
 ]);
 type WorkflowJob = typeof WorkflowJob.Type;
@@ -95,6 +106,8 @@ const ActivityExitJson = Schema.fromJsonString(
 );
 /** A deferred's exit arrives with its defects encoded as well, so nothing in it is touched. */
 const DeferredExitJson = Schema.fromJsonString(Schema.toCodecJson(Schema.Exit(Schema.Any, Schema.Any, Schema.Any)));
+/** The same for the deferred of a job step, whose types are known. */
+const StepExitJson = Schema.fromJsonString(Schema.toCodecJson(Schema.Exit(Schema.String, JobStepError, Schema.Any)));
 type ExitCodec = typeof ActivityExitJson | typeof DeferredExitJson;
 /** For a result the workflow's own schemas cannot produce: a run that died for good. */
 const DefectResult = Schema.toCodecJson(Workflow.Result({ success: AnyOrVoid, error: AnyOrVoid }));
@@ -205,7 +218,7 @@ type Finished =
  */
 export function layer(
   options: QueueWorkflowEngineOptions = {},
-): Layer.Layer<WorkflowEngine.WorkflowEngine, never, QueueBackend> {
+): Layer.Layer<WorkflowEngine.WorkflowEngine | JobStepRunner, never, QueueBackend> {
   const retentionMs = options.retention === undefined ? undefined : toMillis(options.retention);
   if (options.retention !== undefined && retentionMs === undefined) {
     throw new RangeError(
@@ -229,7 +242,7 @@ export function layer(
   };
   // Building a worker validates its options, so a bad one throws here and not when the first workflow registers.
   void JobWorker.run(queue, () => Effect.void, workerOptions);
-  return Layer.effect(WorkflowEngine.WorkflowEngine, make(queue, workerOptions, retentionMs));
+  return Layer.effectContext(make(queue, workerOptions, retentionMs));
 }
 
 /**
@@ -284,7 +297,7 @@ function make(
   queue: JobQueue.JobQueue<typeof WorkflowJob, typeof Schema.Void>,
   workerOptions: JobWorkerOptions,
   retentionMs: number | undefined,
-): Effect.Effect<WorkflowEngine.WorkflowEngine['Service'], never, QueueBackend | Scope.Scope> {
+): Effect.Effect<Context.Context<WorkflowEngine.WorkflowEngine | JobStepRunner>, never, QueueBackend | Scope.Scope> {
   return Effect.gen(function* () {
     const backend = yield* QueueBackend;
     const scope = yield* Effect.scope;
@@ -837,6 +850,27 @@ function make(
       );
     };
 
+    /** Gives a step's workflow the outcome of its job. */
+    const performStep = (jobId: string, step: Extract<WorkflowJob, { readonly _tag: 'Step' }>) =>
+      Effect.gen(function* () {
+        const [child] = yield* durably(backend.getChildren(queue.name, jobId));
+        if (child === undefined) {
+          return yield* Effect.die(new Error(`the step job ${jobId} has no job to wait for`));
+        }
+        const { failedReason: reason = '', id, queue: childQueue, result = 'null', state } = child;
+        const exit =
+          state === 'completed'
+            ? Exit.succeed(result)
+            : Exit.fail(new JobStepError({ queue: childQueue, jobId: id, reason }));
+        const text = yield* Effect.orDie(Schema.encodeEffect(StepExitJson)(exit));
+        const isNew = yield* durably(
+          completeDeferred(step, step.deferredName, text, { incarnation: step.incarnation }),
+        );
+        if (isNew) {
+          yield* preempt(step, step.deferredName);
+        }
+      });
+
     const handle = (job: JobContext<WorkflowJob>): Effect.Effect<void, RetryLaterError> => {
       const payload = job.payload;
       switch (payload._tag) {
@@ -846,6 +880,8 @@ function make(
           return durably(
             completeDeferred(payload, payload.deferredName, voidExit, { incarnation: payload.incarnation }),
           ).pipe(Effect.flatMap((isNew) => (isNew ? preempt(payload, payload.deferredName) : Effect.void)));
+        case 'Step':
+          return performStep(job.id, payload);
         case 'Expire':
           return durably(backend.removeState(queue.name, groupOf(payload.workflowName, payload.executionId)));
       }
@@ -1155,7 +1191,49 @@ function make(
         }).pipe(Effect.uninterruptible),
     });
 
-    return engine;
+    const jobStepRunner: JobStepRunner['Service'] = {
+      start: ({ attempt, deferredName, name, prepare }) =>
+        Effect.gen(function* () {
+          const instance = yield* WorkflowEngine.WorkflowInstance;
+          const { executionId } = instance;
+          const workflowName = instance.workflow._tag;
+          const group = yield* groupFor(workflowName, executionId);
+          const [stored, execution] = yield* durably(
+            backend.getState(queue.name, group, [deferredKey(deferredName), EXECUTION_KEY]),
+          );
+          if (stored !== undefined) {
+            return Option.some(yield* Effect.orDie(Schema.decodeEffect(StepExitJson)(stored.value)));
+          }
+          // A pending interrupt replays the workflow only to rebuild its compensations, so nothing new starts.
+          const record = execution === undefined ? undefined : toExecution(execution).record;
+          if (record === undefined || (record.interrupt !== undefined && !instance.interrupted)) {
+            return Option.none();
+          }
+          const incarnation = incarnationOf(record);
+          const id = stepJobId(group, name, attempt, incarnation);
+          const child = yield* prepare(id);
+          const parent = toJob(id, { _tag: 'Step', workflowName, executionId, deferredName, incarnation });
+          // The two jobs have fixed ids, so a replay that asks again while they exist adds nothing. The outcome is
+          // stored before the parent goes, so a replay that finds neither job finds the outcome.
+          const added = yield* durably(
+            backend.addFlow({
+              queue: queue.name,
+              job: { ...parent, traceContext: yield* traceContext },
+              children: [{ queue: child.queue, job: child.job, onFailure: 'ignore', children: [] }],
+            }),
+          );
+          if (added._tag === 'Added') {
+            const { jobName, queue: childQueue } = child;
+            yield* count(
+              jobsDispatched,
+              jobName === undefined ? { queue: childQueue } : { queue: childQueue, job: jobName },
+            );
+          }
+          return Option.none();
+        }),
+    };
+
+    return Context.make(WorkflowEngine.WorkflowEngine, engine).pipe(Context.add(JobStepRunner, jobStepRunner));
   });
 }
 

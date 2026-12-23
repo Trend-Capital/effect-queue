@@ -2,9 +2,17 @@ import { Duration, Effect, Exit, Layer, Option, Scope, Stream } from 'effect';
 import { Redis } from 'effect/persistence';
 import type { JobRecord, QueueEvent, QueueEventType, Retention, StoredJobOptions } from '../job/job.type.ts';
 import { JobState } from '../job/job.type.ts';
-import { stalledReason } from './backend.util.ts';
+import { flattenFlow, stalledReason } from './backend.util.ts';
+import type { FlowEntry } from './backend.util.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
-import type { ClaimResult, NewJob, QueueBackendShape, RemoveResult } from './queue-backend.service.ts';
+import type {
+  AddFlowResult,
+  ChildRecord,
+  ClaimResult,
+  NewJob,
+  QueueBackendShape,
+  RemoveResult,
+} from './queue-backend.service.ts';
 import * as Lua from './redis.lua.ts';
 import type { RetentionArgs } from './redis.lua.ts';
 
@@ -55,6 +63,8 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
   }
 
   const addScript = redis.eval(Lua.add);
+  const addFlowScript = redis.eval(Lua.addFlow);
+  const getChildrenScript = redis.eval(Lua.getChildren);
   const claimScript = redis.eval(Lua.claim);
   const completeScript = redis.eval(Lua.complete);
   const retryScript = redis.eval(Lua.retry);
@@ -90,6 +100,24 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
         ),
       );
     },
+
+    addFlow: (flow) => {
+      const entries = flattenFlow(flow);
+      return run(addFlowScript(prefixOf(flow.queue), entries.flatMap(flowArgs)), 'add a flow').pipe(
+        Effect.map((existing): AddFlowResult => {
+          const entry = entries[existing - 1];
+          if (entry === undefined) {
+            return { _tag: 'Added' };
+          }
+          return entry.parent === undefined
+            ? { _tag: 'Duplicate' }
+            : { _tag: 'Conflict', queue: entry.queue, id: entry.job.id };
+        }),
+      );
+    },
+
+    getChildren: (queue, id) =>
+      run(getChildrenScript(prefixOf(queue), id), 'read the children of a job').pipe(Effect.map(parseChildren)),
 
     claim: (queue, { count = 1, limiter, lockMs, token }) =>
       run(
@@ -171,12 +199,13 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
 
     getCounts: (queue) =>
       run(getCountsScript(prefixOf(queue)), 'count jobs').pipe(
-        Effect.map(([waiting, delayed, active, completed, failed]) => ({
+        Effect.map(([waiting, delayed, active, completed, failed, waitingChildren]) => ({
           [JobState.WAITING]: Number(waiting),
           [JobState.DELAYED]: Number(delayed),
           [JobState.ACTIVE]: Number(active),
           [JobState.COMPLETED]: Number(completed),
           [JobState.FAILED]: Number(failed),
+          [JobState.WAITING_CHILDREN]: Number(waitingChildren),
         })),
       ),
 
@@ -364,6 +393,38 @@ function jobArgs(jobs: ReadonlyArray<NewJob>): ReadonlyArray<string | number> {
   ]);
 }
 
+/** Twelve script arguments per job, in the order the `addFlow` script reads them. */
+function flowArgs({ childCount, job, parent, queue }: FlowEntry): ReadonlyArray<string | number> {
+  return [
+    queue,
+    job.id,
+    job.data,
+    JSON.stringify(job.options),
+    Math.floor(job.priority),
+    whole(job.delayMs),
+    job.traceContext ?? '',
+    childCount,
+    parent?.queue ?? '',
+    parent?.id ?? '',
+    parent?.position ?? '',
+    parent?.onFailure ?? '',
+  ];
+}
+
+function parseChildren(reply: ReadonlyArray<string>): ReadonlyArray<ChildRecord> {
+  return Array.from({ length: reply.length / 5 }, (_, i) => {
+    const [queue = '', id = '', onFailure, state, value] = reply.slice(i * 5, i * 5 + 5).map(String);
+    return {
+      queue,
+      id,
+      onFailure: onFailure as ChildRecord['onFailure'],
+      state: state as ChildRecord['state'],
+      result: state === 'completed' ? value : undefined,
+      failedReason: state === 'failed' ? value : undefined,
+    };
+  });
+}
+
 function retentionArgs(retention: Retention): RetentionArgs {
   if (retention === true) {
     return ['remove', -1, -1];
@@ -427,6 +488,7 @@ function parseJob(fields: ReadonlyArray<string | number>): JobRecord {
     progress: text('progress'),
     traceContext: text('trace'),
     deduplicationId: text('dedup'),
+    parent: map.has('parentQueue') ? { queue: text('parentQueue') ?? '', id: text('parentId') ?? '' } : undefined,
   };
 }
 

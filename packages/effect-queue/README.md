@@ -209,6 +209,49 @@ const Worker = JobWorker.layerGroup(
 - The name is stored inside the job's payload, so a group and a plain queue cannot share a queue name.
 - Sandboxed handlers do not support groups yet.
 
+## Flows: a job that waits for other jobs
+
+`JobFlow` dispatches a job together with the jobs it waits for, on any queues, in one atomic step:
+
+```ts
+import { JobFlow } from 'effect-queue';
+
+yield *
+  JobFlow.dispatch(
+    JobFlow.job(
+      ReportQueue,
+      { month: '2026-12' },
+      {
+        options: { jobId: 'report:2026-12' }, // any dispatch option except deduplication
+        children: [
+          JobFlow.job(ExportQueue, { table: 'orders' }),
+          JobFlow.job(ExportQueue, { table: 'refunds' }, { onFailure: 'ignore' }),
+        ],
+      },
+    ),
+  );
+
+const handleReport = (job: JobContext<Report>) =>
+  Effect.gen(function* () {
+    const exports = yield* JobFlow.getChildren(ReportQueue, job.id, ExportQueue);
+    // [{ id, state: 'completed', result }, { id, state: 'failed', failedReason }], in the order of `children`
+  });
+```
+
+- The parent is in the state `waiting-children` until every child has finished. Then its own `delay` starts, or it is put
+  in line. Children can have children of their own. For a job type of a group, use `Work.producer(LeadProcess)`.
+- **When a child fails for good**, its parent fails at once, without running, and so does the parent's parent. The other
+  children carry on. With `onFailure: 'ignore'` the parent still runs, and finds the failure among its children. A child
+  that is removed before it finished counts as failed.
+- **To retry a flow, retry the child that failed** (`ExportQueue.retryJob(id)`): the parents that failed because of it wait
+  again. `retryJob` on such a parent returns false.
+- The children's results are stored with the parent, so they are there even if the children themselves are deleted.
+- Dispatching a flow whose root id exists is a no-op with `isDuplicate: true`. If only a child's id exists, nothing is
+  added and the dispatch fails with `InvalidJobOptionsError`.
+- Removing a parent does not remove its children.
+
+A flow is a fixed tree. For steps that depend on earlier results, loops, timers or signals, use a [workflow](#workflows).
+
 ## Sandboxed handlers
 
 Run handlers in worker threads or child processes, for CPU-heavy or crash-prone work. The handler code is unchanged.
@@ -240,14 +283,14 @@ The sandbox behaves like an inline handler:
 ```ts
 yield * EmailQueue.getJob(id); // Option<Job>: decoded payload and result, state, attempts, timestamps, progress
 yield * EmailQueue.getJobs(JobState.FAILED, { offset: 0, limit: 50 });
-yield * EmailQueue.getCounts(); // { waiting, delayed, active, completed, failed }
+yield * EmailQueue.getCounts(); // { waiting, delayed, active, completed, failed, 'waiting-children' }
 yield * EmailQueue.retryJob(id); // failed -> waiting, attempts reset
 yield * EmailQueue.remove(id); // any state but active
 yield * EmailQueue.pause(); // and resume(), isPaused()
 yield * EmailQueue.events().pipe(Stream.runForEach(Effect.log)); // added, active, progress, completed, failed, ...
 ```
 
-- `getJobs` order: waiting in the order jobs will be claimed, delayed by due time, active by claim time (oldest first),
+- `getJobs` order: waiting (and waiting-children) in the order jobs will be claimed, delayed by due time, active by claim time (oldest first),
   completed and failed newest first. Every backend returns the same order.
 - `failedReason` is the reason of the job's latest failed or released attempt. It stays on a job that later completes,
   so a completed job with `attemptsMade` above 1 still shows what its retries were for.
@@ -543,7 +586,7 @@ yield *
 - Use the same `SqlClient` the backend was built from.
 - A failing `dispatch` aborts your transaction, as any failing statement does in Postgres. Wrap it in a nested
   `withTransaction` (a savepoint) if you want to recover from that.
-- Tables (`eq_job`, `eq_queue`, `eq_event`, `eq_state`, `eq_deduplication`, `eq_sequence`; change the prefix with
+- Tables (`eq_job`, `eq_queue`, `eq_event`, `eq_state`, `eq_deduplication`, `eq_child`, `eq_sequence`; change the prefix with
   `PostgresBackend.layer({ prefix })`) are created at layer build when missing, and so are columns that a
   newer version adds. A database made by an earlier version is upgraded on the next start.
 - `putState` joins your transaction like `dispatch` does. Writers of one state group take turns (an advisory lock
@@ -560,7 +603,6 @@ yield *
 ## Known limitations
 
 - **Not built yet:**
-  - flows (parent/child jobs); a workflow with child workflows covers the same ground;
   - listing or searching workflow executions: the engine reads one by its id.
 
   The `QueueBackend` interface and its conformance suite (`test/backend/backend.conformance.ts`) are the contract a

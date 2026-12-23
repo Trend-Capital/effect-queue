@@ -8,7 +8,7 @@ import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import type { JobContext } from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, awaitState, eventually, FAST } from '../support/job-test.util.ts';
+import { ALL_BACKENDS, awaitState, eventually, FAST, NO_JOBS } from '../support/job-test.util.ts';
 import { collectEvents } from '../support/worker-test.util.ts';
 
 const Task = Schema.Struct({ label: Schema.String });
@@ -54,7 +54,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         for (const [i, { id }] of added.entries()) {
           expect((yield* awaitState(queue, id, JobState.COMPLETED)).result).toBe(`job-${i}`);
         }
-        expect(yield* queue.getCounts()).toEqual({ waiting: 0, delayed: 0, active: 0, completed: 3, failed: 0 });
+        expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, completed: 3 });
       }),
     );
 

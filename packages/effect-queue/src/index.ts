@@ -8,7 +8,10 @@ export type {
   GroupJob,
   JobProducer,
   JobQueueGroup,
+  PreparedJob,
 } from './queue/job-queue.definition.ts';
+export * as JobFlow from './flow/job-flow.definition.ts';
+export type { FlowChild, FlowJobOptions } from './flow/job-flow.definition.ts';
 export * as JobType from './job/job-type.definition.ts';
 export type { JobTypeDefaults } from './job/job-type.definition.ts';
 export * as JobWorker from './worker/job.worker.ts';
@@ -28,11 +31,15 @@ export * as JobMetric from './job/job.metric.ts';
 export * as MemoryBackend from './backend/memory.backend.ts';
 export { LockLostError, QueueBackend, QueueBackendError } from './backend/queue-backend.service.ts';
 export type {
+  AddFlowResult,
   AddResult,
+  ChildRecord,
   ClaimResult,
   Limiter,
   Lock,
   NewDeduplication,
+  NewFlow,
+  NewFlowChild,
   NewJob,
   QueueBackendShape,
   RemoveResult,
@@ -43,12 +50,14 @@ export { RetryLaterError, UnrecoverableError } from './job/job.error.ts';
 export { JobState, QueueEventType } from './job/job.type.ts';
 export type {
   Backoff,
+  ChildFailurePolicy,
   Deduplication,
   DispatchOptions,
   Job,
   JobCounts,
   JobDefaults,
   JobRecord,
+  JobReference,
   QueueEvent,
   Retention,
   StoredJobOptions,

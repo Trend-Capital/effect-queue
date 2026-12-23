@@ -6,7 +6,7 @@ import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import { MAX_PRIORITY } from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, awaitState, eventually, FAST } from '../support/job-test.util.ts';
+import { ALL_BACKENDS, awaitState, eventually, FAST, NO_JOBS } from '../support/job-test.util.ts';
 import { timed } from '../support/worker-test.util.ts';
 
 const Task = Schema.Struct({ label: Schema.String });
@@ -147,7 +147,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             expect(job.state).toBe(JobState.WAITING);
             expect(job.processAt).toBeUndefined();
           }
-          expect(yield* queue.getCounts()).toEqual({ waiting: 2, delayed: 0, active: 0, completed: 0, failed: 0 });
+          expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, waiting: 2 });
           const order = yield* startRecordingWorker(queue);
           yield* awaitOrder(order, 2);
           expect(order).toEqual(['plain', 'prioritized']);
@@ -242,7 +242,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect((yield* awaitState(queue, second?.id ?? '', JobState.COMPLETED)).result).toBe('b');
           expect(yield* queue.isPaused()).toBe(true);
           yield* Effect.sleep('150 millis');
-          expect(yield* queue.getCounts()).toEqual({ waiting: 1, delayed: 0, active: 0, completed: 2, failed: 0 });
+          expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, waiting: 1, completed: 2 });
           expect(order).toHaveLength(2);
 
           yield* queue.resume();

@@ -30,6 +30,7 @@ import { Sandbox, SandboxError } from '../../src/sandbox.ts';
 import * as WorkflowApi from '../../src/workflow.ts';
 import { QueueWorkflowEngine } from '../../src/workflow.ts';
 import { uniqueQueueName } from '../support/effect-test.util.ts';
+import { NO_JOBS } from '../support/job-test.util.ts';
 
 const SRC = path.resolve(import.meta.dirname, '../../src');
 /** The modules that only the subpath entries may load: a core consumer should never pay for them. */
@@ -61,6 +62,7 @@ async function importGraph(entry: string): Promise<Map<string, ReadonlyArray<str
 describe('public API', () => {
   it('exports every module and error the README uses', () => {
     expect(Object.keys(Api).sort()).toEqual([
+      'JobFlow',
       'JobMetric',
       'JobQueue',
       'JobScheduler',
@@ -139,7 +141,14 @@ describe('public API', () => {
   });
 
   it('exports the job states and event types as string enums', () => {
-    expect(Object.values(JobState).map(String).sort()).toEqual(['active', 'completed', 'delayed', 'failed', 'waiting']);
+    expect(Object.values(JobState).map(String).sort()).toEqual([
+      'active',
+      'completed',
+      'delayed',
+      'failed',
+      'waiting',
+      'waiting-children',
+    ]);
     expect(Object.values(QueueEventType).map(String).sort()).toEqual([
       'active',
       'added',
@@ -153,6 +162,7 @@ describe('public API', () => {
       'resumed',
       'retrying',
       'stalled',
+      'waiting-children',
     ]);
   });
 
@@ -220,7 +230,7 @@ describe('public API', () => {
         );
         expect(job.result).toEqual({ messageId: 'sent-to-ada@example.com' });
         expect(job.progress).toEqual({ step: 'sending' });
-        expect(yield* EmailQueue.getCounts()).toEqual({ waiting: 0, delayed: 0, active: 0, completed: 1, failed: 0 });
+        expect(yield* EmailQueue.getCounts()).toEqual({ ...NO_JOBS, completed: 1 });
         expect((yield* QueueBackend).time).toBeInstanceOf(Function);
       });
       return program.pipe(Effect.provide(sendEmail.pipe(Layer.provideMerge(MemoryBackend.layer))), Effect.scoped);

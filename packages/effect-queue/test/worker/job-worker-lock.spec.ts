@@ -7,7 +7,7 @@ import type { JobDefaults } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, awaitState, eventually, FAST } from '../support/job-test.util.ts';
+import { ALL_BACKENDS, awaitState, eventually, FAST, NO_JOBS } from '../support/job-test.util.ts';
 import { timed, wrapBackend } from '../support/worker-test.util.ts';
 
 const Task = Schema.Struct({ label: Schema.String });
@@ -126,7 +126,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(job.attemptsMade).toBe(1);
           expect(job.finishedAt).toBe(taken.finishedAt);
           expect(runs).toEqual(['slow', 'fast']);
-          expect(yield* queue.getCounts()).toEqual({ waiting: 0, delayed: 0, active: 0, completed: 1, failed: 0 });
+          expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, completed: 1 });
         }),
       );
 
@@ -317,7 +317,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(job.failedReason).toContain('stalled more than 0 time');
           expect(job.finishedAt).toBeGreaterThan(0);
           yield* eventually(queue.getJob(removed), Option.isNone);
-          expect(yield* queue.getCounts()).toEqual({ waiting: 0, delayed: 0, active: 0, completed: 0, failed: 1 });
+          expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, failed: 1 });
           expect(runs).toBe(0);
         }),
       );

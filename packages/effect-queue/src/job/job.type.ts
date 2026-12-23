@@ -6,6 +6,8 @@ export enum JobState {
   ACTIVE = 'active',
   COMPLETED = 'completed',
   FAILED = 'failed',
+  /** The parent job of a flow, until its children have finished. */
+  WAITING_CHILDREN = 'waiting-children',
 }
 
 /** How long to wait before a failed attempt is retried. `delay` and `maxDelay` are milliseconds. */
@@ -74,6 +76,14 @@ export type DispatchOptions = { readonly [K in keyof StoredJobOptions]?: StoredJ
   readonly deduplication?: Deduplication | undefined;
 };
 
+/**
+ * What the failure of a child job means for its parent. `fail` (the default) fails the parent at once, without running
+ * it. With `ignore` the parent runs once every child has finished, and finds the failure among its children.
+ */
+export type ChildFailurePolicy = 'fail' | 'ignore';
+
+export type JobReference = { readonly queue: string; readonly id: string };
+
 /** A job as the backend stores it. `data`, `result` and `progress` are JSON strings. */
 export type JobRecord = {
   readonly id: string;
@@ -96,6 +106,8 @@ export type JobRecord = {
   readonly traceContext: string | undefined;
   /** The deduplication key the job was dispatched with. The job may no longer hold it. */
   readonly deduplicationId: string | undefined;
+  /** The job that waits for this one, if it was dispatched as a child in a flow. The parent may be gone. */
+  readonly parent: JobReference | undefined;
 };
 
 /** A job as application code sees it: payload and result decoded. */
@@ -121,6 +133,8 @@ export enum QueueEventType {
   RESUMED = 'resumed',
   /** A dispatch was absorbed by the job in `jobId`. `detail` is the deduplication key. */
   DEDUPLICATED = 'deduplicated',
+  /** A job waits for its children: it was dispatched in a flow, or a child that had failed is retried. */
+  WAITING_CHILDREN = 'waiting-children',
 }
 
 export type QueueEvent = {

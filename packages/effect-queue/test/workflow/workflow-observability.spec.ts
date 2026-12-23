@@ -7,12 +7,10 @@ import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import { JobState } from '../../src/job/job.type.ts';
 import { fromTraceContext } from '../../src/job/trace-context.util.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { eventually } from '../support/job-test.util.ts';
+import { eventually, NO_JOBS } from '../support/job-test.util.ts';
 import { POSTGRES_BACKENDS } from '../support/postgres.util.ts';
 import { REDIS_BACKENDS } from '../support/redis.util.ts';
 import { awaitResult, countsOf, engineLayer, startProcess } from './workflow-test.util.ts';
-
-const NO_JOBS = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
 
 /** The backends the queue's own observability tests run on. */
 const BACKENDS: Record<string, Layer.Layer<QueueBackend, unknown>> = {

@@ -41,7 +41,6 @@ Research behind these decisions: [`research/README.md`](../research/README.md).
 
 ## Non-goals (for now)
 
-- Flows (parent/child). The data model leaves room for them.
 - Redis Cluster. Bun's client doesn't support it.
 
 ## Architecture
@@ -120,6 +119,19 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   the job and then its key. A dispatch goes the other way round, so it takes the job with `SKIP LOCKED` and treats one
   that is locked as started. A bulk dispatch locks its keys in sorted order. Dispatches without a key are still one
   statement.
+- **A flow's parent keeps its own record of its children.** Whatever ends a child (completing, failing, removal, the
+  stalled sweep, obliterating its queue) also writes the outcome to the parent, in the same atomic step, on whichever
+  queue the parent is. So a parent is never left waiting by a crash, and the results outlive the children, whose
+  retention is their own. On Redis this needs one script to touch the keys of several queues, which is fine without
+  Cluster. The record is checked against the child's id and state before it changes, so a parent id that was used again
+  is not mistaken for the old one.
+- **A child is what gets retried, not its parent.** A parent waits only while a child is pending, and every pending child
+  exists. If a failed parent could be put back to waiting for a child that had failed, and that child was then removed
+  by its retention, it would wait for ever. So `retryJob` on the child reopens the parents above it, and on a parent
+  that a child failed it does nothing.
+- **On Postgres a flow's rows are locked from child to parent**, and one transaction starts from one job. The stalled
+  sweep used to fail all its jobs in one transaction; failing jobs of one flow that way deadlocked with failures of
+  other jobs in it, 4 times out of 4 in a test. Jobs that have a parent now get a transaction each.
 - **Blocking wake-ups, not polling.** Producers push a token onto a marker list. Idle workers block on it with `BLPOP`
   over a connection from `Redis.reserve`, so the shared connection is never stalled. A claim that leaves more work
   re-arms the marker, so one wake-up chains through every idle worker.
@@ -447,6 +459,5 @@ Not measured: hosts on different machines, and runs of more than half a minute.
 
 Next, in rough order of value:
 
-1. Flows: parent/child dependencies, with failure policies. Child workflows cover the cases that need durability.
-2. Workflows: listing executions, and running activities as jobs of their own (per-activity rate limits and
+1. Workflows: listing executions, and running activities as jobs of their own (per-activity rate limits and
    sandboxing).

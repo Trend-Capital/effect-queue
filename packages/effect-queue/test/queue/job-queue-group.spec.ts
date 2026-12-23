@@ -7,7 +7,7 @@ import { JobState } from '../../src/job/job.type.ts';
 import { DEFAULT_JOB_OPTIONS, InvalidJobOptionsError } from '../../src/queue/job-queue.definition.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS } from '../support/job-test.util.ts';
+import { ALL_BACKENDS, NO_JOBS } from '../support/job-test.util.ts';
 
 const LeadProcess = JobType.define({
   name: 'lead-process',
@@ -49,7 +49,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         expect(Option.getOrThrow(yield* work.getJob(click.id)).payload).toEqual({ clickId: 'c1' });
         expect(Option.getOrThrow(yield* work.getJob(tick.id)).name).toBe('tick');
         expect(Option.isNone(yield* work.getJob('nobody'))).toBe(true);
-        expect(yield* work.getCounts()).toEqual({ waiting: 3, delayed: 0, active: 0, completed: 0, failed: 0 });
+        expect(yield* work.getCounts()).toEqual({ ...NO_JOBS, waiting: 3 });
       }),
     );
 

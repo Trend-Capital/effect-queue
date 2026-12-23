@@ -9,7 +9,7 @@ import { JobState } from '../../src/job/job.type.ts';
 import { activityKey, deferredKey } from '../../src/workflow/workflow-state.util.ts';
 import { WakeMode } from '../../src/workflow/workflow.type.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
+import { ALL_BACKENDS, eventually, NO_JOBS } from '../support/job-test.util.ts';
 import { timed } from '../support/worker-test.util.ts';
 import {
   awaitResult,
@@ -27,8 +27,6 @@ import {
   withBackend,
 } from './workflow-test.util.ts';
 import type { StateWriteCall } from './workflow-test.util.ts';
-
-const NO_JOBS = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
 
 class Declined extends Schema.TaggedError<Declined>()('Declined', { reason: Schema.String }) {}
 

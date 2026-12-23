@@ -9,7 +9,7 @@ import { JobState } from '../../src/job/job.type.ts';
 import type { JobCounts } from '../../src/job/job.type.ts';
 import type { QueueWorkflowEngineOptions } from '../../src/workflow/queue-workflow.engine.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
+import { ALL_BACKENDS, eventually, NO_JOBS } from '../support/job-test.util.ts';
 import { timed, wrapBackend } from '../support/worker-test.util.ts';
 import {
   awaitResult,
@@ -26,8 +26,6 @@ import {
   withBackend,
 } from './workflow-test.util.ts';
 import type { StateReadCall, StateWriteCall } from './workflow-test.util.ts';
-
-const NO_JOBS = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
 
 const QUICK: QueueWorkflowEngineOptions = {
   worker: { blockTimeout: '100 millis', stalledInterval: '100 millis', shutdownTimeout: '200 millis' },

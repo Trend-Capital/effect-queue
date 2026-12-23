@@ -1,10 +1,13 @@
 import { Clock, Effect, Layer, Option, Queue, Stream } from 'effect';
 import type { DeduplicationMode, JobCounts, JobRecord, QueueEvent, Retention } from '../job/job.type.ts';
 import { JobState, QueueEventType } from '../job/job.type.ts';
-import { stalledReason } from './backend.util.ts';
+import { childFailedReason, flattenFlow, REMOVED_REASON, stalledReason } from './backend.util.ts';
+import type { FlowEntry } from './backend.util.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
 import type {
+  AddFlowResult,
   AddResult,
+  ChildRecord,
   ClaimResult,
   Limiter,
   Lock,
@@ -26,6 +29,11 @@ type StoredJob = Mutable<JobRecord> & {
   score: number;
   lockToken: string | undefined;
   lockExpiresAt: number;
+  /** For a job in a flow: its place among its siblings. */
+  childPosition: number;
+  /** For a parent: the delay that starts once its children have finished. */
+  releaseDelayMs: number;
+  readonly children: Array<Mutable<ChildRecord>>;
 };
 
 /** A deduplication key. */
@@ -41,11 +49,16 @@ type StoredKey = {
 type EventListener = (event: QueueEvent) => void;
 
 type MemoryQueue = {
+  readonly name: string;
+  /** Every queue of the backend, for the jobs whose parent or children are on another one. */
+  readonly queues: ReadonlyMap<string, MemoryQueue>;
   readonly jobs: Map<string, StoredJob>;
   /** Ready jobs, sorted by score. */
   ready: Array<StoredJob>;
   /** Delayed jobs, sorted by due time, then score. */
   delayed: Array<StoredJob>;
+  /** Jobs that wait for their children, sorted by score. */
+  waitingChildren: Array<StoredJob>;
   readonly active: Set<string>;
   /** Finished job ids, oldest first. */
   completed: Array<string>;
@@ -84,9 +97,12 @@ function makeMemoryBackend(): QueueBackendShape {
     return Effect.map(Queue.make<void>({ capacity: 1, strategy: 'dropping' }), (marker) => {
       // Queue.make completes synchronously, so no other fiber can have created the state in between.
       const state: MemoryQueue = queues.get(name) ?? {
+        name,
+        queues,
         jobs: new Map(),
         ready: [],
         delayed: [],
+        waitingChildren: [],
         active: new Set(),
         completed: [],
         failed: [],
@@ -135,6 +151,17 @@ function makeMemoryBackend(): QueueBackendShape {
     time: () => Clock.currentTimeMillis,
 
     add: (name, newJobs) => withQueue(name, (state, now) => addJobs(state, newJobs, now)),
+
+    addFlow: (flow) => {
+      const entries = flattenFlow(flow);
+      return Effect.andThen(
+        Effect.forEach(new Set(entries.map((entry) => entry.queue)), queueState, { discard: true }),
+        withQueue(flow.queue, (_, now) => addFlow(queues, entries, now)),
+      );
+    },
+
+    getChildren: (name, id) =>
+      withQueue(name, (state) => (state.jobs.get(id)?.children ?? []).map((child) => ({ ...child }))),
 
     claim: (name, { count = 1, limiter, lockMs, token }) =>
       withQueue(name, (state, now): ClaimResult => {
@@ -190,6 +217,7 @@ function makeMemoryBackend(): QueueBackendShape {
         emit(state, QueueEventType.COMPLETED, job.id, undefined, now);
         settleKey(state, job, now);
         applyRetention(state, 'completed', lock.retention, now);
+        settleParent(state, job, { state: 'completed', result: lock.result, failedReason: undefined }, now);
       }),
 
     retry: (name, lock) =>
@@ -280,11 +308,13 @@ function makeMemoryBackend(): QueueBackendShape {
             ? state.ready
             : jobState === JobState.DELAYED
               ? state.delayed
-              : jobState === JobState.ACTIVE
-                ? jobs([...state.active]).sort(
-                    (a, b) => (a.processedAt ?? 0) - (b.processedAt ?? 0) || a.score - b.score,
-                  )
-                : jobs((jobState === JobState.COMPLETED ? state.completed : state.failed).toReversed());
+              : jobState === JobState.WAITING_CHILDREN
+                ? state.waitingChildren
+                : jobState === JobState.ACTIVE
+                  ? jobs([...state.active]).sort(
+                      (a, b) => (a.processedAt ?? 0) - (b.processedAt ?? 0) || a.score - b.score,
+                    )
+                  : jobs((jobState === JobState.COMPLETED ? state.completed : state.failed).toReversed());
         const start = Math.max(0, Math.floor(offset));
         return ordered.slice(start, start + Math.max(0, Math.floor(limit))).map(toRecord);
       }),
@@ -296,6 +326,7 @@ function makeMemoryBackend(): QueueBackendShape {
         [JobState.ACTIVE]: state.active.size,
         [JobState.COMPLETED]: state.completed.length,
         [JobState.FAILED]: state.failed.length,
+        [JobState.WAITING_CHILDREN]: state.waitingChildren.length,
       })),
 
     pause: (name) =>
@@ -339,23 +370,26 @@ function makeMemoryBackend(): QueueBackendShape {
         settleKey(state, job, now, true);
         state.jobs.delete(id);
         emit(state, QueueEventType.REMOVED, id, undefined, now);
+        settleParent(state, job, REMOVED, now);
         return 'removed';
       }),
 
     retryJob: (name, id) =>
       withQueue(name, (state, now) => {
         const job = state.jobs.get(id);
-        if (job?.state !== JobState.FAILED) {
+        if (job?.state !== JobState.FAILED || job.children.some(isFailure)) {
           return false;
         }
-        detach(state, job);
-        job.state = JobState.WAITING;
-        job.attemptsMade = 0;
-        job.stalledCount = 0;
-        job.finishedAt = undefined;
-        insertReady(state, job);
-        emit(state, QueueEventType.ADDED, id, undefined, now);
-        wakeIfReady(state);
+        reopen(state, job);
+        if (job.children.some(isPending)) {
+          waitForChildren(state, job, now);
+        } else {
+          job.state = JobState.WAITING;
+          insertReady(state, job);
+          emit(state, QueueEventType.ADDED, id, undefined, now);
+          wakeIfReady(state);
+        }
+        reopenWithParent(state, job, now);
         return true;
       }),
 
@@ -414,12 +448,16 @@ function makeMemoryBackend(): QueueBackendShape {
       }),
 
     obliterate: (name) =>
-      withQueue(name, (state) => {
+      withQueue(name, (state, now) => {
+        const orphans = [...state.jobs.values()].filter(
+          (job) => job.parent !== undefined && job.parent.queue !== name && job.finishedAt === undefined,
+        );
         state.jobs.clear();
         state.state.clear();
         state.keys.clear();
         state.ready = [];
         state.delayed = [];
+        state.waitingChildren = [];
         state.active.clear();
         state.completed = [];
         state.failed = [];
@@ -428,6 +466,9 @@ function makeMemoryBackend(): QueueBackendShape {
         state.limiterWindowEndsAt = 0;
         state.nextStalledSweepAt = 0;
         state.events.length = 0;
+        for (const job of orphans) {
+          settleParent(state, job, REMOVED, now);
+        }
       }),
   };
   return backend;
@@ -457,14 +498,145 @@ function addJobs(state: MemoryQueue, newJobs: ReadonlyArray<NewJob>, now: number
 function storeJob(state: MemoryQueue, newJob: NewJob, now: number): void {
   const job = createJob(state, newJob, now);
   state.jobs.set(job.id, job);
-  if (job.state === JobState.DELAYED) {
+  enqueue(state, job, newJob.delayMs, now);
+}
+
+/** Puts a job that is new, or done waiting for its children, in line. */
+function enqueue(state: MemoryQueue, job: StoredJob, delayMs: number, now: number): void {
+  if (delayMs > 0) {
+    job.state = JobState.DELAYED;
+    job.processAt = now + delayMs;
     insertDelayed(state, job);
-    emit(state, QueueEventType.DELAYED, job.id, String(newJob.delayMs), now);
+    emit(state, QueueEventType.DELAYED, job.id, String(delayMs), now);
     wake(state);
   } else {
+    job.state = JobState.WAITING;
     insertReady(state, job);
     emit(state, QueueEventType.ADDED, job.id, undefined, now);
   }
+}
+
+function addFlow(
+  queues: ReadonlyMap<string, MemoryQueue>,
+  entries: ReadonlyArray<FlowEntry>,
+  now: number,
+): AddFlowResult {
+  const existing = entries.find(({ job, queue }) => queues.get(queue)?.jobs.has(job.id) === true);
+  if (existing !== undefined) {
+    return existing.parent === undefined
+      ? { _tag: 'Duplicate' }
+      : { _tag: 'Conflict', queue: existing.queue, id: existing.job.id };
+  }
+  for (const { childCount, job: newJob, parent, queue } of entries) {
+    const state = queues.get(queue);
+    if (state === undefined) {
+      continue;
+    }
+    const job = createJob(state, newJob, now);
+    state.jobs.set(job.id, job);
+    if (parent !== undefined) {
+      job.parent = { queue: parent.queue, id: parent.id };
+      job.childPosition = parent.position;
+      queues.get(parent.queue)?.jobs.get(parent.id)?.children.push({
+        queue,
+        id: job.id,
+        onFailure: parent.onFailure,
+        state: 'pending',
+        result: undefined,
+        failedReason: undefined,
+      });
+    }
+    if (childCount > 0) {
+      job.releaseDelayMs = newJob.delayMs;
+      waitForChildren(state, job, now);
+    } else {
+      enqueue(state, job, newJob.delayMs, now);
+      wakeIfReady(state);
+    }
+  }
+  return { _tag: 'Added' };
+}
+
+type ChildOutcome = Pick<ChildRecord, 'state' | 'result' | 'failedReason'>;
+
+const REMOVED: ChildOutcome = { state: 'failed', result: undefined, failedReason: REMOVED_REASON };
+
+function isPending(child: ChildRecord): boolean {
+  return child.state === 'pending';
+}
+
+/** Whether the child's failure fails its parent. */
+function isFailure(child: ChildRecord): boolean {
+  return child.state === 'failed' && child.onFailure === 'fail';
+}
+
+/** The parent of a job in a flow, with what it has recorded of the job, unless the parent is gone. */
+function findParent(state: MemoryQueue, job: StoredJob) {
+  const parentState = job.parent === undefined ? undefined : state.queues.get(job.parent.queue);
+  const parent = job.parent === undefined ? undefined : parentState?.jobs.get(job.parent.id);
+  const child = parent?.children[job.childPosition];
+  return parentState === undefined || parent === undefined || child?.id !== job.id || child.queue !== state.name
+    ? undefined
+    : { parentState, parent, child };
+}
+
+/** Records how a child ended with its parent, and fails the parent or puts it in line if that decides it. */
+function settleParent(state: MemoryQueue, job: StoredJob, outcome: ChildOutcome, now: number): void {
+  const found = findParent(state, job);
+  if (found === undefined || !isPending(found.child)) {
+    return;
+  }
+  const { child, parent, parentState } = found;
+  Object.assign(child, outcome);
+  if (parent.state !== JobState.WAITING_CHILDREN) {
+    return;
+  }
+  if (isFailure(child)) {
+    detach(parentState, parent);
+    parent.finishedAt = now;
+    markFailed(
+      parentState,
+      parent,
+      childFailedReason(child.queue, child.id, child.failedReason ?? ''),
+      parent.options.removeOnFail,
+      now,
+    );
+  } else if (!parent.children.some(isPending)) {
+    detach(parentState, parent);
+    enqueue(parentState, parent, parent.releaseDelayMs, now);
+    wakeIfReady(parentState);
+  }
+}
+
+/** Takes a job out of the failed ones, as if it had never run. */
+function reopen(state: MemoryQueue, job: StoredJob): void {
+  detach(state, job);
+  job.attemptsMade = 0;
+  job.stalledCount = 0;
+  job.finishedAt = undefined;
+}
+
+/** Makes the parent of a failed job that is retried wait for it again. */
+function reopenWithParent(state: MemoryQueue, job: StoredJob, now: number): void {
+  const found = findParent(state, job);
+  if (found?.child.state !== 'failed') {
+    return;
+  }
+  const { child, parent, parentState } = found;
+  const isCause = isFailure(child);
+  child.state = 'pending';
+  child.failedReason = undefined;
+  if (isCause && parent.state === JobState.FAILED && !parent.children.some(isFailure)) {
+    reopen(parentState, parent);
+    waitForChildren(parentState, parent, now);
+    reopenWithParent(parentState, parent, now);
+  }
+}
+
+function waitForChildren(state: MemoryQueue, job: StoredJob, now: number): void {
+  job.state = JobState.WAITING_CHILDREN;
+  insertSorted(state.waitingChildren, job, (a, b) => a.score - b.score);
+  emit(state, QueueEventType.WAITING_CHILDREN, job.id, undefined, now);
 }
 
 function takeKey(state: MemoryQueue, jobId: string, { id, mode, ttlMs = 0 }: NewDeduplication, now: number): void {
@@ -574,18 +746,17 @@ function settleKey(state: MemoryQueue, job: StoredJob, now: number, isRemoved = 
 
 function createJob(state: MemoryQueue, newJob: NewJob, now: number): StoredJob {
   const sequence = state.sequence++;
-  const isDelayed = newJob.delayMs > 0;
   return {
     id: newJob.id,
     data: newJob.data,
-    state: isDelayed ? JobState.DELAYED : JobState.WAITING,
+    state: JobState.WAITING,
     priority: newJob.priority,
     options: newJob.options,
     attemptsMade: 0,
     attemptsStarted: 0,
     stalledCount: 0,
     createdAt: now,
-    processAt: isDelayed ? now + newJob.delayMs : undefined,
+    processAt: undefined,
     processedAt: undefined,
     finishedAt: undefined,
     result: undefined,
@@ -593,14 +764,26 @@ function createJob(state: MemoryQueue, newJob: NewJob, now: number): StoredJob {
     progress: undefined,
     traceContext: newJob.traceContext,
     deduplicationId: newJob.deduplication?.id,
+    parent: undefined,
     score: newJob.priority * PRIORITY_SHIFT + sequence,
     lockToken: undefined,
     lockExpiresAt: 0,
+    childPosition: 0,
+    releaseDelayMs: 0,
+    children: [],
   };
 }
 
 function toRecord(job: StoredJob): JobRecord {
-  const { score: _score, lockToken: _lockToken, lockExpiresAt: _lockExpiresAt, ...record } = job;
+  const {
+    childPosition: _childPosition,
+    children: _children,
+    lockExpiresAt: _lockExpiresAt,
+    lockToken: _lockToken,
+    releaseDelayMs: _releaseDelayMs,
+    score: _score,
+    ...record
+  } = job;
   return { ...record };
 }
 
@@ -622,12 +805,19 @@ function finish(state: MemoryQueue, job: StoredJob, now: number): void {
 
 function failJob(state: MemoryQueue, job: StoredJob, reason: string, retention: Retention, now: number): void {
   finish(state, job, now);
+  markFailed(state, job, reason, retention, now);
+}
+
+/** Makes a job that is in no list a failed one. */
+function markFailed(state: MemoryQueue, job: StoredJob, reason: string, retention: Retention, now: number): void {
   job.state = JobState.FAILED;
   job.failedReason = reason;
   state.failed.push(job.id);
   emit(state, QueueEventType.FAILED, job.id, reason, now);
   settleKey(state, job, now);
+  // Before the parent: `removeOnFail: true` removes the newest failed job, which the parent may be next.
   applyRetention(state, 'failed', retention, now);
+  settleParent(state, job, { state: 'failed', result: undefined, failedReason: reason }, now);
 }
 
 /** Inserts `job` after every job that does not sort after it. */
@@ -692,6 +882,7 @@ function wake(state: MemoryQueue): void {
 function detach(state: MemoryQueue, job: StoredJob): void {
   state.ready = state.ready.filter((stored) => stored !== job);
   state.delayed = state.delayed.filter((stored) => stored !== job);
+  state.waitingChildren = state.waitingChildren.filter((stored) => stored !== job);
   state.active.delete(job.id);
   state.completed = state.completed.filter((id) => id !== job.id);
   state.failed = state.failed.filter((id) => id !== job.id);

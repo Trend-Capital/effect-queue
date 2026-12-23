@@ -9,7 +9,7 @@ import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import type { JobContext } from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, awaitState, eventually, FAST } from '../support/job-test.util.ts';
+import { ALL_BACKENDS, awaitState, eventually, FAST, NO_JOBS } from '../support/job-test.util.ts';
 import { timed, wrapBackend } from '../support/worker-test.util.ts';
 
 const Task = Schema.Struct({ kind: Schema.String });
@@ -342,7 +342,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         expect(waiting.failedReason).toContain('first try');
         yield* Effect.sleep('250 millis');
         expect(log.runs(id)).toBe(1);
-        expect(yield* queue.getCounts()).toEqual({ waiting: 1, delayed: 0, active: 0, completed: 0, failed: 0 });
+        expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, waiting: 1 });
 
         yield* queue.resume();
         const [elapsed, job] = yield* timed(awaitState(queue, id, JobState.COMPLETED));
@@ -605,7 +605,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         ).pipe(Effect.forkScoped);
         const added = yield* queue.dispatchMany(Array.from({ length: 30 }, () => ({ payload: { kind: 'flaky' } })));
         yield* eventually(queue.getCounts(), (counts) => counts.completed === 30, '10 seconds');
-        expect(yield* queue.getCounts()).toEqual({ waiting: 0, delayed: 0, active: 0, completed: 30, failed: 0 });
+        expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, completed: 30 });
         expect(added.map(({ id }) => log.runs(id))).toEqual(Array.from({ length: 30 }, () => 2));
       }),
     );
@@ -658,7 +658,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         expect(job.result).toBe('fixed on attempt 1');
         expect(job.attemptsMade).toBe(1);
         expect(log.runs(id)).toBe(3);
-        expect(yield* queue.getCounts()).toEqual({ waiting: 0, delayed: 0, active: 0, completed: 1, failed: 0 });
+        expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, completed: 1 });
         expect(yield* queue.retryJob(id)).toBe(false);
       }),
     );

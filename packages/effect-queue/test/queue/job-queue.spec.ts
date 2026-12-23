@@ -8,6 +8,7 @@ import type { DispatchOptions, JobDefaults } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import { DEFAULT_JOB_OPTIONS, InvalidJobOptionsError, MAX_PRIORITY } from '../../src/queue/job-queue.definition.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
+import { NO_JOBS } from '../support/job-test.util.ts';
 
 const Payload = Schema.Struct({ n: Schema.Number });
 
@@ -137,7 +138,7 @@ describe('JobQueue', () => {
       Effect.gen(function* () {
         const error = yield* Effect.flip(queue.dispatch({ n: 1 }, options));
         expect(error).toBeInstanceOf(InvalidJobOptionsError);
-        expect(yield* queue.getCounts()).toEqual({ waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 });
+        expect(yield* queue.getCounts()).toEqual(NO_JOBS);
       }),
     );
   });
@@ -322,7 +323,7 @@ describe('JobQueue', () => {
           expect(job.state).toBe(JobState.WAITING);
           expect(job.processAt).toBeUndefined();
         }
-        expect(yield* queue.getCounts()).toEqual({ waiting: 4, delayed: 0, active: 0, completed: 0, failed: 0 });
+        expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, waiting: 4 });
       }),
     ),
   );

@@ -7,7 +7,7 @@ import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import { JobState } from '../../src/job/job.type.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
+import { ALL_BACKENDS, eventually, NO_JOBS } from '../support/job-test.util.ts';
 import { timed } from '../support/worker-test.util.ts';
 import {
   awaitResult,
@@ -20,8 +20,6 @@ import {
   storedValue,
   withBackend,
 } from './workflow-test.util.ts';
-
-const NO_JOBS = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
 
 /** Stops a process without waiting long for a run that never ends. */
 const QUICK_STOP = {

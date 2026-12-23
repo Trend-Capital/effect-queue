@@ -9,7 +9,7 @@ import { JobState } from '../../src/job/job.type.ts';
 import type { JobRecord } from '../../src/job/job.type.ts';
 import { activityKey, deferredKey } from '../../src/workflow/workflow-state.util.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
+import { ALL_BACKENDS, eventually, NO_JOBS } from '../support/job-test.util.ts';
 import { timed } from '../support/worker-test.util.ts';
 import {
   awaitResult,
@@ -25,7 +25,6 @@ import {
   withBackend,
 } from './workflow-test.util.ts';
 
-const NO_JOBS = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
 const DAY = 24 * 60 * 60_000;
 
 const Order = Workflow.make('Order', {

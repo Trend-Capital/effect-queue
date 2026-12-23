@@ -7,6 +7,7 @@ import type { NewJob } from '../../src/backend/queue-backend.service.ts';
 import { JobState, QueueEventType } from '../../src/job/job.type.ts';
 import type { StoredJobOptions } from '../../src/job/job.type.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
+import { NO_JOBS } from '../support/job-test.util.ts';
 import { backendConformance } from './backend.conformance.ts';
 
 backendConformance('memory', MemoryBackend.layer);
@@ -201,7 +202,7 @@ describe('memory backend state', () => {
       const second = yield* addOne.pipe(Effect.provide(MemoryBackend.layer));
       expect(first).toEqual({
         isDuplicate: false,
-        counts: { waiting: 1, delayed: 0, active: 0, completed: 0, failed: 0 },
+        counts: { ...NO_JOBS, waiting: 1 },
       });
       expect(second).toEqual(first);
     }),

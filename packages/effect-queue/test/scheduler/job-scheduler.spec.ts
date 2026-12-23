@@ -8,7 +8,7 @@ import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobScheduler from '../../src/scheduler/job.scheduler.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
+import { ALL_BACKENDS, eventually, NO_JOBS } from '../support/job-test.util.ts';
 import { REDIS_BACKENDS } from '../support/redis.util.ts';
 
 const BACKENDS: Record<string, Layer.Layer<QueueBackend, unknown>> = {
@@ -189,7 +189,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         yield* JobScheduler.run(queue, options).pipe(Effect.forkScoped);
         yield* Effect.sleep('300 millis');
         expect(yield* delayedIds).toEqual([first ?? '']);
-        expect(yield* queue.getCounts()).toEqual({ waiting: 0, delayed: 1, active: 0, completed: 0, failed: 0 });
+        expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, delayed: 1 });
       }),
     );
   });

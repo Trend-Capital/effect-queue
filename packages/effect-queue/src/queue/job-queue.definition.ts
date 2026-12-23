@@ -41,6 +41,14 @@ export type DispatchItem<Payload> = {
   readonly options?: DispatchOptions | undefined;
 };
 
+/** A job as `dispatch` would store it, with the queue it goes to. */
+export type PreparedJob = {
+  readonly queue: string;
+  /** The name of the job's type, on a queue that holds several. */
+  readonly jobName: string | undefined;
+  readonly job: NewJob;
+};
+
 /**
  * A typed queue. It holds no state: every method reads or writes through the `QueueBackend` in context, so the same
  * definition serves producers, workers and dashboards in any process.
@@ -73,6 +81,12 @@ export type JobQueue<P extends Schema.Constraint, R extends Schema.Constraint> =
     QueueBackend | P['EncodingServices']
   >;
 
+  /** Checks and encodes a job without adding it. `JobFlow` builds its flows from these. */
+  readonly prepare: (
+    payload: P['Type'],
+    options?: DispatchOptions,
+  ) => Effect.Effect<PreparedJob, Schema.SchemaError | InvalidJobOptionsError, P['EncodingServices']>;
+
   readonly getJob: (
     id: string,
   ) => Effect.Effect<
@@ -103,7 +117,10 @@ export type JobQueue<P extends Schema.Constraint, R extends Schema.Constraint> =
    * waiting for the running job is added at once.
    */
   readonly releaseDeduplication: (id: string) => Effect.Effect<boolean, QueueBackendError, QueueBackend>;
-  /** Moves a failed job back to waiting with its attempts reset. */
+  /**
+   * Moves a failed job back to waiting with its attempts reset. If its failure failed its parent in a flow, the parent
+   * waits for it again. A parent that failed because of a child returns false: retry the child.
+   */
   readonly retryJob: (id: string) => Effect.Effect<boolean, QueueBackendError, QueueBackend>;
   readonly events: (options?: {
     readonly after?: string | undefined;
@@ -179,6 +196,11 @@ function make<P extends Schema.Constraint, R extends Schema.Constraint = typeof 
       return { ...resolved, id: options.jobId ?? generateJobId(now), data, traceContext } satisfies NewJob;
     });
 
+  // The span itself, so workers can link each job back to the code that dispatched it.
+  const currentTraceContext = Effect.map(Effect.option(Effect.currentSpan), (span) =>
+    Option.isSome(span) ? toTraceContext(span.value) : undefined,
+  );
+
   const dispatchMany = (items: ReadonlyArray<DispatchItem<P['Type']>>) => {
     const jobNames = items.map((item) => jobNameOf(item.payload));
     const [firstName] = jobNames;
@@ -186,9 +208,7 @@ function make<P extends Schema.Constraint, R extends Schema.Constraint = typeof 
     return Effect.gen(function* () {
       const backend = yield* QueueBackend;
       const now = yield* Clock.currentTimeMillis;
-      // The dispatch span itself, so workers can link each job back to the code that dispatched it.
-      const span = yield* Effect.option(Effect.currentSpan);
-      const traceContext = Option.isSome(span) ? toTraceContext(span.value) : undefined;
+      const traceContext = yield* currentTraceContext;
       const jobs = yield* Effect.forEach(items, (item) => toNewJob(item, now, traceContext));
       const results = yield* backend.add(name, jobs);
       const added = jobNames.filter((_, i) => results[i]?.isDuplicate === false);
@@ -227,6 +247,12 @@ function make<P extends Schema.Constraint, R extends Schema.Constraint = typeof 
     dispatch: (payload, options) =>
       Effect.map(dispatchMany([{ payload, options }]), ([result]) => result ?? { id: '', isDuplicate: false }),
     dispatchMany,
+    prepare: (payload, options) =>
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+        const job = yield* toNewJob({ payload, options }, now, yield* currentTraceContext);
+        return { queue: name, jobName: jobNameOf(payload), job };
+      }),
     getJob: (id) =>
       withBackend((backend) => backend.getJob(name, id)).pipe(
         Effect.flatMap(
@@ -271,6 +297,7 @@ export type JobProducer<P extends Schema.Constraint> = {
   readonly payload: P;
   readonly dispatch: JobQueue<P, Schema.Constraint>['dispatch'];
   readonly dispatchMany: JobQueue<P, Schema.Constraint>['dispatchMany'];
+  readonly prepare: JobQueue<P, Schema.Constraint>['prepare'];
 };
 
 /** A group's job as application code sees it: a job with its type's name, payload and result. */
@@ -415,6 +442,10 @@ export function group<const Jobs extends ReadonlyArray<AnyJobType>>(config: {
       return queue.dispatch(item.payload, item.options);
     },
     dispatchMany: (items) => queue.dispatchMany(items.map((item) => toItem({ ...item, type }))),
+    prepare: (payload, options) => {
+      const item = toItem({ type, payload, options });
+      return queue.prepare(item.payload, item.options);
+    },
   });
 
   const { name, getCounts, isPaused, pause, resume, remove, retryJob, events, obliterate } = queue;

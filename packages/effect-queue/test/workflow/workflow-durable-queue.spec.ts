@@ -9,12 +9,10 @@ import { DurableQueue, Workflow } from 'effect/workflow';
 import type { WorkflowEngine } from 'effect/workflow';
 import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
+import { ALL_BACKENDS, eventually, NO_JOBS } from '../support/job-test.util.ts';
 import { POSTGRES_BACKENDS, POSTGRES_CLIENT } from '../support/postgres.util.ts';
 import { REDIS_BACKENDS, REDIS_URL } from '../support/redis.util.ts';
 import { awaitResult, countsOf, engineLayer, startProcess } from './workflow-test.util.ts';
-
-const NO_JOBS = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
 
 const Thumbnail = Workflow.make('Thumbnail', {
   payload: { id: Schema.String, width: Schema.Number },

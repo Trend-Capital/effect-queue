@@ -3,6 +3,7 @@ import type { DynamicModule, FactoryProvider, ModuleMetadata, Provider } from '@
 import { ModuleRef, ModulesContainer } from '@nestjs/core';
 import type { Layer } from 'effect';
 import type { JobQueueGroup, QueueBackend } from 'effect-queue';
+import { FlowService } from './flow.service.ts';
 import type { AnyJobType } from './job-processor.type.ts';
 import { getQueueToken, makePromiseQueue } from './promise-queue.service.ts';
 import { QueueRuntime } from './queue-runtime.service.ts';
@@ -39,7 +40,18 @@ export class EffectQueueModule {
       useFactory: async (...args: ReadonlyArray<unknown>) =>
         await QueueRuntime.make((await useFactory(...args)).backend),
     };
-    return { module: EffectQueueModule, global: true, imports, providers: [runtime], exports: [QueueRuntime] };
+    const flows: Provider = {
+      provide: FlowService,
+      inject: [QueueRuntime],
+      useFactory: (queueRuntime: QueueRuntime) => new FlowService(queueRuntime),
+    };
+    return {
+      module: EffectQueueModule,
+      global: true,
+      imports,
+      providers: [runtime, flows],
+      exports: [QueueRuntime, FlowService],
+    };
   }
 
   /** Makes each group's `PromiseQueue` injectable with `@InjectQueue(group)` in the importing module. */

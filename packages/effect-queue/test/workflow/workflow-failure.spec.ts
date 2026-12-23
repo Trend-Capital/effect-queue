@@ -6,10 +6,9 @@ import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import type { QueueWorkflowEngineOptions } from '../../src/workflow/queue-workflow.engine.ts';
 import { WakeMode } from '../../src/workflow/workflow.type.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
+import { ALL_BACKENDS, eventually, NO_JOBS } from '../support/job-test.util.ts';
 import { awaitResult, countsOf, engineLayer, startProcess, storedExecution } from './workflow-test.util.ts';
 
-const NO_JOBS = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
 /** Long enough for something that should not happen to have happened. */
 const QUIET = '300 millis';
 const QUICK_SHUTDOWN: QueueWorkflowEngineOptions['worker'] = {

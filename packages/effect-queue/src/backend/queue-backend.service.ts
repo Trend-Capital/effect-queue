@@ -1,6 +1,7 @@
 import { Context, Schema } from 'effect';
 import type { Effect, Option, Scope, Stream } from 'effect';
 import type {
+  ChildFailurePolicy,
   DeduplicationMode,
   JobCounts,
   JobRecord,
@@ -53,6 +54,35 @@ export type AddResult = {
   readonly id: string;
   /** The dispatch led to no job of its own: its job id existed, or another job holds its deduplication key. */
   readonly isDuplicate: boolean;
+};
+
+/** A job with the jobs it waits for, each of which can have children of its own, on any queue. */
+export type NewFlow = {
+  readonly queue: string;
+  /** Its `delayMs` starts once its children have finished. Flows take no `deduplication`. */
+  readonly job: NewJob;
+  readonly children: ReadonlyArray<NewFlowChild>;
+};
+
+export type NewFlowChild = NewFlow & { readonly onFailure: ChildFailurePolicy };
+
+export type AddFlowResult =
+  | { readonly _tag: 'Added' }
+  /** The root's id exists. Nothing was added. */
+  | { readonly _tag: 'Duplicate' }
+  /** The root is new, but the id of one of its descendants exists. Nothing was added. */
+  | { readonly _tag: 'Conflict'; readonly queue: string; readonly id: string };
+
+/** What a parent job knows of one of its children. It stays when the child itself is deleted. */
+export type ChildRecord = {
+  readonly queue: string;
+  readonly id: string;
+  readonly onFailure: ChildFailurePolicy;
+  readonly state: 'pending' | 'completed' | 'failed';
+  /** The child's result as JSON, once it completed. */
+  readonly result: string | undefined;
+  /** Why it failed, or that it was removed before it finished. */
+  readonly failedReason: string | undefined;
 };
 
 export type Limiter = {
@@ -128,6 +158,23 @@ export type QueueBackendShape = {
   ) => Effect.Effect<ReadonlyArray<AddResult>, QueueBackendError>;
 
   /**
+   * Adds a job and its descendants in one atomic step, across their queues, or none of them. A job with children is
+   * `WAITING_CHILDREN` until none of them is pending. The step that ends a child, on whichever queue, also records its
+   * outcome with the parent, and then:
+   *
+   * - puts the parent in line, if that was the last pending child;
+   * - fails the parent, if the child failed for good with `onFailure: 'fail'`. That is the parent's own failure for a
+   *   parent above it. The other children carry on, and still report to the parent.
+   *
+   * A child that is removed, or whose queue is obliterated, before it finished counts as failed. Removing a parent
+   * leaves its children to run on their own.
+   */
+  readonly addFlow: (flow: NewFlow) => Effect.Effect<AddFlowResult, QueueBackendError>;
+
+  /** The children of a job, in the order they were added. Empty if it has none or does not exist. */
+  readonly getChildren: (queue: string, id: string) => Effect.Effect<ReadonlyArray<ChildRecord>, QueueBackendError>;
+
+  /**
    * Promotes due delayed jobs, then claims up to `count` (default 1) ready jobs in claim order and locks each with
    * `token` for `lockMs`. Under a `limiter`, a batch gets no more than what is left of the window, and is
    * `RateLimited` only when nothing is left. Settlements check the job id with the token, so a batch can share one.
@@ -191,7 +238,7 @@ export type QueueBackendShape = {
   readonly getJob: (queue: string, id: string) => Effect.Effect<Option.Option<JobRecord>, QueueBackendError>;
 
   /**
-   * Jobs in one state. Order: waiting in claim order; delayed by due time; active by claim time, oldest first;
+   * Jobs in one state. Order: waiting, and waiting for children, in claim order; delayed by due time; active by claim time, oldest first;
    * completed and failed newest first. Delayed jobs due at the same millisecond, and active jobs claimed in the same
    * millisecond, are in the order they would be claimed from waiting: by priority, then insertion.
    */
@@ -219,7 +266,12 @@ export type QueueBackendShape = {
   /** Removes a job that is not active, and frees its deduplication key, in every mode. */
   readonly remove: (queue: string, id: string) => Effect.Effect<RemoveResult, QueueBackendError>;
 
-  /** Moves a failed job back to waiting with its attempts reset. Returns false if the job is not failed. */
+  /**
+   * Moves a failed job back to waiting with its attempts reset. Returns false if the job is not failed.
+   *
+   * A parent waits for a child that is retried: it goes back to `WAITING_CHILDREN` if the failure of that child, and
+   * of no other, failed it. So the child is what to retry, and a parent with a child that failed it returns false.
+   */
   readonly retryJob: (queue: string, id: string) => Effect.Effect<boolean, QueueBackendError>;
 
   /** Events from now on, or from just after the event id `after`. Bounded: old events are trimmed. */

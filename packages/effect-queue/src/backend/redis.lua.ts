@@ -1,4 +1,5 @@
 import { Redis } from 'effect/persistence';
+import { REMOVED_REASON } from './backend.util.ts';
 
 /**
  * Lua scripts for the Redis backend. Each script is one atomic state transition.
@@ -14,6 +15,7 @@ import { Redis } from 'effect/persistence';
  *   lock:<id>  string  the lock token, with a PX expiry
  *   ready      zset    waiting jobs, scored priority * 2^32 + sequence
  *   delayed    zset    delayed jobs, scored by due time (ms)
+ *   waiting-children zset  jobs that wait for their children, scored like ready
  *   active     set     claimed jobs
  *   completed  zset    finished jobs, scored by finish time (ms)
  *   failed     zset    same, for failed jobs
@@ -22,6 +24,9 @@ import { Redis } from 'effect/persistence';
  *   limiter    string  claims in the current rate-limit window
  *   stalled-check string  throttles the stalled sweep across workers
  *   events     stream  lifecycle events, capped
+ *   children:<id> hash the children of a job. For the one at place <n>: q:<n> its queue, j:<n> its id, p:<n> its
+ *                      failure policy, s:<n> its state, v:<n> its result or failure reason. Then `count`, `pending`,
+ *                      and `failed`, the number of failures that fail the parent
  *   state:<group> hash  a state group: `d:<key>` holds a value and `v:<key>` its version
  *   dedup:<id> hash    a deduplication key: `job`, `mode`, `expiresAt` (throttle), and for keep-last the kept dispatch
  *                      in `nextId`, `nextData`, `nextOptions`, `nextPriority`, `nextDelay` and `nextTrace`
@@ -72,8 +77,10 @@ local function holds(id, token)
   return redis.call('GET', lockKey(id)) == token
 end
 
+local function childrenKey(id) return prefix .. 'children:' .. id end
+
 local function deleteJob(id)
-  redis.call('DEL', jobKey(id), lockKey(id))
+  redis.call('DEL', jobKey(id), lockKey(id), childrenKey(id))
 end
 
 -- mode is 'keep', 'remove' or 'limit'; count and age are -1 when unset.
@@ -116,8 +123,21 @@ local function finishScore()
   return int(score)
 end
 
--- Stores a new job and puts it in line. The caller has checked that the id is free, and wakes the workers.
-local function storeJob(id, data, options, priority, delay, trace, dedup)
+-- Puts a job that is new, or done waiting for its children, in line. The caller wakes the workers.
+local function enqueue(id, delay)
+  if delay > 0 then
+    local processAt = int(now + delay)
+    redis.call('HSET', jobKey(id), 'state', 'delayed', 'processAt', processAt)
+    redis.call('ZADD', key('delayed'), processAt, id)
+    emit('delayed', id, int(delay))
+  else
+    toReady(id)
+    emit('added', id, nil)
+  end
+end
+
+-- Stores a new job in no list yet. The caller has checked that the id is free.
+local function createJob(id, data, options, priority, trace)
   local sequence = redis.call('HINCRBY', key('meta'), 'sequence', 1)
   local score = int(priority * 4294967296 + sequence)
   redis.call('HSET', jobKey(id),
@@ -126,19 +146,15 @@ local function storeJob(id, data, options, priority, delay, trace, dedup)
   if trace ~= '' then
     redis.call('HSET', jobKey(id), 'trace', trace)
   end
+end
+
+-- Stores a new job and puts it in line. The caller has checked that the id is free, and wakes the workers.
+local function storeJob(id, data, options, priority, delay, trace, dedup)
+  createJob(id, data, options, priority, trace)
   if dedup ~= '' then
     redis.call('HSET', jobKey(id), 'dedup', dedup)
   end
-  if delay > 0 then
-    local processAt = int(now + delay)
-    redis.call('HSET', jobKey(id), 'state', 'delayed', 'processAt', processAt)
-    redis.call('ZADD', key('delayed'), processAt, id)
-    emit('delayed', id, int(delay))
-  else
-    redis.call('HSET', jobKey(id), 'state', 'waiting')
-    redis.call('ZADD', key('ready'), score, id)
-    emit('added', id, nil)
-  end
+  enqueue(id, delay)
 end
 
 local function dedupKey(dedup) return key('dedup:' .. dedup) end
@@ -194,6 +210,107 @@ local function settleKey(id, isRemoved)
   end
 end
 
+-- The root of every queue's keys, and this queue's name. Neither a queue name nor what follows it has a brace.
+local function splitPrefix()
+  return string.match(prefix, '^(.*){([^{}]*)}:$')
+end
+
+-- Runs f with the keys of another queue.
+local function within(queue, f)
+  local own = prefix
+  prefix = splitPrefix() .. '{' .. queue .. '}:'
+  f()
+  prefix = own
+end
+
+local function waitForChildren(id)
+  redis.call('HSET', jobKey(id), 'state', 'waiting-children')
+  redis.call('ZADD', key('waiting-children'), redis.call('HGET', jobKey(id), 'score'), id)
+  emit('waiting-children', id, nil)
+end
+
+-- Calls f(parentId, place) with the keys of the job's parent, if the parent is there and has the job in the given
+-- state. The caller may have deleted the job since it read link: parentQueue, parentId and childPosition.
+local function withParent(id, link, state, f)
+  if not link[1] then
+    return
+  end
+  local _, queue = splitPrefix()
+  within(link[1], function()
+    local entry = redis.call('HMGET', childrenKey(link[2]), 'q:' .. link[3], 'j:' .. link[3], 's:' .. link[3])
+    if entry[1] == queue and entry[2] == id and entry[3] == state then
+      f(link[2], link[3], queue)
+    end
+  end)
+end
+
+local function parentOf(id)
+  return redis.call('HMGET', jobKey(id), 'parentQueue', 'parentId', 'childPosition')
+end
+
+local function retentionOf(id, option)
+  local retention = cjson.decode(redis.call('HGET', jobKey(id), 'options'))[option]
+  if retention == true then
+    return 'remove', -1, -1
+  elseif type(retention) == 'table' then
+    return 'limit', tonumber(retention.count) or -1, tonumber(retention.age) or -1
+  end
+  return 'keep', -1, -1
+end
+
+local markFailed
+
+-- Records how a child ended with its parent, and fails the parent or puts it in line if that decides it.
+local function settleParent(id, link, state, value)
+  withParent(id, link, 'pending', function(parentId, place, queue)
+    local children = childrenKey(parentId)
+    redis.call('HSET', children, 's:' .. place, state, 'v:' .. place, value)
+    local pending = redis.call('HINCRBY', children, 'pending', -1)
+    local isFailure = state == 'failed' and redis.call('HGET', children, 'p:' .. place) == 'fail'
+    if isFailure then
+      redis.call('HINCRBY', children, 'failed', 1)
+    end
+    local parent = redis.call('HMGET', jobKey(parentId), 'state', 'releaseDelay')
+    if parent[1] ~= 'waiting-children' then
+      return
+    end
+    if isFailure then
+      redis.call('ZREM', key('waiting-children'), parentId)
+      redis.call('HSET', jobKey(parentId), 'finishedAt', int(now))
+      markFailed(parentId, 'child job ' .. id .. ' on ' .. queue .. ' failed: ' .. value,
+        retentionOf(parentId, 'removeOnFail'))
+    elseif pending == 0 then
+      redis.call('ZREM', key('waiting-children'), parentId)
+      enqueue(parentId, tonumber(parent[2]))
+      wake()
+    end
+  end)
+end
+
+-- Takes a job out of the failed ones, as if it had never run.
+local function reopen(id)
+  redis.call('ZREM', key('failed'), id)
+  redis.call('HSET', jobKey(id), 'attemptsMade', 0, 'stalledCount', 0)
+  redis.call('HDEL', jobKey(id), 'finishedAt')
+end
+
+-- Makes the parent of a failed job that is retried wait for it again.
+local function reopenWithParent(id)
+  withParent(id, parentOf(id), 'failed', function(parentId, place)
+    local children = childrenKey(parentId)
+    redis.call('HSET', children, 's:' .. place, 'pending')
+    redis.call('HDEL', children, 'v:' .. place)
+    redis.call('HINCRBY', children, 'pending', 1)
+    if redis.call('HGET', children, 'p:' .. place) == 'fail'
+      and redis.call('HINCRBY', children, 'failed', -1) == 0
+      and redis.call('HGET', jobKey(parentId), 'state') == 'failed' then
+      reopen(parentId)
+      waitForChildren(parentId)
+      reopenWithParent(parentId)
+    end
+  end)
+end
+
 local function finish(id)
   redis.call('DEL', lockKey(id))
   redis.call('SREM', key('active'), id)
@@ -201,13 +318,20 @@ local function finish(id)
   redis.call('HSET', jobKey(id), 'finishedAt', int(now))
 end
 
-local function failJob(id, reason, mode, count, age)
-  finish(id)
+-- Makes a job that is in no list a failed one.
+markFailed = function(id, reason, mode, count, age)
   redis.call('HSET', jobKey(id), 'state', 'failed', 'failedReason', reason)
   redis.call('ZADD', key('failed'), finishScore(), id)
   emit('failed', id, reason)
   settleKey(id, false)
+  local link = parentOf(id)
   applyRetention('failed', id, mode, count, age)
+  settleParent(id, link, 'failed', reason)
+end
+
+local function failJob(id, reason, mode, count, age)
+  finish(id)
+  markFailed(id, reason, mode, count, age)
 end
 `;
 
@@ -313,6 +437,68 @@ export const add = Redis.script((prefix: string, args: ReadonlyArray<string | nu
 return addJobs(2, #ARGV)
 `,
 }).withReturnType<ReadonlyArray<string | number>>();
+
+/**
+ * ARGV: prefix, then twelve values per job, parents before their children: queue, id, data, options, priority,
+ * delayMs, traceContext (or empty), the number of children, then the parent's queue and id, the job's place among its
+ * siblings and its failure policy, all empty for the root. Returns 0, or the number (from 1) of the first job whose id
+ * exists, in which case nothing is added.
+ */
+export const addFlow = Redis.script((prefix: string, args: ReadonlyArray<string | number>) => [prefix, ...args], {
+  numberOfKeys: 0,
+  lua: `${PRELUDE}
+for i = 2, #ARGV, 12 do
+  local exists
+  within(ARGV[i], function()
+    exists = redis.call('EXISTS', jobKey(ARGV[i + 1])) == 1
+  end)
+  if exists then
+    return (i - 2) / 12 + 1
+  end
+end
+for i = 2, #ARGV, 12 do
+  local queue, id, delay, childCount = ARGV[i], ARGV[i + 1], tonumber(ARGV[i + 5]), tonumber(ARGV[i + 7])
+  local parentQueue, parentId, place = ARGV[i + 8], ARGV[i + 9], ARGV[i + 10]
+  within(queue, function()
+    createJob(id, ARGV[i + 2], ARGV[i + 3], tonumber(ARGV[i + 4]), ARGV[i + 6])
+    if parentQueue ~= '' then
+      redis.call('HSET', jobKey(id), 'parentQueue', parentQueue, 'parentId', parentId, 'childPosition', place)
+    end
+    if childCount > 0 then
+      redis.call('HSET', childrenKey(id), 'count', childCount, 'pending', childCount, 'failed', 0)
+      redis.call('HSET', jobKey(id), 'releaseDelay', int(delay))
+      waitForChildren(id)
+    else
+      enqueue(id, delay)
+      wake()
+    end
+  end)
+  if parentQueue ~= '' then
+    within(parentQueue, function()
+      redis.call('HSET', childrenKey(parentId),
+        'q:' .. place, queue, 'j:' .. place, id, 'p:' .. place, ARGV[i + 11], 's:' .. place, 'pending')
+    end)
+  end
+end
+return 0
+`,
+}).withReturnType<number>();
+
+/** ARGV: prefix, id. Returns five values per child: queue, id, failure policy, state, and its result or reason. */
+export const getChildren = Redis.script((prefix: string, id: string) => [prefix, id], {
+  numberOfKeys: 0,
+  lua: `${PRELUDE}
+local result = {}
+local children = childrenKey(ARGV[2])
+for n = 0, tonumber(redis.call('HGET', children, 'count') or '0') - 1 do
+  local entry = redis.call('HMGET', children, 'q:' .. n, 'j:' .. n, 'p:' .. n, 's:' .. n, 'v:' .. n)
+  for part = 1, 5 do
+    table.insert(result, entry[part] or '')
+  end
+end
+return result
+`,
+}).withReturnType<ReadonlyArray<string>>();
 
 /**
  * ARGV: prefix, group, the number of writes, then key, value, ifVersion (-1 for none) per write, then the jobs as
@@ -443,7 +629,9 @@ redis.call('HSET', jobKey(id), 'state', 'completed', 'result', ARGV[4])
 redis.call('ZADD', key('completed'), finishScore(), id)
 emit('completed', id, nil)
 settleKey(id, false)
+local link = parentOf(id)
 applyRetention('completed', id, ARGV[5], tonumber(ARGV[6]), tonumber(ARGV[7]))
+settleParent(id, link, 'completed', ARGV[4])
 return 1
 `,
   },
@@ -576,18 +764,9 @@ for _, id in ipairs(redis.call('SMEMBERS', key('active'))) do
     local count = redis.call('HINCRBY', jobKey(id), 'stalledCount', 1)
     emit('stalled', id, nil)
     if count > maxStalledCount then
-      local retention = cjson.decode(redis.call('HGET', jobKey(id), 'options')).removeOnFail
-      local mode, retentionCount, retentionAge = 'keep', -1, -1
-      if retention == true then
-        mode = 'remove'
-      elseif type(retention) == 'table' then
-        mode = 'limit'
-        retentionCount = tonumber(retention.count) or -1
-        retentionAge = tonumber(retention.age) or -1
-      end
       -- finish() counts the stalled run as an attempt; the lock is already gone.
       redis.call('SADD', key('active'), id)
-      failJob(id, ARGV[4], mode, retentionCount, retentionAge)
+      failJob(id, ARGV[4], retentionOf(id, 'removeOnFail'))
       table.insert(failed, id)
     else
       toReady(id)
@@ -650,6 +829,8 @@ end
 local ids
 if state == 'waiting' then
   ids = redis.call('ZRANGE', key('ready'), start, stop)
+elseif state == 'waiting-children' then
+  ids = redis.call('ZRANGE', key('waiting-children'), start, stop)
 elseif state == 'delayed' then
   -- The zset orders equal due times by id. So the page is taken from every job due at the page's own due times,
   -- sorted the way the other backends sort them.
@@ -681,7 +862,7 @@ return jobs
   },
 ).withReturnType<ReadonlyArray<ReadonlyArray<string | number>>>();
 
-/** ARGV: prefix. Returns waiting, delayed, active, completed, failed counts. */
+/** ARGV: prefix. Returns waiting, delayed, active, completed, failed and waiting-children counts. */
 export const getCounts = Redis.script((prefix: string) => [prefix], {
   numberOfKeys: 0,
   lua: `${PRELUDE}
@@ -691,6 +872,7 @@ return {
   redis.call('SCARD', key('active')),
   redis.call('ZCARD', key('completed')),
   redis.call('ZCARD', key('failed')),
+  redis.call('ZCARD', key('waiting-children')),
 }
 `,
 }).withReturnType<ReadonlyArray<number>>();
@@ -727,9 +909,12 @@ redis.call('ZREM', key('ready'), id)
 redis.call('ZREM', key('delayed'), id)
 redis.call('ZREM', key('completed'), id)
 redis.call('ZREM', key('failed'), id)
+redis.call('ZREM', key('waiting-children'), id)
 settleKey(id, true)
+local link = parentOf(id)
 deleteJob(id)
 emit('removed', id, nil)
+settleParent(id, link, 'failed', '${REMOVED_REASON}')
 return 'removed'
 `,
 }).withReturnType<string>();
@@ -754,7 +939,10 @@ return 1
 `,
 }).withReturnType<number>();
 
-/** ARGV: prefix, id. Moves a failed job back to waiting. Returns 1, or 0 when the job is not failed. */
+/**
+ * ARGV: prefix, id. Moves a failed job back to waiting. Returns 1, or 0 when the job is not failed, or failed because
+ * of a child.
+ */
 export const retryJob = Redis.script((prefix: string, id: string) => [prefix, id], {
   numberOfKeys: 0,
   lua: `${PRELUDE}
@@ -762,12 +950,19 @@ local id = ARGV[2]
 if redis.call('HGET', jobKey(id), 'state') ~= 'failed' then
   return 0
 end
-redis.call('ZREM', key('failed'), id)
-redis.call('HSET', jobKey(id), 'attemptsMade', 0, 'stalledCount', 0)
-redis.call('HDEL', jobKey(id), 'finishedAt')
-toReady(id)
-emit('added', id, nil)
-wake()
+local children = redis.call('HMGET', childrenKey(id), 'pending', 'failed')
+if children[2] and children[2] ~= '0' then
+  return 0
+end
+reopen(id)
+if children[1] and children[1] ~= '0' then
+  waitForChildren(id)
+else
+  toReady(id)
+  emit('added', id, nil)
+  wake()
+end
+reopenWithParent(id)
 return 1
 `,
 }).withReturnType<number>();
@@ -789,17 +984,26 @@ export const obliterate = Redis.script((prefix: string, limit: number) => [prefi
   numberOfKeys: 0,
   lua: `${PRELUDE}
 local left = tonumber(ARGV[2])
-for _, id in ipairs(redis.call('SPOP', key('active'), left)) do
+local _, own = splitPrefix()
+local function drop(id)
+  local link = parentOf(id)
   deleteJob(id)
+  -- A finished job has settled its parent, and a parent on this queue is deleted too.
+  if link[1] ~= own then
+    settleParent(id, link, 'failed', '${REMOVED_REASON}')
+  end
   left = left - 1
 end
-for _, list in ipairs({ 'ready', 'delayed', 'completed', 'failed' }) do
+for _, id in ipairs(redis.call('SPOP', key('active'), left)) do
+  drop(id)
+end
+local lists = { 'ready', 'delayed', 'waiting-children', 'completed', 'failed' }
+for _, list in ipairs(lists) do
   if left > 0 then
     -- ZPOPMIN replies with each member followed by its score.
     local popped = redis.call('ZPOPMIN', key(list), left)
     for i = 1, #popped, 2 do
-      deleteJob(popped[i])
-      left = left - 1
+      drop(popped[i])
     end
   end
 end
@@ -814,6 +1018,12 @@ for list, name in pairs({ groups = 'state:', dedups = 'dedup:' }) do
 end
 if left <= 0 then
   return 0
+end
+-- Settling a parent on another queue can move a job of this one, further up the same flow, to a list already emptied.
+for _, list in ipairs(lists) do
+  if redis.call('EXISTS', key(list)) == 1 then
+    return 0
+  end
 end
 redis.call('UNLINK', key('meta'), key('marker'), key('limiter'), key('stalled-check'), key('events'))
 return 1

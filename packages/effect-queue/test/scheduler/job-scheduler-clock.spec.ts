@@ -9,7 +9,7 @@ import * as JobScheduler from '../../src/scheduler/job.scheduler.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import type { JobWorkerOptions } from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { eventually } from '../support/job-test.util.ts';
+import { eventually, NO_JOBS } from '../support/job-test.util.ts';
 
 /**
  * The scheduler on the memory backend under `TestClock`: the store clock, the scheduler's sleeps and the worker's
@@ -271,7 +271,7 @@ describe('JobScheduler on memory with TestClock', () => {
       expect(failed.state).toBe(JobState.FAILED);
       expect(failed.failedReason).toContain('report failed');
       expect(Option.getOrThrow(yield* queue.getJob(`tick:${2 * MINUTE}`)).state).toBe(JobState.COMPLETED);
-      expect(yield* queue.getCounts()).toEqual({ waiting: 0, delayed: 1, active: 0, completed: 2, failed: 1 });
+      expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, delayed: 1, completed: 2, failed: 1 });
     }),
   );
 
@@ -288,7 +288,7 @@ describe('JobScheduler on memory with TestClock', () => {
       }).pipe(Effect.forkScoped);
       yield* TestClock.adjust('30 minutes');
       expect(runs).toEqual(Array.from({ length: 30 }, (_, i) => `tick:${(i + 1) * MINUTE}`));
-      expect(yield* queue.getCounts()).toEqual({ waiting: 0, delayed: 1, active: 0, completed: 0, failed: 0 });
+      expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, delayed: 1 });
     }),
   );
 
@@ -347,7 +347,7 @@ describe('JobScheduler on memory with TestClock', () => {
         yield* Scope.close(scope, Exit.void);
       }
       expect(yield* pendingRunIds(queue)).toEqual([`tick:${MINUTE}`]);
-      expect(yield* queue.getCounts()).toEqual({ waiting: 0, delayed: 1, active: 0, completed: 0, failed: 0 });
+      expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, delayed: 1 });
     }),
   );
 

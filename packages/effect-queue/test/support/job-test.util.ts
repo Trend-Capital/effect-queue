@@ -1,7 +1,7 @@
 import { Effect, Option, Schedule } from 'effect';
 import type { Duration, Layer, Schema } from 'effect';
 import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import type { JobState } from '../../src/job/job.type.ts';
+import type { JobCounts, JobState } from '../../src/job/job.type.ts';
 import type { JobQueue } from '../../src/queue/job-queue.definition.ts';
 import type { JobWorkerOptions } from '../../src/worker/job.worker.ts';
 import { MEMORY_BACKENDS } from './memory.util.ts';
@@ -13,6 +13,16 @@ export const ALL_BACKENDS: Record<string, Layer.Layer<QueueBackend, unknown>> = 
   ...MEMORY_BACKENDS,
   ...REDIS_BACKENDS,
   ...POSTGRES_BACKENDS,
+};
+
+/** The counts of an empty queue, to spread under the ones a test expects. */
+export const NO_JOBS: JobCounts = {
+  waiting: 0,
+  delayed: 0,
+  active: 0,
+  completed: 0,
+  failed: 0,
+  'waiting-children': 0,
 };
 
 /** Worker options that keep idle waits and the stalled sweep short, so tests settle quickly. */

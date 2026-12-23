@@ -5,6 +5,7 @@ import type { DynamicModule, OnModuleDestroy, Provider } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { Effect, Layer, Schema } from 'effect';
 import {
+  JobFlow,
   JobQueue,
   JobState,
   JobType,
@@ -16,7 +17,7 @@ import {
 } from 'effect-queue';
 import type { JobQueueGroup } from 'effect-queue';
 import { RedisBackend } from 'effect-queue/redis';
-import { EffectQueueModule, getQueueToken, InjectQueue, Processor } from '../src/index.ts';
+import { EffectQueueModule, FlowService, getQueueToken, InjectQueue, Processor } from '../src/index.ts';
 import type { AnyJobType, JobProcessor, JobWrapper, ProcessorJob, PromiseQueue } from '../src/index.ts';
 
 const LeadProcess = JobType.define({
@@ -272,6 +273,28 @@ describe('EffectQueueModule', () => {
     expect(await queue.releaseDeduplication('lead-1')).toBe(true);
     expect(await queue.releaseDeduplication('lead-1')).toBe(false);
     expect(await queue.getDeduplicationJob('lead-1')).toBeUndefined();
+  });
+
+  it('dispatches a flow with the injected FlowService, and reads the results of its children', async () => {
+    const work = makeWork();
+    const { app, queueOf } = await startApp({ imports: [EffectQueueModule.forFeature([work]), workerOf(work)] });
+    const queue = queueOf(work);
+    await queue.pause();
+    const flows = app.get(FlowService, { strict: false });
+    const { id } = await flows.dispatch(
+      JobFlow.job(
+        work.producer(ClickCheck),
+        { clickId: 'c' },
+        { children: [1, 2].map((leadId) => JobFlow.job(work.producer(LeadProcess), { leadId })) },
+      ),
+    );
+    expect((await queue.getJob(id))?.state).toBe(JobState.WAITING_CHILDREN);
+    await queue.resume();
+    await vi.waitFor(async () => expect((await queue.getJob(id))?.state).toBe(JobState.COMPLETED), 5_000);
+    expect(await flows.getChildren(work, id, work)).toMatchObject([
+      { state: 'completed', result: { name: 'lead-process', result: 'sold 1' } },
+      { state: 'completed', result: { name: 'lead-process', result: 'sold 2' } },
+    ]);
   });
 
   it('takes its backend from a factory with injected providers', async () => {

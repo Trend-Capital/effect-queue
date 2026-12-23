@@ -4,8 +4,9 @@ import type { Layer } from 'effect';
 import { LockLostError, QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import type { ClaimResult, NewJob, QueueBackendError, Waiter } from '../../src/backend/queue-backend.service.ts';
 import { JobState, QueueEventType } from '../../src/job/job.type.ts';
-import type { JobCounts, JobRecord, QueueEvent, Retention, StoredJobOptions } from '../../src/job/job.type.ts';
+import type { JobRecord, QueueEvent, Retention, StoredJobOptions } from '../../src/job/job.type.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
+import { NO_JOBS } from '../support/job-test.util.ts';
 
 const OPTIONS: StoredJobOptions = {
   attempts: 3,
@@ -44,7 +45,6 @@ function getJobOrFail(queue: string, id: string) {
   );
 }
 
-const NO_JOBS: JobCounts = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
 const MAX_PRIORITY = 2 ** 21 - 1;
 
 function claimMany(queue: string, token: string, count: number, lockMs = LOCK_MS) {
@@ -186,13 +186,7 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expect(job.attemptsMade).toBe(0);
           expect(job.attemptsStarted).toBe(0);
           expect(job.createdAt).toBeGreaterThan(0);
-          expect(yield* backend.getCounts(queue)).toEqual({
-            waiting: 1,
-            delayed: 0,
-            active: 0,
-            completed: 0,
-            failed: 0,
-          });
+          expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, waiting: 1 });
         }));
 
       test('ignores a duplicate id and keeps the original job', (queue) =>
@@ -630,13 +624,7 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expect(yield* backend.remove(queue, 'b')).toBe('removed');
           expect(yield* backend.remove(queue, 'c')).toBe('removed');
           expect(yield* backend.remove(queue, 'missing')).toBe('not-found');
-          expect(yield* backend.getCounts(queue)).toEqual({
-            waiting: 0,
-            delayed: 0,
-            active: 1,
-            completed: 0,
-            failed: 0,
-          });
+          expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, active: 1 });
           expect((yield* claim(queue, 't2'))._tag).toBe('Empty');
         }));
 
@@ -667,13 +655,7 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           yield* backend.obliterate(queue);
           expect(yield* backend.getJob(queue, 'a')).toEqual(Option.none());
           expect(yield* backend.isPaused(queue)).toBe(false);
-          expect(yield* backend.getCounts(queue)).toEqual({
-            waiting: 0,
-            delayed: 0,
-            active: 0,
-            completed: 0,
-            failed: 0,
-          });
+          expect(yield* backend.getCounts(queue)).toEqual(NO_JOBS);
         }));
     });
 
@@ -1110,25 +1092,31 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expect(yield* backend.getJob(queue, '')).toEqual(Option.none());
         }));
 
-      test('counts and lists jobs in all five states at once', (queue) =>
+      test('counts and lists jobs in every state at once', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;
           yield* backend.add(queue, [
             newJob('completed'),
             newJob('failed'),
             newJob('active'),
-            newJob('waiting'),
             newJob('delayed', { delayMs: 60_000 }),
           ]);
+          yield* backend.addFlow({
+            queue,
+            job: newJob('waiting-children'),
+            children: [{ queue, job: newJob('waiting'), children: [], onFailure: 'fail' }],
+          });
           yield* finish(queue, 'completed', {});
           yield* finish(queue, 'failed', { isFailure: true });
           expectClaimed(yield* claim(queue, 't-active'));
           expect(yield* backend.getCounts(queue)).toEqual({
+            ...NO_JOBS,
             waiting: 1,
             delayed: 1,
             active: 1,
             completed: 1,
             failed: 1,
+            'waiting-children': 1,
           });
           for (const state of Object.values(JobState)) {
             const jobs = yield* backend.getJobs(queue, state, { offset: 0, limit: 10 });

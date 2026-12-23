@@ -7,7 +7,7 @@ import type { DispatchOptions, JobDefaults, Retention } from '../../src/job/job.
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, eventually, FAST } from '../support/job-test.util.ts';
+import { ALL_BACKENDS, eventually, FAST, NO_JOBS } from '../support/job-test.util.ts';
 
 const Task = Schema.Struct({ outcome: Schema.Literals(['complete', 'fail']) });
 type Outcome = (typeof Task.Type)['outcome'];
@@ -136,7 +136,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             const ids = yield* finishMany(queue, outcome, 3);
             expect(runs).toEqual(ids);
             expect(yield* idsIn(queue, state)).toEqual([]);
-            expect(yield* queue.getCounts()).toEqual({ waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 });
+            expect(yield* queue.getCounts()).toEqual(NO_JOBS);
           }),
         );
 

@@ -6,11 +6,9 @@ import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import * as QueueWorkflowEngine from '../../src/workflow/queue-workflow.engine.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
+import { ALL_BACKENDS, eventually, NO_JOBS } from '../support/job-test.util.ts';
 import { timed } from '../support/worker-test.util.ts';
 import { awaitResult, countsOf, engineLayer, startProcess } from './workflow-test.util.ts';
-
-const NO_JOBS = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
 
 const Order = Workflow.make('Order', {
   payload: { id: Schema.String },

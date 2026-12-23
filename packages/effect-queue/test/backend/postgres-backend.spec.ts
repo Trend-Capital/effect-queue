@@ -11,7 +11,7 @@ import type { QueueEvent, StoredJobOptions } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { awaitState, eventually, FAST } from '../support/job-test.util.ts';
+import { awaitState, eventually, FAST, NO_JOBS } from '../support/job-test.util.ts';
 import { namedPostgresClient, POSTGRES_BACKENDS, POSTGRES_CLIENT } from '../support/postgres.util.ts';
 import { backendConformance } from './backend.conformance.ts';
 
@@ -106,7 +106,7 @@ describe('postgres backend transactional dispatch', () => {
       expect(error).toBeInstanceOf(RollbackError);
       yield* Effect.sleep('300 millis');
       expect(yield* queue.getJob(id)).toEqual(Option.none());
-      expect(yield* queue.getCounts()).toEqual({ waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 });
+      expect(yield* queue.getCounts()).toEqual(NO_JOBS);
       expect(yield* Ref.get(runs)).toBe(0);
     }),
   );
@@ -149,7 +149,7 @@ describe('postgres backend transactional dispatch', () => {
           }),
         )
         .pipe(Effect.flip);
-      expect(yield* queue.getCounts()).toEqual({ waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 });
+      expect(yield* queue.getCounts()).toEqual(NO_JOBS);
     }),
   );
 });
@@ -324,7 +324,7 @@ function tablesUnder(sql: SqlClient.SqlClient, prefix: string) {
 function dropTablesAfterwards(sql: SqlClient.SqlClient, prefix: string) {
   return Effect.addFinalizer(() =>
     Effect.gen(function* () {
-      for (const table of ['job', 'event', 'queue', 'state', 'deduplication']) {
+      for (const table of ['job', 'event', 'queue', 'state', 'deduplication', 'child']) {
         yield* sql`DROP TABLE IF EXISTS ${sql(`${prefix}${table}`)}`.unprepared;
       }
       yield* sql`DROP SEQUENCE IF EXISTS ${sql(`${prefix}sequence`)}`.unprepared;
@@ -522,8 +522,68 @@ describe('postgres backend deduplication locks', () => {
     }));
 });
 
+describe('postgres backend flow locks', () => {
+  it.live(
+    'a stalled sweep and failures in the same flow do not deadlock on the parents they share',
+    () => {
+      const queue = uniqueQueueName('pg-flow-lock');
+      const roots = Array.from({ length: 8 }, (_, i) => `root-${i}`);
+      const middles = Array.from({ length: 12 }, (_, i) => `middle-${i}`);
+      // Each root waits for the middle jobs, and each of those for a job that stalls and one that fails.
+      const leaf = (id: string) => ({ queue, job: newJob(id), children: [], onFailure: 'fail' }) as const;
+      return runTest(
+        TRANSACTIONAL,
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* Effect.forEach(roots, (root) =>
+            backend.addFlow({
+              queue,
+              job: newJob(root),
+              children: middles.map((middle) => ({
+                queue,
+                job: newJob(`${root}/${middle}`),
+                onFailure: 'ignore',
+                children: [leaf(`${root}/${middle}/stalls`), leaf(`${root}/${middle}/fails`)],
+              })),
+            }),
+          );
+          const claim = yield* backend.claim(queue, { token: 't', lockMs: 60_000, count: 1_000 });
+          const ids = claim._tag === 'Claimed' ? claim.jobs.map((job) => job.id) : [];
+          const failing = ids.filter((id) => id.endsWith('/fails'));
+          const stalling = ids.filter((id) => id.endsWith('/stalls'));
+          yield* backend.extendLocks(
+            queue,
+            stalling.map((id) => ({ id, token: 't' })),
+            1,
+          );
+          yield* Effect.sleep('10 millis');
+          const [swept] = yield* Effect.all(
+            [
+              backend.recoverStalled(queue, { maxStalledCount: 0, intervalMs: 1 }),
+              Effect.forEach(
+                failing.toReversed(),
+                (id) => backend.fail(queue, { id, token: 't', reason: 'boom', retention: false }),
+                { concurrency: 'unbounded', discard: true },
+              ),
+            ],
+            { concurrency: 'unbounded' },
+          );
+          expect(swept.failed).toHaveLength(stalling.length);
+          expect(yield* backend.getCounts(queue)).toEqual({
+            ...NO_JOBS,
+            waiting: roots.length,
+            failed: roots.length * middles.length * 3,
+          });
+          yield* backend.obliterate(queue);
+        }),
+      );
+    },
+    30_000,
+  );
+});
+
 describe('postgres backend schema', () => {
-  const TABLES = ['deduplication', 'event', 'event_id_seq', 'job', 'queue', 'sequence', 'state'];
+  const TABLES = ['child', 'deduplication', 'event', 'event_id_seq', 'job', 'queue', 'sequence', 'state'];
 
   function test(title: string, body: Effect.Effect<void, unknown, SqlClient.SqlClient | Scope.Scope>) {
     it.live(title, () => runTest(POSTGRES_CLIENT, body), 30_000);
@@ -546,7 +606,7 @@ describe('postgres backend schema', () => {
 
       // A later start finds everything in place and keeps the data.
       const later = yield* backendUnder(prefix);
-      expect(yield* later.getCounts(queue)).toEqual({ waiting: 4, delayed: 0, active: 0, completed: 0, failed: 0 });
+      expect(yield* later.getCounts(queue)).toEqual({ ...NO_JOBS, waiting: 4 });
       expect(yield* tablesUnder(sql, prefix)).toEqual(TABLES);
     }),
   );
@@ -588,6 +648,33 @@ describe('postgres backend schema', () => {
       expect(Option.getOrThrow(yield* upgraded.getJob(queue, 'old')).deduplicationId).toBeUndefined();
       expect(yield* upgraded.getDeduplicationJob(queue, 'key')).toBe('a');
       expect((yield* upgraded.getCounts(queue)).waiting).toBe(2);
+    }),
+  );
+
+  test(
+    'adds flows to a schema whose job states were fixed by a constraint, and keeps the jobs',
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const prefix = uniquePrefix('flow');
+      yield* dropTablesAfterwards(sql, prefix);
+      const queue = uniqueQueueName('pg-flow');
+      yield* (yield* backendUnder(prefix)).add(queue, [newJob('old')]);
+      const table = sql(`${prefix}job`);
+      yield* sql`DROP TABLE ${sql(`${prefix}child`)}`.unprepared;
+      for (const column of ['parent_queue', 'parent_id', 'child_position', 'child_count', 'release_delay']) {
+        yield* sql`ALTER TABLE ${table} DROP COLUMN ${sql(column)}`.unprepared;
+      }
+      // As the first version created it.
+      yield* sql`
+        ALTER TABLE ${table} ADD CHECK (state IN ('waiting', 'delayed', 'active', 'completed', 'failed'))
+      `.unprepared;
+
+      const upgrades = Effect.all([backendUnder(prefix), backendUnder(prefix)], { concurrency: 'unbounded' });
+      const [upgraded] = yield* upgrades;
+      expect(yield* tablesUnder(sql, prefix)).toEqual(TABLES);
+      const child = { queue, job: newJob('child'), children: [], onFailure: 'fail' } as const;
+      expect(yield* upgraded.addFlow({ queue, job: newJob('parent'), children: [child] })).toEqual({ _tag: 'Added' });
+      expect(yield* upgraded.getCounts(queue)).toEqual({ ...NO_JOBS, waiting: 2, 'waiting-children': 1 });
     }),
   );
 

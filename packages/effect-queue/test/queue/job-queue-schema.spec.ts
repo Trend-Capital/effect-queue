@@ -7,7 +7,7 @@ import { JobState } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, awaitState, FAST } from '../support/job-test.util.ts';
+import { ALL_BACKENDS, awaitState, FAST, NO_JOBS } from '../support/job-test.util.ts';
 
 const Order = Schema.Struct({
   id: Schema.Number,
@@ -193,7 +193,7 @@ describe('JobQueue schemas', () => {
           const error = yield* Effect.flip(queue.dispatch(payload as Order));
           expect(Schema.isSchemaError(error)).toBe(true);
         }
-        expect(yield* queue.getCounts()).toEqual({ waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 });
+        expect(yield* queue.getCounts()).toEqual(NO_JOBS);
       }),
     ),
   );
@@ -230,7 +230,7 @@ describe('JobQueue schemas', () => {
         expect(Schema.isSchemaError(error)).toBe(true);
         expect(yield* queue.getJob('first')).toEqual(Option.none());
         expect(yield* queue.getJob('third')).toEqual(Option.none());
-        expect(yield* queue.getCounts()).toEqual({ waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 });
+        expect(yield* queue.getCounts()).toEqual(NO_JOBS);
       }),
     ),
   );
@@ -249,7 +249,7 @@ describe('JobQueue schemas', () => {
         );
         expect(error).toBeInstanceOf(JobQueue.InvalidJobOptionsError);
         expect(yield* queue.getJob('first')).toEqual(Option.none());
-        expect(yield* queue.getCounts()).toEqual({ waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 });
+        expect(yield* queue.getCounts()).toEqual(NO_JOBS);
       }),
     ),
   );

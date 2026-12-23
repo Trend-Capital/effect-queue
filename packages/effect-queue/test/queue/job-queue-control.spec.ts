@@ -3,14 +3,14 @@ import { Effect, Fiber, Option, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import * as JobFlow from '../../src/flow/job-flow.definition.ts';
 import { JobState, QueueEventType } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS } from '../support/job-test.util.ts';
+import { ALL_BACKENDS, NO_JOBS } from '../support/job-test.util.ts';
 
 const Payload = Schema.Struct({ n: Schema.Number });
 const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const EMPTY = { waiting: 0, delayed: 0, active: 0, completed: 0, failed: 0 };
 
 function makeQueue(name = uniqueQueueName('number-double')) {
   return JobQueue.define({
@@ -78,7 +78,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         expect(job.payload).toEqual({ n: 1 });
         expect(job.priority).toBe(0);
         expect(job.state).toBe(JobState.WAITING);
-        expect(yield* queue.getCounts()).toEqual({ ...EMPTY, waiting: 1 });
+        expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, waiting: 1 });
       }),
     );
 
@@ -97,7 +97,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           { id: 'other', isDuplicate: false },
         ]);
         expect(Option.getOrThrow(yield* queue.getJob('same')).payload).toEqual({ n: 1 });
-        expect(yield* queue.getCounts()).toEqual({ ...EMPTY, waiting: 2 });
+        expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, waiting: 2 });
       }),
     );
 
@@ -119,7 +119,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           ['completed', 'failed', 'active', 'delayed'].map((jobId) => ({ payload: { n: 99 }, options: { jobId } })),
         );
         expect(again.map((result) => result.isDuplicate)).toEqual([true, true, true, true]);
-        expect(yield* queue.getCounts()).toEqual({ waiting: 0, delayed: 1, active: 1, completed: 1, failed: 1 });
+        expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, delayed: 1, active: 1, completed: 1, failed: 1 });
         expect(Option.getOrThrow(yield* queue.getJob('completed')).payload).toEqual({ n: 1 });
         expect(Option.getOrThrow(yield* queue.getJob('completed')).state).toBe(JobState.COMPLETED);
       }),
@@ -151,7 +151,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         expect(results).toHaveLength(300);
         expect(results.every((result) => UUID_V7.test(result.id) && !result.isDuplicate)).toBe(true);
         expect(new Set(results.map((result) => result.id)).size).toBe(300);
-        expect(yield* queue.getCounts()).toEqual({ ...EMPTY, waiting: 300 });
+        expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, waiting: 300 });
 
         const waiting = yield* queue.getJobs(JobState.WAITING, { limit: 300 });
         expect(waiting.map((job) => job.payload.n)).toEqual(Array.from({ length: 300 }, (_, n) => n));
@@ -164,7 +164,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
       Effect.gen(function* () {
         const queue = makeQueue();
         expect(yield* queue.dispatchMany([])).toEqual([]);
-        expect(yield* queue.getCounts()).toEqual(EMPTY);
+        expect(yield* queue.getCounts()).toEqual(NO_JOBS);
       }),
     );
 
@@ -217,7 +217,7 @@ describe('JobQueue controls', () => {
         const queue = makeQueue();
         expect(yield* queue.getJob('missing')).toEqual(Option.none());
         expect(yield* queue.getJobs(JobState.WAITING)).toEqual([]);
-        expect(yield* queue.getCounts()).toEqual(EMPTY);
+        expect(yield* queue.getCounts()).toEqual(NO_JOBS);
       }),
     ),
   );
@@ -237,8 +237,25 @@ describe('JobQueue controls', () => {
         yield* completeNext(queue, 2);
         yield* failNext(queue, 'boom');
         yield* claimNext(queue, 'held');
+        yield* JobFlow.dispatch(
+          JobFlow.job(
+            queue,
+            { n: 6 },
+            {
+              options: { jobId: 'waiting-children' },
+              children: [JobFlow.job(makeQueue(), { n: 7 })],
+            },
+          ),
+        );
 
-        expect(yield* queue.getCounts()).toEqual({ waiting: 1, delayed: 1, active: 1, completed: 1, failed: 1 });
+        expect(yield* queue.getCounts()).toEqual({
+          'waiting-children': 1,
+          waiting: 1,
+          delayed: 1,
+          active: 1,
+          completed: 1,
+          failed: 1,
+        });
         for (const state of Object.values(JobState)) {
           const [job, ...rest] = yield* queue.getJobs(state);
           expect(rest).toEqual([]);
@@ -341,7 +358,7 @@ describe('JobQueue controls', () => {
           expect(yield* queue.getJob(id)).toEqual(Option.none());
           expect(yield* queue.remove(id)).toBe('not-found');
         }
-        expect(yield* queue.getCounts()).toEqual({ ...EMPTY, active: 1 });
+        expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, active: 1 });
         expect(Option.getOrThrow(yield* queue.getJob('active')).state).toBe(JobState.ACTIVE);
       }),
     ),
@@ -366,7 +383,14 @@ describe('JobQueue controls', () => {
         for (const id of ['missing', 'completed', 'active', 'waiting', 'delayed']) {
           expect(yield* queue.retryJob(id)).toBe(false);
         }
-        expect(yield* queue.getCounts()).toEqual({ waiting: 1, delayed: 1, active: 1, completed: 1, failed: 1 });
+        expect(yield* queue.getCounts()).toEqual({
+          ...NO_JOBS,
+          waiting: 1,
+          delayed: 1,
+          active: 1,
+          completed: 1,
+          failed: 1,
+        });
 
         expect(yield* queue.retryJob('failed')).toBe(true);
         const retried = Option.getOrThrow(yield* queue.getJob('failed'));
@@ -374,7 +398,7 @@ describe('JobQueue controls', () => {
         expect(retried.attemptsMade).toBe(0);
         expect(retried.payload).toEqual({ n: 2 });
         expect(yield* queue.retryJob('failed')).toBe(false);
-        expect(yield* queue.getCounts()).toEqual({ waiting: 2, delayed: 1, active: 1, completed: 1, failed: 0 });
+        expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, waiting: 2, delayed: 1, active: 1, completed: 1 });
         // It kept its place: dispatched before `waiting`, so it is claimed first.
         expect(yield* claimNext(queue, 'again')).toBe('failed');
       }),
@@ -395,7 +419,7 @@ describe('JobQueue controls', () => {
         yield* queue.pause();
         yield* queue.obliterate();
 
-        expect(yield* queue.getCounts()).toEqual(EMPTY);
+        expect(yield* queue.getCounts()).toEqual(NO_JOBS);
         expect(yield* queue.isPaused()).toBe(false);
         for (const id of ['a', 'b', 'c']) {
           expect(yield* queue.getJob(id)).toEqual(Option.none());
@@ -404,7 +428,7 @@ describe('JobQueue controls', () => {
         expect(yield* claimNext(queue, 't')).toBe('a');
         yield* queue.obliterate();
         yield* queue.obliterate();
-        expect(yield* queue.getCounts()).toEqual(EMPTY);
+        expect(yield* queue.getCounts()).toEqual(NO_JOBS);
       }),
     ),
   );
@@ -422,7 +446,7 @@ describe('JobQueue controls', () => {
         yield* dashboard.pause();
         expect(yield* producer.isPaused()).toBe(true);
         expect(yield* dashboard.remove(id)).toBe('removed');
-        expect(yield* producer.getCounts()).toEqual(EMPTY);
+        expect(yield* producer.getCounts()).toEqual(NO_JOBS);
       }),
     ),
   );
@@ -437,7 +461,7 @@ describe('JobQueue controls', () => {
         yield* first.pause();
 
         expect(yield* second.getJob('same-id')).toEqual(Option.none());
-        expect(yield* second.getCounts()).toEqual(EMPTY);
+        expect(yield* second.getCounts()).toEqual(NO_JOBS);
         expect(yield* second.isPaused()).toBe(false);
         expect(yield* second.dispatch({ n: 2 }, { jobId: 'same-id' })).toEqual({ id: 'same-id', isDuplicate: false });
         expect(yield* second.remove('same-id')).toBe('removed');
@@ -459,8 +483,8 @@ describe('JobQueue controls', () => {
       const [first, second] = yield* Effect.all([dispatchOnFreshBackend, dispatchOnFreshBackend]);
       expect(first.result).toEqual({ id: 'only-once', isDuplicate: false });
       expect(second.result).toEqual({ id: 'only-once', isDuplicate: false });
-      expect(first.counts).toEqual({ ...EMPTY, waiting: 1 });
-      expect(second.counts).toEqual({ ...EMPTY, waiting: 1 });
+      expect(first.counts).toEqual({ ...NO_JOBS, waiting: 1 });
+      expect(second.counts).toEqual({ ...NO_JOBS, waiting: 1 });
     }),
   );
 });

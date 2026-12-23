@@ -1,5 +1,6 @@
 export { EffectQueueModule } from './effect-queue.module.ts';
 export type { EffectQueueAsyncOptions, EffectQueueOptions } from './effect-queue.module.ts';
+export { FlowService } from './flow.service.ts';
 export type {
   AnyJobType,
   AnyProcessor,

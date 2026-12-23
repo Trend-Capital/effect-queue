@@ -106,6 +106,25 @@ export class WorkerModule {}
 
 - The other worker options (`lockDuration`, `limiter`, `timeout`, ...) are those of `JobWorker`.
 
+## Flows
+
+`FlowService` is injectable everywhere. It dispatches a job together with the jobs it waits for:
+
+```ts
+constructor(private readonly flows: FlowService) {}
+
+await this.flows.dispatch(
+  JobFlow.job(Work.producer(ReportSend), { month }, {
+    children: leadIds.map((leadId) => JobFlow.job(Work.producer(LeadProcess), { leadId })),
+  }),
+);
+
+// In the processor of ReportSend:
+const leads = await this.flows.getChildren(Work, job.id, Work);
+```
+
+The library's README describes what happens when a child fails.
+
 ## Shutdown
 
 Call `app.enableShutdownHooks()` for this to happen on a signal. The worker is the first thing to stop, before any

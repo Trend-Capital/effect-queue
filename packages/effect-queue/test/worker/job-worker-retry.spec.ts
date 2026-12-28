@@ -17,6 +17,12 @@ type Task = typeof Task.Type;
 
 class PaymentDeclinedError extends Data.TaggedError('PaymentDeclinedError')<{ readonly message: string }> {}
 
+class UnreadableError extends Error {
+  public override get message(): string {
+    throw new Error('no message');
+  }
+}
+
 function makeQueue(defaults: JobDefaults = {}) {
   return JobQueue.define({
     name: uniqueQueueName('task-run'),
@@ -87,6 +93,32 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         expect(job.failedReason).toContain('upstream replied');
         expect(job.failedReason).toContain('garbage');
         expect(log.runs(id)).toBe(2);
+      }),
+    );
+
+    test(
+      'retries, then fails, a job whose failure throws when it is read',
+      Effect.gen(function* () {
+        const queue = makeQueue({ attempts: 2 });
+        yield* JobWorker.run(
+          queue,
+          ({ payload }) => {
+            // No prototype means no `toString`, and JSON has no BigInt.
+            const noPrototype = Object.assign(Object.create(null) as object, { amount: 10n });
+            return Effect.fail(payload.kind === 'getter' ? new UnreadableError() : noPrototype);
+          },
+          FAST,
+        ).pipe(Effect.forkScoped);
+        for (const [kind, reason] of [
+          ['no-prototype', '{"amount":"10n"}'],
+          ['getter', 'cannot be described'],
+        ] as const) {
+          const { id } = yield* queue.dispatch({ kind });
+          const job = yield* awaitState(queue, id, JobState.FAILED);
+          expect(job.attemptsMade).toBe(2);
+          expect(job.stalledCount).toBe(0);
+          expect(job.failedReason).toContain(reason);
+        }
       }),
     );
 

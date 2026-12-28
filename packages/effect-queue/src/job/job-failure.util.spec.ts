@@ -32,11 +32,28 @@ describe('describeCause', () => {
     expect(describeCause(Cause.fail(null))).toBe('null');
   });
 
-  it('falls back to String for a failure JSON cannot serialise', () => {
+  it('describes a failure JSON cannot serialise', () => {
     const circular: Record<string, unknown> = { name: 'loop' };
     circular['self'] = circular;
-    expect(describeCause(Cause.fail(circular))).toBe('[object Object]');
+    expect(describeCause(Cause.fail(circular))).toBe('{"name":"loop"}');
     expect(describeCause(Cause.fail(10n))).toBe('10');
+    expect(describeCause(Cause.fail({ code: 'overdrawn', amount: 10n }))).toBe('{"code":"overdrawn","amount":"10n"}');
+    const withoutPrototype = Object.assign(Object.create(null) as object, { amount: 10n });
+    expect(describeCause(Cause.fail(withoutPrototype))).toBe('{"amount":"10n"}');
+  });
+
+  it('does not throw for a failure or defect that throws when it is read', () => {
+    class ThrowingError extends Error {
+      public override get message(): string {
+        throw new Error('no message');
+      }
+    }
+    const proxy = Proxy.revocable({}, {});
+    proxy.revoke();
+    for (const value of [new ThrowingError(), proxy.proxy]) {
+      expect(describeCause(Cause.fail(value))).toContain('cannot be described');
+      expect(describeCause(Cause.die(value))).toContain('cannot be described');
+    }
   });
 
   it('describes a defect with its message', () => {

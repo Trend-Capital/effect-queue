@@ -428,7 +428,9 @@ over RPC). `examples/order` is a complete program.
   process that registered the workflow performs it. The workflow function runs from the top each time; activities
   that already finished return their stored result.
 - **A suspended execution holds nothing.** Waiting on a timer, a deferred or a child ends the run, and the job with
-  it. A timer is a delayed job. A million sleeping executions are a million rows or keys and no fibers.
+  it. A timer is a delayed job. A million sleeping executions are a million rows or keys and no fibers. A sleep of 60
+  seconds or less is not suspended: Effect runs it in memory, as an activity, so it keeps its run and starts again after
+  a crash. Pass `inMemoryThreshold: 0` to `DurableClock.sleep` for a timer whatever the length.
 - **State and wake-ups commit together.** An execution's payload, activity results, deferred results and latest
   result live in the backend's state store, and every write that needs a run is one atomic step with the job that
   performs it (a Lua script, a Postgres transaction). A crash cannot leave a completed deferred with no wake-up.

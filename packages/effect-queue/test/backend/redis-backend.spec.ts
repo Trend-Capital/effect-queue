@@ -15,6 +15,7 @@ import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { awaitState, eventually, FAST } from '../support/job-test.util.ts';
 import {
   killRedisConnections,
+  makeRedisProxy,
   REDIS_BACKENDS,
   REDIS_CLIENTS,
   REDIS_ISOLATED_DB,
@@ -540,6 +541,41 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         yield* Fiber.interrupt(fiber);
         yield* backend.obliterate(queue);
       }),
+    );
+
+    it.live(
+      'replaces the connections of an idle worker and an event stream that went silent without closing',
+      () =>
+        Effect.gen(function* () {
+          const proxy = yield* makeRedisProxy;
+          const queue = JobQueue.define({
+            name: uniqueQueueName('redis-drop'),
+            payload: Payload,
+            result: Schema.Number,
+          });
+          const completed: Array<string | undefined> = [];
+          yield* Effect.gen(function* () {
+            yield* queue.events().pipe(
+              Stream.filter((event) => event.type === QueueEventType.COMPLETED),
+              Stream.runForEach((event) => Effect.sync(() => completed.push(event.jobId))),
+              Effect.forkScoped,
+            );
+            yield* JobWorker.run(queue, ({ payload }) => Effect.succeed(payload.n), {
+              ...FAST,
+              blockTimeout: '1 second',
+            }).pipe(Effect.forkScoped);
+            yield* Effect.sleep('200 millis');
+            yield* queue.dispatch({ n: 1 }, { jobId: 'before' });
+            yield* eventually(Effect.succeed(completed), (ids) => ids.includes('before'));
+            // The first connection is the shared one; the worker and the stream hold the other two.
+            expect(proxy.silence(1)).toBe(2);
+            yield* queue.dispatch({ n: 2 }, { jobId: 'after' });
+            yield* awaitState(queue, 'after', JobState.COMPLETED, '15 seconds');
+            yield* eventually(Effect.succeed(completed), (ids) => ids.includes('after'), '15 seconds');
+            yield* queue.obliterate();
+          }).pipe(Effect.scoped, Effect.provide(RedisBackend.layer().pipe(Layer.provideMerge(makeClient(proxy.url)))));
+        }).pipe(Effect.scoped),
+      40_000,
     );
 
     test(

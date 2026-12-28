@@ -1,7 +1,9 @@
 import { BunRedis } from '@effect/platform-bun';
 import { NodeRedis } from '@effect/platform-node';
-import { Layer } from 'effect';
+import { Effect, Layer } from 'effect';
 import type { Redis } from 'effect/persistence';
+import { connect, createServer } from 'node:net';
+import type { AddressInfo, Socket } from 'node:net';
 import * as RedisBackend from '../../src/backend/redis.backend.ts';
 
 export const REDIS_URL = process.env['REDIS_URL'] ?? 'redis://localhost:56390';
@@ -42,3 +44,46 @@ export async function killRedisConnections(db: number = REDIS_ISOLATED_DB): Prom
     control.close();
   }
 }
+
+/**
+ * A TCP proxy to the test Redis. `silence` makes the connections open at that moment go quiet without closing them, as
+ * when a host behind a load balancer disappears; later ones work.
+ */
+export const makeRedisProxy = Effect.acquireRelease(
+  Effect.promise(async () => {
+    const target = new URL(REDIS_URL);
+    const open = new Map<Socket, Socket>();
+    const server = createServer((client) => {
+      const redis = connect(Number(target.port || 6379), target.hostname);
+      open.set(client, redis);
+      client.pipe(redis).pipe(client, { end: false });
+      client.on('close', () => {
+        open.delete(client);
+        redis.destroy();
+      });
+      client.on('error', () => client.destroy());
+      redis.on('error', () => client.destroy());
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return {
+      url: `redis://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      /** Silences every open connection but the first `except`. Returns how many. */
+      silence: (except: number): number => {
+        const silenced = [...open].slice(except);
+        for (const [client, redis] of silenced) {
+          client.unpipe(redis);
+          client.resume();
+          redis.destroy();
+        }
+        return silenced.length;
+      },
+      close: () => {
+        server.close();
+        for (const client of open.keys()) {
+          client.destroy();
+        }
+      },
+    };
+  }),
+  (proxy) => Effect.sync(proxy.close),
+);

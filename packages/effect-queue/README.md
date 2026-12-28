@@ -98,12 +98,12 @@ yield* SyncQueue.dispatch({ userId }, { deduplication: { id: `sync-${userId}`, m
 ## Process
 
 ```ts
-import { BunRedis } from '@effect/platform-bun';
+import { BunRedis, BunRuntime } from '@effect/platform-bun';
 import { Effect, Layer } from 'effect';
 import { JobWorker, RetryLaterError, UnrecoverableError } from 'effect-queue';
 import { RedisBackend } from 'effect-queue/redis';
 
-const sendEmail = JobWorker.layer(
+const EmailWorker = JobWorker.layer(
   EmailQueue,
   ({ payload, attempt, updateProgress }) =>
     Effect.gen(function* () {
@@ -115,7 +115,7 @@ const sendEmail = JobWorker.layer(
 
 const Backend = RedisBackend.layer().pipe(Layer.provide(BunRedis.layer({ url: 'redis://localhost:6379' })));
 
-Layer.launch(sendEmail.pipe(Layer.provide(Backend))).pipe(BunRuntime.runMain);
+Layer.launch(EmailWorker.pipe(Layer.provide(Backend))).pipe(BunRuntime.runMain);
 ```
 
 What the handler's outcome does to the job:
@@ -256,7 +256,9 @@ Run handlers in worker threads or child processes, for CPU-heavy or crash-prone 
 ```ts
 // email-sandbox.entry.ts: the sandbox's entry file
 import { BunRuntime, BunWorkerRunner } from '@effect/platform-bun';
+import { Layer } from 'effect';
 import { Sandbox } from 'effect-queue/sandbox';
+import { EmailQueue, sendEmail } from './email.queue.ts'; // sendEmail is the handler, a function of the job
 Sandbox.serve(EmailQueue, sendEmail).pipe(Layer.provide(BunWorkerRunner.layer), Layer.launch, BunRuntime.runMain);
 
 // main.ts

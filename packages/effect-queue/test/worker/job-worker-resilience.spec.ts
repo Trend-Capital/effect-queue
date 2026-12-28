@@ -173,6 +173,31 @@ describe('JobWorker resilience', () => {
   );
 
   test(
+    'replaces a waiter whose wait the store never ends',
+    Effect.gen(function* () {
+      const queue = makeQueue();
+      let waiters = 0;
+      const silent = yield* wrapBackend((backend) => ({
+        waiter: (name) =>
+          Effect.suspend(() =>
+            ++waiters === 1 ? Effect.succeed({ await: () => Effect.never }) : backend.waiter(name),
+          ),
+      }));
+      yield* JobWorker.run(queue, () => Effect.succeed('done'), FAST).pipe(
+        Effect.provideService(QueueBackend, silent),
+        Effect.forkScoped,
+      );
+      yield* eventually(
+        Effect.sync(() => waiters === 1),
+        (isDone) => isDone,
+      );
+      const { id } = yield* queue.dispatch({ label: 'a' });
+      expect((yield* awaitState(queue, id, JobState.COMPLETED, '10 seconds')).result).toBe('done');
+      expect(waiters).toBeGreaterThan(1);
+    }),
+  );
+
+  test(
     'processes jobs while the stalled sweep keeps failing',
     Effect.gen(function* () {
       const queue = makeQueue();

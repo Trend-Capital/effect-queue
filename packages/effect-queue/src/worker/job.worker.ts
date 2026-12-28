@@ -18,14 +18,8 @@ import {
   Semaphore,
 } from 'effect';
 import type { Schema } from 'effect';
-import { QueueBackend } from '../backend/queue-backend.service.ts';
-import type {
-  ClaimResult,
-  Limiter,
-  LockLostError,
-  Waiter,
-  QueueBackendError,
-} from '../backend/queue-backend.service.ts';
+import { QueueBackend, QueueBackendError } from '../backend/queue-backend.service.ts';
+import type { ClaimResult, Limiter, LockLostError, Waiter } from '../backend/queue-backend.service.ts';
 import { backoffDelay } from '../job/backoff.util.ts';
 import { describeCause } from '../job/job-failure.util.ts';
 import { generateJobId } from '../job/job-id.util.ts';
@@ -40,6 +34,11 @@ import { envelopeName } from '../queue/job-envelope.util.ts';
 import type { JobQueue, JobQueueGroup } from '../queue/job-queue.definition.ts';
 
 const BACKEND_RETRY_DELAY = Duration.seconds(1);
+/**
+ * How much longer than it should take the worker waits for a store that may have gone silent: a connection can stay
+ * open and never answer again. Only where waiting on would hold something up: a shutdown, or an idle worker's wait.
+ */
+const STORE_GRACE_MS = 5_000;
 /** How long a job of a type this worker does not know is put back for, so that a worker that knows it can take it. */
 const UNKNOWN_JOB_DELAY_MS = 5_000;
 
@@ -725,7 +724,12 @@ function makeResilientWaiter(
     return {
       await: (timeoutMs: number) =>
         acquire.pipe(
-          Effect.flatMap((waiter) => waiter.await(timeoutMs)),
+          Effect.flatMap((waiter) =>
+            Effect.timeoutOrElse(waiter.await(timeoutMs), {
+              duration: timeoutMs + STORE_GRACE_MS,
+              orElse: () => Effect.fail(new QueueBackendError({ message: 'The store did not end a wait in time' })),
+            }),
+          ),
           Effect.catchTag('QueueBackendError', (error) =>
             Effect.logError('Waiting for work failed; reconnecting', error).pipe(
               Effect.andThen(discard),

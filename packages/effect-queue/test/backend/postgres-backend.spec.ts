@@ -814,6 +814,61 @@ describe('postgres backend flow locks', () => {
     },
     30_000,
   );
+
+  it.live(
+    'obliterating a queue does not deadlock with the children of its jobs that are being completed',
+    () =>
+      runTest(
+        TRANSACTIONAL,
+        Effect.forEach(
+          Array.from({ length: 6 }, (_, round) => round),
+          (round) =>
+            Effect.gen(function* () {
+              const backend = yield* QueueBackend;
+              const parents = uniqueQueueName('pg-flow-lock');
+              // On a queue of their own, and on the one that goes.
+              const children = round % 2 === 0 ? uniqueQueueName('pg-flow-lock') : parents;
+              yield* Effect.forEach(
+                Array.from({ length: 40 }, (_, i) => `parent-${i}`),
+                (parent) =>
+                  backend.addFlow({
+                    queue: parents,
+                    job: newJob(parent),
+                    children: [0, 1, 2, 3, 4].map((n) => ({
+                      queue: children,
+                      job: newJob(`${parent}/${n}`),
+                      children: [],
+                      onFailure: 'ignore',
+                    })),
+                  }),
+                { concurrency: 8, discard: true },
+              );
+              const claim = yield* backend.claim(children, { token: 't', lockMs: 60_000, count: 200 });
+              const ids = claim._tag === 'Claimed' ? claim.jobs.map((job) => job.id) : [];
+              expect(ids).toHaveLength(200);
+              yield* Effect.all(
+                [
+                  Effect.delay(backend.obliterate(parents), '5 millis'),
+                  Effect.forEach(
+                    ids,
+                    (id) =>
+                      // The job may be gone already.
+                      backend
+                        .complete(children, { id, token: 't', result: 'null', retention: false })
+                        .pipe(Effect.catchTag('LockLostError', () => Effect.void)),
+                    { concurrency: 'unbounded', discard: true },
+                  ),
+                ],
+                { concurrency: 'unbounded', discard: true },
+              );
+              expect(yield* backend.getCounts(parents)).toEqual(NO_JOBS);
+              yield* backend.obliterate(children);
+            }),
+          { discard: true },
+        ),
+      ),
+    30_000,
+  );
 });
 
 describe('postgres backend schema', () => {

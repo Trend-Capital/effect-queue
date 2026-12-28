@@ -1637,10 +1637,19 @@ function makePostgresBackend(
           });
           yield* sql.withTransaction(
             Effect.gen(function* () {
-              yield* sql`DELETE FROM ${childTable} WHERE parent_queue = ${queue}`;
-              yield* sql`DELETE FROM ${stateTable} WHERE queue = ${queue}`;
-              yield* sql`DELETE FROM ${keyTable} WHERE queue = ${queue}`;
+              // In the order in which a worker that is still settling a job locks them: a child, its parent, and then
+              // what belongs to them. A flow's jobs are numbered from the root down.
+              yield* sql`
+                SELECT count(*) AS locked FROM (
+                  SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND (parent_id IS NOT NULL OR child_count > 0)
+                  ORDER BY sequence DESC
+                  FOR UPDATE
+                ) AS flow
+              `;
               yield* sql`DELETE FROM ${jobTable} WHERE queue = ${queue}`;
+              yield* sql`DELETE FROM ${childTable} WHERE parent_queue = ${queue}`;
+              yield* sql`DELETE FROM ${keyTable} WHERE queue = ${queue}`;
+              yield* sql`DELETE FROM ${stateTable} WHERE queue = ${queue}`;
               yield* sql`DELETE FROM ${eventTable} WHERE queue = ${queue}`;
               yield* sql`DELETE FROM ${queueTable} WHERE name = ${queue}`;
             }),

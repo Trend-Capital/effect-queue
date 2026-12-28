@@ -535,6 +535,27 @@ describe('postgres backend deduplication locks', () => {
       yield* backend.obliterate(queue);
     }));
 
+  test('bulk dispatches do not deadlock over keys that have expired', (queue) =>
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      const pairs = Array.from({ length: 8 }, (_, i) => [`key-${i}`, `key-${(i + 1) % 8}`]);
+      yield* Effect.forEach(
+        pairs,
+        (ids) =>
+          Effect.forEach(
+            Array.from({ length: 100 }),
+            () =>
+              backend.add(
+                queue,
+                ids.map((id) => newJob(crypto.randomUUID(), { deduplication: { id, mode: 'throttle', ttlMs: 1 } })),
+              ),
+            { discard: true },
+          ),
+        { concurrency: 'unbounded', discard: true },
+      );
+      yield* backend.obliterate(queue);
+    }));
+
   test('a dispatch with the id of a job that is being completed does not deadlock over their expired key', (queue) =>
     Effect.gen(function* () {
       const backend = yield* QueueBackend;

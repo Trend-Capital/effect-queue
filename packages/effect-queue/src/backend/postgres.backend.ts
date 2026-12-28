@@ -757,11 +757,6 @@ function makePostgresBackend(
   ): Effect.Effect<ReadonlyArray<AddResult>, SqlError.SqlError> {
     return Effect.gen(function* () {
       const at = yield* readNow;
-      yield* sql`
-        DELETE FROM ${keyTable} WHERE ctid IN (
-          SELECT ctid FROM ${keyTable} WHERE queue = ${queue} AND expires_at <= ${at} LIMIT 100 FOR UPDATE SKIP LOCKED
-        )
-      `;
       const ids = [...new Set(jobs.flatMap((job) => job.deduplication?.id ?? []))];
       const rows = yield* sql<KeyRow>`
         INSERT INTO ${keyTable} AS k (queue, id, job_id, mode)
@@ -796,6 +791,12 @@ function makePostgresBackend(
       );
       // The keys that were only locked, because no job of this call came to hold them.
       yield* sql`DELETE FROM ${keyTable} WHERE queue = ${queue} AND job_id = '' AND ${inIds(ids)}`;
+      // Last, because it locks keys out of order: nothing may be waited for while they are held.
+      yield* sql`
+        DELETE FROM ${keyTable} WHERE ctid IN (
+          SELECT ctid FROM ${keyTable} WHERE queue = ${queue} AND expires_at <= ${at} LIMIT 100 FOR UPDATE SKIP LOCKED
+        )
+      `;
       return results;
     });
   }

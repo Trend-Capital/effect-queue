@@ -866,6 +866,54 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(runs).toBe(2);
           expect(yield* eventually(countsOf(engine), (counts) => counts.active === 0)).toEqual(NO_JOBS);
         }));
+
+      for (const isOwnProcess of [true, false]) {
+        test(`completes a SuspendOnFailure workflow whenever, around the start of an activity beside the wait, ${isOwnProcess ? 'its own' : 'another'} process completes the deferred`, (engine) =>
+          Effect.gen(function* () {
+            const Careful = Order.annotate(Workflow.SuspendOnFailure, true);
+            const TURNS = 60;
+            const DELAYS = 30;
+            const starting = new Map<string, Deferred.Deferred<void>>();
+            const workflows = Careful.toLayer(({ id }) =>
+              Effect.map(
+                Effect.all(
+                  [
+                    DurableDeferred.await(Approved),
+                    Effect.gen(function* () {
+                      yield* slow('first', '5 millis');
+                      yield* Deferred.succeed(starting.get(id) ?? Deferred.makeUnsafe<void>(), undefined);
+                      yield* slow('second', '5 millis');
+                      return yield* slow('third', '1 millis');
+                    }),
+                  ],
+                  { concurrency: 'unbounded' },
+                ),
+                ([by, last]) => `${by} ${last}`,
+              ),
+            );
+            const app = yield* startProcess(engineLayer(engine, workflows));
+            const client = isOwnProcess ? app : yield* startProcess(engineLayer(engine));
+            const outcomes = yield* Effect.forEach(
+              Array.from({ length: TURNS + DELAYS }, (_, i) => i),
+              (i) =>
+                Effect.gen(function* () {
+                  const id = String(i);
+                  const isStarting = yield* Deferred.make<void>();
+                  starting.set(id, isStarting);
+                  const executionId = yield* app.run(Careful.execute({ id }, { discard: true }));
+                  yield* Deferred.await(isStarting);
+                  // First by turns of the event loop, for what happens inside the process, then by milliseconds.
+                  yield* i < TURNS
+                    ? Effect.yieldNow.pipe(Effect.repeat({ times: i }))
+                    : Effect.sleep(Duration.millis((i - TURNS) / 2));
+                  yield* client.run(succeed(Approved, executionId, 'ok'));
+                  return yield* awaitResult(client.run(Careful.poll(executionId)), 'Complete');
+                }),
+              { concurrency: 10 },
+            );
+            expect(outcomes).toEqual(outcomes.map(() => complete('ok third')));
+          }));
+      }
     });
 
     describe('races', () => {

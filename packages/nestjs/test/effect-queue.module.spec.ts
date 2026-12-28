@@ -458,6 +458,20 @@ describe('EffectQueueModule', () => {
     }
   });
 
+  it('logs that a worker has stopped for good', async () => {
+    const fatal = vi.spyOn(Logger.prototype, 'fatal').mockImplementation(() => undefined);
+    try {
+      const work = makeWork();
+      const dying = memoryWithClaim(() => Effect.die(new Error('a bug')));
+      await startApp({ backend: dying, imports: [workerOf(work)] });
+      await vi.waitFor(() => expect(fatal).toHaveBeenCalled(), 5_000);
+      expect(fatal.mock.calls[0]?.[0]).toMatch(/The worker stopped[^]*a bug/);
+      expect(fatal.mock.calls[0]?.[0]).toContain(`queue=${work.name}`);
+    } finally {
+      fatal.mockRestore();
+    }
+  });
+
   it('makes several groups injectable at once', async () => {
     const work = makeWork();
     const clicks = JobQueue.group({ name: `nest-${crypto.randomUUID()}`, jobs: [ClickCheck] });

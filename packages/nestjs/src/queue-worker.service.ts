@@ -32,7 +32,7 @@ export class QueueWorker<T extends AnyJobType> implements OnApplicationBootstrap
 
   /** Throws, which stops the app from starting, if the worker is misconfigured. */
   public onApplicationBootstrap(): void {
-    this.runtime.startWorker(this.make());
+    this.runtime.startWorker(this.group.name, this.make());
   }
 
   /** Stops claiming, then waits up to `shutdownTimeout` for the jobs in progress. */

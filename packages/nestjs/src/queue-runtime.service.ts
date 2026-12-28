@@ -56,9 +56,17 @@ export class QueueRuntime implements OnApplicationShutdown {
     return await this.runtime.runPromise(effect);
   }
 
-  /** Runs a worker until `stopWorkers`. */
-  public startWorker(worker: Effect.Effect<never, never, QueueBackend>): void {
-    this.workers.push(this.runtime.runFork(worker));
+  /** Runs a worker until `stopWorkers`. Only a bug can end it sooner, and nobody waits for it, so that is logged. */
+  public startWorker(queue: string, worker: Effect.Effect<never, never, QueueBackend>): void {
+    const logged = worker.pipe(
+      Effect.onError((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.void
+          : Effect.logFatal('The worker stopped, and processes no more jobs until the app restarts', cause),
+      ),
+      Effect.annotateLogs({ queue }),
+    );
+    this.workers.push(this.runtime.runFork(logged));
   }
 
   /**

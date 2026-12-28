@@ -364,9 +364,12 @@ What it showed:
 - **Replay time grew with the activities**, one read after another. Fixed since: a replay reads the execution's whole
   state once. With 1 ms packet delay, replaying 1,000 finished activities went from 3.1 s to 0.08 s on Redis, and from
   5.0 s to between 0.14 and 0.23 s on Postgres.
-- **A host frozen inside a Postgres claim keeps its transaction open**, and the jobs it was claiming locked, until it
-  comes back or Postgres drops the connection. With the default TCP keepalive that can be two hours for a host that
-  vanishes. `idle_in_transaction_session_timeout` on the connection should bound it; not tested.
+- **A host frozen inside a Postgres claim kept its transaction open**, and the jobs it was claiming locked, until it
+  came back or Postgres dropped the connection: with the default TCP keepalive two hours for a host that vanishes.
+  Fixed since: the first statement of each transaction that the backend opens sets
+  `idle_in_transaction_session_timeout` for that transaction, so Postgres ends the session after 30 s, or for a claim
+  once the lock it would take has run out (at least 1 s). Tested with a stopped process and with a proxy that goes
+  silent. A timeout that the connection already has is kept, and a transaction of the caller's is not touched.
 - **`obliterate` on Redis blocked the server.** It scanned every key of the database in one script: 110 ms at 546,000
   keys, even for an empty queue. Fixed since: it deletes in batches of 500 from the queue's own indexes. With 945,000 keys in
   the database an empty queue now takes 1.4 ms, and deleting 200,000 jobs delays other clients by 4.2 ms at most.

@@ -31,6 +31,9 @@ const BATCH = 1_000;
 /** The most finished jobs between two trims of a queue: less than `BATCH`, so that trimming keeps up. */
 const MAX_TRIM_INTERVAL = 500;
 const DEFAULT_POLL_INTERVAL_MS = 500;
+/** Bounds how long a transaction of our own may wait for its next statement before Postgres ends its session. */
+const MAX_IDLE_MS = 30_000;
+const MIN_IDLE_MS = 1_000;
 
 /** The store clock in epoch milliseconds. `clock_timestamp()`, unlike `now()`, is not frozen at transaction start. */
 const NOW_MS = 'floor(extract(epoch from clock_timestamp()) * 1000)::bigint';
@@ -247,6 +250,13 @@ function makePostgresBackend(
 
   const readNow = Effect.map(sql<{ readonly now: Int }>`SELECT ${now} AS now`, ([row]) => Number(row?.now ?? 0));
 
+  /** `readNow` as the first statement of a transaction. */
+  const begin = Effect.flatMap(limitIdle(sql), (idleLimit) =>
+    Effect.map(sql<{ readonly now: Int }>`SELECT ${now} AS now, ${idleLimit} AS idle_limit`, ([row]) =>
+      Number(row?.now ?? 0),
+    ),
+  );
+
   function held(token: string, at: number): Statement.Fragment {
     return sql`state = 'active' AND lock_token = ${token} AND lock_expires_at > ${at}`;
   }
@@ -401,7 +411,7 @@ function makePostgresBackend(
    */
   function addFlow(entries: ReadonlyArray<FlowEntry>): Effect.Effect<void, SqlError.SqlError | FlowConflictError> {
     return Effect.gen(function* () {
-      const at = yield* readNow;
+      const at = yield* begin;
       const jobs = JSON.stringify(
         entries.map(({ childCount, job, parent, queue }, ord) => ({
           ord,
@@ -607,6 +617,7 @@ function makePostgresBackend(
   /** Removes a job, or with `isForced` also one that is active. */
   function removeJob(queue: string, id: string, isForced = false): Effect.Effect<RemoveResult, SqlError.SqlError> {
     return Effect.gen(function* (): Effect.fn.Return<RemoveResult, SqlError.SqlError> {
+      const at = yield* begin;
       const [job] = yield* sql<FailableRow & Pick<JobRow, 'state'>>`
         SELECT id, state, options, deduplication_id, parent_queue, parent_id, child_position
         FROM ${jobTable} WHERE queue = ${queue} AND id = ${id} FOR UPDATE
@@ -617,7 +628,6 @@ function makePostgresBackend(
       if (job.state === JobState.ACTIVE && !isForced) {
         return 'active';
       }
-      const at = yield* readNow;
       yield* settleKey(queue, job, at, true);
       yield* deleteJobs(queue, sql`queue = ${queue} AND id = ${id}`);
       yield* emit(queue, at, [{ type: QueueEventType.REMOVED, jobId: id }]);
@@ -629,7 +639,7 @@ function makePostgresBackend(
   /** Fails an active job whose lock expired. Returns false if another transaction got to it first. */
   function failStalled(queue: string, id: string, reason: string): Effect.Effect<boolean, SqlError.SqlError> {
     return Effect.gen(function* () {
-      const at = yield* readNow;
+      const at = yield* begin;
       const [job] = yield* sql<FailableRow>`
         UPDATE ${jobTable}
         SET state = 'failed', stalled_count = stalled_count + 1, attempts_made = attempts_made + 1, lock_token = NULL,
@@ -674,7 +684,7 @@ function makePostgresBackend(
   ): Effect.Effect<boolean, SqlError.SqlError> {
     const { id, reason, result, retention, state, token } = options;
     return Effect.gen(function* () {
-      const at = yield* readNow;
+      const at = yield* begin;
       const finished = yield* sql<LinkedRow & Pick<JobRow, 'deduplication_id'>>`
         UPDATE ${jobTable}
         SET state = ${state}, result = COALESCE(${result}, result), failed_reason = COALESCE(${reason}, failed_reason),
@@ -806,9 +816,13 @@ function makePostgresBackend(
     if (ids.length === 0) {
       return Effect.void;
     }
-    return sql`
-      SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND attempts_started = 0 AND ${inIds(ids)} ORDER BY id FOR UPDATE
-    `.pipe(
+    return Effect.flatMap(
+      limitIdle(sql),
+      (idleLimit) => sql`
+        SELECT ${idleLimit} AS idle_limit FROM ${jobTable}
+        WHERE queue = ${queue} AND attempts_started = 0 AND ${inIds(ids)} ORDER BY id FOR UPDATE
+      `,
+    ).pipe(
       // A worker that claims meanwhile passes over them, and may go to sleep.
       Effect.flatMap((rows) => (rows.length > 0 ? wake(queue) : Effect.void)),
     );
@@ -825,7 +839,7 @@ function makePostgresBackend(
     jobs: ReadonlyArray<NewJob>,
   ): Effect.Effect<ReadonlyArray<AddResult>, SqlError.SqlError | HolderLockedError> {
     return Effect.gen(function* () {
-      const at = yield* readNow;
+      const at = yield* begin;
       const ids = [...new Set(jobs.flatMap((job) => job.deduplication?.id ?? []))];
       const rows = yield* sql<KeyRow>`
         INSERT INTO ${keyTable} AS k (queue, id, job_id, mode)
@@ -1109,8 +1123,11 @@ function makePostgresBackend(
       run(
         sql.withTransaction(
           Effect.gen(function* (): Effect.fn.Return<ClaimResult, SqlError.SqlError> {
+            // Once the lock it would take has run out, a claim is of no use.
+            const idleLimit = yield* limitIdle(sql, lockMs);
             const [meta] = yield* sql<{ readonly now: Int; readonly is_paused: boolean | null }>`
-              SELECT ${now} AS now, (SELECT is_paused FROM ${queueTable} WHERE name = ${queue}) AS is_paused
+              SELECT ${now} AS now, (SELECT is_paused FROM ${queueTable} WHERE name = ${queue}) AS is_paused,
+                ${idleLimit} AS idle_limit
             `;
             const at = Number(meta?.now ?? 0);
             if (meta?.is_paused === true) {
@@ -1257,7 +1274,7 @@ function makePostgresBackend(
         'retry a job',
         Effect.gen(function* () {
           const reason = rawReason === undefined ? undefined : storable(rawReason);
-          const at = yield* readNow;
+          const at = yield* begin;
           const delay = whole(delayMs);
           const placement = delay > 0 ? sql`state = 'delayed', process_at = ${at + delay}` : sql`state = 'waiting'`;
           const released = yield* sql`
@@ -1311,7 +1328,7 @@ function makePostgresBackend(
         id,
         'update progress',
         Effect.gen(function* () {
-          const at = yield* readNow;
+          const at = yield* begin;
           const updated = yield* sql`
             UPDATE ${jobTable} SET progress = ${progress}
             WHERE queue = ${queue} AND id = ${id} AND ${held(token, at)}
@@ -1333,7 +1350,7 @@ function makePostgresBackend(
           StalledResult & { readonly children: ReadonlyArray<string> },
           SqlError.SqlError
         > {
-          const at = yield* readNow;
+          const at = yield* begin;
           // Claims the sweep for this interval; another worker's sweep within it leaves no row to return.
           const sweep = yield* sql`
               INSERT INTO ${queueTable} AS q (name, next_stalled_sweep_at)
@@ -1459,7 +1476,7 @@ function makePostgresBackend(
       run(
         sql.withTransaction(
           Effect.gen(function* () {
-            const at = yield* readNow;
+            const at = yield* begin;
             yield* sql`
               INSERT INTO ${queueTable} (name, is_paused) VALUES (${queue}, true)
               ON CONFLICT (name) DO UPDATE SET is_paused = true
@@ -1474,7 +1491,7 @@ function makePostgresBackend(
       run(
         sql.withTransaction(
           Effect.gen(function* () {
-            const at = yield* readNow;
+            const at = yield* begin;
             yield* sql`
               INSERT INTO ${queueTable} (name, is_paused) VALUES (${queue}, false)
               ON CONFLICT (name) DO UPDATE SET is_paused = false
@@ -1505,7 +1522,7 @@ function makePostgresBackend(
       run(
         sql.withTransaction(
           Effect.gen(function* () {
-            const at = yield* readNow;
+            const at = yield* begin;
             const [key] = yield* sql<KeyRow>`
               SELECT id, job_id, mode, expires_at, next FROM ${keyTable}
               WHERE queue = ${queue} AND id = ${id} AND (expires_at IS NULL OR expires_at > ${at})
@@ -1527,6 +1544,7 @@ function makePostgresBackend(
       run(
         sql.withTransaction(
           Effect.gen(function* () {
+            const at = yield* begin;
             const [job] = yield* sql<LinkedRow & { readonly pending_children: Int }>`
               SELECT id, parent_queue, parent_id, child_position, pending_children FROM ${jobTable}
               WHERE queue = ${queue} AND id = ${id} AND state = 'failed' AND failed_children = 0
@@ -1535,7 +1553,7 @@ function makePostgresBackend(
             if (job === undefined) {
               return false;
             }
-            yield* reopen(queue, job, Number(job.pending_children), yield* readNow);
+            yield* reopen(queue, job, Number(job.pending_children), at);
             return true;
           }),
         ),
@@ -1611,7 +1629,7 @@ function makePostgresBackend(
             // One writer per group at a time. The lock is its own statement: the version check below must start
             // after the lock is held to see what the previous holder committed.
             yield* sql`
-              SELECT 1 AS locked
+              SELECT ${yield* limitIdle(sql)} AS idle_limit
               FROM (SELECT pg_advisory_xact_lock(hashtextextended(${`${names.prefix}state/${queue}/${group}`}, 0))) AS lock
             `;
             const conditional = writes.filter((write) => write.ifVersion !== undefined);
@@ -1690,6 +1708,7 @@ function makePostgresBackend(
           });
           yield* sql.withTransaction(
             Effect.gen(function* () {
+              yield* begin;
               // In the order in which a worker that is still settling a job locks them: a child, its parent, and then
               // what belongs to them. A flow's jobs are numbered from the root down.
               yield* sql`
@@ -1711,6 +1730,21 @@ function makePostgresBackend(
         'obliterate the queue',
       ),
   };
+}
+
+/**
+ * An expression for the first statement of a transaction to select. It makes Postgres end the session, and so free its
+ * locks, when the next statement does not come in time: this host may be frozen or gone. A timeout that the connection
+ * already has stays. In a transaction of the caller's, where ours is a savepoint, it does nothing.
+ */
+function limitIdle(sql: SqlClient.SqlClient, maxIdleMs = MAX_IDLE_MS): Effect.Effect<Statement.Fragment> {
+  const limit = Math.min(MAX_IDLE_MS, Math.max(MIN_IDLE_MS, whole(maxIdleMs)));
+  return Effect.map(Effect.serviceOption(sql.transactionService), (transaction) =>
+    Option.isSome(transaction) && transaction.value[1] === 0
+      ? sql`CASE WHEN current_setting('idle_in_transaction_session_timeout') = '0'
+          THEN set_config('idle_in_transaction_session_timeout', ${String(limit)}, true) END`
+      : sql`NULL`,
+  );
 }
 
 /**
@@ -1763,7 +1797,8 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
       Effect.gen(function* () {
         // Serialises concurrent first starts, which would otherwise race on the catalog.
         yield* sql`
-          SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext('effect-queue'), hashtext(${names.prefix}))) AS lock
+          SELECT ${yield* limitIdle(sql)} AS idle_limit
+          FROM (SELECT pg_advisory_xact_lock(hashtext('effect-queue'), hashtext(${names.prefix}))) AS lock
         `;
         yield* sql`CREATE SEQUENCE IF NOT EXISTS ${sql(names.sequence)}`.unprepared;
         yield* sql`

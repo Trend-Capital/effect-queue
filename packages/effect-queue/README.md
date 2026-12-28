@@ -660,6 +660,9 @@ yield* sql.withTransaction(
   held to the end of the transaction), so keep a transaction that writes state short.
 - A dispatch with a deduplication key locks the key to the end of your transaction. Until then, other dispatches with
   the key wait, and so does settling the job that holds it. Keep such a transaction short.
+- If a host freezes or vanishes in the middle of a claim or settlement, Postgres ends its session after 30 s, which
+  frees the jobs. The backend sets `idle_in_transaction_session_timeout` for this in the transactions it opens, unless the
+  connection already has one. It leaves your transactions alone, so set your own for those.
 - A retention `count` of 20 or more is approximate. A process trims a queue on the first job it finishes there and then
   on one in every tenth of `count` (at most 500), so the queue can hold that many more for each process that works on
   it, also once it is idle.

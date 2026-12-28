@@ -27,7 +27,7 @@ import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { awaitState, eventually, FAST, NO_JOBS } from '../support/job-test.util.ts';
-import { namedPostgresClient, POSTGRES_BACKENDS, POSTGRES_CLIENT } from '../support/postgres.util.ts';
+import { freezingProxy, namedPostgresClient, POSTGRES_BACKENDS, POSTGRES_CLIENT } from '../support/postgres.util.ts';
 import { backendConformance } from './backend.conformance.ts';
 
 for (const [client, layer] of Object.entries(POSTGRES_BACKENDS)) {
@@ -1016,6 +1016,71 @@ describe('postgres backend cost', () => {
         expect(kept.map((job) => job.id)).toEqual(last.toReversed());
       }));
   }
+});
+
+describe('postgres backend on a host that freezes', () => {
+  function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | SqlClient.SqlClient | Scope.Scope>) {
+    it.live(title, () => runTest(TRANSACTIONAL, body), 30_000);
+  }
+
+  test(
+    'gives up the jobs of a claim it froze in, and claims again once it is back',
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      const queue = uniqueQueueName('pg-freeze');
+      const proxy = yield* freezingProxy("SET state = 'active'");
+      const frozen = Context.get(
+        yield* Layer.build(PostgresBackend.layer().pipe(Layer.provide(proxy.client))),
+        QueueBackend,
+      );
+      const claim = (on: typeof backend) => on.claim(queue, { token: 't', lockMs: 1_000 });
+      yield* backend.add(queue, [newJob('a')]);
+      const fiber = yield* Effect.forkChild(Effect.exit(claim(frozen)));
+      yield* proxy.frozen;
+      expect(yield* claim(backend)).toEqual({ _tag: 'Empty', nextDelayedInMs: undefined });
+
+      const taken = yield* eventually(claim(backend), (result) => result._tag === 'Claimed', '10 seconds');
+      expect(taken._tag === 'Claimed' && taken.jobs.map((job) => [job.id, job.attemptsStarted])).toEqual([['a', 1]]);
+
+      yield* proxy.thaw;
+      const exit = yield* Fiber.join(fiber);
+      expect(Exit.isSuccess(exit) ? exit.value : Exit.findErrorOption(exit)).toEqual(
+        Option.some(expect.any(QueueBackendError)),
+      );
+      yield* backend.add(queue, [newJob('b')]);
+      const next = yield* claim(frozen);
+      expect(next._tag === 'Claimed' && next.jobs.map((job) => job.id)).toEqual(['b']);
+      yield* frozen.complete(queue, { id: 'b', token: 't', result: 'null', retention: true });
+      yield* backend.obliterate(queue);
+    }),
+  );
+
+  test(
+    "leaves the idle timeout of the caller's transaction and of the connection as it is",
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      const sql = yield* SqlClient.SqlClient;
+      const queue = uniqueQueueName('pg-idle');
+      const timeout = Effect.map(
+        sql<{ readonly value: string }>`SELECT current_setting('idle_in_transaction_session_timeout') AS value`,
+        ([row]) => row?.value,
+      );
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* backend.add(queue, [newJob('a', { deduplication: { id: 'k', mode: 'until-finished' } })]);
+          yield* backend.putState(queue, 'g', { writes: [{ key: 'k', value: 'v' }] });
+          yield* backend.claim(queue, { token: 't', lockMs: 60_000 });
+          yield* backend.complete(queue, { id: 'a', token: 't', result: 'null', retention: true });
+          expect(yield* timeout).toBe('0');
+        }),
+      );
+      // Nor is anything left on a pooled connection.
+      yield* backend.putState(queue, 'g', { writes: [{ key: 'k', value: 'w' }] });
+      const timeouts = yield* Effect.forEach(Array.from({ length: 10 }), () => timeout, { concurrency: 10 });
+      expect(new Set(timeouts)).toEqual(new Set(['0']));
+      yield* backend.obliterate(queue);
+    }),
+  );
 });
 
 describe('postgres backend schema', () => {

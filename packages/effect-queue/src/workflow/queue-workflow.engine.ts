@@ -1192,7 +1192,9 @@ function make(
             return new Workflow.Suspended({});
           }
           // The activity's durable waits are noted on the run, so that completing one of them wakes the run.
+          const runScope = makeRunScope();
           const activityInstance = WorkflowEngine.WorkflowInstance.initial(instance.workflow, instance.executionId, {
+            scope: runScope.scope,
             awaitedDeferreds: localJobs.get(group)?.run?.activityAwaits,
           });
           activityInstance.interrupted = instance.interrupted;
@@ -1202,6 +1204,7 @@ function make(
           );
           // Only a finished activity is remembered: one that suspended or was cut short runs again on replay.
           if (result._tag !== 'Complete') {
+            yield* releaseSuspended(runScope);
             return result;
           }
           const exit = yield* encodeExit(ActivityExitJson, result.exit);
@@ -1520,8 +1523,9 @@ function decodeResult(workflow: Workflow.Any, encoded: unknown): Effect.Effect<W
 }
 
 /**
- * Ends a run that suspended. Whatever it holds in this process is released, but its workflow finalizers and
- * compensations are skipped: the execution is not over, and the run that completes it rebuilds them by replaying.
+ * Ends a run, or an activity in it, that suspended. Whatever it holds in this process is released, but its workflow
+ * finalizers and compensations are skipped: the execution is not over, and the run that completes it rebuilds them by
+ * replaying.
  */
 function releaseSuspended(runScope: RunScope): Effect.Effect<void> {
   return Effect.suspend(() => {

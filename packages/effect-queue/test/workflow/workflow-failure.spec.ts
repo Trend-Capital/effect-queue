@@ -788,6 +788,32 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         ).pipe(Effect.andThen(awaitResult(poll, 'Suspended')));
       }
 
+      test('releases what an activity holds when it suspends, and runs only the completing try’s workflow finalizer', (engine) =>
+        Effect.gen(function* () {
+          const log: Array<string> = [];
+          const workflows = Order.toLayer(() =>
+            Activity.make({
+              name: 'pack',
+              success: Schema.String,
+              execute: Effect.gen(function* () {
+                yield* Workflow.addFinalizer(() => Effect.sync(() => log.push('finalized')));
+                yield* Effect.acquireRelease(
+                  Effect.sync(() => log.push('acquired')),
+                  () => Effect.sync(() => log.push('released')),
+                ).pipe(Workflow.provideScope);
+                return yield* DurableDeferred.await(Approved);
+              }),
+            }),
+          );
+          const app = yield* startProcess(engineLayer(engine, workflows));
+          const executionId = yield* app.run(Order.execute({ id: 'a' }, { discard: true }));
+          yield* awaitResult(app.run(Order.poll(executionId)), 'Suspended');
+          expect(log).toEqual(['acquired', 'released']);
+          yield* app.run(complete(Approved, Order, executionId, 'ok'));
+          yield* awaitResult(app.run(Order.poll(executionId)), 'Complete');
+          expect(log).toEqual(['acquired', 'released', 'acquired', 'released', 'finalized']);
+        }));
+
       test('releases what a run holds at each suspension, and runs only the completing run’s workflow finalizer', (engine) =>
         Effect.gen(function* () {
           const { seen, workflows } = tracked();

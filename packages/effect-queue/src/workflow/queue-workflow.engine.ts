@@ -179,6 +179,8 @@ type LocalRun = {
   readonly instance: WorkflowEngine.WorkflowInstance['Service'];
   /** Holds the scope of `instance`. */
   readonly runScope: RunScope;
+  /** Interrupts the run's body for a deferred. One per run: Effect's keeps runs by execution id, whatever the workflow. */
+  readonly deferredState: WorkflowEngine.DeferredState;
   /** Set once the run's fiber exists; the run is known here before its body starts. */
   fiber: Fiber.Fiber<unknown, unknown> | undefined;
   /** Deferred names the run's activities wait on. They do not interrupt the run, but they must wake it. */
@@ -342,7 +344,6 @@ function make(
     const localJobs = new Map<string, LocalJob>();
     /** Callers in this process waiting for an execution to complete, by group. */
     const waiters = new Map<string, Set<Deferred.Deferred<void>>>();
-    const deferredState = WorkflowEngine.makeDeferredState();
     const abandonedScope = yield* makeAbandonedScope;
     /** Interrupted when the engine shuts down, which interrupts every caller still waiting through it. */
     const shutdown = Deferred.makeUnsafe<never>();
@@ -627,7 +628,9 @@ function make(
         return Effect.andThen(
           durably(wake(ref, WakeMode.AUTOMATIC)),
           Effect.suspend(() =>
-            localJobs.get(group)?.run === run ? deferredState.deferredDone(ref.executionId, deferredName) : Effect.void,
+            localJobs.get(group)?.run === run
+              ? run.deferredState.deferredDone(ref.executionId, deferredName)
+              : Effect.void,
           ),
         );
       });
@@ -744,6 +747,7 @@ function make(
         const run: LocalRun = {
           instance,
           runScope,
+          deferredState: WorkflowEngine.makeDeferredState(),
           fiber: undefined,
           activityAwaits: new Map(),
           pending: new Set(),
@@ -772,7 +776,7 @@ function make(
           }),
           // A deferred completed in this process interrupts only the workflow's body, so the run still reports that
           // it suspended.
-          (body) => deferredState.trackRun(instance, body),
+          (body) => run.deferredState.trackRun(instance, body),
           Workflow.intoResult,
           Effect.provideService(WorkflowEngine.WorkflowInstance, instance),
           Effect.provideService(WorkflowEngine.WorkflowEngine, engine),

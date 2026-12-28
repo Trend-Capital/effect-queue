@@ -1257,6 +1257,40 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(yield* app.run(Order.execute({ id: 'a' }))).toBe('grace');
         }));
 
+      test('cuts each of two workflows with one execution id short for its own signal', (engine) =>
+        Effect.gen(function* () {
+          const isBusy = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const;
+          /** Waits for the signal while an activity runs that only ends by being interrupted. */
+          const signalled = (busy: Deferred.Deferred<void>) =>
+            Effect.raceFirst(
+              DurableDeferred.await(Approved),
+              Activity.make({
+                name: 'busy',
+                success: Schema.String,
+                execute: Effect.andThen(Deferred.succeed(busy, undefined), Effect.never),
+              }),
+            );
+          const workflows = Layer.mergeAll(
+            Order.toLayer(() => signalled(isBusy[0])),
+            Shipment.toLayer(() => signalled(isBusy[1])),
+          );
+          const app = yield* startProcess(engineLayer(engine, workflows));
+          const service = yield* app.run(Effect.service(WorkflowEngine.WorkflowEngine));
+          const options = { executionId: 'same', payload: { id: 'a' }, discard: true } as const;
+          yield* service.execute(Order, options);
+          yield* Deferred.await(isBusy[0]);
+          yield* service.execute(Shipment, options);
+          yield* Deferred.await(isBusy[1]);
+          yield* app.run(approve(Order, 'same', 'first'));
+          expect(yield* awaitResult(app.run(Order.poll('same')), 'Complete')).toEqual(
+            new Workflow.Complete({ exit: Exit.succeed('first') }),
+          );
+          yield* app.run(approve(Shipment, 'same', 'second'));
+          expect(yield* awaitResult(app.run(Shipment.poll('same')), 'Complete')).toEqual(
+            new Workflow.Complete({ exit: Exit.succeed('second') }),
+          );
+        }));
+
       test('runs a workflow whose name has spaces, slashes, braces and letters outside ASCII', (engine) =>
         Effect.gen(function* () {
           const Odd = Workflow.make('Order {v2}: résumé/📦 #1', {

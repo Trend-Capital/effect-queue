@@ -56,8 +56,8 @@ export function stepJobId(group: string, stepName: string, attempt: number, inca
   return `step/${group}/${stepName}/${attempt}/${incarnation}`;
 }
 
-export function expireJobId(group: string): string {
-  return `expire/${group}`;
+export function expireJobId(group: string, incarnation: string): string {
+  return `expire/${group}/${incarnation}`;
 }
 
 /** Why `name` cannot be stored as (part of) a state key or job id, or undefined when it can. */

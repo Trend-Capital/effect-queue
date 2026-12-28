@@ -43,7 +43,7 @@ describe('workflow state names', () => {
 
   it('finds no group in the id of a job that is not a run', () => {
     expect(groupOfRunJob(clockJobId('Order/abc', 'wait', 'm3k9a1b2'))).toBeUndefined();
-    expect(groupOfRunJob(expireJobId('Order/abc'))).toBeUndefined();
+    expect(groupOfRunJob(expireJobId('Order/abc', 'x1'))).toBeUndefined();
     expect(groupOfRunJob('run/x/Order/abc')).toBeUndefined();
     expect(groupOfRunJob('019a-plain-id')).toBeUndefined();
   });

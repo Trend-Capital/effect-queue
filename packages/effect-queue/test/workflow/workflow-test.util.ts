@@ -101,7 +101,7 @@ export function clockJobIdOf(
   );
 }
 
-/** The ids of the engine's jobs in one state: `run/<generation>/<group>`, `clock/<group>/<name>/<record id>`, `expire/<group>`. */
+/** The ids of the engine's jobs in one state: `run/<generation>/<group>`, `clock/<group>/<name>/<record id>`, `expire/<group>/<record id>`. */
 export function jobIdsOf(
   engineName: string,
   state: JobState,

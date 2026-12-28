@@ -7,6 +7,7 @@ import {
   Deferred,
   Duration,
   Effect,
+  Equal,
   Exit,
   Fiber,
   Layer,
@@ -40,8 +41,11 @@ import {
   clockJobIdOf,
   countsOf,
   engineLayer,
+  FAST_ENGINE,
+  hookedBackend,
   jobIdsOf,
   startProcess,
+  storeDown,
   storedExecution,
   storedValue,
   withBackend,
@@ -1382,7 +1386,8 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           yield* awaitResult(app.run(Order.poll(executionId)), 'Suspended');
           yield* app.run(approve(Order, executionId, 'grace'));
           expect(yield* Effect.flip(app.run(Order.execute({ id: 'a' })))).toBe('refused by grace');
-          expect(yield* jobIdsOf(engine, JobState.DELAYED)).toEqual([`expire/Order/${executionId}`]);
+          const recordId = (yield* storedExecution(engine, Order, executionId))?.id ?? '';
+          expect(yield* jobIdsOf(engine, JobState.DELAYED)).toEqual([`expire/Order/${executionId}/${recordId}`]);
 
           yield* eventually(app.run(Order.poll(executionId)), Option.isNone);
           for (const key of ['execution', 'payload', 'activity/reserve/1', 'deferred/approved']) {
@@ -1394,6 +1399,44 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(yield* app.run(Order.execute({ id: 'a' }, { discard: true }))).toBe(executionId);
           yield* awaitResult(app.run(Order.poll(executionId)), 'Suspended');
           expect(log).toEqual(['reserve', 'reserve']);
+        }));
+
+      test('leaves an execution started over alone when the process that forgot the one before it dies in between', (engine) =>
+        Effect.gen(function* () {
+          const isForgotten = yield* Deferred.make<void>();
+          const letGo = yield* Deferred.make<void>();
+          // The first time an execution was removed, the process can no longer tell the queue so, nor keep its lock.
+          const dying = yield* hookedBackend({
+            beforeComplete: (_, id) =>
+              Effect.flatMap(Deferred.isDone(isForgotten), (isDone) =>
+                id.startsWith('expire/') && !isDone
+                  ? Effect.andThen(Deferred.succeed(isForgotten, undefined), Deferred.await(letGo))
+                  : Effect.void,
+              ),
+            beforeExtendLocks: () => Effect.fail(storeDown()),
+          });
+          const app = yield* startProcess(
+            withBackend(
+              engineLayer(
+                engine,
+                Order.toLayer(() => DurableDeferred.await(Approved)),
+                { retention: '300 millis', worker: { ...FAST_ENGINE.worker, lockDuration: '1 second' } },
+              ),
+              dying,
+            ),
+          );
+          yield* Effect.addFinalizer(() => Deferred.succeed(letGo, undefined));
+          const executionId = yield* app.run(Order.execute({ id: 'a' }, { discard: true }));
+          yield* awaitResult(app.run(Order.poll(executionId)), 'Suspended');
+          yield* app.run(approve(Order, executionId, 'grace'));
+          yield* Deferred.await(isForgotten);
+
+          yield* app.run(Order.execute({ id: 'a' }, { discard: true }));
+          const second = yield* storedExecution(engine, Order, executionId);
+          // The job that removed the first execution is taken over, and performed again.
+          yield* eventually(countsOf(engine), (counts) => Equal.equals(counts, NO_JOBS), '10 seconds');
+          expect((yield* storedExecution(engine, Order, executionId))?.id).toBe(second?.id);
+          expect(second?.id).toBeDefined();
         }));
 
       test('keeps a completed execution, and schedules nothing, when no retention is set', (engine) =>

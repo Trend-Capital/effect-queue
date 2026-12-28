@@ -97,7 +97,12 @@ const WorkflowJob = Schema.Union([
     deferredName: Schema.String,
     incarnation: Schema.String,
   }),
-  Schema.TaggedStruct('Expire', { workflowName: Schema.String, executionId: Schema.String }),
+  Schema.TaggedStruct('Expire', {
+    workflowName: Schema.String,
+    executionId: Schema.String,
+    /** The `id` of the execution record to remove. Optional only for jobs stored before it existed. */
+    incarnation: Schema.optionalKey(Schema.String),
+  }),
 ]);
 type WorkflowJob = typeof WorkflowJob.Type;
 
@@ -371,10 +376,10 @@ function make(
       });
     }
 
-    function expireJob(ref: ExecutionRef, delayMs: number): NewJob {
+    function expireJob(ref: ExecutionRef, incarnation: string, delayMs: number): NewJob {
       return toJob(
-        expireJobId(groupOf(ref.workflowName, ref.executionId)),
-        { _tag: 'Expire', workflowName: ref.workflowName, executionId: ref.executionId },
+        expireJobId(groupOf(ref.workflowName, ref.executionId), incarnation),
+        { _tag: 'Expire', workflowName: ref.workflowName, executionId: ref.executionId, incarnation },
         Math.max(1, delayMs),
       );
     }
@@ -899,7 +904,7 @@ function make(
           return {
             result: { _tag: 'Complete', record: completed },
             record: completed,
-            jobs: retentionMs === undefined ? [] : [expireJob(ref, retentionMs)],
+            jobs: retentionMs === undefined ? [] : [expireJob(ref, incarnationOf(record), retentionMs)],
           };
         }
         if (record.wake !== undefined && !isUnwakeable(result, record.wake)) {
@@ -978,6 +983,17 @@ function make(
         }
       });
 
+    /**
+     * Forgets a completed execution. Done again (the job is at-least-once), it may find one that was started since, which
+     * it leaves alone.
+     */
+    const expire = (group: string, incarnation: string | undefined) =>
+      Effect.flatMap(readExecution(group), (execution) =>
+        incarnation === undefined || (execution !== undefined && incarnationOf(execution.record) === incarnation)
+          ? backend.removeState(queue.name, group)
+          : Effect.void,
+      );
+
     const handle = (job: JobContext<WorkflowJob>): Effect.Effect<void, RetryLaterError> => {
       const payload = job.payload;
       switch (payload._tag) {
@@ -990,7 +1006,7 @@ function make(
         case 'Step':
           return performStep(job.id, payload);
         case 'Expire':
-          return durably(backend.removeState(queue.name, groupOf(payload.workflowName, payload.executionId)));
+          return durably(expire(groupOf(payload.workflowName, payload.executionId), payload.incarnation));
       }
     };
 

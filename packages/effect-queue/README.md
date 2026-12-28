@@ -126,7 +126,7 @@ What the handler's outcome does to the job:
 | `UnrecoverableError`                       | failed at once                                                                               |
 | `RetryLaterError({ delay })`               | put back after `delay` **without counting the attempt** (rate limits, open circuit breakers) |
 | interrupted (shutdown, `Effect.interrupt`) | put back at once without counting the attempt                                                |
-| a payload that no longer decodes           | failed at once                                                                               |
+| a payload or result its schema rejects     | failed at once                                                                               |
 | any other failure, defect, or `timeout`    | retried with backoff; failed once `attempts` are used up                                     |
 
 `JobWorker.run` is the same worker as an Effect that runs until interrupted. Either way, shutdown is graceful:

@@ -171,7 +171,7 @@ type InFlight = {
  *
  * The handler's outcome decides what happens to the job:
  * - success: completed, with the result encoded by the queue's result schema;
- * - `UnrecoverableError`, or a payload that fails to decode: failed at once;
+ * - `UnrecoverableError`, or a payload or result that its schema rejects: failed at once;
  * - `RetryLaterError`: released after its delay, without counting the attempt;
  * - interruption: released at once, without counting the attempt;
  * - any other failure or defect: retried with backoff until the job's attempts run out, then failed.

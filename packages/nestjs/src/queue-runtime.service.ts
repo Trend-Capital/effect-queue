@@ -8,7 +8,7 @@ import type { QueueBackend } from 'effect-queue';
 const nestLogger = Logger.make<unknown, void>(({ cause, fiber, logLevel, message }) => {
   const logger = new NestLogger('EffectQueue');
   const parts = (Array.isArray(message) ? message : [message]).map((part: unknown) =>
-    typeof part === 'string' ? part : part instanceof Error ? (part.stack ?? part.message) : JSON.stringify(part),
+    typeof part === 'string' ? part : part instanceof Error ? Cause.pretty(Cause.fail(part)) : JSON.stringify(part),
   );
   const annotations = Object.entries(fiber.getRef(References.CurrentLogAnnotations)).map(
     ([key, value]) => `${key}=${typeof value === 'string' ? value : JSON.stringify(value)}`,

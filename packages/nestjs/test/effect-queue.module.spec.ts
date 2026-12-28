@@ -137,6 +137,18 @@ function workerOf(work: Work, options: Partial<Parameters<typeof EffectQueueModu
   return EffectQueueModule.worker(work, { processors: [LeadProcessor, ClickProcessor], ...FAST, ...options });
 }
 
+type Claim = QueueBackend['Service']['claim'];
+
+/** The memory backend, with the effect of every claim replaced by what `change` makes of it. */
+function memoryWithClaim(change: (claim: ReturnType<Claim>) => ReturnType<Claim>) {
+  return Layer.effect(
+    QueueBackend,
+    Effect.map(QueueBackend, (backend) =>
+      QueueBackend.of({ ...backend, claim: (queue, options) => change(backend.claim(queue, options)) }),
+    ),
+  ).pipe(Layer.provide(MemoryBackend.layer));
+}
+
 for (const [backendName, backend] of Object.entries(BACKENDS)) {
   describe(`EffectQueueModule on ${backendName}`, () => {
     async function start(options: Partial<Parameters<typeof EffectQueueModule.worker>[1]> = {}) {
@@ -385,6 +397,19 @@ describe('EffectQueueModule', () => {
       expect(warn.mock.calls[0]?.[0]).toContain(`jobId=${id}`);
     } finally {
       warn.mockRestore();
+    }
+  });
+
+  it('logs why the store failed', async () => {
+    const error = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    try {
+      const work = makeWork();
+      const readOnly = new QueueBackendError({ message: 'cannot claim', cause: new Error('read only replica') });
+      const failing = memoryWithClaim(() => Effect.fail(readOnly));
+      await startApp({ backend: failing, imports: [workerOf(work)] });
+      await vi.waitFor(() => expect(error.mock.calls[0]?.[0]).toMatch(/cannot claim[^]*read only replica/), 5_000);
+    } finally {
+      error.mockRestore();
     }
   });
 

@@ -234,6 +234,31 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(yield* JobFlow.getChildren(parent, 'p', child)).toHaveLength(1);
         }));
 
+      test(
+        'a parent with the id of a job whose throttle key lives on is not the holder of that key',
+        (parent, child) =>
+          Effect.gen(function* () {
+            for (const mode of ['debounce', 'keep-last'] as const) {
+              const throttle = { id: mode, mode: 'throttle', ttl: '1 minute' } as const;
+              yield* parent.dispatch('throttled', { jobId: mode, deduplication: throttle });
+              yield* claimAll(parent);
+              // Its retention deletes the job, and its key stays.
+              yield* complete(parent, mode);
+              yield* JobFlow.dispatch(node(parent, mode, { children: [node(child, mode)] }));
+
+              const next = yield* parent.dispatch('next', { deduplication: { id: mode, mode } });
+              expect(next.isDuplicate).toBe(false);
+              expect(yield* claimAll(parent)).toEqual([next.id]);
+              expect(yield* stateOf(parent, mode)).toBe('waiting-children');
+              expect(yield* parent.getCounts()).toMatchObject({ waiting: 0, 'waiting-children': 1 });
+              yield* claimAll(child);
+              yield* complete(child, mode);
+              expect(yield* claimAll(parent)).toEqual([mode]);
+            }
+          }),
+        { removeOnComplete: true },
+      );
+
       test('adds a flow once when many processes dispatch it together', (parent, child) =>
         Effect.gen(function* () {
           const flow = node(parent, 'p', { children: ['a', 'b', 'c'].map((id) => node(child, id)) });

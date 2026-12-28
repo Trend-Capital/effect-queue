@@ -827,7 +827,7 @@ function makePostgresBackend(
   }
 
   function inIds(ids: ReadonlyArray<string>): Statement.Fragment {
-    return sql`id IN (SELECT json_array_elements_text(${JSON.stringify(ids)}::json))`;
+    return sql`id = ANY(ARRAY(SELECT json_array_elements_text(${JSON.stringify(ids)}::json)))`;
   }
 
   /** Locks the keys of several jobs, in one order for every caller, so that no two wait for each other. */
@@ -1073,18 +1073,18 @@ function makePostgresBackend(
               return { _tag: 'Paused' };
             }
             yield* sql`
-              UPDATE ${jobTable} AS j SET state = 'waiting'
-              FROM (
-                SELECT id FROM ${jobTable}
+              UPDATE ${jobTable} SET state = 'waiting'
+              WHERE ctid = ANY(ARRAY(
+                SELECT ctid FROM ${jobTable}
                 WHERE queue = ${queue} AND state = 'delayed' AND process_at <= ${at}
                 ORDER BY process_at
                 LIMIT ${BATCH}
                 FOR UPDATE SKIP LOCKED
-              ) AS due
-              WHERE j.queue = ${queue} AND j.id = due.id
+              ))
             `;
-            const ready = yield* sql<{ readonly id: string }>`
-              SELECT id FROM ${jobTable}
+            // `row` is where the row is stored, which stays the same while it is locked.
+            const ready = yield* sql<{ readonly id: string; readonly row: string }>`
+              SELECT id, ctid::text AS row FROM ${jobTable}
               WHERE queue = ${queue} AND state = 'waiting'
               ORDER BY priority, sequence
               LIMIT ${Math.max(1, Math.floor(count))}
@@ -1119,12 +1119,15 @@ function makePostgresBackend(
               }
               yield* sql`UPDATE ${queueTable} SET limiter_count = limiter_count + ${granted} WHERE name = ${queue}`;
             }
-            const ids = ready.slice(0, granted).map((row) => row.id);
+            const taken = ready.slice(0, granted);
+            const ids = taken.map((job) => job.id);
             const rows = yield* sql<JobRow>`
               UPDATE ${jobTable} AS j
               SET state = 'active', attempts_started = j.attempts_started + 1, processed_at = ${at},
                 lock_token = ${token}, lock_expires_at = ${at + Math.max(1, whole(lockMs))}
-              WHERE j.queue = ${queue} AND j.id IN (SELECT value FROM json_array_elements_text(${JSON.stringify(ids)}::json))
+              WHERE j.ctid = ANY(ARRAY(
+                SELECT value::tid FROM json_array_elements_text(${JSON.stringify(taken.map((job) => job.row))}::json)
+              ))
               RETURNING ${columns('j')}
             `;
             // RETURNING has no order; hand the jobs back in claim order.
@@ -1154,7 +1157,14 @@ function makePostgresBackend(
               at,
               ids.map((id) => ({ type: QueueEventType.ACTIVE, jobId: id })),
             );
-            yield* wake(queue, sql`EXISTS (SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND state = 'waiting')`);
+            // In the order of the index of waiting jobs. Without it the planner may expect to find one soon by reading the
+            // table from its start, and when none waits read all of it.
+            yield* wake(
+              queue,
+              sql`(
+                SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND state = 'waiting' ORDER BY priority, sequence LIMIT 1
+              ) IS NOT NULL`,
+            );
             return { _tag: 'Claimed', jobs: [first, ...rest] };
           }),
         ),
@@ -1309,15 +1319,14 @@ function makePostgresBackend(
                 finished_at = CASE WHEN ${isOverLimit} THEN ${at} ELSE j.finished_at END,
                 failed_reason = CASE WHEN ${isOverLimit} THEN ${reason} ELSE j.failed_reason END,
                 finish_sequence = CASE WHEN ${isOverLimit} THEN nextval(${sequence}::regclass) ELSE j.finish_sequence END
-              FROM (
-                SELECT id FROM ${jobTable}
+              WHERE j.ctid = ANY(ARRAY(
+                SELECT ctid FROM ${jobTable}
                 WHERE queue = ${queue} AND state = 'active' AND lock_expires_at <= ${at}
                 AND (parent_id IS NULL OR stalled_count < ${max})
                 ORDER BY lock_expires_at
                 LIMIT ${BATCH}
                 FOR UPDATE SKIP LOCKED
-              ) AS expired
-              WHERE j.queue = ${queue} AND j.id = expired.id
+              ))
               RETURNING j.id, j.state, j.options, j.deduplication_id, j.parent_queue, j.parent_id, j.child_position
             `;
           const failed = stalled.filter((job) => job.state === JobState.FAILED);

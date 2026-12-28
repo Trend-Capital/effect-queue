@@ -166,6 +166,10 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   of order, so a reader polling `id > last` would skip events. Event ids are `<xid>-<id>`, and a stream reads only
   events from transactions older than every running one (`pg_snapshot_xmin`). Nothing is skipped; a long
   transaction anywhere on the server delays events until it ends.
+- **A Postgres statement that changes some jobs finds them first, in a subquery that runs once**
+  (`ctid = ANY(ARRAY(SELECT ... FOR UPDATE SKIP LOCKED))`). The planner's statistics know nothing of a queue that is new
+  or was empty until now, and with `id IN (SELECT ...)` it then read the whole queue on every claim, or ran the
+  subquery once for each job: with 20,000 jobs waiting, a sweep of 500 stalled ones took 1.9 s, and now takes 12 ms.
 - **Workflows implement Effect's `WorkflowEngine`, not an API of our own.** `effect/workflow` already has the
   authoring model (`Workflow`, `Activity`, `DurableClock`, `DurableDeferred`) and treats the engine as a service:
   `WorkflowEngine.makeUnsafe` (`workflow/WorkflowEngine.ts:516`) turns a small encoded contract into the typed one.

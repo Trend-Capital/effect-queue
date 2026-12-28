@@ -871,6 +871,96 @@ describe('postgres backend flow locks', () => {
   );
 });
 
+describe('postgres backend cost', () => {
+  /** How many job rows `effect` reads. It runs in a transaction, where its reads are its session's own counts. */
+  function rowsRead<A, E, R>(sql: SqlClient.SqlClient, prefix: string, effect: Effect.Effect<A, E, R>) {
+    const total = Effect.map(
+      sql<{ readonly count: number }>`
+        SELECT (seq_tup_read + idx_tup_fetch)::integer AS count FROM pg_stat_xact_user_tables
+        WHERE relname = ${`${prefix}job`}
+      `,
+      ([reads]) => reads?.count ?? Number.NaN,
+    );
+    return sql.withTransaction(
+      Effect.gen(function* () {
+        const before = yield* total;
+        const value = yield* effect;
+        return { value, count: (yield* total) - before };
+      }),
+    );
+  }
+
+  /** Backends on tables whose statistics know another queue only, as when a queue is new or was empty until now. */
+  function test(
+    title: string,
+    body: (
+      sql: SqlClient.SqlClient,
+      prefix: string,
+      queue: string,
+    ) => Effect.Effect<void, unknown, QueueBackend | SqlClient.SqlClient | Scope.Scope>,
+  ) {
+    it.live(
+      title,
+      () =>
+        runTest(
+          POSTGRES_CLIENT,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const prefix = uniquePrefix('cost');
+            yield* dropTablesAfterwards(sql, prefix);
+            const backend = yield* backendUnder(prefix);
+            yield* backend.add(
+              'known',
+              Array.from({ length: 1_000 }, (_, i) => newJob(`known-${i}`)),
+            );
+            yield* sql`ANALYZE ${sql(`${prefix}job`)}`.unprepared;
+            yield* body(sql, prefix, uniqueQueueName('pg-cost')).pipe(Effect.provideService(QueueBackend, backend));
+          }),
+        ),
+      30_000,
+    );
+  }
+
+  test('a claim does not read the jobs that wait behind the ones it takes', (sql, prefix, queue) =>
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      yield* backend.add(
+        queue,
+        Array.from({ length: 2_000 }, (_, i) => newJob(`job-${i}`)),
+      );
+      const claim = yield* rowsRead(sql, prefix, backend.claim(queue, { token: 't', lockMs: 60_000, count: 5 }));
+      expect(claim.value._tag === 'Claimed' && claim.value.jobs.map((job) => job.id)).toEqual(
+        Array.from({ length: 5 }, (_, i) => `job-${i}`),
+      );
+      expect(claim.count).toBeLessThan(100);
+    }));
+
+  test('a claim that takes the last waiting job does not read the finished ones', (sql, prefix) =>
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      const claimAll = (count: number) => backend.claim('known', { token: 't', lockMs: 60_000, count });
+      yield* claimAll(1_000);
+      yield* backend.add('known', [newJob('last')]);
+      const claim = yield* rowsRead(sql, prefix, claimAll(1));
+      expect(claim.value._tag).toBe('Claimed');
+      expect(claim.count).toBeLessThan(100);
+    }));
+
+  test('a stalled sweep does not read the waiting jobs once for each stalled one', (sql, prefix, queue) =>
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      yield* backend.add(
+        queue,
+        Array.from({ length: 2_000 }, (_, i) => newJob(`job-${i}`)),
+      );
+      yield* backend.claim(queue, { token: 't', lockMs: 1, count: 20 });
+      yield* Effect.sleep('10 millis');
+      const sweep = yield* rowsRead(sql, prefix, backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 }));
+      expect(sweep.value.requeued).toHaveLength(20);
+      expect(sweep.count).toBeLessThan(10_000);
+    }));
+});
+
 describe('postgres backend schema', () => {
   const TABLES = ['child', 'deduplication', 'event', 'event_id_seq', 'job', 'queue', 'sequence', 'state'];
 

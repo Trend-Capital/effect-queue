@@ -60,7 +60,7 @@ export class LeadService {
 
 ```ts
 import { Processor } from '@effect-queue/nestjs';
-import type { JobProcessor, JobWrapper, ProcessorJob } from '@effect-queue/nestjs';
+import type { AnyJobType, JobProcessor, JobWrapper, ProcessorJob } from '@effect-queue/nestjs';
 
 @Injectable()
 @Processor(LeadProcess)
@@ -93,6 +93,8 @@ export class WorkerModule {}
   ```ts
   @Injectable()
   export class JobLogger implements JobWrapper {
+    private readonly logger = new Logger(JobLogger.name);
+
     public async around<Result>(job: ProcessorJob<AnyJobType>, next: () => Promise<Result>): Promise<Result> {
       const startedAt = Date.now();
       try {

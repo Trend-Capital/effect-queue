@@ -1,4 +1,4 @@
-import type { OnApplicationBootstrap, OnModuleDestroy, Type } from '@nestjs/common';
+import type { OnApplicationBootstrap, OnModuleDestroy, OnModuleInit, Type } from '@nestjs/common';
 import type { ModuleRef } from '@nestjs/core';
 import { Effect } from 'effect';
 import { JobWorker } from 'effect-queue';
@@ -22,7 +22,9 @@ export type QueueWorkerConfig = WorkerOptions & {
 };
 
 /** A `JobWorker` that runs while the app does: from when every module is initialised until modules are destroyed. */
-export class QueueWorker<T extends AnyJobType> implements OnApplicationBootstrap, OnModuleDestroy {
+export class QueueWorker<T extends AnyJobType> implements OnModuleInit, OnApplicationBootstrap, OnModuleDestroy {
+  private worker: Effect.Effect<never, never, QueueBackend> | undefined;
+
   constructor(
     private readonly group: JobQueueGroup<T>,
     private readonly config: QueueWorkerConfig,
@@ -30,9 +32,23 @@ export class QueueWorker<T extends AnyJobType> implements OnApplicationBootstrap
     private readonly runtime: QueueRuntime,
   ) {}
 
-  /** Throws, which stops the app from starting, if the worker is misconfigured. */
+  /**
+   * Rejects, which stops the app from starting, if the worker is misconfigured. That is before any worker starts, and
+   * disconnects from the store: `NestFactory.createApplicationContext` leaves its caller no app to close.
+   */
+  public async onModuleInit(): Promise<void> {
+    try {
+      this.worker = this.make();
+    } catch (error) {
+      await this.runtime.close();
+      throw error;
+    }
+  }
+
   public onApplicationBootstrap(): void {
-    this.runtime.startWorker(this.group.name, this.make());
+    if (this.worker !== undefined) {
+      this.runtime.startWorker(this.group.name, this.worker);
+    }
   }
 
   /** Stops claiming, then waits up to `shutdownTimeout` for the jobs in progress. */

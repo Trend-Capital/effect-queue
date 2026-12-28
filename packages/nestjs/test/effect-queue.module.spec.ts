@@ -452,6 +452,29 @@ describe('EffectQueueModule', () => {
     await expect(starting([LeadProcessor, PerRequest])).rejects.toThrow(/PerRequest must be a singleton provider/);
   });
 
+  it('starts no worker and disconnects from the store when one of its workers is misconfigured', async () => {
+    let claims = 0;
+    let isConnected = true;
+    const connection = Layer.effectDiscard(
+      Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          isConnected = false;
+        }),
+      ),
+    );
+    const counting = memoryWithClaim((claim) => {
+      claims++;
+      return claim;
+    });
+    const [before, broken, after] = [makeWork(), makeWork(), makeWork()];
+    const starting = startApp({
+      backend: Layer.merge(counting, connection),
+      imports: [workerOf(before), workerOf(broken, { concurrency: 0 }), workerOf(after)],
+    });
+    await expect(starting).rejects.toThrow(/concurrency must be an integer/);
+    expect({ claims, isConnected }).toEqual({ claims: 0, isConnected: false });
+  });
+
   it("sends the library's logs to the app's logger, with their annotations", async () => {
     const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
     try {

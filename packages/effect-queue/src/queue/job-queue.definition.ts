@@ -272,7 +272,8 @@ function make<P extends Schema.Constraint, R extends Schema.Constraint = typeof 
       withBackend((backend) =>
         backend.getJobs(name, state, {
           offset: Math.max(0, Math.floor(page?.offset ?? 0)),
-          limit: Math.max(0, Math.floor(page?.limit ?? 100)),
+          // The stores take a whole number only, so `limit: Infinity`, for every job, becomes the largest one.
+          limit: Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.floor(page?.limit ?? 100))),
         }),
       ).pipe(
         Effect.flatMap((records) =>

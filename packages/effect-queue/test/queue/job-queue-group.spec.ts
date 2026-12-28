@@ -138,6 +138,16 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
     );
 
     test(
+      'lists every job for an infinite limit',
+      Effect.gen(function* () {
+        const work = makeGroup();
+        yield* work.dispatchMany(Array.from({ length: 105 }, () => ({ type: Tick, payload: undefined })));
+        expect((yield* work.getJobs(JobState.WAITING, { limit: Infinity })).jobs).toHaveLength(105);
+        expect((yield* work.getJobs(JobState.WAITING, { offset: 100, limit: Infinity })).jobs).toHaveLength(5);
+      }),
+    );
+
+    test(
       'fails a dispatch with a payload its type rejects or an invalid option, storing nothing',
       Effect.gen(function* () {
         const work = makeGroup();

@@ -1,6 +1,6 @@
 # Effect's own engine tests
 
-`effect/` holds test files copied unchanged from [Effect](https://github.com/Effect-TS/effect) at `effect@4.2.0`
+`effect/` holds test files copied unchanged from [Effect](https://github.com/Effect-TS/effect) at `effect@4.2.2`
 (MIT, see `effect/LICENSE`):
 
 | File here                                | In the Effect repo                                     |

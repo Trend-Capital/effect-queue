@@ -537,7 +537,7 @@ every execution it rejects.
 - On Redis each engine that registers workflows holds one reserved connection for its worker, and one more once
   something waits for an execution. On Postgres it is one `LISTEN` connection for the worker.
 
-Effect's own engine tests (`WorkflowEngine.test.ts` and `DurableQueue.test.ts` of effect 4.2.0) are copied unchanged
+Effect's own engine tests (`WorkflowEngine.test.ts` and `DurableQueue.test.ts` of effect 4.2.2) are copied unchanged
 into `test/upstream` and run on this engine, over the memory backend, with every `bun run test`. Of 51, **44 pass**,
 6 fail on purpose and run as expected failures, and 1 is skipped by Effect itself under Bun (it measures garbage
 collection inside the in-memory engine). Effect's in-memory engine passes 50 and skips the same one
@@ -628,6 +628,9 @@ yield* sql.withTransaction(
 );
 ```
 
+- Use `@effect/sql-pg` 4.2.2 or later. In earlier versions a claim or settlement that is interrupted at the wrong moment,
+  for example by a shutdown, can leave its pooled connection unusable for good
+  ([Effect #12160](https://github.com/Effect-TS/effect/pull/12160)).
 - Use the same `SqlClient` the backend was built from.
 - A failing `dispatch` aborts your transaction, as any failing statement does in Postgres. Wrap it in a nested
   `withTransaction` (a savepoint) if you want to recover from that.

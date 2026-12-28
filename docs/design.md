@@ -254,7 +254,7 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   after a child's `retention` has passed would find no child and start it again. A child that completes writes its
   result into the note together with the wake, so the parent has it however late it looks: it may be suspended on
   something else, busy, or without a process to run it.
-- **A suspended run is closed as abandoned.** Its scope is closed at once with `instance.abandoned` set, which
+- **A suspended run is closed as abandoned.** Its scope is closed at once, marked as abandoned, which
   releases process-local resources and skips `Workflow.addFinalizer` callbacks and compensations; the run that
   completes the execution rebuilds them by replaying. Effect's in-memory engine keeps every suspended run's scope
   until completion, which cannot hold when the next run may be in another process; the cluster engine does the same
@@ -287,8 +287,12 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   Every interruption of this kind is followed by a wake: the request stored with the deferred may already have
   been taken by the very run being interrupted.
 - **A try that will be retried is thrown away whole.** `Workflow.intoResult` closes a dying run's scope with the
-  defect, which would run compensations once per try. The engine marks such a run's instance as abandoned first,
-  with a property that `intoResult` cannot reset, so only the try whose defect is recorded compensates.
+  defect, which would run compensations once per try. The engine marks such a run's scope as abandoned first, so
+  only the try whose defect is recorded compensates. It marks the scope and not the instance, because
+  `DurableDeferred.into` and `raceAll` give what runs inside them a copy of the instance.
+- **Finalizers and compensations stop at the first that waits durably.** `Scope.close` would go on to the others, ahead
+  of their turn and again in every replay until the wait is over. So they are skipped, the run is stored as suspended,
+  and the replay closes up to the next wait.
 - **Exits are stored as their schemas left them.** Activity and deferred values reach the engine already encoded,
   so they are stored with `Schema.Any` (a union with `Schema.Undefined` turned a typed error of `null` into
   `undefined` on the way back), activity defects with `Schema.Defect`, and deferred defects untouched, because the

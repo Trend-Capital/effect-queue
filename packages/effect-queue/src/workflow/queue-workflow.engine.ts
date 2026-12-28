@@ -827,6 +827,7 @@ function make(
           // replays it, so its compensations must not run here.
           Effect.onInterrupt(() => {
             instance.abandoned = true;
+            runScope.isAbandoned = true;
             return Fiber.interrupt(fiber);
           }),
           Effect.ensuring(

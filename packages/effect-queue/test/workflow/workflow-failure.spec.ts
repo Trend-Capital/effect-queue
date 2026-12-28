@@ -907,6 +907,46 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           ]);
         }));
 
+      test('leaves a compensation recorded in a deferred to the next process when one stops while it compensates', (engine) =>
+        Effect.gen(function* () {
+          const log: Array<string> = [];
+          const Charged = DurableDeferred.make('charged', { success: Schema.String });
+          const isCompensating = yield* Deferred.make<void>();
+          const finish = yield* Deferred.make<void>();
+          const process = (label: string) =>
+            engineLayer(
+              engine,
+              Order.toLayer(() =>
+                Effect.gen(function* () {
+                  yield* step(log, 'charge').pipe(
+                    Order.withCompensation(() => Effect.sync(() => log.push(`${label} refund`))),
+                    DurableDeferred.into(Charged),
+                  );
+                  yield* step(log, 'ship').pipe(
+                    Order.withCompensation(() =>
+                      Effect.andThen(Deferred.succeed(isCompensating, undefined), Deferred.await(finish)),
+                    ),
+                  );
+                  return yield* new Declined({ reason: 'lost' });
+                }),
+              ),
+              { worker: QUICK_SHUTDOWN },
+            );
+          const one = yield* startProcess(process('one'));
+          const executionId = yield* one.run(Order.execute({ id: 'a' }, { discard: true }));
+          yield* Deferred.await(isCompensating);
+          const stopping = yield* Effect.forkScoped(one.stop);
+          // The process gives its run up after the 50 ms of its shutdown timeout, in the middle of a compensation.
+          yield* Effect.sleep('300 millis');
+          yield* Deferred.succeed(finish, undefined);
+          yield* Fiber.join(stopping);
+          expect(log).toEqual(['charge', 'ship']);
+
+          const two = yield* startProcess(process('two'));
+          yield* awaitResult(two.run(Order.poll(executionId)), 'Complete');
+          expect(log).toEqual(['charge', 'ship', 'two refund']);
+        }));
+
       test('gives the workflow finalizer the exit the execution completes with', (engine) =>
         Effect.gen(function* () {
           const exits: Record<string, Exit.Exit<unknown, unknown>> = {};

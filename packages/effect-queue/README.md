@@ -522,8 +522,9 @@ every execution it rejects.
   does not notice that the code changed: rename an activity when it starts to mean something else.
 - **Finalizers and compensations run once, in the run that completes the execution.** A run that suspends releases
   what it holds in its process and skips its `Workflow.addFinalizer` and `withCompensation` callbacks; the replay
-  registers them again. Effect's in-memory engine instead keeps every suspended run's scope until the end, which
-  only works within one process.
+  registers them again. One that waits durably suspends the execution, and the replay runs them again from the first
+  up to that one before it goes on to the next, so put what they do in activities if one of them waits. Effect's
+  in-memory engine instead keeps every suspended run's scope until the end, which only works within one process.
 - **Shutting down does not interrupt a workflow.** Its run is released for another process, and no compensation
   runs. `interrupt` is what cancels an execution.
 - **A defect is retried, then recorded.** With `Workflow.CaptureDefects` off, or when a result cannot be encoded, a

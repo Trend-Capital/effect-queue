@@ -182,6 +182,8 @@ type LocalRun = {
   readonly pending: Set<string>;
   /** The workflow's body is over. All that can still run is what its finalizers and compensations do. */
   isClosing: boolean;
+  /** A finalizer or compensation looked for something it has to wait for. */
+  isWaitingToClose: boolean;
   /**
    * What the execution had stored when the run began, read in one call, so that a replay does not ask the store for
    * each step it repeats. A step's result never changes, so one found here is right; one that is not may have been
@@ -445,6 +447,13 @@ function make(
       return known === undefined
         ? durably(backend.getState(queue.name, group, [key, ...others]))
         : Effect.succeed([known]);
+    }
+
+    function noteWait(group: string): void {
+      const run = localJobs.get(group)?.run;
+      if (run?.isClosing === true) {
+        run.isWaitingToClose = true;
+      }
     }
 
     /**
@@ -722,6 +731,7 @@ function make(
           activityAwaits: new Map(),
           pending: new Set(),
           isClosing: false,
+          isWaitingToClose: false,
           history: isReplay ? yield* durably(backend.getStateGroup(queue.name, group)) : new Map(),
         };
         local.run = run;
@@ -740,6 +750,7 @@ function make(
               runScope.isAbandoned = true;
               return Effect.void;
             }
+            closeUpToWait(run);
             return applyInterrupt(group, run, exit, token);
           }),
           // A deferred completed in this process interrupts only the workflow's body, so the run still reports that
@@ -791,6 +802,11 @@ function make(
             }),
           ),
         );
+        if (run.isWaitingToClose && runScope.isAbandoned) {
+          // A finalizer or compensation waits durably. Whatever the workflow came to, it is not over: the next run comes
+          // to the same and carries the wait on.
+          return yield* encodeResult(registration, new Workflow.Suspended({}));
+        }
         if (Exit.isSuccess(exit)) {
           if (exit.value.result._tag === 'Suspended') {
             yield* releaseSuspended(runScope);
@@ -798,8 +814,6 @@ function make(
           return exit.value.encoded;
         }
         if (Cause.hasInterruptsOnly(exit.cause) && instance.suspended) {
-          // Also a compensation or finalizer that waits durably while an interrupt is applied: the next run applies
-          // the interrupt again and carries the wait on.
           yield* releaseSuspended(runScope);
           return yield* encodeResult(registration, new Workflow.Suspended({}));
         }
@@ -1098,6 +1112,9 @@ function make(
                   true,
                 );
           const result = latest === undefined ? new Workflow.Suspended({}) : yield* decodeResult(workflow, latest);
+          if (callerGroup !== undefined && result._tag === 'Suspended') {
+            noteWait(callerGroup);
+          }
           return result as never;
         }),
 
@@ -1203,6 +1220,7 @@ function make(
           const [stored] = yield* readStep(group, key);
           const pending = localJobs.get(group)?.run?.pending;
           if (stored === undefined) {
+            noteWait(group);
             pending?.add(deferred.name);
             return Option.none();
           }
@@ -1366,6 +1384,34 @@ function unlessAbandoned(instance: WorkflowEngine.WorkflowInstance['Service'] | 
         Effect.as(Option.none()),
       ),
     );
+}
+
+/**
+ * Lets the run's finalizers and compensations go no further than the first one that waits durably. The ones after it are
+ * left to the run that finishes it: running them now would run them in each run until then, and before their turn.
+ */
+function closeUpToWait(run: LocalRun): void {
+  const { scope } = run.runScope;
+  if (scope.state._tag !== 'Open') {
+    return;
+  }
+  const { finalizer, finalizerKey = {}, finalizers } = scope.state;
+  const all = finalizers ?? (finalizer === undefined ? [] : [[finalizerKey, finalizer] as const]);
+  const wrapped: NonNullable<Scope.State.Open['finalizers']> = new Map();
+  for (const [key, finalize] of all) {
+    wrapped.set(key, (exit) =>
+      Effect.onExit(
+        Effect.suspend(() => finalize(exit)),
+        (end) =>
+          Effect.sync(() => {
+            if (run.isWaitingToClose && Exit.hasInterrupts(end)) {
+              run.runScope.isAbandoned = true;
+            }
+          }),
+      ),
+    );
+  }
+  scope.state = { _tag: 'Open', finalizerKey: undefined, finalizer: undefined, finalizers: wrapped };
 }
 
 /**

@@ -674,6 +674,48 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(yield* eventually(countsOf(engine), (counts) => counts.active === 0)).toEqual(NO_JOBS);
         }));
 
+      for (const ending of ['fails', 'is interrupted'] as const) {
+        test(`holds up the ones after it while it sleeps, when the workflow ${ending}`, (engine) =>
+          Effect.gen(function* () {
+            const log: Array<string> = [];
+            const Labelled = DurableDeferred.make('labelled', { success: Schema.String });
+            /** A step whose compensation sleeps before it is done. */
+            const slowlyCompensated = (name: string) =>
+              step(log, name).pipe(
+                Order.withCompensation(() =>
+                  Effect.andThen(
+                    durableSleep(`undo ${name}`, '50 millis'),
+                    Effect.sync(() => log.push(`undo ${name}`)),
+                  ),
+                ),
+              );
+            const workflows = Order.toLayer(() =>
+              Effect.gen(function* () {
+                yield* compensated(log, 'charge');
+                yield* slowlyCompensated('label').pipe(DurableDeferred.into(Labelled));
+                yield* compensated(log, 'pack');
+                yield* slowlyCompensated('ship');
+                if (ending === 'fails') {
+                  return yield* new PaymentDeclined({ reason: 'chargeback' });
+                }
+                return yield* DurableDeferred.await(Approved);
+              }),
+            );
+            const app = yield* startProcess(engineLayer(engine, workflows));
+            const executionId = yield* app.run(Order.execute({ id: 'a' }, { discard: true }));
+            if (ending === 'is interrupted') {
+              yield* awaitResult(app.run(Order.poll(executionId)), 'Suspended');
+              yield* app.run(Order.interrupt(executionId));
+            }
+            const result = yield* awaitResult(app.run(Order.poll(executionId)), 'Complete');
+            expect(isInterrupted(result)).toBe(ending === 'is interrupted');
+            const undone = log.slice(4);
+            // Those before a wait run again in the replay that ends it. None runs ahead of its turn.
+            expect([...new Set(undone)]).toEqual(['undo ship', 'undo pack', 'undo label', 'undo charge']);
+            expect(undone.filter((entry) => entry === 'undo charge')).toHaveLength(1);
+          }));
+      }
+
       for (const how of ['interrupt', 'interruptUnsafe'] as const) {
         test(`goes on with an activity after it slept, though ${how} came while it did`, (engine) =>
           Effect.gen(function* () {

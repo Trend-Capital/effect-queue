@@ -89,6 +89,17 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
       }),
     );
 
+    test(
+      'matches the concurrency to the pool when the option is undefined',
+      { size: 2, concurrency: undefined, shutdownTimeout: '100 millis' },
+      (queue) =>
+        Effect.gen(function* () {
+          const added = yield* queue.dispatchMany([{ payload: { kind: 'hang' } }, { payload: { kind: 'hang' } }]);
+          // Neither ever finishes, so both run only if they run at the same time.
+          yield* Effect.forEach(added, ({ id }) => awaitLocation(queue, id));
+        }),
+    );
+
     test('reuses its one sandbox for job after job when the pool has a single sandbox', { size: 1 }, (queue) =>
       Effect.gen(function* () {
         const locations: Array<string> = [];

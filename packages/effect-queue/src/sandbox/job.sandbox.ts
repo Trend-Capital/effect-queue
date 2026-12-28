@@ -290,7 +290,7 @@ export function layer<P extends Schema.Constraint, Res extends Schema.Constraint
 > {
   return Layer.unwrap(
     Effect.map(handler(queue), (sandboxed) =>
-      JobWorker.layer(queue, sandboxed, { concurrency: options.size, ...options }),
+      JobWorker.layer(queue, sandboxed, { ...options, concurrency: options.concurrency ?? options.size }),
     ),
   ).pipe(Layer.provide(layerPool(options)));
 }

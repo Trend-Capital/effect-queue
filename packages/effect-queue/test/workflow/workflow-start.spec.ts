@@ -1340,6 +1340,20 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(yield* app.run(Shipment.execute({ id: 'a' }))).toBe('shipments');
         }));
 
+      test('gives a workflow its own service where the whole app has another one', (engine) =>
+        Effect.gen(function* () {
+          const reads = Effect.map(Store, ({ name }) => name);
+          const workflows = Layer.mergeAll(
+            Order.toLayer(() => reads).pipe(Layer.provide(Layer.succeed(Store, { name: 'orders' }))),
+            Shipment.toLayer(() => reads),
+          );
+          const app = yield* startProcess(
+            engineLayer(engine, workflows).pipe(Layer.provide(Layer.succeed(Store, { name: 'app' }))),
+          );
+          expect(yield* app.run(Order.execute({ id: 'a' }))).toBe('orders');
+          expect(yield* app.run(Shipment.execute({ id: 'a' }))).toBe('app');
+        }));
+
       test('runs the latest registration of a workflow name, without a warning', (engine) =>
         Effect.gen(function* () {
           const NumberedOrder = Workflow.make('Order', {

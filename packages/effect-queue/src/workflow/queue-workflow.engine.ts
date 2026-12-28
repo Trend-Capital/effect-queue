@@ -362,6 +362,19 @@ function make(
       return { id, data: encodeJob(payload), options: queue.defaults, priority: 0, delayMs };
     }
 
+    /**
+     * Keeps from `effect` the services that the engine was built with, and leaves what the run added: its span, its log
+     * annotations, its instance. Effect lets the context a workflow runs in win over the services it was registered
+     * with, so the engine's would take the place of the workflow's own.
+     */
+    function withoutEngineServices<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
+      return Effect.updateContext(effect, (run: Context.Context<R>) =>
+        Context.makeUnsafe<R>(
+          new Map([...run.mapUnsafe].filter(([key, value]) => context.mapUnsafe.get(key) !== value)),
+        ),
+      );
+    }
+
     function makeRunScope(): RunScope {
       const runScope: RunScope = {
         // `Workflow.addFinalizer` also skips its callback when the scope's parent was abandoned. That reaches the
@@ -777,7 +790,7 @@ function make(
           !Context.get(workflow.annotations, Workflow.CaptureDefects) &&
           !Context.get(workflow.annotations, Workflow.SuspendOnFailure);
         const fiber = yield* decodePayload(registration, payload).pipe(
-          Effect.flatMap((decoded) => registration.execute(decoded, ref.executionId)),
+          Effect.flatMap((decoded) => withoutEngineServices(registration.execute(decoded, ref.executionId))),
           Effect.onExit((exit) => {
             run.isClosing = true;
             if (isRetried(exit)) {

@@ -87,7 +87,8 @@ yield* SyncQueue.dispatch({ userId }, { deduplication: { id: `sync-${userId}`, m
 - `dispatch` returns the id of the job that stands for the dispatch, and `isDuplicate: true` if it added none. The
   first dispatch that `keep-last` keeps for later gets the id of the job to come, with `isDuplicate: false`. That job
   does not exist until the running one finishes.
-- The dispatch that takes the key decides how long it is held. Keys belong to one queue, across its job types.
+- The dispatch that takes the key decides how long it is held, unless `keep-last` dispatches follow while its job runs:
+  then the key is held until that job finishes. Keys belong to one queue, across its job types.
 - A replaced job keeps its id and its place in line. A dispatch with the `jobId` of an existing job stays a no-op,
   whatever its key.
 - `SyncQueue.getDeduplicationJob(key)` returns the id of the job that holds a key, and

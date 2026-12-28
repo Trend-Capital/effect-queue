@@ -47,14 +47,15 @@ export type JobDefaults = Partial<StoredJobOptions>;
  * modes differ in how long the key is held, and in what becomes of the payload of the later dispatch:
  *
  * - `until-finished` (the default): held until the job completes or fails for good. Later payloads are dropped.
- * - `throttle`: held for `ttl` from the dispatch that took it, whatever becomes of the job; with `extend`, every later
+ * - `throttle`: held for `ttl` from the dispatch that took it, even if the job finishes before; with `extend`, every later
  *   dispatch starts the `ttl` again. Later payloads are dropped.
  * - `debounce`: held until the job starts. Until then a later dispatch replaces its payload and options and starts its
  *   `delay` again, so a burst becomes one job with the last payload.
  * - `keep-last`: `debounce` until the job starts. While it runs, and between its attempts, the latest dispatch is kept
  *   aside and added when the job finishes. So one job per key runs at a time, and the last payload always gets its run.
  *
- * The dispatch that takes the key decides how long it is held. Keys belong to one queue, across its job types.
+ * The dispatch that takes the key decides how long it is held, unless `keep-last` dispatches follow while its job runs:
+ * then the key is held until that job finishes. Keys belong to one queue, across its job types.
  */
 export type Deduplication =
   | { readonly id: string; readonly mode?: 'until-finished' | 'debounce' | 'keep-last' | undefined }

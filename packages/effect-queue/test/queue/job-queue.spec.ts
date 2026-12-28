@@ -38,6 +38,11 @@ describe('JobQueue', () => {
     ).toThrow(RangeError);
   });
 
+  it('uses the library default for a queue default that is present but undefined', () => {
+    const defaults = { attempts: undefined, backoff: undefined, removeOnComplete: undefined, removeOnFail: true };
+    expect(makeQueue(defaults).defaults).toEqual({ ...DEFAULT_JOB_OPTIONS, removeOnFail: true });
+  });
+
   // Regression: any string used to be accepted, so an empty name worked and `a}:job:{x` shared Redis keys with `a`.
   it.each([
     ['an empty name', ''],

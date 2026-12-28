@@ -173,7 +173,7 @@ function make<P extends Schema.Constraint, R extends Schema.Constraint = typeof 
     throw new RangeError(`JobQueue.define: ${invalidName}`);
   }
   const resultSchema = (config.result ?? Schema.Void) as R;
-  const defaults: StoredJobOptions = { ...DEFAULT_JOB_OPTIONS, ...config.defaults };
+  const defaults: StoredJobOptions = withDefaults(DEFAULT_JOB_OPTIONS, config.defaults);
   const invalidDefaults = invalidJobOptions(defaults);
   if (invalidDefaults !== undefined) {
     throw new RangeError(`JobQueue.define(${name}): ${invalidDefaults}`);
@@ -437,7 +437,7 @@ export function group<const Jobs extends ReadonlyArray<AnyJobType>>(config: {
       name: config.name,
       payload: payload as GroupQueue<T>['payload'],
       result: result as GroupQueue<T>['result'],
-      defaults: withDefaults({}, queueDefaults),
+      defaults: queueDefaults,
     },
     (stored) => stored.name,
   );

@@ -40,7 +40,7 @@ export const DEFAULT_JOB_OPTIONS: StoredJobOptions = {
   removeOnFail: { count: 5_000 },
 };
 
-export type JobDefaults = Partial<StoredJobOptions>;
+export type JobDefaults = { readonly [K in keyof StoredJobOptions]?: StoredJobOptions[K] | undefined };
 
 /**
  * Keeps jobs that share a key from piling up. While a job holds `id`, dispatching another with it adds nothing. The
@@ -68,7 +68,7 @@ export type Deduplication =
 
 export type DeduplicationMode = NonNullable<Deduplication['mode']>;
 
-export type DispatchOptions = { readonly [K in keyof StoredJobOptions]?: StoredJobOptions[K] | undefined } & {
+export type DispatchOptions = JobDefaults & {
   /** Custom id. Dispatching an id that already exists is a no-op that returns the existing job's id. */
   readonly jobId?: string | undefined;
   readonly delay?: Duration.Input | undefined;

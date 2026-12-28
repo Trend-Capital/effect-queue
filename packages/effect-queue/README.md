@@ -670,8 +670,8 @@ yield* sql.withTransaction(
   connection. Size `PgClient`'s `maxConnections` to cover your workers. Other `SqlClient`s poll every `pollInterval`
   (500 ms).
 - `events()` polls every `pollInterval`. To never skip an event that commits late, a stream only reads events from
-  transactions older than every running one. A long-running or idle-in-transaction session on the server delays
-  events for every queue until it ends. Job processing is not affected.
+  transactions older than every running one. A transaction on the server that has written something and stays
+  open delays events for every queue until it ends; one that has only read does not. Job processing is not affected.
 
 ## Known limitations
 

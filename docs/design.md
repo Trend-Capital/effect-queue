@@ -165,7 +165,7 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
 - **Postgres events are read by transaction age, not id.** Concurrent transactions commit their `bigserial` ids out
   of order, so a reader polling `id > last` would skip events. Event ids are `<xid>-<id>`, and a stream reads only
   events from transactions older than every running one (`pg_snapshot_xmin`). Nothing is skipped; a long
-  transaction anywhere on the server delays events until it ends.
+  transaction anywhere on the server that has written something delays events until it ends.
 - **A Postgres statement that changes some jobs finds them first, in a subquery that runs once**
   (`ctid = ANY(ARRAY(SELECT ... FOR UPDATE SKIP LOCKED))`). The planner's statistics know nothing of a queue that is new
   or was empty until now, and with `id IN (SELECT ...)` it then read the whole queue on every claim, or ran the
@@ -259,9 +259,9 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   engine tells a caller in any process to look at the store again; this is what makes `execute` return promptly
   from a client-only process. The caller also looks by itself, after 10 ms and then half as long again each time, up to
   every 5 seconds. So it waits at most about half as long again as the run took, whatever becomes of the event: on
-  Postgres events are polled every 500 ms, and held back while any long transaction is open on the server. `LISTEN`
-  would not help with the second, and a `NOTIFY` for each finished run would add to the lock that already limits
-  Postgres (see the measurements below).
+  Postgres events are polled every 500 ms, and held back while any long transaction that has written something is open
+  on the server. `LISTEN` would not help with the second, and a `NOTIFY` for each finished run would add to the lock
+  that already limits Postgres (see the measurements below).
 - **A run that completes its own deferred asks for no replay.** `DurableDeferred.raceAll` and `into` record their
   result as a deferred of the running execution; treating that like a completion from outside made every such
   workflow replay once more at its next suspension. The wake is skipped only when the caller is the run's own

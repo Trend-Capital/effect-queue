@@ -413,6 +413,27 @@ describe('postgres backend events', () => {
   );
 
   test(
+    'delivers events while a transaction that has only read stays open',
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      const sql = yield* SqlClient.SqlClient;
+      const queue = uniqueQueueName('pg-event');
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* backend.getCounts(queue);
+          yield* outsideTransaction(sql, backend.add(queue, [newJob('a')]));
+          const events = yield* outsideTransaction(
+            sql,
+            backend.events(queue, { after: '0-0' }).pipe(Stream.take(1), Stream.runCollect),
+          ).pipe(Effect.timeout('5 seconds'));
+          expect(events.map((event) => event.jobId)).toEqual(['a']);
+        }),
+      );
+      yield* backend.obliterate(queue);
+    }),
+  );
+
+  test(
     'never delivers the event of a transaction that rolls back',
     Effect.gen(function* () {
       const backend = yield* QueueBackend;

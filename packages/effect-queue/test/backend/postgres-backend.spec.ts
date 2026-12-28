@@ -1038,6 +1038,51 @@ describe('postgres backend cost', () => {
   }
 });
 
+describe('postgres backend retention', () => {
+  for (const [name, retention] of Object.entries({ count: { count: 1 }, age: { age: 0 } })) {
+    it.live(
+      `trimming by ${name} does not wait for a finished job that another transaction has locked`,
+      () =>
+        runTest(
+          TRANSACTIONAL,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const backend = yield* QueueBackend;
+            const queue = uniqueQueueName('pg-trim');
+            const ids = ['a', 'b', 'c', 'd'];
+            const finish = (id: string, kept: Retention) =>
+              backend.complete(queue, { id, token: 't', result: 'null', retention: kept });
+            const completed = Effect.map(backend.getJobs(queue, JobState.COMPLETED, { offset: 0, limit: 10 }), (jobs) =>
+              jobs.map((job) => job.id),
+            );
+            yield* backend.add(
+              queue,
+              ids.map((id) => newJob(id)),
+            );
+            yield* backend.claim(queue, { token: 't', lockMs: 60_000, count: ids.length });
+            yield* finish('a', false);
+            yield* finish('b', false);
+            yield* Effect.sleep('5 millis');
+            // Whoever holds a finished job may go on to wait for the one being settled, as retrying a child does.
+            yield* sql.withTransaction(
+              Effect.gen(function* () {
+                yield* sql`SELECT 1 FROM eq_job WHERE queue = ${queue} AND id = 'a' FOR UPDATE`;
+                yield* outsideTransaction(sql, finish('c', retention)).pipe(Effect.timeout('5 seconds'));
+              }),
+            );
+            expect(yield* completed).toEqual(['c', 'a']);
+            // The next one to finish trims what was left.
+            yield* Effect.sleep('5 millis');
+            yield* finish('d', retention);
+            expect(yield* completed).toEqual(['d']);
+            yield* backend.obliterate(queue);
+          }),
+        ),
+      15_000,
+    );
+  }
+});
+
 describe('postgres backend on a host that freezes', () => {
   function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | SqlClient.SqlClient | Scope.Scope>) {
     it.live(title, () => runTest(TRANSACTIONAL, body), 30_000);

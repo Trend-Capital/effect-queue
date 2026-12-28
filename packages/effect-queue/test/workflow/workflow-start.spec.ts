@@ -2,6 +2,7 @@ import { describe, expect, it } from '@effect/vitest';
 import {
   Cause,
   Clock,
+  Context,
   DateTime,
   Deferred,
   Duration,
@@ -58,6 +59,9 @@ const Shipment = Workflow.make('Shipment', {
   success: Schema.String,
   idempotencyKey: ({ id }) => id,
 });
+
+/** A service that two workflows are given different implementations of. */
+class Store extends Context.Service<Store, { readonly name: string }>()('test/Store') {}
 
 /** Only a finished run can tell a caller the result: its retry schedule never comes round. */
 const Patient = Workflow.make('Patient', {
@@ -1284,6 +1288,18 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(yield* Fiber.join(waiting).pipe(Effect.timeout('10 seconds'))).toBe('packed a, approved by grace');
           expect(log).toEqual(['pack']);
           expect(yield* settledCounts(engine)).toEqual(NO_JOBS);
+        }));
+
+      test('gives each workflow the services it was registered with, whichever registered first', (engine) =>
+        Effect.gen(function* () {
+          const reads = Effect.map(Store, ({ name }) => name);
+          const workflows = Layer.mergeAll(
+            Order.toLayer(() => reads).pipe(Layer.provide(Layer.succeed(Store, { name: 'orders' }))),
+            Shipment.toLayer(() => reads).pipe(Layer.provide(Layer.succeed(Store, { name: 'shipments' }))),
+          );
+          const app = yield* startProcess(engineLayer(engine, workflows));
+          expect(yield* app.run(Order.execute({ id: 'a' }))).toBe('orders');
+          expect(yield* app.run(Shipment.execute({ id: 'a' }))).toBe('shipments');
         }));
 
       test('runs the latest registration of a workflow name, without a warning', (engine) =>

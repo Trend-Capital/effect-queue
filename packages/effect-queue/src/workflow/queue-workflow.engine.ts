@@ -312,6 +312,7 @@ function make(
   return Effect.gen(function* () {
     const backend = yield* QueueBackend;
     const scope = yield* Effect.scope;
+    const context = yield* Effect.context<QueueBackend>();
     const voidExit = yield* encodeExit(DeferredExitJson, Exit.void);
     // Jobs are built by plain functions, and one that does not encode is a bug here, not an error to handle.
     // oxlint-disable-next-line effecttsgo/schema-sync-in-effect
@@ -933,7 +934,8 @@ function make(
       }
       isWorking = true;
       return JobWorker.run(queue, handle, workerOptions).pipe(
-        Effect.provideService(QueueBackend, backend),
+        // The first workflow to register starts it. Its services must not reach the runs of the others.
+        Effect.updateContext(() => context),
         Effect.forkIn(scope),
         Effect.asVoid,
       );

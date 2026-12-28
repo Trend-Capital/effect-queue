@@ -28,6 +28,8 @@ class SandboxJobError extends Schema.TaggedError<SandboxJobError, { readonly bra
     kind: Schema.Literals(['retryable', 'unrecoverable', 'retryLater', 'interrupted']),
     message: Schema.String,
     delayMs: Schema.optional(Schema.Finite),
+    /** The reason of a `RetryLaterError`, if it has one. */
+    reason: Schema.optional(Schema.String),
   },
 ) {}
 
@@ -401,8 +403,9 @@ function toSandboxJobError(cause: Cause.Cause<unknown>): SandboxJobError {
   if (error instanceof RetryLaterError) {
     return new SandboxJobError({
       kind: 'retryLater',
-      message: error.reason ?? 'retry later',
+      message: 'retry later',
       delayMs: toMillis(error.delay) ?? 0,
+      reason: error.reason,
     });
   }
   if (error instanceof UnrecoverableError) {
@@ -418,7 +421,7 @@ function fromSandboxJobError(
     case 'interrupted':
       return Effect.interrupt;
     case 'retryLater':
-      return Effect.fail(new RetryLaterError({ delay: Duration.millis(error.delayMs ?? 0), reason: error.message }));
+      return Effect.fail(new RetryLaterError({ delay: Duration.millis(error.delayMs ?? 0), reason: error.reason }));
     case 'unrecoverable':
       return Effect.fail(new UnrecoverableError({ message: error.message }));
     case 'retryable':

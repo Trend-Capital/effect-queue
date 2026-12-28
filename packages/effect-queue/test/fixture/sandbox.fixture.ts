@@ -64,6 +64,11 @@ export function handleTask({ payload, record, updateProgress }: JobContext<typeo
           return yield* new RetryLaterError({ delay: '400 millis', reason: 'rate limited by the provider' });
         }
         break;
+      case 'fail-then-later':
+        if (record.attemptsStarted === 1) {
+          return yield* Effect.fail(new Error('task failed in the sandbox'));
+        }
+        return yield* new RetryLaterError({ delay: '1 minute' });
       case 'interrupt':
         if (record.attemptsStarted === 1) {
           return yield* Effect.interrupt;

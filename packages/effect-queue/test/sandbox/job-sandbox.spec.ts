@@ -187,6 +187,20 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
         expect((job.processedAt ?? 0) - (released.processedAt ?? 0)).toBeGreaterThanOrEqual(400);
       }));
 
+    test('keeps the last failure of a job whose RetryLaterError has no reason, as an inline handler does', (queue) =>
+      Effect.gen(function* () {
+        const { id } = yield* queue.dispatch({ kind: 'fail-then-later' });
+        const released = yield* queue.getJob(id).pipe(
+          Effect.map(Option.getOrThrow),
+          Effect.repeat({
+            schedule: Schedule.spaced('25 millis'),
+            until: (job) => job.state === JobState.DELAYED && job.attemptsStarted === 2,
+          }),
+          Effect.timeout('10 seconds'),
+        );
+        expect(released.failedReason).toContain('task failed in the sandbox');
+      }));
+
     test('puts a job back without spending an attempt when its sandboxed handler is interrupted', (queue) =>
       Effect.gen(function* () {
         const { id } = yield* queue.dispatch({ kind: 'interrupt' }, { attempts: 1 });

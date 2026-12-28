@@ -2,7 +2,7 @@
 // sends its email as a job on another queue.
 //
 //   bun run services:up
-//   bun examples/order/main.ts
+//   bun packages/effect-queue/examples/order/main.ts
 //
 // Stop it with Ctrl-C while the order waits and start it again: the order carries on where it was.
 import { BunRedis, BunRuntime } from '@effect/platform-bun';

@@ -1,8 +1,8 @@
 // Producer and worker in one process, on Redis via Bun's client.
 //
 //   bun run services:up
-//   bun examples/email/main.ts             # handler runs on the worker's thread
-//   bun examples/email/main.ts --sandbox   # handler runs in a pool of Bun worker threads
+//   bun packages/effect-queue/examples/email/main.ts             # handler runs on the worker's thread
+//   bun packages/effect-queue/examples/email/main.ts --sandbox   # handler runs in a pool of Bun worker threads
 import { BunRedis, BunRuntime, BunWorker } from '@effect/platform-bun';
 import { Effect, Layer, Schedule, Stream } from 'effect';
 import { JobState, JobWorker } from '../../src/index.ts';

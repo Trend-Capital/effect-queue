@@ -1,7 +1,7 @@
 // A flow on Redis: a report that is built once the exports it needs, jobs on another queue, have finished.
 //
 //   bun run services:up
-//   bun examples/report/main.ts
+//   bun packages/effect-queue/examples/report/main.ts
 import { BunRedis, BunRuntime } from '@effect/platform-bun';
 import { Effect, Layer, Option, Schedule } from 'effect';
 import { JobFlow, JobState, JobWorker } from '../../src/index.ts';

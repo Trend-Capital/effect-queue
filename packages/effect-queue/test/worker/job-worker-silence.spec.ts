@@ -1,6 +1,6 @@
 import { PgClient } from '@effect/sql-pg';
 import { describe, expect, it } from '@effect/vitest';
-import { Cause, Effect, Exit, Layer, Redacted, Schema, Scope } from 'effect';
+import { Cause, Effect, Exit, Layer, Logger, Option, Redacted, Schema, Scope } from 'effect';
 import { TestClock } from 'effect/testing';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
@@ -15,7 +15,7 @@ import { awaitState, eventually, FAST } from '../support/job-test.util.ts';
 import { POSTGRES_URL } from '../support/postgres.util.ts';
 import { REDIS_CLIENTS, REDIS_URL } from '../support/redis.util.ts';
 import { silentProxy } from '../support/silent-proxy.util.ts';
-import { wrapBackend } from '../support/worker-test.util.ts';
+import { timed, wrapBackend } from '../support/worker-test.util.ts';
 
 /** Each networked backend, at a URL of the test's choosing. */
 const NETWORKED: Record<
@@ -38,6 +38,13 @@ function makeQueue() {
   return JobQueue.define({ name: uniqueQueueName('task-run'), payload: Schema.String, result: Schema.String });
 }
 
+/** Collects the messages logged by what it is provided to. */
+function makeLog() {
+  const messages: Array<string> = [];
+  const layer = Logger.layer([Logger.make(({ message }) => messages.push(String(message)))]);
+  return { messages, layer };
+}
+
 function until(isDone: () => boolean, timeout: `${number} seconds` = '5 seconds') {
   return eventually(Effect.sync(isDone), (done) => done, timeout);
 }
@@ -57,12 +64,14 @@ for (const [backendName, { at, url }] of Object.entries(NETWORKED)) {
       Effect.gen(function* () {
         const proxy = yield* silentProxy(url);
         const backend = yield* Layer.build(at(proxy.url));
+        const log = makeLog();
         const scope = yield* Scope.fork(yield* Effect.scope);
         yield* JobWorker.run(queue, handler, { ...FAST, ...options }).pipe(
           Effect.provide(backend),
+          Effect.provide(log.layer),
           Effect.forkIn(scope),
         );
-        return { proxy };
+        return { proxy, messages: log.messages, stop: Scope.close(scope, Exit.void) };
       });
 
     test(
@@ -125,6 +134,25 @@ for (const [backendName, { at, url }] of Object.entries(NETWORKED)) {
         expect(job.result).toBe('done');
         expect(job.stalledCount).toBe(0);
         expect(runs).toBe(1);
+      }),
+    );
+
+    test(
+      'shuts down in bounded time when the store never answers, and says what it left behind',
+      Effect.gen(function* () {
+        const queue = makeQueue();
+        const cutOff = yield* startCutOffWorker(queue, () => Effect.never, { concurrency: 2, shutdownTimeout: 0 });
+        const { id } = yield* queue.dispatch('a');
+        yield* awaitState(queue, id, JobState.ACTIVE);
+        cutOff.proxy.silence();
+        // Long enough for the worker's idle slot to be waiting for the store, on Redis for the end of a `BLPOP`.
+        yield* Effect.sleep('300 millis');
+        const [elapsed] = yield* timed(cutOff.stop);
+        // 5 seconds for the store to answer; on Postgres, up to 5 more in the client, for its `UNLISTEN`.
+        expect(elapsed).toBeLessThan(14_000);
+        expect(cutOff.messages.join('\n')).toContain('Shutting down without an answer from the store on settling');
+        // Its lock of 30 seconds still holds. The stalled sweep takes it from there.
+        expect(Option.getOrThrow(yield* queue.getJob(id)).state).toBe(JobState.ACTIVE);
       }),
     );
   });
@@ -227,6 +255,86 @@ describe('JobWorker with a slow or silent store', () => {
       const job = yield* awaitState(queue, id, JobState.COMPLETED);
       expect(renewals).toBeGreaterThan(2);
       expect(job.attemptsStarted).toBe(1);
+    }),
+  );
+
+  test(
+    'puts back the job of a claim that is answered after the shutdown began',
+    Effect.gen(function* () {
+      const queue = makeQueue();
+      let isClaiming = false;
+      const slow = yield* wrapBackend((backend) => ({
+        claim: (name, options) =>
+          Effect.sync(() => {
+            isClaiming = true;
+          }).pipe(Effect.andThen(Effect.sleep('500 millis')), Effect.andThen(backend.claim(name, options))),
+      }));
+      const { id } = yield* queue.dispatch('a');
+      const scope = yield* Scope.make();
+      yield* JobWorker.run(queue, () => Effect.never, { ...FAST, shutdownTimeout: 0 }).pipe(
+        Effect.provideService(QueueBackend, slow),
+        Effect.forkIn(scope),
+      );
+      yield* until(() => isClaiming);
+      yield* Scope.close(scope, Exit.void);
+      const job = Option.getOrThrow(yield* queue.getJob(id));
+      expect(job.attemptsStarted).toBe(1);
+      expect(job.state).toBe(JobState.WAITING);
+      expect(job.attemptsMade).toBe(0);
+    }),
+  );
+
+  test(
+    'shuts down in bounded time while a claim is never answered',
+    Effect.gen(function* () {
+      const queue = makeQueue();
+      const log = makeLog();
+      let isClaiming = false;
+      const silent = yield* wrapBackend(() => ({
+        claim: () =>
+          Effect.suspend(() => {
+            isClaiming = true;
+            return Effect.never;
+          }),
+      }));
+      const scope = yield* Scope.make();
+      yield* JobWorker.run(queue, () => Effect.never, { ...FAST, shutdownTimeout: 0 }).pipe(
+        Effect.provideService(QueueBackend, silent),
+        Effect.provide(log.layer),
+        Effect.forkIn(scope),
+      );
+      yield* until(() => isClaiming);
+      const [elapsed] = yield* timed(Scope.close(scope, Exit.void));
+      expect(elapsed).toBeLessThan(8_000);
+      expect(log.messages.join('\n')).toContain('Shutting down without an answer from the store on a claim');
+    }),
+  );
+
+  test(
+    'keeps the lock of a job that takes longer than its lock to clean up in a shutdown',
+    Effect.gen(function* () {
+      const queue = makeQueue();
+      const events: Array<string> = [];
+      const scope = yield* Scope.make();
+      yield* JobWorker.run(
+        queue,
+        () =>
+          Effect.never.pipe(
+            Effect.onInterrupt(() =>
+              Effect.sleep('1 second').pipe(Effect.andThen(Effect.sync(() => events.push('cleaned up')))),
+            ),
+          ),
+        { ...FAST, lockDuration: '300 millis', shutdownTimeout: 0 },
+      ).pipe(Effect.forkIn(scope));
+      const { id } = yield* queue.dispatch('a');
+      yield* awaitState(queue, id, JobState.ACTIVE);
+      yield* JobWorker.run(queue, () => Effect.sync(() => `run ${events.push('ran elsewhere')}`), FAST).pipe(
+        Effect.forkScoped,
+      );
+      yield* Scope.close(scope, Exit.void);
+      const job = yield* awaitState(queue, id, JobState.COMPLETED);
+      expect(events).toEqual(['cleaned up', 'ran elsewhere']);
+      expect(job.stalledCount).toBe(0);
     }),
   );
 

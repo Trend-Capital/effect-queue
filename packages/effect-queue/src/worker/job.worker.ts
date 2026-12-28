@@ -171,6 +171,13 @@ type InFlight = {
   fiber: Fiber.Fiber<unknown> | undefined;
 };
 
+/** A call to the store that is not interrupted, only given up. */
+type StoreCall = {
+  readonly startedAt: number;
+  /** Ends the wait for its answer. */
+  readonly giveUp: () => void;
+};
+
 /**
  * Processes jobs from `queue` until interrupted. On interruption it stops claiming, waits up to `shutdownTimeout`
  * for in-flight jobs, then interrupts the rest, which puts them back without counting an attempt.
@@ -265,19 +272,28 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
       let claims = 0;
       const inFlight = new Map<string, InFlight>();
       const slots = yield* Semaphore.make(config.concurrency);
-      const jobFibers = yield* FiberSet.make<void>();
+      /** The jobs, and the claim under way. */
+      const jobFibers = yield* FiberSet.make<unknown>();
       const annotations = { queue: queue.name, workerId };
       // For every log line and error report of this fiber and the ones it forks, but not of the scope's finalizers.
       yield* Effect.annotateLogsScoped(annotations);
 
-      /** How to stop waiting for each settlement under way. */
-      const settlements = new Map<InFlight, () => void>();
+      /** The claim under way, by its token, and the settlements under way, by their job. */
+      const storeCalls = new Map<string | InFlight, StoreCall>();
+
+      /** Runs a call that must not be interrupted. Returns None if it is given up. */
+      const callStore = <A, E2, R2>(key: string | InFlight, call: Effect.Effect<A, E2, R2>) =>
+        Effect.flatMap(monotonicMillis, (startedAt) =>
+          abandonable(call, (giveUp) => storeCalls.set(key, { startedAt, giveUp })).pipe(
+            Effect.ensuring(Effect.sync(() => storeCalls.delete(key))),
+          ),
+        );
 
       /** Another worker may own the job by now: interrupts its handler, or stops waiting for its settlement. */
       const loseLock = (job: InFlight, message: string) =>
         Effect.gen(function* () {
           job.isLockLost = true;
-          settlements.get(job)?.();
+          storeCalls.get(job)?.giveUp();
           if (job.isSettling) {
             return;
           }
@@ -362,19 +378,36 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
           ),
           logBackendError('recover stalled jobs'),
         );
-      yield* sweepStalled.pipe(Effect.repeat(Schedule.spaced(config.stalledInterval)), Effect.forkScoped);
+      yield* abandonable(sweepStalled).pipe(Effect.repeat(Schedule.spaced(config.stalledInterval)), Effect.forkScoped);
 
-      // Finalizers run in reverse order, so this runs before the lock renewal and stalled sweep stop and before the
-      // FiberSet interrupts whatever is left: in-flight jobs get `shutdownTimeout` to finish, with locks still renewed.
+      // Finalizers run in reverse order, so this runs before the lock renewal and stalled sweep stop: in-flight jobs get
+      // `shutdownTimeout` to finish, and to end once they are interrupted, with their locks still renewed.
       yield* Effect.addFinalizer(() =>
         Effect.gen(function* () {
+          const startedAt = yield* monotonicMillis;
           const isDrained = yield* FiberSet.awaitEmpty(jobFibers).pipe(
             Effect.timeoutOption(config.shutdownTimeout),
             Effect.map(Option.isSome),
           );
-          if (!isDrained) {
+          if (isDrained) {
+            return;
+          }
+          if (inFlight.size > 0) {
             yield* Effect.logWarning(`Interrupting ${inFlight.size} job(s) still running after the shutdown timeout`);
           }
+          const giveUpOverdue = Effect.map(monotonicMillis, (now) => {
+            for (const call of [...storeCalls.values()]) {
+              if (now - Math.max(call.startedAt, startedAt) >= STORE_GRACE_MS) {
+                call.giveUp();
+              }
+            }
+          });
+          yield* FiberSet.clear(jobFibers).pipe(
+            // Again for the jobs of a claim that was only answered now.
+            Effect.andThen(FiberSet.size(jobFibers)),
+            Effect.repeat({ until: (left) => left === 0 }),
+            Effect.raceFirst(giveUpOverdue.pipe(Effect.repeat(Schedule.spaced('100 millis')))),
+          );
         }).pipe(Effect.annotateLogs(annotations)),
       );
 
@@ -548,8 +581,7 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
               times: 5,
               while: (error) => error._tag === 'QueueBackendError',
             }),
-            (call) => abandonable(call, (giveUp) => settlements.set(job, giveUp)),
-            Effect.ensuring(Effect.sync(() => settlements.delete(job))),
+            (call) => callStore(job, call),
             Effect.result,
           );
           if (Result.isSuccess(exit) && Option.isSome(exit.success)) {
@@ -560,6 +592,10 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
             yield* Effect.logWarning('Could not settle the job: its lock was lost');
           } else if (Result.isFailure(exit)) {
             yield* Effect.logError('Could not settle the job; the stalled sweep will recover it', exit.failure);
+          } else {
+            yield* Effect.logWarning(
+              'Shutting down without an answer from the store on settling the job; the stalled sweep will recover it',
+            );
           }
           return false;
         });
@@ -644,13 +680,20 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
           Effect.gen(function* () {
             const token = `${workerId}:${++claims}`;
             const sentAt = yield* monotonicMillis;
-            const result: ClaimResult | undefined = yield* backend
-              .claim(queue.name, { token, lockMs: config.lockMs, limiter: config.limiter, count })
-              .pipe(
-                Effect.catchTag('QueueBackendError', (error) =>
-                  Effect.as(Effect.logError('Failed to claim a job', error), undefined),
-                ),
+            const answer = yield* callStore(
+              token,
+              backend.claim(queue.name, { token, lockMs: config.lockMs, limiter: config.limiter, count }),
+            ).pipe(
+              Effect.catchTag('QueueBackendError', (error) =>
+                Effect.as(Effect.logError('Failed to claim a job', error), Option.some(undefined)),
+              ),
+            );
+            if (Option.isNone(answer)) {
+              yield* Effect.logWarning(
+                'Shutting down without an answer from the store on a claim; the stalled sweep will recover what it claimed',
               );
+            }
+            const result: ClaimResult | undefined = Option.getOrUndefined(answer);
             const jobs = result?._tag === 'Claimed' ? yield* confirmLate(result.jobs, token, sentAt) : [];
             for (const { lapsesAt, record } of jobs) {
               yield* startJob(record, token, lapsesAt);
@@ -680,6 +723,8 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
               config.lockMs,
             )
             .pipe(
+              (call) => callStore(token, call),
+              Effect.map(Option.getOrUndefined),
               Effect.catchTag('QueueBackendError', (error) =>
                 Effect.as(Effect.logError('Failed to renew locks', error), undefined),
               ),
@@ -699,7 +744,8 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
           while (count < config.concurrency && (yield* slots.takeIfAvailable(1))) {
             count++;
           }
-          const result = yield* claim(count);
+          // In the set, so that shutdown waits for it as for a job, but not for ever.
+          const result = yield* Effect.flatMap(FiberSet.run(jobFibers, claim(count)), Fiber.join);
           switch (result?._tag) {
             case undefined:
               return yield* Effect.sleep(BACKEND_RETRY_DELAY);

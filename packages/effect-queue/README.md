@@ -137,7 +137,8 @@ What the handler's outcome does to the job:
 
 1. The worker stops claiming.
 2. In-flight jobs get `shutdownTimeout` (30 s) to finish, with their locks still renewed.
-3. Anything still running is then interrupted and put back.
+3. Anything still running is then interrupted and put back. If the store does not answer within 5 seconds, the worker
+   stops anyway, with a warning, and the stalled sweep recovers the jobs it left.
 
 ### With a circuit breaker
 

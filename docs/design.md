@@ -147,6 +147,11 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   another worker may already own the job. The store may be out of reach when that happens, so the worker also counts
   for itself: a lock must have lapsed `lockDuration` after its claim, or its last confirmed renewal, was sent, by the
   monotonic clock. A lapsed lock cannot be renewed in any backend, so nothing is lost by giving it up.
+- **A store that went silent holds nothing up for good.** A connection can stay open and never answer. Claims and
+  settlements are not interrupted, because one that is answered has to be acted on. So each runs in a fiber of its own,
+  and the worker stops waiting for it: a settlement when its lock lapses, and in a shutdown either of them after 5
+  seconds. What the store did with it is then unknown, and the stalled sweep recovers the job if need be. A renewal
+  without an answer does not delay the next one, and an idle wait that the store does not end gets a new connection.
 - **Release without spending an attempt.** A handler can fail with `RetryLaterError({ delay })` (rate limited, circuit
   open), and shutdown interrupts in-flight jobs. Both put the job back without counting an attempt. This is the
   `CircuitBreaker` integration pattern verified in `research/effect-circuit-breaker.md`.

@@ -136,6 +136,32 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
     );
 
     test(
+      'starts a new trace per attempt when the worker itself runs in a span',
+      Effect.gen(function* () {
+        const queue = makeQueue();
+        const spans: Array<Tracer.Span> = [];
+        const app = yield* Effect.currentSpan.pipe(Effect.withSpan('app'));
+        yield* JobWorker.run(
+          queue,
+          () =>
+            Effect.currentSpan.pipe(
+              Effect.tap((span) => Effect.sync(() => spans.push(span))),
+              Effect.as('ok'),
+            ),
+          FAST,
+        ).pipe(Effect.withParentSpan(app), Effect.forkScoped);
+        const dispatched = yield* queue.dispatchMany([{ payload: { kind: 'ok' } }, { payload: { kind: 'ok' } }]);
+        for (const { id } of dispatched) {
+          yield* awaitState(queue, id, JobState.COMPLETED);
+        }
+        expect(spans).toHaveLength(2);
+        expect(spans.map((span) => span.links.length)).toEqual([1, 1]);
+        expect(spans.map((span) => Option.isNone(span.parent))).toEqual([true, true]);
+        expect(new Set([app.traceId, ...spans.map((span) => span.traceId)]).size).toBe(3);
+      }),
+    );
+
+    test(
       'continues the dispatching trace when trace is parent',
       Effect.gen(function* () {
         const { dispatcher, request, span } = yield* processSpanOf({ trace: 'parent' });

@@ -519,11 +519,12 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
         return {
           kind: 'consumer' as const,
           attributes: { queue: queue.name, jobId: record.id, attempt, ...(jobName === undefined ? {} : { jobName }) },
+          // A root, or it would join the trace of whatever span the worker was started in.
           ...(dispatcher === undefined
-            ? {}
+            ? { root: true }
             : config.trace === 'parent'
               ? { parent: dispatcher }
-              : { links: [{ span: dispatcher, attributes: {} }] }),
+              : { root: true, links: [{ span: dispatcher, attributes: {} }] }),
         };
       };
 

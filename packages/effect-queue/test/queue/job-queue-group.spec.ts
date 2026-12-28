@@ -86,12 +86,54 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           { type: Tick, payload: undefined, options: { jobId: 'tick' } },
         ]);
         expect(results.map((result) => result.isDuplicate)).toEqual([false, false, false, true]);
-        const waiting = yield* work.getJobs(JobState.WAITING);
+        const { jobs: waiting } = yield* work.getJobs(JobState.WAITING);
         expect(waiting.map((job) => [job.id, job.name])).toEqual([
           ['lead', 'lead-process'],
           ['tick', 'tick'],
           ['click', 'click-check'],
         ]);
+      }),
+    );
+
+    test(
+      'lists the jobs it can read next to the stored records of the ones it cannot, page by page',
+      Effect.gen(function* () {
+        const work = makeGroup();
+        // The group as it was before a deploy: it had one more job type, and clicks had a numeric id.
+        const Legacy = JobType.define({ name: 'legacy', payload: Schema.String });
+        const OldClick = JobType.define({ name: 'click-check', payload: Schema.Struct({ clickId: Schema.Number }) });
+        const old = JobQueue.group({ name: work.name, jobs: [Legacy, OldClick] });
+        yield* work.dispatch(Tick, undefined, { jobId: '1', priority: 0 });
+        yield* old.dispatch(Legacy, 'gone', { jobId: '2', priority: 0 });
+        yield* work.dispatch(ClickCheck, { clickId: 'c' }, { jobId: '3', priority: 0 });
+        yield* old.dispatch(OldClick, { clickId: 7 }, { jobId: '4', priority: 0 });
+        yield* work.dispatch(Tick, undefined, { jobId: '5', priority: 0 });
+
+        const all = yield* work.getJobs(JobState.WAITING);
+        expect(all.jobs.map((job) => [job.id, job.name])).toEqual([
+          ['1', 'tick'],
+          ['3', 'click-check'],
+          ['5', 'tick'],
+        ]);
+        expect(all.unreadable.map(({ record }) => [record.id, record.data])).toEqual([
+          ['2', '{"name":"legacy","payload":"gone"}'],
+          ['4', '{"name":"click-check","payload":{"clickId":7}}'],
+        ]);
+        expect(all.unreadable.map(({ error }) => error._tag)).toEqual(['SchemaError', 'SchemaError']);
+
+        const pages = yield* Effect.forEach([0, 2, 4, 6], (offset) =>
+          Effect.map(work.getJobs(JobState.WAITING, { offset, limit: 2 }), ({ jobs, unreadable }) => [
+            jobs.map((job) => job.id),
+            unreadable.map(({ record }) => record.id),
+          ]),
+        );
+        expect(pages).toEqual([
+          [['1'], ['2']],
+          [['3'], ['4']],
+          [['5'], []],
+          [[], []],
+        ]);
+        expect((yield* Effect.flip(work.getJob('2')))._tag).toBe('SchemaError');
       }),
     );
 

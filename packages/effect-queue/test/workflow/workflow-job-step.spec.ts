@@ -94,7 +94,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         yield* app.run(awaitResult(Order.poll(id), 'Suspended'));
         // No worker yet: the engine holds only the job that waits for the step's.
         yield* settled(engine, { ...NO_JOBS, 'waiting-children': 1 });
-        const [job, ...others] = yield* queue.getJobs(JobState.WAITING);
+        const [job, ...others] = (yield* queue.getJobs(JobState.WAITING)).jobs;
         expect(others).toEqual([]);
         expect(job?.payload).toEqual({ item: 'charge', at: AT });
         expect(job?.priority).toBe(3);
@@ -157,7 +157,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         // Tries 3 and 4 are the first job's, 5 and 6 the second's.
         expect(yield* app.run(Order.execute({ id: 'retried' }))).toEqual(['retried@1']);
         expect(yield* items).toEqual(['fails', 'fails', 'fatal', 'retried', 'retried', 'retried', 'retried']);
-        expect((yield* queue.getJobs(JobState.COMPLETED)).map((job) => job.id.split('/').at(-2))).toEqual(['2']);
+        expect((yield* queue.getJobs(JobState.COMPLETED)).jobs.map((job) => job.id.split('/').at(-2))).toEqual(['2']);
       }));
 
     test('fails when the job is removed before it has finished', (engine) =>
@@ -171,7 +171,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         );
         const id = yield* app.run(Order.execute({ id: 'a' }, { discard: true }));
         yield* app.run(awaitResult(Order.poll(id), 'Suspended'));
-        const [job] = yield* queue.getJobs(JobState.WAITING);
+        const [job] = (yield* queue.getJobs(JobState.WAITING)).jobs;
         expect(yield* queue.remove(job?.id ?? '')).toBe('removed');
         const error = yield* Effect.flip(app.run(Order.execute({ id: 'a' })));
         expect(error).toMatchObject({ _tag: 'JobStepError', queue: queue.name, jobId: job?.id });
@@ -202,7 +202,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         );
         const id = yield* app.run(Order.execute({ id: 'a' }, { discard: true }));
         yield* app.run(awaitResult(Order.poll(id), 'Suspended'));
-        expect((yield* Work.getJobs(JobState.WAITING))[0]).toMatchObject({ name: 'charge', priority: 7 });
+        expect((yield* Work.getJobs(JobState.WAITING)).jobs[0]).toMatchObject({ name: 'charge', priority: 7 });
         yield* JobWorker.runGroup(
           Work,
           {

@@ -6,6 +6,7 @@ import type {
   GroupDispatchItem,
   GroupJob,
   JobCounts,
+  JobPage,
   JobQueueGroup,
   JobState,
   QueueBackend,
@@ -32,10 +33,11 @@ export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>,
   /** Adds many jobs in one atomic call. */
   readonly dispatchMany: (items: ReadonlyArray<GroupDispatchItem<T>>) => Promise<ReadonlyArray<AddResult>>;
   readonly getJob: (id: string) => Promise<GroupJob<T> | undefined>;
+  /** Reads a page of jobs. The ones whose payload or result no longer decodes are in `unreadable`. */
   readonly getJobs: (
     state: JobState,
     page?: { readonly offset?: number; readonly limit?: number },
-  ) => Promise<ReadonlyArray<GroupJob<T>>>;
+  ) => Promise<JobPage<GroupJob<T>>>;
   readonly getCounts: () => Promise<JobCounts>;
   readonly pause: () => Promise<void>;
   readonly resume: () => Promise<void>;

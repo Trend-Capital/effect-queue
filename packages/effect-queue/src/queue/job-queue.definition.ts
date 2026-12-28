@@ -21,6 +21,7 @@ import type {
   Job,
   JobCounts,
   JobDefaults,
+  JobPage,
   JobRecord,
   JobState,
   QueueEvent,
@@ -87,6 +88,7 @@ export type JobQueue<P extends Schema.Constraint, R extends Schema.Constraint> =
     options?: DispatchOptions,
   ) => Effect.Effect<PreparedJob, Schema.SchemaError | InvalidJobOptionsError, P['EncodingServices']>;
 
+  /** Reads one job. Fails with a SchemaError for a job that the schemas cannot decode. */
   readonly getJob: (
     id: string,
   ) => Effect.Effect<
@@ -95,12 +97,16 @@ export type JobQueue<P extends Schema.Constraint, R extends Schema.Constraint> =
     QueueBackend | P['DecodingServices'] | R['DecodingServices']
   >;
 
+  /**
+   * Reads a page of the jobs in a state, of up to `limit` jobs (100 by default). Jobs that the schemas cannot decode
+   * are in the page's `unreadable`, and count for `offset` and `limit` like the others.
+   */
   readonly getJobs: (
     state: JobState,
     page?: { readonly offset?: number; readonly limit?: number },
   ) => Effect.Effect<
-    ReadonlyArray<Job<P['Type'], R['Type']>>,
-    QueueBackendError | Schema.SchemaError,
+    JobPage<Job<P['Type'], R['Type']>>,
+    QueueBackendError,
     QueueBackend | P['DecodingServices'] | R['DecodingServices']
   >;
 
@@ -268,7 +274,12 @@ function make<P extends Schema.Constraint, R extends Schema.Constraint = typeof 
           offset: Math.max(0, Math.floor(page?.offset ?? 0)),
           limit: Math.max(0, Math.floor(page?.limit ?? 100)),
         }),
-      ).pipe(Effect.flatMap((records) => Effect.forEach(records, decodeJob))),
+      ).pipe(
+        Effect.flatMap((records) =>
+          Effect.partition(records, (record) => Effect.mapError(decodeJob(record), (error) => ({ record, error }))),
+        ),
+        Effect.map(([jobs, unreadable]) => ({ jobs, unreadable })),
+      ),
     getCounts: () => withBackend((backend) => backend.getCounts(name)),
     pause: () => withBackend((backend) => backend.pause(name)),
     resume: () => withBackend((backend) => backend.resume(name)),
@@ -383,8 +394,8 @@ export type JobQueueGroup<T extends AnyJobType> = Pick<
     state: JobState,
     page?: { readonly offset?: number; readonly limit?: number },
   ) => Effect.Effect<
-    ReadonlyArray<GroupJob<T>>,
-    QueueBackendError | Schema.SchemaError,
+    JobPage<GroupJob<T>>,
+    QueueBackendError,
     QueueBackend | T['payload']['DecodingServices'] | T['result']['DecodingServices']
   >;
 };
@@ -473,7 +484,8 @@ export function group<const Jobs extends ReadonlyArray<AnyJobType>>(config: {
     dispatch: (type, payload, options) => producer(type).dispatch(payload, options),
     dispatchMany: (items) => queue.dispatchMany(items.map(toItem)),
     getJob: (id) => Effect.map(queue.getJob(id), Option.map(toGroupJob)),
-    getJobs: (state, page) => Effect.map(queue.getJobs(state, page), (jobs) => jobs.map(toGroupJob)),
+    getJobs: (state, page) =>
+      Effect.map(queue.getJobs(state, page), ({ jobs, unreadable }) => ({ jobs: jobs.map(toGroupJob), unreadable })),
   };
 }
 

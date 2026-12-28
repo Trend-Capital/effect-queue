@@ -73,7 +73,7 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
           Effect.forkScoped,
         );
         yield* Effect.sleep('200 millis');
-        const [job, ...rest] = yield* queue.getJobs(JobState.DELAYED);
+        const [job, ...rest] = (yield* queue.getJobs(JobState.DELAYED)).jobs;
         expect(rest).toHaveLength(0);
         const firesAt = new Date(Number(job?.id.slice('nightly:'.length)));
         expect(firesAt.getUTCHours()).toBe(3);
@@ -176,7 +176,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
       Effect.gen(function* () {
         const queue = makeQueue();
         const options = { id: 'nightly', cron: '0 3 * * *', payload: { scheduledFor: 'tonight' } } as const;
-        const delayedIds = Effect.map(queue.getJobs(JobState.DELAYED), (jobs) => jobs.map((job) => job.id));
+        const delayedIds = Effect.map(queue.getJobs(JobState.DELAYED), ({ jobs }) => jobs.map((job) => job.id));
 
         const scope = yield* Scope.make();
         yield* JobScheduler.run(queue, options).pipe(Effect.forkIn(scope));

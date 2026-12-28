@@ -54,7 +54,8 @@ const program = Effect.gen(function* () {
   );
 
   for (const state of [JobState.COMPLETED, JobState.FAILED]) {
-    for (const job of yield* EmailQueue.getJobs(state)) {
+    const page = yield* EmailQueue.getJobs(state);
+    for (const job of page.jobs) {
       yield* Effect.log(
         `${job.state}: ${job.payload.to} after ${job.attemptsStarted} claim(s), ${job.attemptsMade} attempt(s)`,
         job.result ?? job.failedReason,

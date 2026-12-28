@@ -60,8 +60,8 @@ function awaitRuns(runs: ReadonlyArray<string>, count: number) {
 
 function pendingRunIds(queue: ReportQueue) {
   return Effect.gen(function* () {
-    const delayed = yield* queue.getJobs(JobState.DELAYED);
-    const waiting = yield* queue.getJobs(JobState.WAITING);
+    const { jobs: delayed } = yield* queue.getJobs(JobState.DELAYED);
+    const { jobs: waiting } = yield* queue.getJobs(JobState.WAITING);
     return [...waiting, ...delayed].map((job) => job.id);
   });
 }
@@ -90,7 +90,7 @@ describe('JobScheduler on memory with TestClock', () => {
       yield* JobScheduler.run(queue, { id: 'tick', every: '1 minute', payload: scheduledFor }).pipe(Effect.forkScoped);
       yield* Effect.yieldNow;
       for (let minute = 0; minute < 10; minute++) {
-        const [next, ...rest] = yield* queue.getJobs(JobState.DELAYED);
+        const [next, ...rest] = (yield* queue.getJobs(JobState.DELAYED)).jobs;
         expect(rest).toEqual([]);
         expect(next?.id).toBe(`tick:${(minute + 1) * MINUTE}`);
         expect(next?.processAt).toBe((minute + 1) * MINUTE);
@@ -213,7 +213,7 @@ describe('JobScheduler on memory with TestClock', () => {
         Effect.forkScoped,
       );
       yield* TestClock.adjust('3 minutes');
-      const completed = yield* queue.getJobs(JobState.COMPLETED);
+      const { jobs: completed } = yield* queue.getJobs(JobState.COMPLETED);
       expect(completed.map((job) => job.payload.scheduledFor)).toEqual(['always', 'always', 'always']);
     }),
   );
@@ -229,7 +229,7 @@ describe('JobScheduler on memory with TestClock', () => {
         options: { attempts: 7, priority: 3, backoff: { type: 'fixed', delay: 5 }, removeOnFail: { count: 2 } },
       }).pipe(Effect.forkScoped);
       yield* Effect.yieldNow;
-      const [job] = yield* queue.getJobs(JobState.DELAYED);
+      const [job] = (yield* queue.getJobs(JobState.DELAYED)).jobs;
       expect(job?.priority).toBe(3);
       expect(job?.options).toEqual({
         attempts: 7,

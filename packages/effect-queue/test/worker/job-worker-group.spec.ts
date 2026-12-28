@@ -195,7 +195,8 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           options: { attempts: 5 },
         }).pipe(Effect.forkScoped);
         yield* JobWorker.runGroup(work, { 'lead-process': sell, 'click-check': check }, FAST).pipe(Effect.forkScoped);
-        const [job] = yield* eventually(work.getJobs(JobState.COMPLETED), (jobs) => jobs.length >= 2);
+        const { jobs } = yield* eventually(work.getJobs(JobState.COMPLETED), (page) => page.jobs.length >= 2);
+        const [job] = jobs;
         expect(job?.name).toBe('click-check');
         expect(job?.payload).toEqual({ clickId: 'cron' });
         expect(job?.options.attempts).toBe(5);

@@ -153,7 +153,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         expect(new Set(results.map((result) => result.id)).size).toBe(300);
         expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, waiting: 300 });
 
-        const waiting = yield* queue.getJobs(JobState.WAITING, { limit: 300 });
+        const { jobs: waiting } = yield* queue.getJobs(JobState.WAITING, { limit: 300 });
         expect(waiting.map((job) => job.payload.n)).toEqual(Array.from({ length: 300 }, (_, n) => n));
         expect(waiting.map((job) => job.id)).toEqual(results.map((result) => result.id));
       }),
@@ -216,7 +216,7 @@ describe('JobQueue controls', () => {
       Effect.gen(function* () {
         const queue = makeQueue();
         expect(yield* queue.getJob('missing')).toEqual(Option.none());
-        expect(yield* queue.getJobs(JobState.WAITING)).toEqual([]);
+        expect((yield* queue.getJobs(JobState.WAITING)).jobs).toEqual([]);
         expect(yield* queue.getCounts()).toEqual(NO_JOBS);
       }),
     ),
@@ -257,18 +257,18 @@ describe('JobQueue controls', () => {
           failed: 1,
         });
         for (const state of Object.values(JobState)) {
-          const [job, ...rest] = yield* queue.getJobs(state);
+          const [job, ...rest] = (yield* queue.getJobs(state)).jobs;
           expect(rest).toEqual([]);
           expect(job?.id).toBe(state);
           expect(job?.state).toBe(state);
           expect(typeof job?.payload.n).toBe('number');
           expect(job !== undefined && 'data' in job).toBe(false);
         }
-        const [completed] = yield* queue.getJobs(JobState.COMPLETED);
+        const [completed] = (yield* queue.getJobs(JobState.COMPLETED)).jobs;
         expect(completed?.result).toBe(2);
         expect(completed?.attemptsMade).toBe(1);
         expect(completed?.finishedAt).toBeGreaterThan(0);
-        const [failed] = yield* queue.getJobs(JobState.FAILED);
+        const [failed] = (yield* queue.getJobs(JobState.FAILED)).jobs;
         expect(failed?.failedReason).toBe('boom');
         expect(failed?.result).toBeUndefined();
       }),
@@ -281,12 +281,12 @@ describe('JobQueue controls', () => {
       Effect.gen(function* () {
         const queue = makeQueue();
         yield* queue.dispatchMany(Array.from({ length: 105 }, (_, n) => ({ payload: { n } })));
-        expect(yield* queue.getJobs(JobState.WAITING)).toHaveLength(100);
-        expect(yield* queue.getJobs(JobState.WAITING, {})).toHaveLength(100);
-        expect(yield* queue.getJobs(JobState.WAITING, { offset: 100 })).toHaveLength(5);
-        expect(yield* queue.getJobs(JobState.WAITING, { limit: 500 })).toHaveLength(105);
-        expect(yield* queue.getJobs(JobState.WAITING, { offset: 105 })).toEqual([]);
-        expect(yield* queue.getJobs(JobState.WAITING, { offset: 5_000, limit: 10 })).toEqual([]);
+        expect((yield* queue.getJobs(JobState.WAITING)).jobs).toHaveLength(100);
+        expect((yield* queue.getJobs(JobState.WAITING, {})).jobs).toHaveLength(100);
+        expect((yield* queue.getJobs(JobState.WAITING, { offset: 100 })).jobs).toHaveLength(5);
+        expect((yield* queue.getJobs(JobState.WAITING, { limit: 500 })).jobs).toHaveLength(105);
+        expect((yield* queue.getJobs(JobState.WAITING, { offset: 105 })).jobs).toEqual([]);
+        expect((yield* queue.getJobs(JobState.WAITING, { offset: 5_000, limit: 10 })).jobs).toEqual([]);
       }),
     ),
   );
@@ -298,7 +298,9 @@ describe('JobQueue controls', () => {
         const queue = makeQueue();
         yield* queue.dispatchMany(Array.from({ length: 5 }, (_, n) => ({ payload: { n } })));
         const page = (offset: number, limit: number) =>
-          Effect.map(queue.getJobs(JobState.WAITING, { offset, limit }), (jobs) => jobs.map((job) => job.payload.n));
+          Effect.map(queue.getJobs(JobState.WAITING, { offset, limit }), ({ jobs }) =>
+            jobs.map((job) => job.payload.n),
+          );
         expect(yield* page(0, 2)).toEqual([0, 1]);
         expect(yield* page(3, 10)).toEqual([3, 4]);
         expect(yield* page(-3, 2)).toEqual([0, 1]);

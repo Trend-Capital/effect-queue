@@ -95,7 +95,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           const flow = node(parent, 'p', { children: [node(child, 'a'), node(child, 'b')] });
           expect(yield* JobFlow.dispatch(flow)).toEqual({ id: 'p', isDuplicate: false });
           expect(yield* parent.getCounts()).toEqual({ ...NO_JOBS, 'waiting-children': 1 });
-          expect((yield* parent.getJobs(JobState.WAITING_CHILDREN)).map((job) => job.id)).toEqual(['p']);
+          expect((yield* parent.getJobs(JobState.WAITING_CHILDREN)).jobs.map((job) => job.id)).toEqual(['p']);
           expect(yield* claimAll(parent)).toEqual([]);
 
           expect(yield* claimAll(child)).toEqual(['a', 'b']);
@@ -167,7 +167,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           );
           yield* JobFlow.dispatch(node(parent, 'low', { options: { priority: 9 }, children: [node(child, 'b')] }));
           yield* JobFlow.dispatch(node(parent, 'high', { options: { priority: 1 }, children: [node(child, 'c')] }));
-          expect((yield* parent.getJobs(JobState.WAITING_CHILDREN)).map((job) => job.id)).toEqual([
+          expect((yield* parent.getJobs(JobState.WAITING_CHILDREN)).jobs.map((job) => job.id)).toEqual([
             'later',
             'high',
             'low',
@@ -501,7 +501,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             Effect.forEach(queues, (queue) =>
               Effect.forEach(Object.values(JobState), (state) => queue.getJobs(state, { limit: 1_000 })),
             ),
-            (jobs) => jobs.flat(2).map((job) => job.id),
+            (pages) => pages.flat().flatMap(({ jobs }) => jobs.map((job) => job.id)),
           );
           const step = Effect.gen(function* () {
             const queue = pick(queues);
@@ -523,7 +523,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           const disagreements: Array<string> = [];
           for (const queue of queues) {
             for (const state of Object.values(JobState)) {
-              for (const job of yield* queue.getJobs(state, { limit: 1_000 })) {
+              for (const job of (yield* queue.getJobs(state, { limit: 1_000 })).jobs) {
                 const records = yield* backend.getChildren(queue.name, job.id);
                 for (const record of records) {
                   const found = yield* backend.getJob(record.queue, record.id);
@@ -589,7 +589,7 @@ describe('JobFlow', () => {
           children: [1, 2].map((size) => JobFlow.job(work.producer(Resize), size)),
         }),
       );
-      const waiting = yield* work.getJobs(JobState.WAITING);
+      const { jobs: waiting } = yield* work.getJobs(JobState.WAITING);
       expect(waiting.map((job) => [job.name, job.payload, job.priority])).toEqual([
         ['resize', 1, 7],
         ['resize', 2, 7],

@@ -72,7 +72,7 @@ describe('JobQueue schemas', () => {
         expect(job.payload).toEqual(ORDER);
         expect(job.payload.placedAt).toBeInstanceOf(Date);
         expect(job.payload.lines[1]?.priceInCents).toBe(9_007_199_254_740_993n);
-        const [listed] = yield* queue.getJobs(JobState.WAITING);
+        const [listed] = (yield* queue.getJobs(JobState.WAITING)).jobs;
         expect(listed?.payload).toEqual(ORDER);
       }),
     ),
@@ -255,7 +255,7 @@ describe('JobQueue schemas', () => {
   );
 
   it.live(
-    'fails getJob and getJobs with SchemaError when a stored payload no longer decodes',
+    'fails getJob with SchemaError when a stored payload no longer decodes',
     onMemory(
       Effect.gen(function* () {
         const queue = makeOrderQueue();
@@ -267,7 +267,6 @@ describe('JobQueue schemas', () => {
         ]);
         expect(Schema.isSchemaError(yield* Effect.flip(queue.getJob('old-shape')))).toBe(true);
         expect(Schema.isSchemaError(yield* Effect.flip(queue.getJob('not-json')))).toBe(true);
-        expect(Schema.isSchemaError(yield* Effect.flip(queue.getJobs(JobState.WAITING)))).toBe(true);
         // The jobs are still there for a definition that can read them, and counting never decodes.
         expect((yield* queue.getCounts()).waiting).toBe(2);
         expect(Option.isSome(yield* backend.getJob(queue.name, 'old-shape'))).toBe(true);
@@ -276,7 +275,7 @@ describe('JobQueue schemas', () => {
   );
 
   it.live(
-    'fails getJob with SchemaError when a stored result no longer decodes',
+    'fails getJob with SchemaError when a stored result no longer decodes, and lists the job as unreadable',
     onMemory(
       Effect.gen(function* () {
         const queue = makeOrderQueue();
@@ -285,6 +284,10 @@ describe('JobQueue schemas', () => {
         yield* backend.claim(queue.name, { token: 'manual', lockMs: 5_000 });
         yield* backend.complete(queue.name, { id, token: 'manual', result: '{"number":7}', retention: false });
         expect(Schema.isSchemaError(yield* Effect.flip(queue.getJob(id)))).toBe(true);
+        const page = yield* queue.getJobs(JobState.COMPLETED);
+        expect(page.jobs).toEqual([]);
+        expect(page.unreadable.map(({ record }) => [record.id, record.result])).toEqual([[id, '{"number":7}']]);
+        expect(page.unreadable[0]?.error.message).toContain('Expected string');
       }),
     ),
   );
@@ -370,7 +373,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             expect(seen).toContainEqual(order);
             expect(seen).toContainEqual(EDGE_ORDER);
 
-            const completed = yield* queue.getJobs(JobState.COMPLETED);
+            const { jobs: completed } = yield* queue.getJobs(JobState.COMPLETED);
             expect(completed.map((listed) => listed.payload.id).sort()).toEqual([0, 42]);
           }),
         );

@@ -204,7 +204,8 @@ const Worker = JobWorker.layerGroup(
 - Metrics carry the type's name as `job`, except the count of stalled jobs; logs and spans carry it as `jobName`.
 - A worker puts back a job whose type it does not know for 5 seconds, without counting an attempt, and logs a warning.
   So during a rolling deploy an old worker does not fail a new type's jobs. A type that no worker handles any more is
-  put back until its jobs are removed. `getJob` and `getJobs` do fail on a job of an unknown type.
+  put back until its jobs are removed. `getJob` fails on such a job, and `getJobs` lists it as
+  [unreadable](#inspect-and-control).
 - The name is stored inside the job's payload, so a group and a plain queue cannot share a queue name.
 - Sandboxed handlers do not support groups yet.
 
@@ -282,7 +283,7 @@ The sandbox behaves like an inline handler:
 
 ```ts
 yield* EmailQueue.getJob(id); // Option<Job>: decoded payload and result, state, attempts, timestamps, progress
-yield* EmailQueue.getJobs(JobState.FAILED, { offset: 0, limit: 50 });
+yield* EmailQueue.getJobs(JobState.FAILED, { offset: 0, limit: 50 }); // { jobs, unreadable }
 yield* EmailQueue.getCounts(); // { waiting, delayed, active, completed, failed, 'waiting-children' }
 yield* EmailQueue.retryJob(id); // failed -> waiting, attempts reset
 yield* EmailQueue.remove(id); // any state but active
@@ -290,6 +291,9 @@ yield* EmailQueue.pause(); // and resume(), isPaused()
 yield* EmailQueue.events().pipe(Stream.runForEach(Effect.log)); // added, active, progress, completed, failed, ...
 ```
 
+- A stored job can stop matching its schemas: its payload schema changed, or its job type left the group. `getJobs`
+  returns such jobs in `unreadable`, each with its stored `record` (`data` is the raw payload) and the `error`. They
+  count for `offset` and `limit`. `getJob` fails with that `SchemaError`.
 - `getJobs` order: waiting (and waiting-children) in the order jobs will be claimed, delayed by due time, active by
   claim time (oldest first), completed and failed newest first. Every backend returns the same order.
 - `failedReason` is the reason of the job's latest failed or released attempt. It stays on a job that later completes,

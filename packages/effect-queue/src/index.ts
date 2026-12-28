@@ -59,9 +59,11 @@ export type {
   Job,
   JobCounts,
   JobDefaults,
+  JobPage,
   JobRecord,
   JobReference,
   QueueEvent,
   Retention,
   StoredJobOptions,
+  UnreadableJob,
 } from './job/job.type.ts';

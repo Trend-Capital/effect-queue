@@ -53,7 +53,7 @@ function finishMany(queue: TaskQueue, outcome: Outcome, count: number) {
 }
 
 function idsIn(queue: TaskQueue, state: JobState) {
-  return Effect.map(queue.getJobs(state), (jobs) => jobs.map((job) => job.id));
+  return Effect.map(queue.getJobs(state), ({ jobs }) => jobs.map((job) => job.id));
 }
 
 for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {

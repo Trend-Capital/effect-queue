@@ -59,7 +59,7 @@ function retry(queue: TextQueue, id: string, delayMs = 0) {
 }
 
 function payloads(queue: TextQueue, state: JobState) {
-  return Effect.map(queue.getJobs(state), (jobs) => jobs.map((job) => job.payload));
+  return Effect.map(queue.getJobs(state), ({ jobs }) => jobs.map((job) => job.payload));
 }
 
 for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {

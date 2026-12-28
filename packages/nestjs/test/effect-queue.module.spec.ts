@@ -275,6 +275,23 @@ describe('EffectQueueModule', () => {
     expect(await queue.getDeduplicationJob('lead-1')).toBeUndefined();
   });
 
+  it('lists the jobs it can read, and the ones it cannot with their stored data', async () => {
+    const work = makeWork();
+    const { app, queueOf } = await startApp({ imports: [EffectQueueModule.forFeature([work])] });
+    const queue = queueOf(work);
+    const { id } = await queue.dispatch(ClickCheck, { clickId: 'c' });
+    // A job of a type that the group no longer has.
+    const Legacy = JobType.define({ name: 'legacy', payload: Schema.String });
+    const old = JobQueue.group({ name: work.name, jobs: [Legacy] });
+    await app.get(FlowService, { strict: false }).dispatch(JobFlow.job(old.producer(Legacy), 'gone'));
+
+    const { jobs, unreadable } = await queue.getJobs(JobState.WAITING);
+    expect(jobs).toMatchObject([{ id, name: 'click-check', payload: { clickId: 'c' } }]);
+    expect(unreadable).toMatchObject([
+      { record: { data: '{"name":"legacy","payload":"gone"}' }, error: { _tag: 'SchemaError' } },
+    ]);
+  });
+
   it('dispatches a flow with the injected FlowService, and reads the results of its children', async () => {
     const work = makeWork();
     const { app, queueOf } = await startApp({ imports: [EffectQueueModule.forFeature([work]), workerOf(work)] });

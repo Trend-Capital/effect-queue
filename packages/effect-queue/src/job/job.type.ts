@@ -1,4 +1,4 @@
-import type { Duration } from 'effect';
+import type { Duration, Schema } from 'effect';
 
 export enum JobState {
   WAITING = 'waiting',
@@ -116,6 +116,19 @@ export type Job<Payload, Result> = Omit<JobRecord, 'data' | 'result' | 'progress
   readonly payload: Payload;
   readonly result: Result | undefined;
   readonly progress: unknown;
+};
+
+/** A stored job that the queue's schemas cannot decode, such as one from before a change of the payload schema. */
+export type UnreadableJob = {
+  /** The job as stored. `data` and `result` are the encoded payload and result. */
+  readonly record: JobRecord;
+  readonly error: Schema.SchemaError;
+};
+
+/** A page of jobs. Both lists are in the page's order, and together they hold every job of the page. */
+export type JobPage<ReadableJob> = {
+  readonly jobs: ReadonlyArray<ReadableJob>;
+  readonly unreadable: ReadonlyArray<UnreadableJob>;
 };
 
 export type JobCounts = Readonly<Record<JobState, number>>;

@@ -1,6 +1,7 @@
-import { Cause, Data, Duration, Effect, Layer, Option, Queue, Schema, Stream } from 'effect';
+import { Cause, Data, Deferred, Duration, Effect, Exit, Latch, Layer, Option, Queue, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
 import { Rpc, RpcClient, RpcGroup, RpcServer } from 'effect/rpc';
+import type { RpcMessage } from 'effect/rpc';
 import { Worker } from 'effect/workers';
 import type { WorkerError, WorkerRunner } from 'effect/workers';
 import type { QueueBackend } from '../backend/queue-backend.service.ts';
@@ -11,6 +12,9 @@ import type { JobRecord } from '../job/job.type.ts';
 import type { JobQueue } from '../queue/job-queue.definition.ts';
 import * as JobWorker from '../worker/job.worker.ts';
 import type { JobContext, JobHandler, JobWorkerOptions } from '../worker/job.worker.ts';
+
+/** The pause before a killed thread is replaced, so that a shutdown that killed it does not start another one. */
+const RESPAWN_DELAY = Duration.millis(100);
 
 /** A sandboxed handler failed with an ordinary error, or its worker thread crashed. The job is retried. */
 export class SandboxError extends Data.TaggedError('SandboxError')<{
@@ -51,13 +55,147 @@ export type SandboxOptions = {
 /**
  * A pool of sandbox threads for `handler`. Provide the platform's worker layer:
  * `BunWorker.layer((id) => new globalThis.Worker(url))` or `NodeWorker.layer((id) => new NodeWorkerThreads.Worker(url))`.
+ *
+ * A thread whose job is interrupted has Effect's `Worker.CloseTimeout` (5 seconds by default) to end the handler and
+ * its finalizers. After that it is killed and replaced, so a handler that never yields cannot keep its thread.
  */
 export function layerPool(
   options: SandboxOptions,
 ): Layer.Layer<RpcClient.Protocol, WorkerError.WorkerError, Worker.WorkerPlatform | Worker.Spawner> {
   return RpcClient.layerProtocolWorker({ size: options.size, concurrency: 1 }).pipe(
+    Layer.provide(
+      Layer.effect(
+        Worker.WorkerPlatform,
+        Effect.gen(function* () {
+          return killingStuck(yield* Worker.WorkerPlatform, yield* Worker.CloseTimeout);
+        }),
+      ),
+    ),
     Layer.provide(Layer.effect(Worker.Spawner, Effect.map(Effect.service(Worker.Spawner), reportingExits))),
   );
+}
+
+/**
+ * Makes a thread's `send` of a job last until the thread has ended that job, and kills the thread if it does not do so
+ * within `grace` of being interrupted. Effect's pool gives the thread to the next job once `send` returns, and by
+ * itself it would do that as soon as the interrupt is sent, whether or not the handler reacts.
+ *
+ * A killed thread is restarted here. The pool restarts one that crashed, but only after a second, which the next job
+ * would spend waiting, with its timeout running.
+ */
+function killingStuck(
+  platform: Worker.WorkerPlatform['Service'],
+  grace: Duration.Duration,
+): Worker.WorkerPlatform['Service'] {
+  return {
+    spawn: <O, I>(id: number) =>
+      Effect.gen(function* () {
+        const spawn = yield* Worker.Spawner;
+        let thread: unknown;
+        const worker = yield* platform.spawn<O, I | RpcMessage.InterruptEncoded>(id).pipe(
+          Effect.provideService(Worker.Spawner, (workerId) => {
+            thread = spawn(workerId);
+            return thread;
+          }),
+        );
+        const ready = Latch.makeUnsafe();
+        const killed = Latch.makeUnsafe();
+        // The pool gives a thread one job at a time.
+        let job: { readonly requestId: string | number; readonly ended: Deferred.Deferred<void> } | undefined;
+
+        const interrupt = (requestId: string | number, ended: Deferred.Deferred<void>) =>
+          Effect.gen(function* () {
+            yield* Effect.ignore(worker.send({ _tag: 'Interrupt', requestId }));
+            const isEnded = Option.isSome(yield* Effect.timeoutOption(Deferred.await(ended), grace));
+            if (!isEnded) {
+              yield* Effect.logWarning(
+                `Killing a sandbox thread that did not end its job within ${Duration.format(grace)} of being interrupted`,
+              );
+              kill(thread);
+              yield* killed.open;
+              yield* Deferred.await(ended);
+            }
+          });
+
+        const sendJob = (requestId: string | number, send: Effect.Effect<void, WorkerError.WorkerError>) =>
+          Effect.suspend(() => {
+            const ended = Deferred.makeUnsafe<void>();
+            job = { requestId, ended };
+            let isSent = false;
+            // Until the thread is ready nothing is sent, so a job taken away before then never starts.
+            return Effect.raceFirst(ready.await, Deferred.await(ended)).pipe(
+              Effect.andThen(
+                Effect.suspend(() => {
+                  isSent = !Deferred.isDoneUnsafe(ended);
+                  return isSent ? send : Effect.void;
+                }),
+              ),
+              Effect.andThen(Deferred.await(ended)),
+              Effect.onInterrupt(() => (isSent ? interrupt(requestId, ended) : Effect.void)),
+            );
+          });
+
+        return {
+          send: (message: I, transfers?: ReadonlyArray<unknown>) => {
+            const request = message as RpcMessage.FromClientEncoded;
+            const send = worker.send(message, transfers);
+            return request._tag === 'Request' ? sendJob(request.id, send) : send;
+          },
+          run: <A, E, R>(
+            handle: (message: O) => Effect.Effect<A, E, R>,
+            options?: { readonly onSpawn?: Effect.Effect<void> | undefined },
+          ) => {
+            const untilExit = worker
+              .run(
+                (message) => {
+                  const response = message as RpcMessage.FromServerEncoded;
+                  if (
+                    response._tag === 'Defect' ||
+                    (response._tag === 'Exit' && response.requestId === job?.requestId)
+                  ) {
+                    endJob();
+                  }
+                  return handle(message);
+                },
+                { onSpawn: Effect.andThen(options?.onSpawn ?? Effect.void, ready.open) },
+              )
+              .pipe(
+                Effect.onExit(() =>
+                  Effect.sync(() => {
+                    ready.closeUnsafe();
+                    endJob();
+                  }),
+                ),
+              );
+            // Bun reports no error for a thread that was terminated, so a kill is awaited by itself.
+            return Effect.raceFirst(untilExit, killed.await).pipe(
+              Effect.andThen(killed.close),
+              Effect.andThen(Effect.sleep(RESPAWN_DELAY)),
+              Effect.forever,
+            );
+          },
+        };
+
+        function endJob() {
+          if (job !== undefined) {
+            Deferred.doneUnsafe(job.ended, Exit.void);
+          }
+        }
+      }),
+  };
+}
+
+/** Ends a web-style worker, a Node thread or a child process, whatever it is doing. */
+function kill(thread: unknown): void {
+  const { terminate, kill: signal } = thread as {
+    readonly terminate?: () => unknown;
+    readonly kill?: (signal: string) => unknown;
+  };
+  if (terminate === undefined) {
+    signal?.call(thread, 'SIGKILL');
+  } else {
+    void terminate.call(thread);
+  }
 }
 
 /**

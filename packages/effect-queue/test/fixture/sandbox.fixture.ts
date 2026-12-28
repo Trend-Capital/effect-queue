@@ -26,6 +26,8 @@ export const TaskResult = Schema.Struct({
   /** Whether the handler saw `data.at` as a Date, not as its stored string. */
   isDateDecoded: Schema.optional(Schema.Boolean),
   greeting: Schema.optional(Schema.String),
+  /** How many `cleanup` tasks this sandbox has cleaned up after. */
+  cleanups: Schema.optional(Schema.Number),
 });
 
 /** The environment variable the `env` task reads back. */
@@ -33,6 +35,8 @@ export const GREETING_VARIABLE = 'EQ_SANDBOX_GREETING';
 
 /** The schemas are what matter to a sandbox; the name is only used by the parent's worker. */
 export const SANDBOX_QUEUE = JobQueue.define({ name: 'sandbox-task', payload: Task, result: TaskResult });
+
+let cleanups = 0;
 
 /** Behaves according to `kind`, so one entry file can exercise every outcome. */
 export function handleTask({ payload, record, updateProgress }: JobContext<typeof Task.Type>) {
@@ -43,7 +47,7 @@ export function handleTask({ payload, record, updateProgress }: JobContext<typeo
   return Effect.gen(function* () {
     const { isMainThread, threadId } = yield* Effect.promise(async () => await import('node:worker_threads'));
     const startedAt = Date.now();
-    const result = () => ({ pid: process.pid, isMainThread, threadId, startedAt, finishedAt: Date.now() });
+    const result = () => ({ pid: process.pid, isMainThread, threadId, startedAt, finishedAt: Date.now(), cleanups });
     switch (payload.kind) {
       case 'fail':
         return yield* Effect.fail(new Error('task failed in the sandbox'));
@@ -92,6 +96,24 @@ export function handleTask({ payload, record, updateProgress }: JobContext<typeo
         // Says where it runs, then never finishes.
         yield* updateProgress({ pid: process.pid, threadId });
         return yield* Effect.never;
+      case 'spin':
+        // Says where it runs, then never yields again. The sleep lets the progress leave the thread first.
+        yield* updateProgress({ pid: process.pid, threadId });
+        yield* Effect.sleep('20 millis');
+        for (;;) {
+          // Busy for ever.
+        }
+      case 'cleanup':
+        // Hangs, and takes a while to clean up when it is interrupted.
+        yield* updateProgress({ pid: process.pid, threadId });
+        return yield* Effect.onInterrupt(Effect.never, () =>
+          Effect.andThen(
+            Effect.sleep(payload.sleepMs ?? 300),
+            Effect.sync(() => {
+              cleanups++;
+            }),
+          ),
+        );
       case 'exit-clean':
         return process.exit(0);
       case 'exit-error':

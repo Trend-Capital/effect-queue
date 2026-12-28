@@ -1,6 +1,7 @@
 import { NodeWorker } from '@effect/platform-node';
 import { describe, expect, it } from '@effect/vitest';
-import { Effect, Exit, Layer, Option, Scope } from 'effect';
+import { Duration, Effect, Exit, Layer, Option, Scope } from 'effect';
+import { Worker } from 'effect/workers';
 import ChildProcess from 'node:child_process';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
@@ -33,6 +34,17 @@ function awaitLocation(queue: TaskQueue, id: string) {
     (location) => location !== undefined,
     '10 seconds',
   ).pipe(Effect.map((location) => location ?? { pid: 0, threadId: 0 }));
+}
+
+/** Shortens how long an interrupted sandbox has to end its job before it is killed. */
+const SHORT_GRACE = Layer.succeed(Worker.CloseTimeout, Duration.seconds(1));
+
+function isAlive(pid: number): boolean {
+  try {
+    return process.kill(pid, 0);
+  } catch {
+    return false;
+  }
 }
 
 for (const [platformName, platform] of Object.entries(PLATFORMS)) {
@@ -129,6 +141,108 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
           // Well within the timeout: the sandbox was free, not hung or being respawned.
           expect(Date.now() - startedAt).toBeLessThan(400);
         }),
+    );
+
+    it.live(
+      'kills and replaces a sandbox whose handler never yields after the timeout, and later jobs run normally',
+      () => {
+        const queue = makeQueue();
+        return runTest(
+          sandboxLayer(queue, platform, { size: 1, timeout: '1 second' }).pipe(Layer.provide(SHORT_GRACE)),
+          Effect.gen(function* () {
+            const [spinning, ...others] = yield* queue.dispatchMany(
+              ['spin', 'ok', 'ok', 'ok'].map((kind) => ({ payload: { kind }, options: { attempts: 1 } })),
+            );
+            const spun = yield* awaitState(queue, spinning?.id ?? '', JobState.FAILED);
+            expect(spun.failedReason).toContain('timed out');
+            const location = spun.progress as Location;
+
+            for (const { id } of others) {
+              const job = yield* awaitState(queue, id, JobState.COMPLETED);
+              expect(job.attemptsStarted).toBe(1);
+              expect({ pid: job.result?.pid, threadId: job.result?.threadId }).not.toEqual(location);
+            }
+            if (platform.isProcess) {
+              expect(isAlive(location.pid)).toBe(false);
+            }
+          }),
+        );
+      },
+      20_000,
+    );
+
+    // The worker may claim more jobs than the pool has threads, so a job may be waiting for the first free thread.
+    it.live(
+      'leaves the other jobs of the pool alone while it kills a sandbox',
+      () => {
+        const queue = makeQueue();
+        return runTest(
+          sandboxLayer(queue, platform, { size: 2, concurrency: 4, timeout: '1500 millis' }).pipe(
+            Layer.provide(SHORT_GRACE),
+          ),
+          Effect.gen(function* () {
+            const { id: spinning } = yield* queue.dispatch({ kind: 'spin' }, { attempts: 1 });
+            yield* awaitLocation(queue, spinning);
+            // Together they outlast the kill, one after the other on the other thread.
+            const others = yield* queue.dispatchMany(
+              Array.from({ length: 12 }, () => ({ payload: { kind: 'slow', sleepMs: 250 }, options: { attempts: 1 } })),
+            );
+            for (const { id } of others) {
+              yield* awaitState(queue, id, JobState.COMPLETED);
+            }
+            yield* awaitState(queue, spinning, JobState.FAILED);
+          }),
+        );
+      },
+      20_000,
+    );
+
+    test(
+      'lets an interrupted handler run its finalizers, and keeps its sandbox',
+      { size: 1, timeout: '1 second' },
+      (queue) =>
+        Effect.gen(function* () {
+          const { id } = yield* queue.dispatch({ kind: 'cleanup', sleepMs: 500 }, { attempts: 1 });
+          const { id: next } = yield* queue.dispatch({ kind: 'ok' });
+          const cleaned = yield* awaitState(queue, id, JobState.FAILED);
+          expect(cleaned.failedReason).toContain('timed out');
+          const job = yield* awaitState(queue, next, JobState.COMPLETED);
+          expect({ pid: job.result?.pid, threadId: job.result?.threadId }).toEqual(cleaned.progress);
+          expect(job.result?.cleanups).toBe(1);
+        }),
+    );
+
+    it.live(
+      'shuts down although a handler never yields, and puts its job back',
+      () => {
+        const queue = makeQueue();
+        const worker = Sandbox.layer(queue, {
+          size: 1,
+          blockTimeout: '200 millis',
+          shutdownTimeout: '300 millis',
+        }).pipe(Layer.provide(platform.layer()), Layer.provide(SHORT_GRACE));
+        return runTest(
+          MemoryBackend.layer,
+          Effect.gen(function* () {
+            const scope = yield* Scope.make();
+            yield* Layer.buildWithScope(worker, scope);
+            const { id } = yield* queue.dispatch({ kind: 'spin' });
+            const { pid } = yield* awaitLocation(queue, id);
+            const startedAt = Date.now();
+            yield* Scope.close(scope, Exit.void);
+            // 300 ms of shutdown timeout and 1 second of grace.
+            expect(Date.now() - startedAt).toBeLessThan(2_300);
+
+            const job = Option.getOrThrow(yield* queue.getJob(id));
+            expect(job.state).toBe(JobState.WAITING);
+            expect(job.attemptsMade).toBe(0);
+            if (platform.isProcess) {
+              expect(isAlive(pid)).toBe(false);
+            }
+          }),
+        );
+      },
+      20_000,
     );
 
     // Bun's own Worker copies the environment the process started with, so a variable set later is not in it.

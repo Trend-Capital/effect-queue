@@ -277,7 +277,10 @@ The sandbox behaves like an inline handler:
 
 - progress, `RetryLaterError` and `UnrecoverableError` cross the boundary;
 - a handler that dies fails only its own job;
-- a thread that crashes or exits (`process.exit`) fails its job's attempt and is replaced, on Bun and Node alike.
+- a thread that crashes or exits (`process.exit`) fails its job's attempt and is replaced, on Bun and Node alike;
+- an interrupted handler (worker `timeout`, lost lock, shutdown) runs its finalizers and keeps its thread. If it has not
+  ended after 5 seconds, because it never yields for example, the thread is killed and replaced. The job is settled only
+  once the handler has ended. Provide Effect's `Worker.CloseTimeout` to `Sandbox.layer` to change the 5 seconds.
 
 ## Inspect and control
 

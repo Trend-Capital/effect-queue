@@ -892,6 +892,41 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(yield* awaitResult(app.run(Child.poll(detachedId)), 'Complete')).toEqual(succeeded('still here'));
         }));
 
+      test('interrupts the children it started inside a race or recorded in a deferred', (engine) =>
+        Effect.gen(function* () {
+          const Outcome = DurableDeferred.make('outcome', { success: Schema.String });
+          const workflows = Layer.mergeAll(
+            Parent.toLayer(({ id }) =>
+              Effect.gen(function* () {
+                yield* Child.execute({ id: `${id}-discarded` }, { discard: true }).pipe(DurableDeferred.into(Outcome));
+                return yield* DurableDeferred.raceAll({
+                  name: 'first',
+                  success: Schema.String,
+                  error: Schema.Never,
+                  effects: [Child.execute({ id: `${id}-raced` }), DurableDeferred.await(ParentReleased)],
+                });
+              }),
+            ),
+            Child.toLayer(() => DurableDeferred.await(Released)),
+          );
+          const app = yield* startProcess(engineLayer(engine, workflows));
+          const executionId = yield* app.run(Parent.execute({ id: 'a' }, { discard: true }));
+          const childIds = [
+            yield* app.run(Child.executionId({ id: 'a-discarded' })),
+            yield* app.run(Child.executionId({ id: 'a-raced' })),
+          ];
+          for (const childId of childIds) {
+            yield* awaitResult(app.run(Child.poll(childId)), 'Suspended');
+          }
+          yield* awaitResult(app.run(Parent.poll(executionId)), 'Suspended');
+
+          yield* app.run(Parent.interrupt(executionId));
+          expect(isInterrupted(yield* awaitResult(app.run(Parent.poll(executionId)), 'Complete'))).toBe(true);
+          for (const childId of childIds) {
+            expect(isInterrupted(yield* awaitResult(app.run(Child.poll(childId)), 'Complete'))).toBe(true);
+          }
+        }));
+
       test('carries the interrupt down to a grandchild', (engine) =>
         Effect.gen(function* () {
           const workflows = Layer.mergeAll(

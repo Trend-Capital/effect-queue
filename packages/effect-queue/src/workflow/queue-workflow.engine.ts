@@ -1029,6 +1029,10 @@ function make(
           // Its replays read that note, so they do not depend on how long the child's own state is kept.
           const caller = isOwnChild ? undefined : options.parent;
           const callerGroup = caller === undefined ? undefined : groupOf(caller.workflow._tag, caller.executionId);
+          const callerRun = callerGroup === undefined ? undefined : localJobs.get(callerGroup)?.run;
+          if (caller !== undefined && callerRun !== undefined && caller !== callerRun.instance) {
+            shareInterrupted(caller, callerRun.instance);
+          }
           const childKey = childKeyOf(group);
           const [noted, callerExecution] =
             callerGroup === undefined ? [] : yield* readStep(callerGroup, childKey, EXECUTION_KEY);
@@ -1384,6 +1388,20 @@ function unlessAbandoned(instance: WorkflowEngine.WorkflowInstance['Service'] | 
         Effect.as(Option.none()),
       ),
     );
+}
+
+/**
+ * Effect interrupts a child when the instance that started it is marked interrupted. Inside `DurableDeferred.into` and
+ * `raceAll` that is a copy of the run's, which the engine marks, so the copy is made to follow it. An activity's instance
+ * has a scope of its own, and is left alone.
+ */
+function shareInterrupted(
+  copy: WorkflowEngine.WorkflowInstance['Service'],
+  instance: WorkflowEngine.WorkflowInstance['Service'],
+): void {
+  if (copy.scope === instance.scope) {
+    Object.defineProperty(copy, 'interrupted', { get: () => instance.interrupted, configurable: true });
+  }
 }
 
 /**

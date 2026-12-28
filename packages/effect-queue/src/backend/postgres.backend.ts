@@ -658,13 +658,14 @@ function makePostgresBackend(
 
   function readEvents(queue: string, cursor: EventCursor): Effect.Effect<ReadonlyArray<EventRow>, SqlError.SqlError> {
     // Only events from transactions older than every running one: none older can still appear, so a cursor that
-    // moves in (xid, id) order never skips an event that commits late.
+    // moves in (xid, id) order never skips an event that commits late. A bare `ORDER BY xid` would sort by the text
+    // that is selected, where 1000 comes before 999.
     return sql<EventRow>`
-      SELECT xid::text AS xid, id, type, job_id, detail, at FROM ${eventTable}
-      WHERE queue = ${queue}
-      AND (xid, id) > (${cursor.xid}::xid8, ${cursor.id}::bigint)
-      AND xid < pg_snapshot_xmin(pg_current_snapshot())
-      ORDER BY xid, id
+      SELECT e.xid::text AS xid, e.id, e.type, e.job_id, e.detail, e.at FROM ${eventTable} AS e
+      WHERE e.queue = ${queue}
+      AND (e.xid, e.id) > (${cursor.xid}::xid8, ${cursor.id}::bigint)
+      AND e.xid < pg_snapshot_xmin(pg_current_snapshot())
+      ORDER BY e.xid, e.id
       LIMIT ${EVENT_BATCH}
     `;
   }
@@ -672,9 +673,9 @@ function makePostgresBackend(
   function latestCursor(queue: string): Effect.Effect<EventCursor, SqlError.SqlError> {
     return Effect.map(
       sql<{ readonly xid: string; readonly id: Int }>`
-        SELECT xid::text AS xid, id FROM ${eventTable}
-        WHERE queue = ${queue} AND xid < pg_snapshot_xmin(pg_current_snapshot())
-        ORDER BY xid DESC, id DESC
+        SELECT e.xid::text AS xid, e.id FROM ${eventTable} AS e
+        WHERE e.queue = ${queue} AND e.xid < pg_snapshot_xmin(pg_current_snapshot())
+        ORDER BY e.xid DESC, e.id DESC
         LIMIT 1
       `,
       ([row]) => (row === undefined ? { xid: '0', id: '0' } : { xid: row.xid, id: String(row.id) }),

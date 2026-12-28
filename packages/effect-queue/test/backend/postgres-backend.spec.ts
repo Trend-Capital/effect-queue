@@ -436,6 +436,30 @@ describe('postgres backend events', () => {
   );
 
   test(
+    'reads events in the numeric order of their transactions, also where the ids gain a digit',
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      const sql = yield* SqlClient.SqlClient;
+      const queue = uniqueQueueName('pg-event');
+      yield* sql`
+        INSERT INTO eq_event (queue, xid, type, job_id, at)
+        SELECT ${queue}, xid::text::xid8, 'added', xid::text, 0 FROM generate_series(901, 1050) AS xid
+      `;
+      // More than one batch, so a cursor that has moved past an event never comes back for it.
+      const replayed = yield* backend
+        .events(queue, { after: '0-0' })
+        .pipe(Stream.take(150), Stream.runCollect, Effect.timeout('5 seconds'));
+      expect(replayed.map((event) => event.jobId)).toEqual(Array.from({ length: 150 }, (_, i) => String(901 + i)));
+
+      const live = yield* backend.events(queue).pipe(Stream.take(1), Stream.runCollect, Effect.forkChild);
+      yield* Effect.sleep('200 millis');
+      yield* backend.add(queue, [newJob('new')]);
+      expect((yield* Fiber.join(live).pipe(Effect.timeout('5 seconds'))).map((event) => event.jobId)).toEqual(['new']);
+      yield* backend.obliterate(queue);
+    }),
+  );
+
+  test(
     'rejects an event id that is not one of its own',
     Effect.gen(function* () {
       const backend = yield* QueueBackend;

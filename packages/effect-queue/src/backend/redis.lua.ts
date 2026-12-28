@@ -1049,26 +1049,28 @@ export const obliterate = Redis.script((prefix: string, limit: number) => [prefi
   lua: `${PRELUDE}
 local left = tonumber(ARGV[2])
 local _, own = splitPrefix()
-local function drop(id)
-  local link = parentOf(id)
-  deleteJob(id)
-  -- A finished job has settled its parent, and a parent on this queue is deleted too.
-  if link[1] ~= own then
-    settleParent(id, link, 'failed', '${REMOVED_REASON}')
+-- Drops the jobs in ids[1], ids[1 + step] and so on, which are in no list any more. All are deleted before any parent
+-- is settled: that can reach back, through a parent on another queue, to a job of this one and put it in line.
+local function drop(ids, step)
+  local links = {}
+  for i = 1, #ids, step do
+    links[i] = parentOf(ids[i])
+    deleteJob(ids[i])
+    left = left - 1
   end
-  left = left - 1
+  for i = 1, #ids, step do
+    -- A finished job has settled its parent, and a parent on this queue is deleted too.
+    if links[i][1] ~= own then
+      settleParent(ids[i], links[i], 'failed', '${REMOVED_REASON}')
+    end
+  end
 end
-for _, id in ipairs(redis.call('SPOP', key('active'), left)) do
-  drop(id)
-end
+drop(redis.call('SPOP', key('active'), left), 1)
 local lists = { 'ready', 'delayed', 'waiting-children', 'completed', 'failed' }
 for _, list in ipairs(lists) do
   if left > 0 then
     -- ZPOPMIN replies with each member followed by its score.
-    local popped = redis.call('ZPOPMIN', key(list), left)
-    for i = 1, #popped, 2 do
-      drop(popped[i])
-    end
+    drop(redis.call('ZPOPMIN', key(list), left), 2)
   end
 end
 for list, name in pairs({ groups = 'state:', dedups = 'dedup:' }) do

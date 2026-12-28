@@ -6,6 +6,7 @@ import { TestClock } from 'effect/testing';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import type { NewJob } from '../../src/backend/queue-backend.service.ts';
 import * as RedisBackend from '../../src/backend/redis.backend.ts';
+import * as Lua from '../../src/backend/redis.lua.ts';
 import { JobState, QueueEventType } from '../../src/job/job.type.ts';
 import type { QueueEvent, StoredJobOptions } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
@@ -182,6 +183,39 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
 
         yield* backend.removeState(queue, 'g');
         expect(yield* keysUnder(prefix)).toEqual([]);
+      }));
+
+    test('never puts a job back in line that the same obliterate script deletes', (queue, prefix) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const redis = yield* Redis.Redis;
+        const other = `${queue}-other`;
+        // Deleting `inner` fails `middle`, on the other queue, and that would let `root` run.
+        yield* backend.addFlow({
+          queue,
+          job: newJob('root', { priority: 5 }),
+          children: [
+            {
+              queue: other,
+              job: newJob('middle'),
+              onFailure: 'ignore',
+              children: [
+                {
+                  queue,
+                  job: newJob('inner'),
+                  onFailure: 'fail',
+                  children: [{ queue: other, job: newJob('leaf'), onFailure: 'fail', children: [] }],
+                },
+              ],
+            },
+          ],
+        });
+        // One script and not the method, which repeats it, as a worker can claim in between.
+        yield* redis.eval(Lua.obliterate)(prefix, 500);
+        expect((yield* backend.claim(queue, { token: 't', lockMs: LOCK_MS }))._tag).toBe('Empty');
+        expect(yield* keysUnder(prefix)).toEqual([]);
+        expect(Option.getOrThrow(yield* backend.getJob(other, 'middle')).state).toBe(JobState.FAILED);
+        yield* backend.obliterate(other);
       }));
 
     test('obliterates a queue whose name has pattern characters without touching its neighbours', () =>

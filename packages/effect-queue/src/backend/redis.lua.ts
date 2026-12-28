@@ -281,6 +281,8 @@ local function settleParent(id, link, state, value)
         retentionOf(parentId, 'removeOnFail'))
     elseif pending == 0 then
       redis.call('ZREM', key('waiting-children'), parentId)
+      -- Set without a delay as well: it is due from now, not from when it was dispatched.
+      redis.call('HSET', jobKey(parentId), 'processAt', int(now + tonumber(parent[2])))
       enqueue(parentId, tonumber(parent[2]))
       wake()
     end

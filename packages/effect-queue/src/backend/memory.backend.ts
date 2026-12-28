@@ -628,6 +628,8 @@ function settleParent(state: MemoryQueue, job: StoredJob, outcome: ChildOutcome,
     );
   } else if (!parent.children.some(isPending)) {
     detach(parentState, parent);
+    // Set without a delay as well: it is due from now, not from when it was dispatched.
+    parent.processAt = now + parent.releaseDelayMs;
     enqueue(parentState, parent, parent.releaseDelayMs, now);
     wakeIfReady(parentState);
   }

@@ -502,8 +502,9 @@ function makePostgresBackend(
         yield* settleFailed(parentQueue, parent, reason, at);
       } else if (pending === 0) {
         const delay = Number(parent.release_delay);
+        // Set without a delay as well: it is due from now, not from when it was dispatched.
         yield* sql`
-          UPDATE ${jobTable} SET state = ${delay > 0 ? 'delayed' : 'waiting'}, process_at = ${delay > 0 ? at + delay : null}
+          UPDATE ${jobTable} SET state = ${delay > 0 ? 'delayed' : 'waiting'}, process_at = ${at + delay}
           WHERE queue = ${parentQueue} AND id = ${parent.id}
         `;
         yield* emit(parentQueue, at, [

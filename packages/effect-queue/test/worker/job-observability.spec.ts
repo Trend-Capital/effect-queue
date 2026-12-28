@@ -6,6 +6,7 @@ import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import { RetryLaterError, UnrecoverableError } from '../../src/job/job.error.ts';
 import { JobState } from '../../src/job/job.type.ts';
 import { fromTraceContext, toTraceContext } from '../../src/job/trace-context.util.ts';
+import * as JobFlow from '../../src/flow/job-flow.definition.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import type { JobWorkerOptions } from '../../src/worker/job.worker.ts';
@@ -82,6 +83,11 @@ function counterValue(snapshots: ReadonlyArray<Metric.Metric.Snapshot>, id: stri
 function histogramCount(snapshots: ReadonlyArray<Metric.Metric.Snapshot>, id: string, queue: string): number {
   const match = snapshots.find((snapshot) => snapshot.id === id && snapshot.attributes?.['queue'] === queue);
   return match?.type === 'Histogram' ? match.state.count : 0;
+}
+
+function histogramSum(snapshots: ReadonlyArray<Metric.Metric.Snapshot>, id: string, queue: string): number {
+  const match = snapshots.find((snapshot) => snapshot.id === id && snapshot.attributes?.['queue'] === queue);
+  return match?.type === 'Histogram' ? match.state.sum : 0;
 }
 
 for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
@@ -164,6 +170,27 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
         // One run per attempt: ok, flaky twice, broken, later twice.
         expect(histogramCount(snapshots, 'effect_queue_job_duration_ms', queue.name)).toBe(6);
         expect(histogramCount(snapshots, 'effect_queue_job_wait_ms', queue.name)).toBe(4);
+      }).pipe(Effect.provideService(Metric.MetricRegistry, new Map())),
+    );
+
+    test(
+      "counts the wait of a flow's parent from the end of its last child",
+      Effect.gen(function* () {
+        const parent = makeQueue();
+        const child = makeQueue();
+        const work = (queue: ReportQueue, delay: Duration.Input) =>
+          JobWorker.run(queue, () => Effect.as(Effect.sleep(delay), 'ok'), FAST).pipe(Effect.forkScoped);
+        yield* work(parent, 0);
+        yield* work(child, '300 millis');
+        const options = { jobId: 'job' };
+        yield* JobFlow.dispatch(
+          JobFlow.job(parent, { kind: 'ok' }, { options, children: [JobFlow.job(child, { kind: 'ok' }, { options })] }),
+        );
+        const last = yield* awaitState(child, 'job', JobState.COMPLETED);
+        const built = yield* awaitState(parent, 'job', JobState.COMPLETED);
+        expect(histogramSum(yield* Metric.snapshot, 'effect_queue_job_wait_ms', parent.name)).toBe(
+          (built?.processedAt ?? 0) - (last?.finishedAt ?? 0),
+        );
       }).pipe(Effect.provideService(Metric.MetricRegistry, new Map())),
     );
 

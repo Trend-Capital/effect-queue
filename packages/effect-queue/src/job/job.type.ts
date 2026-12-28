@@ -142,7 +142,10 @@ export type QueueEvent = {
   readonly id: string;
   readonly type: QueueEventType;
   readonly jobId: string | undefined;
-  /** Event-specific detail: the failure reason, the progress JSON, the retry delay. */
+  /**
+   * The reason for `failed` and `retrying`, the progress JSON, the milliseconds of a `delayed` job's delay, or the key for
+   * `deduplicated`.
+   */
   readonly detail: string | undefined;
   readonly timestamp: number;
 };

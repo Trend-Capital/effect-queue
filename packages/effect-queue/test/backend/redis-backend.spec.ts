@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Effect, Fiber, Layer, Option, Schedule, Schema, Stream } from 'effect';
+import { Effect, Fiber, Layer, Logger, Option, References, Schedule, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
 import { Redis } from 'effect/persistence';
 import { TestClock } from 'effect/testing';
@@ -435,8 +435,13 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         const backend = yield* QueueBackend;
         const queue = uniqueQueueName('redis-drop');
         const seen: Array<QueueEvent> = [];
+        const loggedQueues: Array<unknown> = [];
+        const logger = Logger.make(({ fiber }) => {
+          loggedQueues.push(fiber.getRef(References.CurrentLogAnnotations)['queue']);
+        });
         const fiber = yield* backend.events(queue).pipe(
           Stream.runForEach((event) => Effect.sync(() => seen.push(event))),
+          Effect.provide(Logger.layer([logger])),
           Effect.forkChild,
         );
         yield* Effect.sleep('200 millis');
@@ -469,6 +474,7 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
           [QueueEventType.ADDED, 'b'],
           [QueueEventType.ADDED, 'c'],
         ]);
+        expect(new Set(loggedQueues)).toEqual(new Set([queue]));
         expect(fiber.pollUnsafe()).toBeUndefined();
         yield* Fiber.interrupt(fiber);
         yield* backend.obliterate(queue);

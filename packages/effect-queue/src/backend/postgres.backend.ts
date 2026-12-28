@@ -1462,6 +1462,7 @@ function makePostgresBackend(
             // A failed read is tried again from the same cursor, so a dropped connection loses no events.
             Effect.catchTag('QueueBackendError', (error) =>
               Effect.logError('Reading events failed; retrying', error).pipe(
+                Effect.annotateLogs({ queue }),
                 Effect.andThen(Effect.sleep(EVENT_RETRY_DELAY)),
                 Effect.as<ReadonlyArray<QueueEvent>>([]),
               ),

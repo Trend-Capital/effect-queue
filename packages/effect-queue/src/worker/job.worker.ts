@@ -263,6 +263,8 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
       const slots = yield* Semaphore.make(config.concurrency);
       const jobFibers = yield* FiberSet.make<void>();
       const annotations = { queue: queue.name, workerId };
+      // For every log line and error report of this fiber and the ones it forks, but not of the scope's finalizers.
+      yield* Effect.annotateLogsScoped(annotations);
 
       const renewLocks = Effect.gen(function* () {
         const held = [...inFlight.values()].filter((job) => !job.isLockLost);
@@ -306,7 +308,6 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
                 }),
           ),
           logBackendError('recover stalled jobs'),
-          Effect.annotateLogs(annotations),
         );
       yield* sweepStalled.pipe(Effect.repeat(Schedule.spaced(config.stalledInterval)), Effect.forkScoped);
 
@@ -388,7 +389,7 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
             yield* settle(record, token, job, exit, context).pipe(annotateJobName(job));
           }),
         ).pipe(
-          Effect.annotateLogs({ ...annotations, jobId: record.id }),
+          Effect.annotateLogs({ jobId: record.id }),
           Effect.ensuring(
             Effect.suspend(() => {
               // Only its own entry: this worker may have claimed the job again since, after this claim's lock lapsed.
@@ -536,7 +537,7 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
             // would have said so has not run or could not reach the store. That handler no longer owns the job.
             earlier.isLockLost = true;
             yield* Effect.logWarning('Claimed a job this worker was still running; interrupting the earlier run').pipe(
-              Effect.annotateLogs({ ...annotations, jobId: record.id }),
+              Effect.annotateLogs({ jobId: record.id }),
             );
             if (earlier.fiber !== undefined) {
               yield* Fiber.interrupt(earlier.fiber).pipe(Effect.forkDetach);
@@ -600,7 +601,7 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
         },
       );
 
-      yield* Effect.logDebug('Worker started').pipe(Effect.annotateLogs(annotations));
+      yield* Effect.logDebug('Worker started');
       return yield* Effect.forever(claimNext);
     }),
   );

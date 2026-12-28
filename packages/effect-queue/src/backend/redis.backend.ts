@@ -276,6 +276,7 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
             // A dropped connection is replaced, and the next read resumes after the last event delivered.
             Effect.catchTag('QueueBackendError', (error) =>
               Effect.logError('Reading events failed; reconnecting', error).pipe(
+                Effect.annotateLogs({ queue }),
                 Effect.andThen(connection.discard),
                 Effect.andThen(Effect.sleep(EVENT_RETRY_DELAY)),
                 Effect.as<ReadonlyArray<QueueEvent>>([]),

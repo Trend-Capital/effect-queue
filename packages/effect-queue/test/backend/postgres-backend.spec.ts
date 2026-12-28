@@ -1,5 +1,20 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Context, Data, Deferred, Effect, Exit, Fiber, Layer, Option, Ref, Schedule, Schema, Stream } from 'effect';
+import {
+  Context,
+  Data,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Logger,
+  Option,
+  Ref,
+  References,
+  Schedule,
+  Schema,
+  Stream,
+} from 'effect';
 import type { Scope } from 'effect';
 import { SqlClient } from 'effect/sql';
 import { TestClock } from 'effect/testing';
@@ -841,8 +856,13 @@ describe('postgres backend when its connections drop', () => {
           const backend = yield* QueueBackend;
           const queue = uniqueQueueName('pg-drop');
           const seen: Array<QueueEvent> = [];
+          const loggedQueues: Array<unknown> = [];
+          const logger = Logger.make(({ fiber }) => {
+            loggedQueues.push(fiber.getRef(References.CurrentLogAnnotations)['queue']);
+          });
           const fiber = yield* backend.events(queue).pipe(
             Stream.runForEach((event) => Effect.sync(() => seen.push(event))),
+            Effect.provide(Logger.layer([logger])),
             Effect.forkChild,
           );
           yield* Effect.sleep('200 millis');
@@ -869,6 +889,7 @@ describe('postgres backend when its connections drop', () => {
           expect(seen.map((event) => [event.type, event.jobId])).toEqual(
             ['a', 'b', 'c', 'd'].map((id) => [QueueEventType.ADDED, id]),
           );
+          expect(new Set(loggedQueues)).toEqual(new Set([queue]));
           expect(fiber.pollUnsafe()).toBeUndefined();
           yield* Fiber.interrupt(fiber);
           yield* backend.obliterate(queue).pipe(Effect.retry(retried));

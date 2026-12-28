@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Effect, Exit, Schema, Scope } from 'effect';
+import { Effect, Exit, Logger, References, Schema, Scope } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
 import type { QueueBackendShape } from '../../src/backend/queue-backend.service.ts';
@@ -117,6 +117,58 @@ describe('JobWorker resilience', () => {
       const [elapsed] = yield* timed(awaitState(queue, id, JobState.COMPLETED));
       expect(elapsed).toBeLessThan(1_000);
       expect(acquisitions).toBe(3);
+    }),
+  );
+
+  test(
+    'names the queue and the worker on everything it logs, while the store is down and as it shuts down',
+    Effect.gen(function* () {
+      const queue = makeQueue();
+      const lines: Array<{ readonly message: string; readonly annotations: Readonly<Record<string, unknown>> }> = [];
+      const logger = Logger.make(({ fiber, message }) => {
+        lines.push({ message: String(message), annotations: fiber.getRef(References.CurrentLogAnnotations) });
+      });
+      const awaitLine = (text: string) =>
+        eventually(
+          Effect.suspend(() => Effect.succeed(lines.some(({ message }) => message.includes(text)))),
+          (isLogged) => isLogged,
+        );
+      let isDown = true;
+      let isStarted = false;
+      const down = yield* unreliable(() => isDown);
+      const scope = yield* Scope.make();
+      yield* JobWorker.run(
+        queue,
+        () =>
+          Effect.suspend(() => {
+            isStarted = true;
+            return Effect.never;
+          }),
+        { ...FAST, lockRenewInterval: '50 millis', shutdownTimeout: 0 },
+      ).pipe(
+        Effect.provideService(QueueBackend, { ...down, waiter: () => Effect.fail(outage('no connection to reserve')) }),
+        Effect.provide(Logger.layer([logger])),
+        Effect.forkIn(scope),
+      );
+      yield* awaitLine('Failed to claim');
+      yield* awaitLine('Failed to renew locks');
+      yield* awaitLine('Failed to recover stalled jobs');
+      isDown = false;
+      yield* awaitLine('Waiting for work failed');
+      yield* queue.dispatch({ label: 'a' });
+      yield* eventually(
+        Effect.suspend(() => Effect.succeed(isStarted)),
+        (started) => started,
+      );
+      yield* Scope.close(scope, Exit.void);
+      yield* awaitLine('still running after the shutdown timeout');
+      for (const { annotations, message } of lines) {
+        expect([message, annotations['queue'], typeof annotations['workerId']]).toEqual([
+          message,
+          queue.name,
+          'string',
+        ]);
+      }
     }),
   );
 

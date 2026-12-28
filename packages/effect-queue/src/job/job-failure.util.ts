@@ -12,15 +12,21 @@ export function describeCause(cause: Cause.Cause<unknown>): string {
 function describe(cause: Cause.Cause<unknown>): string {
   try {
     const error = Option.getOrUndefined(Cause.findErrorOption(cause));
-    return error instanceof Error
-      ? `${error.name}: ${error.message}`
-      : error !== undefined
-        ? stringify(error)
-        : Cause.pretty(cause);
+    return error instanceof Error ? describeError(error) : error !== undefined ? stringify(error) : Cause.pretty(cause);
   } catch {
     // A getter or `toString` of the failure can throw. The job still has to be settled.
     return UNREADABLE_REASON;
   }
+}
+
+/** The name and message of an error. A tagged error often has no message: then its fields and cause say what happened. */
+function describeError(error: Error): string {
+  if (error.message !== '') {
+    return `${error.name}: ${error.message}`;
+  }
+  const { _tag, name: _name, ...fields } = error as Error & { readonly _tag?: unknown };
+  const details = error.cause === undefined ? fields : { ...fields, cause: error.cause };
+  return Object.keys(details).length === 0 ? error.name : `${error.name}: ${Formatter.formatJson(details)}`;
 }
 
 function stringify(value: unknown): string {
@@ -28,6 +34,6 @@ function stringify(value: unknown): string {
     return JSON.stringify(value) ?? String(value);
   } catch {
     // JSON has no BigInt and no circular references; Effect's formatter takes both.
-    return typeof value === 'object' ? Formatter.formatJson(value) : String(value);
+    return typeof value === 'bigint' ? String(value) : Formatter.formatJson(value);
   }
 }

@@ -297,7 +297,8 @@ yield* EmailQueue.events().pipe(Stream.runForEach(Effect.log)); // added, active
 - `getJobs` order: waiting (and waiting-children) in the order jobs will be claimed, delayed by due time, active by
   claim time (oldest first), completed and failed newest first. Every backend returns the same order.
 - `failedReason` is the reason of the job's latest failed or released attempt. It stays on a job that later completes,
-  so a completed job with `attemptsMade` above 1 still shows what its retries were for.
+  so a completed job with `attemptsMade` above 1 still shows what its retries were for. It is the error's name and
+  message, or its name, fields and cause if the message is empty, as in many tagged errors.
 - An `events()` stream that loses its connection logs the error, reconnects and resumes after the last event it
   delivered, so nothing is skipped or repeated. It fails only if the store cannot be reached when it starts, or for an
   `after` that is not an event id.

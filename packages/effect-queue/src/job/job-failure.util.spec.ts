@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Cause, Data } from 'effect';
+import { Cause, Data, Redacted } from 'effect';
 import { describeCause } from './job-failure.util.ts';
 import { RetryLaterError, UnrecoverableError } from './job.error.ts';
 
@@ -20,9 +20,23 @@ describe('describeCause', () => {
     );
   });
 
-  it('describes a tagged error without a message by its tag', () => {
-    const reason = describeCause(Cause.fail(new RetryLaterError({ delay: '1 second' })));
-    expect(reason).toMatch(/^RetryLaterError/);
+  it('describes an error without a message by its fields and cause', () => {
+    class HttpError extends Data.TaggedError('HttpError')<{
+      readonly status: number;
+      readonly token: Redacted.Redacted;
+    }> {}
+    class DatabaseError extends Data.TaggedError('DatabaseError')<{ readonly cause: unknown }> {}
+    class EmptyError extends Data.TaggedError('EmptyError') {}
+    expect(describeCause(Cause.fail(new HttpError({ status: 503, token: Redacted.make('secret') })))).toBe(
+      'HttpError: {"status":503,"token":"<redacted>"}',
+    );
+    expect(describeCause(Cause.fail(new DatabaseError({ cause: new Error('connection refused') })))).toBe(
+      'DatabaseError: {"cause":{"name":"Error","message":"connection refused"}}',
+    );
+    expect(describeCause(Cause.fail(new RetryLaterError({ delay: '1 second' })))).toBe(
+      'RetryLaterError: {"delay":"1 second"}',
+    );
+    expect(describeCause(Cause.fail(new EmptyError()))).toBe('EmptyError');
   });
 
   it('describes a non-Error failure as JSON', () => {

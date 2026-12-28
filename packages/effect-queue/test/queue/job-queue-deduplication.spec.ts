@@ -397,6 +397,34 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(Option.getOrThrow(yield* queue.getJob(second.id)).state).toBe(JobState.DELAYED);
         }));
 
+      test('does not take a job for the holder of a throttle key because it has the same id', (queue) =>
+        Effect.gen(function* () {
+          const throttle = { id: 'key', mode: 'throttle', ttl: '1 minute' } as const;
+          yield* queue.dispatch('one', { jobId: 'fixed', deduplication: throttle });
+          yield* start(queue, 'one');
+          yield* complete(queue, 'fixed', true);
+
+          // The key outlives its job, and another job now has the id.
+          yield* queue.dispatch('unrelated', { jobId: 'fixed' });
+          const second = yield* queue.dispatch('two', { deduplication });
+          expect(second.isDuplicate).toBe(false);
+          expect(yield* payloads(queue, JobState.WAITING)).toEqual(['unrelated', 'two']);
+          expect(yield* queue.getDeduplicationJob('key')).toEqual(Option.some(second.id));
+        }));
+
+      test('does not wait for a running job with the id of the one that held a throttle key', (queue) =>
+        Effect.gen(function* () {
+          const throttle = { id: 'key', mode: 'throttle', ttl: '1 minute' } as const;
+          yield* queue.dispatch('one', { jobId: 'fixed', deduplication: throttle });
+          yield* start(queue, 'one');
+          yield* complete(queue, 'fixed', true);
+          yield* queue.dispatch('unrelated', { jobId: 'fixed' });
+          yield* start(queue, 'unrelated');
+          yield* queue.dispatch('two', { deduplication });
+          yield* complete(queue, 'fixed');
+          yield* start(queue, 'two');
+        }));
+
       test('adds the kept dispatch when the job is removed, stalls out or its key is released', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;

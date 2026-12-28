@@ -842,6 +842,7 @@ function makePostgresBackend(
         return yield* duplicateOf(key.job_id);
       }
       const delay = whole(job.delayMs);
+      // A throttle key outlives its job, whose id may belong to another job by now: hence `deduplication_id`.
       const replaced = yield* sql`
         UPDATE ${jobTable}
         SET data = ${job.data}, options = ${JSON.stringify(job.options)}, priority = ${Math.floor(job.priority)},
@@ -849,7 +850,7 @@ function makePostgresBackend(
           process_at = ${delay > 0 ? at + delay : null}
         WHERE queue = ${queue} AND id = (
           SELECT id FROM ${jobTable}
-          WHERE queue = ${queue} AND id = ${key.job_id} AND attempts_started = 0
+          WHERE queue = ${queue} AND id = ${key.job_id} AND deduplication_id = ${id} AND attempts_started = 0
           FOR UPDATE SKIP LOCKED
         )
         RETURNING id
@@ -863,7 +864,8 @@ function makePostgresBackend(
         return undefined;
       }
       const [holder] = yield* sql<{ readonly state: string }>`
-        SELECT state FROM ${jobTable} WHERE queue = ${queue} AND id = ${key.job_id} AND finished_at IS NULL
+        SELECT state FROM ${jobTable}
+        WHERE queue = ${queue} AND id = ${key.job_id} AND deduplication_id = ${id} AND finished_at IS NULL
       `;
       if (holder === undefined) {
         return undefined;

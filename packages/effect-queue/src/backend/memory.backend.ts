@@ -716,7 +716,9 @@ function absorb(
     }
     return duplicateOf(key.jobId);
   }
-  const holder = state.jobs.get(key.jobId);
+  // A throttle key outlives its job, whose id may belong to another job by now.
+  const named = state.jobs.get(key.jobId);
+  const holder = named?.deduplicationId === id ? named : undefined;
   if (holder?.attemptsStarted === 0) {
     replaceJob(state, holder, newJob, now);
     return duplicateOf(holder.id);

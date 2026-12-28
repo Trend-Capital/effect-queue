@@ -373,7 +373,11 @@ local function absorb(holder, id, data, options, priority, delay, trace, dedup, 
     end
     return holder, 1
   end
-  local job = redis.call('HMGET', jobKey(holder), 'state', 'attemptsStarted')
+  local job = redis.call('HMGET', jobKey(holder), 'state', 'attemptsStarted', 'dedup')
+  if job[3] ~= dedup then
+    -- A throttle key outlives its job, whose id may belong to another job by now.
+    return nil
+  end
   if job[2] == '0' then
     replaceJob(holder, data, options, priority, delay, trace)
     wake()
@@ -381,7 +385,7 @@ local function absorb(holder, id, data, options, priority, delay, trace, dedup, 
   end
   -- A dispatch kept for later has not started either, so debounce replaces it like keep-last does.
   local nextId = redis.call('HGET', dedupKey(dedup), 'nextId')
-  if (mode == 'debounce' and not nextId) or not job[1] or job[1] == 'completed' or job[1] == 'failed' then
+  if (mode == 'debounce' and not nextId) or job[1] == 'completed' or job[1] == 'failed' then
     return nil
   end
   redis.call('HSET', dedupKey(dedup), 'mode', 'keep-last', 'nextId', nextId or id, 'nextData', data, 'nextOptions', options,

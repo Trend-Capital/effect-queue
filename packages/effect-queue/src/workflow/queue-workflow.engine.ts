@@ -171,6 +171,8 @@ type LocalRun = {
   readonly activityAwaits: Map<string, number>;
   /** Deferred names the run looked for and did not find. One of them completing elsewhere must cut the run short. */
   readonly pending: Set<string>;
+  /** The workflow's body is over. All that can still run is what its finalizers and compensations do. */
+  isClosing: boolean;
   /**
    * What the execution had stored when the run began, read in one call, so that a replay does not ask the store for
    * each step it repeats. A step's result never changes, so one found here is right; one that is not may have been
@@ -421,6 +423,18 @@ function make(
       return known === undefined
         ? durably(backend.getState(queue.name, group, [key, ...others]))
         : Effect.succeed([known]);
+    }
+
+    /**
+     * Whether an interrupt keeps this run from starting anything new. A pending one replays the workflow only to rebuild
+     * its compensations; what those start themselves has to run, also when the workflow failed before the interrupt.
+     */
+    function isHeldByInterrupt(
+      group: string,
+      instance: WorkflowEngine.WorkflowInstance['Service'],
+      record: ExecutionRecord | undefined,
+    ): boolean {
+      return record?.interrupt !== undefined && !instance.interrupted && localJobs.get(group)?.run?.isClosing !== true;
     }
 
     /**
@@ -683,6 +697,7 @@ function make(
           fiber: undefined,
           activityAwaits: new Map(),
           pending: new Set(),
+          isClosing: false,
           history: isReplay ? yield* durably(backend.getStateGroup(queue.name, group)) : new Map(),
         };
         local.run = run;
@@ -695,6 +710,7 @@ function make(
         const fiber = yield* decodePayload(registration, payload).pipe(
           Effect.flatMap((decoded) => registration.execute(decoded, ref.executionId)),
           Effect.onExit((exit) => {
+            run.isClosing = true;
             if (isRetried(exit)) {
               // This try's outcome is thrown away and the run is tried again, so it must not compensate or finalize.
               discardRun(instance);
@@ -982,13 +998,12 @@ function make(
             const known: unknown = noted.value === CHILD_STARTED ? undefined : JSON.parse(noted.value);
             return (options.discard ? undefined : yield* decodeResult(workflow, known)) as never;
           }
-          // A pending interrupt replays the caller only to rebuild its compensations, so it starts no new child.
           if (
             noted === undefined &&
             caller !== undefined &&
-            !caller.interrupted &&
+            callerGroup !== undefined &&
             callerExecution !== undefined &&
-            toExecution(callerExecution).record.interrupt !== undefined
+            isHeldByInterrupt(callerGroup, caller, toExecution(callerExecution).record)
           ) {
             return (options.discard ? undefined : new Workflow.Suspended({})) as never;
           }
@@ -1128,12 +1143,7 @@ function make(
           if (stored !== undefined) {
             return new Workflow.Complete({ exit: yield* decodeExit(ActivityExitJson, stored.value) });
           }
-          // A pending interrupt replays the workflow only to rebuild its compensations, so nothing new starts.
-          if (
-            !instance.interrupted &&
-            execution !== undefined &&
-            toExecution(execution).record.interrupt !== undefined
-          ) {
+          if (execution !== undefined && isHeldByInterrupt(group, instance, toExecution(execution).record)) {
             return new Workflow.Suspended({});
           }
           // The activity's durable waits are noted on the run, so that completing one of them wakes the run.
@@ -1245,9 +1255,8 @@ function make(
           if (stored !== undefined) {
             return Option.some(yield* Effect.orDie(Schema.decodeEffect(StepExitJson)(stored.value)));
           }
-          // A pending interrupt replays the workflow only to rebuild its compensations, so nothing new starts.
           const record = execution === undefined ? undefined : toExecution(execution).record;
-          if (record === undefined || (record.interrupt !== undefined && !instance.interrupted)) {
+          if (record === undefined || isHeldByInterrupt(group, instance, record)) {
             return Option.none();
           }
           const incarnation = incarnationOf(record);

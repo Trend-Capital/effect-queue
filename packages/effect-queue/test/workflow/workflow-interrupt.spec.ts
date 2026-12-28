@@ -674,6 +674,53 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(yield* eventually(countsOf(engine), (counts) => counts.active === 0)).toEqual(NO_JOBS);
         }));
 
+      for (const how of ['interrupt', 'interruptUnsafe'] as const) {
+        test(`goes on with an activity after it slept, though ${how} came while it did`, (engine) =>
+          Effect.gen(function* () {
+            const log: Array<string> = [];
+            const workflows = Order.toLayer(() =>
+              Effect.gen(function* () {
+                yield* step(log, 'charge').pipe(
+                  Order.withCompensation(() =>
+                    Effect.andThen(DurableDeferred.await(Approved), Effect.asVoid(step(log, 'refund'))),
+                  ),
+                );
+                return yield* new PaymentDeclined({ reason: 'chargeback' });
+              }),
+            );
+            const app = yield* startProcess(engineLayer(engine, workflows));
+            const executionId = yield* app.run(Order.execute({ id: 'a' }, { discard: true }));
+            yield* awaitResult(app.run(Order.poll(executionId)), 'Suspended');
+            yield* app.run(how === 'interrupt' ? Order.interrupt(executionId) : interruptUnsafe(Order, executionId));
+            yield* awaitResult(app.run(Order.poll(executionId)), 'Suspended');
+            yield* app.run(complete(Approved, Order, executionId));
+            const result = yield* awaitResult(app.run(Order.poll(executionId)), 'Complete');
+            expect(result).toEqual(
+              new Workflow.Complete({ exit: Exit.fail(new PaymentDeclined({ reason: 'chargeback' })) }),
+            );
+            expect(log).toEqual(['charge', 'refund']);
+          }));
+      }
+
+      test('can run an activity when the step it undoes was recorded in a deferred', (engine) =>
+        Effect.gen(function* () {
+          const log: Array<string> = [];
+          const Charged = DurableDeferred.make('charged', { success: Schema.String });
+          const workflows = Order.toLayer(() =>
+            step(log, 'charge').pipe(
+              Order.withCompensation(() => Effect.asVoid(step(log, 'refund'))),
+              DurableDeferred.into(Charged),
+              Effect.andThen(DurableDeferred.await(Approved)),
+            ),
+          );
+          const app = yield* startProcess(engineLayer(engine, workflows));
+          const executionId = yield* app.run(Order.execute({ id: 'a' }, { discard: true }));
+          yield* awaitResult(app.run(Order.poll(executionId)), 'Suspended');
+          yield* app.run(Order.interrupt(executionId));
+          expect(isInterrupted(yield* awaitResult(app.run(Order.poll(executionId)), 'Complete'))).toBe(true);
+          expect(log).toEqual(['charge', 'refund']);
+        }));
+
       test('runs for the earlier steps when a later activity times out, and the workflow fails with the timeout', (engine) =>
         Effect.gen(function* () {
           const log: Array<string> = [];

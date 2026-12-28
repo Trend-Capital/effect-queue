@@ -1520,7 +1520,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
               Effect.suspend(() => {
                 const isParentWake =
                   call.group.startsWith('Order/') &&
-                  call.writes.length === 1 &&
+                  call.writes.some(({ key }) => key.startsWith('child/')) &&
                   executionWritten(call)?.wake === 'automatic';
                 if (!isParentWake) {
                   return Effect.void;

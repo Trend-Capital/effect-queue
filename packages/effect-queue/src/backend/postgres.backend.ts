@@ -913,6 +913,9 @@ function makePostgresBackend(
   /**
    * Frees the key of a job that finished or was removed, if the job still holds it. A throttle key outlives a job that
    * finished.
+   *
+   * It does not wait for a key that another job holds. The stalled sweep settles several jobs in one transaction, and
+   * a key that was free when it locked theirs may have a new holder, which would be locked out of order.
    */
   function settleKey(
     queue: string,
@@ -925,11 +928,11 @@ function makePostgresBackend(
     }
     return sql<KeyRow>`
       SELECT id, job_id, mode, expires_at, next FROM ${keyTable}
-      WHERE queue = ${queue} AND id = ${job.deduplication_id}
+      WHERE queue = ${queue} AND id = ${job.deduplication_id} AND job_id = ${job.id}
       FOR UPDATE
     `.pipe(
       Effect.flatMap(([key]) =>
-        key?.job_id !== job.id || (key.mode === 'throttle' && !isRemoved) ? Effect.void : freeKey(queue, key, at, true),
+        key === undefined || (key.mode === 'throttle' && !isRemoved) ? Effect.void : freeKey(queue, key, at, true),
       ),
     );
   }

@@ -503,7 +503,10 @@ describe('postgres backend events', () => {
 });
 
 describe('postgres backend deduplication locks', () => {
-  function test(title: string, body: (queue: string) => Effect.Effect<void, unknown, QueueBackend | Scope.Scope>) {
+  function test(
+    title: string,
+    body: (queue: string) => Effect.Effect<void, unknown, QueueBackend | SqlClient.SqlClient | Scope.Scope>,
+  ) {
     it.live(title, () => runTest(TRANSACTIONAL, body(uniqueQueueName('pg-dedup-lock'))), 30_000);
   }
 
@@ -553,6 +556,53 @@ describe('postgres backend deduplication locks', () => {
           ),
         { concurrency: 'unbounded', discard: true },
       );
+      yield* backend.obliterate(queue);
+    }));
+
+  test('a stalled sweep leaves a key alone that got a new holder while it ran', (queue) =>
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      const sql = yield* SqlClient.SqlClient;
+      const add = (id: string, key: string) =>
+        backend.add(queue, [newJob(id, { deduplication: { id: key, mode: 'keep-last' } })]);
+      const claim = Effect.andThen(backend.claim(queue, { token: 't', lockMs: 1 }), Effect.sleep('5 millis'));
+      yield* Effect.forEach(['1', '2', '3'], (n) => Effect.andThen(add(`job-${n}`, `key-${n}`), claim));
+      yield* add('kept', 'key-1');
+      yield* backend.releaseDeduplication(queue, 'key-2');
+
+      // The sweep holds the first and the third key, and is held up where it adds the job kept behind the first.
+      const isWritten = yield* Deferred.make<void>();
+      const canEnd = yield* Deferred.make<void>();
+      const blocker = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            yield* backend.add(queue, [newJob('kept')]);
+            yield* Deferred.succeed(isWritten, undefined);
+            yield* Deferred.await(canEnd);
+          }),
+        )
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(isWritten);
+      const sweep = yield* Effect.forkChild(backend.recoverStalled(queue, { maxStalledCount: 0, intervalMs: 1 }));
+      yield* Effect.sleep('200 millis');
+
+      // The second key gets a new holder, and a bulk dispatch then holds it while it waits for the third.
+      yield* add('job-4', 'key-2');
+      const bulk = yield* Effect.forkChild(
+        backend.add(
+          queue,
+          ['2', '3'].map((n) => newJob(`bulk-${n}`, { deduplication: { id: `key-${n}`, mode: 'keep-last' } })),
+        ),
+      );
+      yield* Effect.sleep('200 millis');
+      yield* Deferred.succeed(canEnd, undefined);
+
+      yield* Fiber.join(blocker);
+      expect([...(yield* Fiber.join(sweep)).failed].sort()).toEqual(['job-1', 'job-2', 'job-3']);
+      expect(yield* Fiber.join(bulk)).toEqual([
+        { id: 'job-4', isDuplicate: true },
+        { id: 'bulk-3', isDuplicate: false },
+      ]);
       yield* backend.obliterate(queue);
     }));
 

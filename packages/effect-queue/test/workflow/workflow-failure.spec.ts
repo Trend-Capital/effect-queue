@@ -357,6 +357,27 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(log).toEqual(['charge', 'undo charge']);
         }));
 
+      test('finalizes and compensates once for a step recorded in a deferred, over suspensions and tries', (engine) =>
+        Effect.gen(function* () {
+          const log: Array<string> = [];
+          const Charged = DurableDeferred.make('charged', { success: Schema.String });
+          const workflows = FragileOrder.toLayer(() =>
+            Effect.gen(function* () {
+              yield* Workflow.addFinalizer(() => Effect.sync(() => log.push('finalized'))).pipe(
+                Effect.andThen(compensated(log, 'charge')),
+                DurableDeferred.into(Charged),
+              );
+              yield* durableSleep('pause', '50 millis');
+              return yield* Effect.die(new Error('bug'));
+            }),
+          );
+          const app = yield* startProcess(engineLayer(engine, workflows, { defectAttempts: 2 }));
+          const executionId = yield* app.run(FragileOrder.execute({ id: 'a' }, { discard: true }));
+          const result = yield* awaitResult(app.run(FragileOrder.poll(executionId)), 'Complete');
+          expect(outcomeOfResult(result)).toBe('defect');
+          expect(log).toEqual(['charge', 'undo charge', 'finalized']);
+        }));
+
       test('releases what each try holds, and finalizes and compensates only in the try whose defect is recorded', (engine) =>
         Effect.gen(function* () {
           const events: Array<string> = [];

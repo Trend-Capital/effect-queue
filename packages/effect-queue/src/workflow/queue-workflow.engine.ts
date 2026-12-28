@@ -163,8 +163,17 @@ type Registration = {
   readonly context: Context.Context<never>;
 };
 
+/** The scope of a workflow or activity run, which can be told that the run does not count. */
+type RunScope = {
+  readonly scope: Scope.Closeable;
+  /** Closing the scope releases what the run holds, and skips its workflow finalizers and compensations. */
+  isAbandoned: boolean;
+};
+
 type LocalRun = {
   readonly instance: WorkflowEngine.WorkflowInstance['Service'];
+  /** Holds the scope of `instance`. */
+  readonly runScope: RunScope;
   /** Set once the run's fiber exists; the run is known here before its body starts. */
   fiber: Fiber.Fiber<unknown, unknown> | undefined;
   /** Deferred names the run's activities wait on. They do not interrupt the run, but they must wake it. */
@@ -327,6 +336,7 @@ function make(
     /** Callers in this process waiting for an execution to complete, by group. */
     const waiters = new Map<string, Set<Deferred.Deferred<void>>>();
     const deferredState = WorkflowEngine.makeDeferredState();
+    const abandonedScope = yield* makeAbandonedScope;
     /** Interrupted when the engine shuts down, which interrupts every caller still waiting through it. */
     const shutdown = Deferred.makeUnsafe<never>();
     yield* Effect.addFinalizer(() => Deferred.interrupt(shutdown));
@@ -335,6 +345,18 @@ function make(
 
     function toJob(id: string, payload: WorkflowJob, delayMs = 0): NewJob {
       return { id, data: encodeJob(payload), options: queue.defaults, priority: 0, delayMs };
+    }
+
+    function makeRunScope(): RunScope {
+      const runScope: RunScope = {
+        // `Workflow.addFinalizer` also skips its callback when the scope's parent was abandoned. That reaches the
+        // callbacks added inside `DurableDeferred.into` and `raceAll`, which look at a copy of the instance.
+        scope: Object.defineProperty(Scope.makeUnsafe(), 'parent', {
+          get: () => (runScope.isAbandoned ? abandonedScope : undefined),
+        }),
+        isAbandoned: false,
+      };
+      return runScope;
     }
 
     /** `ref` may be a wider object (a job payload, say), so its two fields are copied by name. */
@@ -639,7 +661,7 @@ function make(
      */
     function applyInterrupt(
       group: string,
-      instance: WorkflowEngine.WorkflowInstance['Service'],
+      { instance, runScope }: LocalRun,
       exit: Exit.Exit<unknown, unknown>,
       token: string,
     ): Effect.Effect<void> {
@@ -660,7 +682,7 @@ function make(
         if (execution !== undefined && execution.record.run !== token) {
           // Another job took the execution over while this run went on (its lock had lapsed). Its outcome will not
           // be stored, so it must not finalize or compensate either: the run that replaced it does.
-          discardRun(instance);
+          runScope.isAbandoned = true;
           return Effect.void;
         }
         const interrupt = execution?.record.interrupt;
@@ -691,9 +713,11 @@ function make(
       Effect.gen(function* () {
         const group = groupOf(ref.workflowName, ref.executionId);
         const workflow = registration.workflow;
-        const instance = WorkflowEngine.WorkflowInstance.initial(workflow, ref.executionId);
+        const runScope = makeRunScope();
+        const instance = WorkflowEngine.WorkflowInstance.initial(workflow, ref.executionId, { scope: runScope.scope });
         const run: LocalRun = {
           instance,
+          runScope,
           fiber: undefined,
           activityAwaits: new Map(),
           pending: new Set(),
@@ -713,10 +737,10 @@ function make(
             run.isClosing = true;
             if (isRetried(exit)) {
               // This try's outcome is thrown away and the run is tried again, so it must not compensate or finalize.
-              discardRun(instance);
+              runScope.isAbandoned = true;
               return Effect.void;
             }
-            return applyInterrupt(group, instance, exit, token);
+            return applyInterrupt(group, run, exit, token);
           }),
           // A deferred completed in this process interrupts only the workflow's body, so the run still reports that
           // it suspended.
@@ -769,14 +793,14 @@ function make(
         );
         if (Exit.isSuccess(exit)) {
           if (exit.value.result._tag === 'Suspended') {
-            yield* releaseSuspended(instance);
+            yield* releaseSuspended(runScope);
           }
           return exit.value.encoded;
         }
         if (Cause.hasInterruptsOnly(exit.cause) && instance.suspended) {
           // Also a compensation or finalizer that waits durably while an interrupt is applied: the next run applies
           // the interrupt again and carries the wait on.
-          yield* releaseSuspended(instance);
+          yield* releaseSuspended(runScope);
           return yield* encodeResult(registration, new Workflow.Suspended({}));
         }
         if (Cause.hasInterruptsOnly(exit.cause)) {
@@ -951,7 +975,7 @@ function make(
       isWorking = true;
       return JobWorker.run(queue, handle, workerOptions).pipe(
         // The first workflow to register starts it. Its services must not reach the runs of the others.
-        Effect.updateContext(() => context),
+        Effect.updateContext((_: Context.Context<never>) => context),
         Effect.forkIn(scope),
         Effect.asVoid,
       );
@@ -1314,12 +1338,18 @@ function incarnationOf(record: ExecutionRecord): string {
 }
 
 /**
- * Makes a run's instance count as abandoned whatever `Workflow.intoResult` sets afterwards, so that closing its scope
- * releases what the run holds and skips its workflow finalizers and compensations.
+ * A closed scope that Effect holds for abandoned, which it only does for the scope of an abandoned run. So this is such a
+ * run, of nothing.
  */
-function discardRun(instance: WorkflowEngine.WorkflowInstance['Service']): void {
-  Object.defineProperty(instance, 'abandoned', { get: () => true, set: () => {}, configurable: true });
-}
+const makeAbandonedScope: Effect.Effect<Scope.Scope> = Effect.gen(function* () {
+  const workflow = Workflow.make('abandoned', { payload: {}, idempotencyKey: () => '' });
+  const instance = WorkflowEngine.WorkflowInstance.initial(workflow, '');
+  instance.abandoned = true;
+  yield* Effect.exit(Workflow.intoResult(Effect.interrupt)).pipe(
+    Effect.provideService(WorkflowEngine.WorkflowInstance, instance),
+  );
+  return instance.scope;
+});
 
 /**
  * Lets a call to the store that a run must not be interrupted in end, with None, once the run's job is taken away: a
@@ -1429,9 +1459,9 @@ function decodeResult(workflow: Workflow.Any, encoded: unknown): Effect.Effect<W
  * Ends a run that suspended. Whatever it holds in this process is released, but its workflow finalizers and
  * compensations are skipped: the execution is not over, and the run that completes it rebuilds them by replaying.
  */
-function releaseSuspended(instance: WorkflowEngine.WorkflowInstance['Service']): Effect.Effect<void> {
+function releaseSuspended(runScope: RunScope): Effect.Effect<void> {
   return Effect.suspend(() => {
-    instance.abandoned = true;
-    return Scope.close(instance.scope, Exit.void);
+    runScope.isAbandoned = true;
+    return Scope.close(runScope.scope, Exit.void);
   });
 }

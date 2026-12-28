@@ -67,9 +67,9 @@ export class EffectQueueModule {
   }
 
   /**
-   * Runs a worker for `group` in this app. It starts once every module is initialised. When the app closes it is the
-   * first thing to stop: it claims no more and waits up to `shutdownTimeout` (30 s) for the jobs in progress. For that to happen on a signal, call
-   * `app.enableShutdownHooks()`.
+   * Runs a worker for `group` in this app. It starts once every module is initialised. When the app closes its workers
+   * are the first thing to stop: they claim no more and wait up to `shutdownTimeout` (30 s) for the jobs in progress.
+   * For that to happen on a signal, call `app.enableShutdownHooks()`.
    */
   public static worker<T extends AnyJobType>(group: JobQueueGroup<T>, config: QueueWorkerConfig): DynamicModule {
     const token = Symbol(`EffectQueueWorker:${group.name}`);

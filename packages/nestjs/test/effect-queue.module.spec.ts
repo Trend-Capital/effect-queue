@@ -222,6 +222,51 @@ for (const [backendName, backend] of Object.entries(BACKENDS)) {
       expect(log.slice(0, 3)).toEqual(['lead 1 attempt 1 of 3', 'lead 1 done', 'database closed']);
     });
 
+    it.each([0, 1])('stops all workers at once when the app closes (%i finishes first)', async (first) => {
+      const started: Array<string> = [];
+      const release = new Map<string, () => void>();
+      const queues = ['a', 'b'].map((name) => {
+        const Hold = JobType.define({ name, payload: Schema.Void });
+        @Injectable()
+        @Processor(Hold)
+        class HoldProcessor implements JobProcessor<typeof Hold> {
+          public async process(): Promise<void> {
+            started.push(name);
+            await new Promise<void>((resolve) => release.set(name, resolve));
+          }
+        }
+        return { Hold, HoldProcessor, group: JobQueue.group({ name: `nest-${crypto.randomUUID()}`, jobs: [Hold] }) };
+      });
+      const { app } = await startApp({
+        backend,
+        imports: [
+          EffectQueueModule.forFeature(queues.map(({ group }) => group)),
+          ...queues.map(({ group, HoldProcessor }) =>
+            EffectQueueModule.worker(group, { processors: [HoldProcessor], ...FAST }),
+          ),
+        ],
+        providers: queues.map(({ HoldProcessor }) => HoldProcessor),
+      });
+      for (const { group, Hold } of queues) {
+        const queue = app.get<PromiseQueue<typeof group>>(getQueueToken(group), { strict: false });
+        await queue.dispatchMany([
+          { type: Hold, payload: undefined },
+          { type: Hold, payload: undefined },
+        ]);
+      }
+      await vi.waitFor(() => expect(started.toSorted()).toEqual(['a', 'b']), 5_000);
+      const closing = app.close();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const names = first === 0 ? ['a', 'b'] : ['b', 'a'];
+      for (const name of names) {
+        release.get(name)?.();
+        // Long enough for a worker that still runs to claim its second job.
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      expect(started.toSorted()).toEqual(['a', 'b']);
+      await closing;
+    });
+
     it('aborts the signal of a job that outlives shutdownTimeout', async () => {
       const { app, log, queue } = await start({ shutdownTimeout: '100 millis' });
       await queue.dispatch(LeadProcess, { leadId: 1, kind: 'stuck' });

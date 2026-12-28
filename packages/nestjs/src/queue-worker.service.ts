@@ -1,6 +1,6 @@
 import type { OnApplicationBootstrap, OnModuleDestroy, Type } from '@nestjs/common';
 import type { ModuleRef } from '@nestjs/core';
-import { Effect, Fiber } from 'effect';
+import { Effect } from 'effect';
 import { JobWorker } from 'effect-queue';
 import type { GroupHandler, GroupHandlers, GroupJobContext, JobQueueGroup, QueueBackend } from 'effect-queue';
 import type {
@@ -23,9 +23,6 @@ export type QueueWorkerConfig = WorkerOptions & {
 
 /** A `JobWorker` that runs while the app does: from when every module is initialised until modules are destroyed. */
 export class QueueWorker<T extends AnyJobType> implements OnApplicationBootstrap, OnModuleDestroy {
-  private worker: Fiber.Fiber<never, unknown> | undefined;
-  private stopping: Promise<void> | undefined;
-
   constructor(
     private readonly group: JobQueueGroup<T>,
     private readonly config: QueueWorkerConfig,
@@ -33,8 +30,18 @@ export class QueueWorker<T extends AnyJobType> implements OnApplicationBootstrap
     private readonly runtime: QueueRuntime,
   ) {}
 
-  /** Throws, which stops the app from starting, if the processors do not cover the group's job types exactly. */
+  /** Throws, which stops the app from starting, if the worker is misconfigured. */
   public onApplicationBootstrap(): void {
+    this.runtime.startWorker(this.make());
+  }
+
+  /** Stops claiming, then waits up to `shutdownTimeout` for the jobs in progress. */
+  public async onModuleDestroy(): Promise<void> {
+    await this.runtime.stopWorkers();
+  }
+
+  /** Throws if the processors do not cover the group's job types exactly, or an option is invalid. */
+  private make(): Effect.Effect<never, never, QueueBackend> {
     const { around, processors, ...options } = this.config;
     const wrapper = around === undefined ? undefined : this.resolve(around);
     const handlers = new Map<string, GroupHandler<AnyJobType, unknown, never>>();
@@ -54,16 +61,7 @@ export class QueueWorker<T extends AnyJobType> implements OnApplicationBootstrap
     const worker = JobWorker.runGroup<T, GroupHandlers<T>>(this.group, byName, options);
     // The handlers above need no services, and neither do an `AnyJobType`'s schemas.
     // oxlint-disable-next-line effecttsgo/unsafe-effect-type-assertion
-    this.worker = this.runtime.fork(worker as Effect.Effect<never, never, QueueBackend>);
-  }
-
-  /** Stops claiming, then waits up to `shutdownTimeout` for the jobs in progress. */
-  public async onModuleDestroy(): Promise<void> {
-    if (this.worker !== undefined) {
-      // Nest 11 runs this again for a second `close()`, such as a signal that arrives during the first.
-      this.stopping ??= this.runtime.run(Fiber.interrupt(this.worker));
-      await this.stopping;
-    }
+    return worker as Effect.Effect<never, never, QueueBackend>;
   }
 
   private toHandler(

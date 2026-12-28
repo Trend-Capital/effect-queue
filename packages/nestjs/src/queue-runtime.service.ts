@@ -1,7 +1,7 @@
 import { Logger as NestLogger } from '@nestjs/common';
 import type { OnApplicationShutdown } from '@nestjs/common';
-import { Cause, Layer, Logger, ManagedRuntime, References } from 'effect';
-import type { Context, Effect, Fiber } from 'effect';
+import { Cause, Effect, Fiber, Layer, Logger, ManagedRuntime, References } from 'effect';
+import type { Context } from 'effect';
 import type { QueueBackend } from 'effect-queue';
 
 /** The library's logs through Nest's logger, so they end up wherever the app's own do. */
@@ -33,6 +33,9 @@ const nestLogger = Logger.make<unknown, void>(({ cause, fiber, logLevel, message
 
 /** The queue's storage, connected once per app and shared by its queues and workers. */
 export class QueueRuntime implements OnApplicationShutdown {
+  private readonly workers: Array<Fiber.Fiber<never, unknown>> = [];
+  private stopping: Promise<void> | undefined;
+
   private constructor(
     private readonly runtime: ManagedRuntime.ManagedRuntime<QueueBackend, unknown>,
     public readonly context: Context.Context<QueueBackend>,
@@ -53,8 +56,19 @@ export class QueueRuntime implements OnApplicationShutdown {
     return await this.runtime.runPromise(effect);
   }
 
-  public fork<A, E>(effect: Effect.Effect<A, E, QueueBackend>): Fiber.Fiber<A, unknown> {
-    return this.runtime.runFork(effect);
+  /** Runs a worker until `stopWorkers`. */
+  public startWorker(worker: Effect.Effect<never, never, QueueBackend>): void {
+    this.workers.push(this.runtime.runFork(worker));
+  }
+
+  /**
+   * Stops every worker of the app at once, and waits up to their `shutdownTimeout` for the jobs in progress. Nest
+   * destroys one module at a time, so stopping only its own would leave the other workers claiming jobs meanwhile.
+   */
+  public async stopWorkers(): Promise<void> {
+    // Every worker's module calls this, and Nest 11 calls each again for a second `close()`.
+    this.stopping ??= Effect.runPromise(Fiber.interruptAll(this.workers));
+    await this.stopping;
   }
 
   /** The last of Nest's shutdown hooks: until then, services that are being destroyed can still dispatch. */

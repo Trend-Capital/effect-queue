@@ -105,6 +105,7 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
 - **Adapters are packages of their own.** The repository is a workspace, so the library keeps `effect` as its only
   dependency and `@effect-queue/nestjs` brings Nest. In a Nest app the worker's module is given distance 0, so that Nest
   stops it before every other module: by default the root module's services are destroyed while jobs still use them.
+  Nest destroys modules one after another, so the first worker to stop stops them all.
 - **A worker puts back a job type it does not know**, instead of failing it like any payload it cannot decode. In a
   rolling deploy, new producers and old workers run side by side.
 - **Single ready set ordered by `priority * 2^32 + sequence`.** Lower priority values run first; equal priorities are

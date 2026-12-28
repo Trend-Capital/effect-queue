@@ -290,11 +290,15 @@ function makePostgresBackend(
     return recorded.some((event) => Number(event.id) % TRIM_EVERY === 0) ? trimEvents(queue) : Effect.void;
   }
 
+  /** Leaves out events that another transaction is trimming: it may trim the events of a second queue, as a flow does. */
   function trimEvents(queue: string): Effect.Effect<void, SqlError.SqlError> {
     return Effect.asVoid(sql`
-      DELETE FROM ${eventTable}
-      WHERE queue = ${queue}
-      AND id <= (SELECT id FROM ${eventTable} WHERE queue = ${queue} ORDER BY id DESC OFFSET ${MAX_EVENTS} LIMIT 1)
+      DELETE FROM ${eventTable} WHERE ctid = ANY(ARRAY(
+        SELECT ctid FROM ${eventTable}
+        WHERE queue = ${queue}
+        AND id <= (SELECT id FROM ${eventTable} WHERE queue = ${queue} ORDER BY id DESC OFFSET ${MAX_EVENTS} LIMIT 1)
+        FOR UPDATE SKIP LOCKED
+      ))
     `);
   }
 
@@ -1216,13 +1220,13 @@ function makePostgresBackend(
             if (deduplicated.length > 0) {
               // Locked in the order of `lockKeys`, and only the keys to free.
               yield* sql`
-                DELETE FROM ${keyTable} WHERE queue = ${queue} AND id IN (
-                  SELECT id FROM ${keyTable}
+                DELETE FROM ${keyTable} WHERE ctid = ANY(ARRAY(
+                  SELECT ctid FROM ${keyTable}
                   WHERE queue = ${queue} AND mode = 'debounce' AND ${inIds(deduplicated)}
-                  AND job_id IN (SELECT json_array_elements_text(${JSON.stringify(ids)}::json))
+                  AND job_id = ANY(ARRAY(SELECT json_array_elements_text(${JSON.stringify(ids)}::json)))
                   ORDER BY id
                   FOR UPDATE
-                )
+                ))
               `;
             }
             yield* emit(

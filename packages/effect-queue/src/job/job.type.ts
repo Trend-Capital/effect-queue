@@ -96,6 +96,7 @@ export type JobRecord = {
   readonly attemptsStarted: number;
   readonly stalledCount: number;
   readonly createdAt: number;
+  /** When the job became or becomes due, unless that is `createdAt`: after a delay, or once its children finished. */
   readonly processAt: number | undefined;
   readonly processedAt: number | undefined;
   readonly finishedAt: number | undefined;

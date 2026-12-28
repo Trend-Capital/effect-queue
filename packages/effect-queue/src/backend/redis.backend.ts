@@ -24,7 +24,7 @@ const EVENT_BATCH = 100;
 /** State groups looked at by one `listState` script. */
 const STATE_SCAN = 1_000;
 const EVENT_RETRY_DELAY = Duration.seconds(1);
-/** How long after the end of a blocking command its reply may take, before its connection counts as dead. */
+/** How long after the end of a blocking read its reply may take, before its connection counts as dead. */
 const REPLY_GRACE_MS = 5_000;
 /** A stream entry id: milliseconds, optionally with a sequence. */
 const EVENT_ID = /^\d+(-\d+)?$/;
@@ -60,25 +60,6 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
       effect,
       (error) => new QueueBackendError({ message: `Redis backend failed to ${action}`, cause: error.cause }),
     );
-  }
-
-  /**
-   * Runs a command that blocks for at most `blockMs`. A connection can die without a word, when a host or a proxy goes
-   * away, and one that only waits for a reply would wait on it for ever. So a reply that is overdue is a failure, and
-   * the caller replaces the connection.
-   */
-  function runBlocking<A>(
-    effect: Effect.Effect<A, Redis.RedisError>,
-    blockMs: number,
-    action: string,
-  ): Effect.Effect<A, QueueBackendError> {
-    return Effect.timeoutOrElse(run(effect, action), {
-      duration: blockMs + REPLY_GRACE_MS,
-      orElse: () =>
-        Effect.fail(
-          new QueueBackendError({ message: `Redis backend failed to ${action}: the connection stopped answering` }),
-        ),
-    });
   }
 
   function settled(id: string) {
@@ -160,14 +141,11 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
 
     waiter: (queue) =>
       Effect.map(run(redis.reserve, 'reserve a connection'), (connection) => ({
-        await: (timeoutMs) => {
-          const blockMs = Math.max(timeoutMs, 10);
-          return runBlocking(
-            connection.send('BLPOP', `${prefixOf(queue)}marker`, (blockMs / 1000).toFixed(3)),
-            blockMs,
+        await: (timeoutMs) =>
+          run(
+            connection.send('BLPOP', `${prefixOf(queue)}marker`, (Math.max(timeoutMs, 10) / 1000).toFixed(3)),
             'wait for work',
-          ).pipe(Effect.asVoid);
-        },
+          ).pipe(Effect.asVoid),
       })),
 
     complete: (queue, { id, result, retention, token }) =>
@@ -274,7 +252,7 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
           // Suspended so each read sends the latest `lastId`.
           const read = Effect.suspend(() =>
             Effect.flatMap(connection.get, (reserved) =>
-              runBlocking(
+              run(
                 reserved.send(
                   'XREAD',
                   'COUNT',
@@ -285,8 +263,15 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
                   streamKey,
                   lastId,
                 ),
-                EVENT_BLOCK_MS,
                 'read events',
+              ).pipe(
+                // A connection can die without a word, when a host or a proxy goes away. This one only waits for replies, so
+                // it would wait on that for ever.
+                Effect.timeoutOrElse({
+                  duration: EVENT_BLOCK_MS + REPLY_GRACE_MS,
+                  orElse: () =>
+                    Effect.fail(new QueueBackendError({ message: 'Redis stopped answering an event stream' })),
+                }),
               ),
             ),
           ).pipe(

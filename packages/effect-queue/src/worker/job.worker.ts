@@ -306,7 +306,7 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
           if (job.isSettling) {
             return;
           }
-          yield* Effect.logWarning(message).pipe(Effect.annotateLogs({ ...annotations, jobId: job.id }));
+          yield* Effect.logWarning(message).pipe(Effect.annotateLogs({ jobId: job.id }));
           if (job.fiber !== undefined) {
             yield* Fiber.interrupt(job.fiber).pipe(Effect.forkDetach);
           }
@@ -744,7 +744,7 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
               yield* slots.release(count - jobs.length);
             }
             return result;
-          }).pipe(Effect.annotateLogs(annotations)),
+          }),
         );
 
       /**

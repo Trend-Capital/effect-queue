@@ -346,7 +346,8 @@ end
 const ADD_JOBS = `
 -- Puts a dispatch in the place of a job that has not started. Its id, age and place in line stay.
 local function replaceJob(id, data, options, priority, delay, trace)
-  local sequence = tonumber(redis.call('HGET', jobKey(id), 'score')) % 4294967296
+  local place = redis.call('HMGET', jobKey(id), 'score', 'priority')
+  local sequence = tonumber(place[1]) - tonumber(place[2]) * 4294967296
   local score = int(priority * 4294967296 + sequence)
   redis.call('HSET', jobKey(id), 'data', data, 'options', options, 'priority', int(priority), 'score', score)
   redis.call('HDEL', jobKey(id), 'trace', 'processAt')

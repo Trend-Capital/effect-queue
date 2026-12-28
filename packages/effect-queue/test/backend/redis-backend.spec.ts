@@ -288,6 +288,18 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         expect(waiting.map((job) => job.id)).toEqual(['zz', 'mm', 'aa']);
       }));
 
+    test('keeps the place in line of a replaced job after four billion jobs', (queue, prefix) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const debounced = { deduplication: { id: 'key', mode: 'debounce' } } as const;
+        yield* send('HSET', `${prefix}meta`, 'sequence', String(2 ** 32));
+        yield* backend.add(queue, [newJob('first'), newJob('second', debounced), newJob('third')]);
+        yield* backend.add(queue, [newJob('replacement', debounced)]);
+        const waiting = yield* backend.getJobs(queue, JobState.WAITING, { offset: 0, limit: 10 });
+        expect(waiting.map((job) => job.id)).toEqual(['first', 'second', 'third']);
+        yield* backend.obliterate(queue);
+      }));
+
     test('never leaves more than one wake-up token on the marker', (queue, prefix) =>
       Effect.gen(function* () {
         const backend = yield* QueueBackend;

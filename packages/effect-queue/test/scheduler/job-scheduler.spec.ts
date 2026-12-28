@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Effect, Exit, Option, Schema, Scope } from 'effect';
+import { Cron, Effect, Exit, Option, Schema, Scope } from 'effect';
 import type { Layer } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
@@ -223,6 +223,8 @@ describe('JobScheduler', () => {
 
   it.each([
     ['a cron expression with too few fields', { cron: '* * *' }],
+    ['a cron expression that never fires', { cron: '0 0 30 2 *' }],
+    ['a Cron value that never fires', { cron: Cron.parseUnsafe('0 0 30 2 *') }],
     ['an unknown time zone', { cron: '0 3 * * *', timeZone: 'Mars/Olympus' }],
     ['a zero interval', { every: 0 }],
     ['a negative interval', { every: -1_000 }],

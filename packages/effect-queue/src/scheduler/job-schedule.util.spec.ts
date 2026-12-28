@@ -167,6 +167,28 @@ describe('nextFireTime', () => {
     expect(() => nextFireTime({ every })).toThrow(RangeError);
   });
 
+  it.each([
+    ['30 February', '0 0 30 2 *'],
+    ['the 31st of months that have 30 days', '0 0 31 4,6,9,11 *'],
+    ['30 February on a certain weekday', '0 0 30 2 */2'],
+  ])('rejects a cron that only names %s, as a string and as a Cron value', (_, cron) => {
+    expect(() => nextFireTime({ cron })).toThrow(RangeError);
+    expect(() => nextFireTime({ cron, timeZone: 'Europe/Berlin' })).toThrow(RangeError);
+    expect(() => nextFireTime({ cron: Cron.parseUnsafe(cron) })).toThrow(/cron never fires/);
+  });
+
+  it('accepts a cron that fires rarely', () => {
+    const leapDay = nextFireTime({ cron: '0 0 29 2 *' });
+    expect(leapDay(at('2026-11-10T10:00:00Z'))).toBe(at('2028-02-29T00:00:00Z'));
+    // With `and`, both the day and the weekday have to match: a leap day on a Monday comes every 28 years.
+    for (let weekday = 0; weekday < 7; weekday++) {
+      const cron = Cron.make({ minutes: [0], hours: [0], days: [29], months: [2], weekdays: [weekday], and: true });
+      expect(() => nextFireTime({ cron })).not.toThrow();
+    }
+    // 30 February does not exist, but the Mondays of February do.
+    expect(nextFireTime({ cron: '0 0 30 2 1' })(at('2026-11-10T10:00:00Z'))).toBe(at('2027-02-01T00:00:00Z'));
+  });
+
   it('rejects a schedule that cannot fire', () => {
     expect(() => nextFireTime({ cron: 'not a cron' })).toThrow(RangeError);
     expect(() => nextFireTime({ cron: '0 3 * * *', timeZone: 'Mars/Olympus' })).toThrow(RangeError);

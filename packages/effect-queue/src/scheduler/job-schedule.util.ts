@@ -36,6 +36,12 @@ export function nextFireTime(schedule: JobSchedule): (after: number) => number {
     throw new RangeError('JobScheduler: a schedule needs a cron expression or an every interval');
   }
   const cron = typeof schedule.cron === 'string' ? parseCron(schedule.cron, schedule.timeZone ?? 'UTC') : schedule.cron;
+  try {
+    // Every cron that can fire does so within 28 years of 1970, even one that needs a certain weekday on 29 February.
+    Cron.next(cron, 0);
+  } catch {
+    throw new RangeError(`JobScheduler: cron never fires: ${Cron.format(cron)}`);
+  }
   return (after) => Cron.next(cron, after).getTime();
 }
 

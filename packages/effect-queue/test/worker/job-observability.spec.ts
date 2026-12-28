@@ -3,10 +3,10 @@ import { Effect, ErrorReporter, Exit, Metric, Option, References, Schedule, Sche
 import type { Duration, Layer, Scope, Tracer } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import * as JobFlow from '../../src/flow/job-flow.definition.ts';
 import { RetryLaterError, UnrecoverableError } from '../../src/job/job.error.ts';
 import { JobState } from '../../src/job/job.type.ts';
 import { fromTraceContext, toTraceContext } from '../../src/job/trace-context.util.ts';
-import * as JobFlow from '../../src/flow/job-flow.definition.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import type { JobWorkerOptions } from '../../src/worker/job.worker.ts';

@@ -135,6 +135,9 @@ type ChildOutcome = { readonly state: 'completed' | 'failed'; readonly value: st
 /** Rolls back a flow that found ids of its own already there. */
 class FlowConflictError extends Data.TaggedError('FlowConflictError')<{ readonly result: AddFlowResult }> {}
 
+/** Rolls back a dispatch that found the job it may have to replace locked. */
+class HolderLockedError extends Data.TaggedError('HolderLockedError')<{ readonly jobId: string }> {}
+
 /** A deduplication key. `job_id` is empty in a row that was only added to lock the key. */
 type KeyRow = {
   readonly id: string;
@@ -744,20 +747,39 @@ function makePostgresBackend(
     queue: string,
     jobs: ReadonlyArray<NewJob>,
   ): Effect.Effect<ReadonlyArray<AddResult>, SqlError.SqlError> {
-    return jobs.some((job) => job.deduplication !== undefined)
-      ? sql.withTransaction(addDeduplicated(queue, jobs))
-      : insertJobs(queue, jobs);
+    if (jobs.every((job) => job.deduplication === undefined)) {
+      return insertJobs(queue, jobs);
+    }
+    const attempt = (lockedIds: ReadonlyArray<string>): Effect.Effect<ReadonlyArray<AddResult>, SqlError.SqlError> =>
+      sql
+        .withTransaction(Effect.andThen(awaitHolders(queue, lockedIds), addDeduplicated(queue, jobs)))
+        .pipe(Effect.catchTag('HolderLockedError', ({ jobId }) => attempt([...lockedIds, jobId])));
+    return attempt([]);
+  }
+
+  /** Waits for jobs that are locked, and keeps those locked that have not started. */
+  function awaitHolders(queue: string, ids: ReadonlyArray<string>): Effect.Effect<void, SqlError.SqlError> {
+    if (ids.length === 0) {
+      return Effect.void;
+    }
+    return sql`
+      SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND attempts_started = 0 AND ${inIds(ids)} ORDER BY id FOR UPDATE
+    `.pipe(
+      // A worker that claims meanwhile passes over them, and may go to sleep.
+      Effect.flatMap((rows) => (rows.length > 0 ? wake(queue) : Effect.void)),
+    );
   }
 
   /**
    * `addJobs` for jobs with deduplication keys, one at a time. It locks their keys first and all together, in the
    * order of `lockKeys`, so two dispatches cannot wait for each other. A settlement locks its job and then its key, so
-   * nothing here waits for a job's row while it holds a key: a row that is locked is a job being claimed or settled.
+   * nothing here waits for a job's row while it holds a key. If it matters whether a locked job is about to start, this
+   * fails with `HolderLockedError`, to be tried again once that is known.
    */
   function addDeduplicated(
     queue: string,
     jobs: ReadonlyArray<NewJob>,
-  ): Effect.Effect<ReadonlyArray<AddResult>, SqlError.SqlError> {
+  ): Effect.Effect<ReadonlyArray<AddResult>, SqlError.SqlError | HolderLockedError> {
     return Effect.gen(function* () {
       const at = yield* readNow;
       const ids = [...new Set(jobs.flatMap((job) => job.deduplication?.id ?? []))];
@@ -770,7 +792,7 @@ function makePostgresBackend(
       const isHeld = (row: KeyRow) => row.job_id !== '' && (row.expires_at === null || Number(row.expires_at) > at);
       const keys = new Map(rows.filter(isHeld).map((row) => [row.id, row]));
       const results = yield* Effect.forEach(jobs, (job) =>
-        Effect.gen(function* (): Effect.fn.Return<AddResult, SqlError.SqlError> {
+        Effect.gen(function* (): Effect.fn.Return<AddResult, SqlError.SqlError | HolderLockedError> {
           const { deduplication } = job;
           // Not left to the insert, which waits for a row with this id that is being settled.
           const [existing] = yield* sql`SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND id = ${job.id}`;
@@ -829,7 +851,10 @@ function makePostgresBackend(
     { id, isExtended, mode, ttlMs }: NewDeduplication,
     key: KeyRow,
     at: number,
-  ): Effect.Effect<{ readonly key: KeyRow; readonly result: AddResult } | undefined, SqlError.SqlError> {
+  ): Effect.Effect<
+    { readonly key: KeyRow; readonly result: AddResult } | undefined,
+    SqlError.SqlError | HolderLockedError
+  > {
     return Effect.gen(function* () {
       const duplicateOf = (jobId: string, next: KeyRow = key) =>
         Effect.as(emit(queue, at, [{ type: QueueEventType.DEDUPLICATED, jobId, detail: id }]), {
@@ -862,15 +887,17 @@ function makePostgresBackend(
         yield* wake(queue);
         return yield* duplicateOf(key.job_id);
       }
-      // A dispatch kept for later has not started either, so `debounce` replaces it like `keep-last` does.
-      if (mode === 'debounce' && key.next === null) {
-        return undefined;
-      }
-      const [holder] = yield* sql<{ readonly state: string }>`
-        SELECT state FROM ${jobTable}
+      const [holder] = yield* sql<{ readonly attempts_started: Int }>`
+        SELECT attempts_started FROM ${jobTable}
         WHERE queue = ${queue} AND id = ${key.job_id} AND deduplication_id = ${id} AND finished_at IS NULL
       `;
-      if (holder === undefined) {
+      if (holder !== undefined && Number(holder.attempts_started) === 0) {
+        // Locked, or it had been replaced. A claim also locks jobs it does not start: those that only came due, and
+        // those its rate limit has no room for.
+        return yield* new HolderLockedError({ jobId: key.job_id });
+      }
+      // A dispatch kept for later has not started either, so `debounce` replaces it like `keep-last` does.
+      if (holder === undefined || (mode === 'debounce' && key.next === null)) {
         return undefined;
       }
       const kept = key.next === null ? undefined : parseNext(key.next);
@@ -1109,12 +1136,17 @@ function makePostgresBackend(
             if (first === undefined) {
               return { _tag: 'Empty', nextDelayedInMs: 0 };
             }
-            const held = yield* lockKeys(queue, rows);
-            if (held.length > 0) {
+            const deduplicated = rows.flatMap((row) => row.deduplication_id ?? []);
+            if (deduplicated.length > 0) {
+              // Locked in the order of `lockKeys`, and only the keys to free.
               yield* sql`
-                DELETE FROM ${keyTable}
-                WHERE queue = ${queue} AND mode = 'debounce' AND ${inIds(held)}
-                AND job_id IN (SELECT json_array_elements_text(${JSON.stringify(ids)}::json))
+                DELETE FROM ${keyTable} WHERE queue = ${queue} AND id IN (
+                  SELECT id FROM ${keyTable}
+                  WHERE queue = ${queue} AND mode = 'debounce' AND ${inIds(deduplicated)}
+                  AND job_id IN (SELECT json_array_elements_text(${JSON.stringify(ids)}::json))
+                  ORDER BY id
+                  FOR UPDATE
+                )
               `;
             }
             yield* emit(

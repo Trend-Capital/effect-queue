@@ -606,6 +606,75 @@ describe('postgres backend deduplication locks', () => {
       yield* backend.obliterate(queue);
     }));
 
+  for (const mode of ['debounce', 'keep-last'] as const) {
+    test(`${mode} replaces a job that a rate-limited claim has locked but does not start`, (queue) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const sql = yield* SqlClient.SqlClient;
+        const limiter = { max: 1, durationMs: 60_000 };
+        yield* backend.add(queue, [newJob('uses-up-the-limit')]);
+        yield* backend.claim(queue, { token: 't', lockMs: 60_000, limiter });
+        const add = (id: string, data: string) =>
+          backend.add(queue, [newJob(id, { data, deduplication: { id: 'key', mode } })]);
+        yield* add('job', '"old"');
+
+        const isClaimed = yield* Deferred.make<string>();
+        const canEnd = yield* Deferred.make<void>();
+        const claiming = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const claim = yield* backend.claim(queue, { token: 't', lockMs: 60_000, limiter });
+              yield* Deferred.succeed(isClaimed, claim._tag);
+              yield* Deferred.await(canEnd);
+            }),
+          )
+          .pipe(Effect.forkChild);
+        expect(yield* Deferred.await(isClaimed)).toBe('RateLimited');
+        const dispatch = yield* Effect.forkChild(add('other', '"new"'));
+        yield* Effect.sleep('200 millis');
+        yield* Deferred.succeed(canEnd, undefined);
+        yield* Fiber.join(claiming);
+
+        expect(yield* Fiber.join(dispatch)).toEqual([{ id: 'job', isDuplicate: true }]);
+        const claim = yield* backend.claim(queue, { token: 't', lockMs: 60_000, count: 10 });
+        expect(claim._tag === 'Claimed' ? claim.jobs.map((job) => [job.id, job.data]) : []).toEqual([['job', '"new"']]);
+        yield* backend.obliterate(queue);
+      }));
+  }
+
+  test('two dispatches in one transaction do not deadlock with a claim of both their jobs', (queue) =>
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      const sql = yield* SqlClient.SqlClient;
+      const add = (id: string, key: string, mode: 'debounce' | 'keep-last') =>
+        backend.add(queue, [newJob(id, { deduplication: { id: key, mode } })]);
+      // One job is between its attempts, the other has not started.
+      yield* add('retried', 'key-1', 'keep-last');
+      yield* backend.claim(queue, { token: 't', lockMs: 60_000 });
+      yield* backend.retry(queue, { id: 'retried', token: 't', delayMs: 0, reason: 'again', isAttempt: true });
+      yield* add('new', 'key-2', 'debounce');
+
+      const isDispatched = yield* Deferred.make<void>();
+      const canGoOn = yield* Deferred.make<void>();
+      const dispatches = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            yield* add('after-retried', 'key-1', 'keep-last');
+            yield* Deferred.succeed(isDispatched, undefined);
+            yield* Deferred.await(canGoOn);
+            return yield* add('after-new', 'key-2', 'debounce');
+          }),
+        )
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(isDispatched);
+      const claim = yield* Effect.forkChild(backend.claim(queue, { token: 't', lockMs: 60_000, count: 2 }));
+      yield* Effect.sleep('200 millis');
+      yield* Deferred.succeed(canGoOn, undefined);
+      expect(yield* Fiber.join(dispatches)).toEqual([{ id: 'after-new', isDuplicate: false }]);
+      expect(yield* Fiber.join(claim)).toMatchObject({ jobs: [{ id: 'retried' }, { id: 'new' }] });
+      yield* backend.obliterate(queue);
+    }));
+
   test('a dispatch with the id of a job that is being completed does not deadlock over their expired key', (queue) =>
     Effect.gen(function* () {
       const backend = yield* QueueBackend;

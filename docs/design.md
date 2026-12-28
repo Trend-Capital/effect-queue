@@ -119,9 +119,11 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   in place, so it keeps its id and its place in line; adding a new one would let a busy key push its own job back for
   ever.
 - **On Postgres a dispatch locks its keys first, and never waits for a job while it holds one.** Settling a job locks
-  the job and then its key. A dispatch goes the other way round, so it takes the job with `SKIP LOCKED` and treats one
-  that is locked as started. A bulk dispatch locks its keys in sorted order. Dispatches without a key are still one
-  statement.
+  the job and then its key. A dispatch goes the other way round, so it takes the job with `SKIP LOCKED`. A locked job
+  that has not started may be about to, or not: a claim also locks delayed jobs that only came due, and jobs its rate
+  limit has no room for. So the dispatch rolls back, waits for the job while it holds no key, and decides again. A bulk
+  dispatch locks its keys in sorted order. Dispatches without a key are still one statement, which inserts its jobs by
+  id, so that two of them with the same ids do not wait for each other.
 - **A flow's parent keeps its own record of its children.** Whatever ends a child (completing, failing, removal, the
   stalled sweep, obliterating its queue) also writes the outcome to the parent, in the same atomic step, on whichever
   queue the parent is. So a parent is never left waiting by a crash, and the results outlive the children, whose

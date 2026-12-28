@@ -200,7 +200,7 @@ const Worker = JobWorker.layerGroup(
 - `getJob` and `getJobs` return jobs with a `name` that narrows `payload` and `result`. Counts, pausing, removing and
   events work on the whole group.
 - `Work.producer(LeadProcess)` dispatches one type only. Pass it to `JobScheduler` to schedule that type.
-- Metrics carry the type's name as `job`; logs and spans carry it as `jobName`.
+- Metrics carry the type's name as `job`, except the count of stalled jobs; logs and spans carry it as `jobName`.
 - A worker puts back a job whose type it does not know for 5 seconds, without counting an attempt, and logs a warning.
   So during a rolling deploy an old worker does not fail a new type's jobs. A type that no worker handles any more is
   put back until its jobs are removed. `getJob` and `getJobs` do fail on a job of an unknown type.

@@ -535,7 +535,7 @@ every execution it rejects.
 - **A store outage does not fail a workflow.** Inside a run the engine retries the store until it answers; meanwhile
   the run's lock lapses and whichever process reaches the store first takes over. Callers outside a workflow get a
   defect after a few quick retries.
-- **Names are stored.** A workflow name plus execution id may be 200 characters, and an activity, deferred or clock
+- **Names are stored.** A workflow name and execution id may be 199 characters together, and an activity, deferred or clock
   name of up to 255 always fits. Registering one workflow name twice in a process is allowed: the latest
   registration runs it.
 - On Redis each engine that registers workflows holds one reserved connection for its worker, and one more once

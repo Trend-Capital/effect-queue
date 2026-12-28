@@ -68,23 +68,25 @@ export function run<P extends Schema.Constraint>(
       const now = yield* backend.time(queue.name);
       const firesAt = next(Math.max(now, lastFiresAt));
       const delay = Duration.millis(firesAt - now);
-      // Effect.try, so a payload function that throws is logged and retried below instead of killing the scheduler.
-      // Whatever it throws is only logged.
-      // oxlint-disable-next-line effecttsgo/unknown-in-effect-catch
-      const payload = yield* Effect.try({ try: () => payloadAt(firesAt), catch: (cause) => cause });
-      yield* queue.dispatch(payload, { ...options.options, jobId: `${options.id}:${firesAt}`, delay });
+      yield* queue.dispatch(payloadAt(firesAt), { ...options.options, jobId: `${options.id}:${firesAt}`, delay });
       lastFiresAt = firesAt;
       yield* Effect.logDebug('Scheduled the next run').pipe(Effect.annotateLogs({ firesAt }));
       // Once this run fires, schedule the one after it.
       yield* Effect.sleep(delay);
     }).pipe(
-      Effect.catch((error) =>
-        Effect.logError('Failed to schedule the next run', error).pipe(Effect.andThen(Effect.sleep(ERROR_RETRY_DELAY))),
-      ),
+      Effect.catch(retryLater),
+      // A payload function or a schema transformation that throws is a defect, which must not end the scheduler either.
+      Effect.catchDefect(retryLater),
     );
 
     return yield* Effect.forever(scheduleNext);
   }).pipe(Effect.annotateLogs({ queue: queue.name, scheduler: options.id }));
+}
+
+function retryLater(error: unknown): Effect.Effect<void> {
+  return Effect.logError('Failed to schedule the next run', error).pipe(
+    Effect.andThen(Effect.sleep(ERROR_RETRY_DELAY)),
+  );
 }
 
 /** `run` as a layer: the scheduler starts when the layer is built and stops when it is released. */

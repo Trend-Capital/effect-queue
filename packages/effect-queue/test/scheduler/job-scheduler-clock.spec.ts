@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Effect, Exit, Fiber, Layer, Option, Schema, Scope, Stream } from 'effect';
+import { Effect, Exit, Fiber, Layer, Option, Schema, SchemaGetter, Scope, Stream } from 'effect';
 import { TestClock } from 'effect/testing';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
@@ -466,6 +466,30 @@ describe('JobScheduler on memory with TestClock', () => {
           return scheduledFor(firesAt);
         },
       }).pipe(Effect.forkScoped);
+      yield* TestClock.adjust('3 minutes');
+      expect(runs).toEqual([`tick:${MINUTE}`, `tick:${2 * MINUTE}`, `tick:${3 * MINUTE}`]);
+    }),
+  );
+
+  test(
+    'keeps scheduling after its payload schema throws',
+    Effect.gen(function* () {
+      let encodings = 0;
+      const Month = Schema.String.pipe(
+        Schema.decodeTo(Schema.String, {
+          decode: SchemaGetter.passthrough(),
+          encode: SchemaGetter.transform((month) => {
+            if (encodings++ < 2) {
+              throw new Error('cannot encode the month');
+            }
+            return month;
+          }),
+        }),
+      );
+      const queue = JobQueue.define({ name: uniqueQueueName('report-build'), payload: Month });
+      const runs: Array<string> = [];
+      yield* JobWorker.run(queue, ({ id }) => Effect.sync(() => runs.push(id))).pipe(Effect.forkScoped);
+      yield* JobScheduler.run(queue, { id: 'tick', every: '1 minute', payload: '2026-12' }).pipe(Effect.forkScoped);
       yield* TestClock.adjust('3 minutes');
       expect(runs).toEqual([`tick:${MINUTE}`, `tick:${2 * MINUTE}`, `tick:${3 * MINUTE}`]);
     }),

@@ -388,6 +388,14 @@ describe('EffectQueueModule', () => {
     }
   });
 
+  it('makes several groups injectable at once', async () => {
+    const work = makeWork();
+    const clicks = JobQueue.group({ name: `nest-${crypto.randomUUID()}`, jobs: [ClickCheck] });
+    const { app, queueOf } = await startApp({ imports: [EffectQueueModule.forFeature([work, clicks])] });
+    expect(queueOf(work).name).toBe(work.name);
+    expect(app.get<PromiseQueue<typeof clicks>>(getQueueToken(clicks), { strict: false }).name).toBe(clicks.name);
+  });
+
   it('types a processor by its job type', () => {
     // @ts-expect-error -- lead-process results in a string
     @Processor(LeadProcess)

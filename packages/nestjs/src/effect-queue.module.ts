@@ -55,7 +55,9 @@ export class EffectQueueModule {
   }
 
   /** Makes each group's `PromiseQueue` injectable with `@InjectQueue(group)` in the importing module. */
-  public static forFeature<T extends AnyJobType>(groups: ReadonlyArray<JobQueueGroup<T>>): DynamicModule {
+  public static forFeature<Types extends ReadonlyArray<AnyJobType>>(groups: {
+    readonly [Index in keyof Types]: JobQueueGroup<Types[Index]>;
+  }): DynamicModule {
     const providers = groups.map((group) => ({
       provide: getQueueToken(group),
       inject: [QueueRuntime],

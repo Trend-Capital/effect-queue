@@ -257,7 +257,7 @@ function makePostgresBackend(
     ),
   );
 
-  function held(token: string, at: number): Statement.Fragment {
+  function held(token: string, at: number | Statement.Fragment): Statement.Fragment {
     return sql`state = 'active' AND lock_token = ${token} AND lock_expires_at > ${at}`;
   }
 
@@ -279,11 +279,15 @@ function makePostgresBackend(
       FROM json_to_recordset(${input}::json) AS e(ord integer, type text, job_id text, detail text)
       ORDER BY e.ord
       RETURNING id
-    `.pipe(
-      Effect.flatMap((rows) =>
-        rows.some((row) => Number(row.id) % TRIM_EVERY === 0) ? trimEvents(queue) : Effect.void,
-      ),
-    );
+    `.pipe(Effect.flatMap((rows) => trimEventsAfter(queue, rows)));
+  }
+
+  /** Trims a queue's events if one of those just recorded is due to. */
+  function trimEventsAfter(
+    queue: string,
+    recorded: ReadonlyArray<{ readonly id: Int }>,
+  ): Effect.Effect<void, SqlError.SqlError> {
+    return recorded.some((event) => Number(event.id) % TRIM_EVERY === 0) ? trimEvents(queue) : Effect.void;
   }
 
   function trimEvents(queue: string): Effect.Effect<void, SqlError.SqlError> {
@@ -684,32 +688,40 @@ function makePostgresBackend(
   ): Effect.Effect<boolean, SqlError.SqlError> {
     const { id, reason, result, retention, state, token } = options;
     return Effect.gen(function* () {
-      const at = yield* begin;
-      const finished = yield* sql<LinkedRow & Pick<JobRow, 'deduplication_id'>>`
-        UPDATE ${jobTable}
-        SET state = ${state}, result = COALESCE(${result}, result), failed_reason = COALESCE(${reason}, failed_reason),
-          lock_token = NULL, lock_expires_at = NULL, attempts_made = attempts_made + 1, finished_at = ${at},
-          finish_sequence = nextval(${sequence}::regclass)
-        WHERE queue = ${queue} AND id = ${id} AND ${held(token, at)}
-        RETURNING id, deduplication_id, parent_queue, parent_id, child_position
+      const isCompleted = state === JobState.COMPLETED;
+      // One statement, because every job pays for each round trip that settling it takes.
+      const [job] = yield* sql<
+        LinkedRow & Pick<JobRow, 'deduplication_id'> & { readonly now: Int; readonly event_id: Int }
+      >`
+        WITH clock AS (SELECT ${now} AS now, ${yield* limitIdle(sql)} AS idle_limit),
+        finished AS (
+          UPDATE ${jobTable}
+          SET state = ${state}, result = COALESCE(${result}, result), failed_reason = COALESCE(${reason}, failed_reason),
+            lock_token = NULL, lock_expires_at = NULL, attempts_made = attempts_made + 1, finished_at = clock.now,
+            finish_sequence = nextval(${sequence}::regclass)
+          FROM clock
+          WHERE queue = ${queue} AND id = ${id} AND ${held(token, sql`clock.now`)}
+          RETURNING id, deduplication_id, parent_queue, parent_id, child_position, clock.now
+        ),
+        recorded AS (
+          INSERT INTO ${eventTable} (queue, type, job_id, detail, at)
+          SELECT ${queue}, ${isCompleted ? QueueEventType.COMPLETED : QueueEventType.FAILED}, id, ${reason}, now
+          FROM finished
+          RETURNING id
+        )
+        SELECT finished.*, (SELECT id FROM recorded) AS event_id FROM finished
       `;
-      const [job] = finished;
       if (job === undefined) {
         return false;
       }
-      yield* emit(queue, at, [
-        state === JobState.COMPLETED
-          ? { type: QueueEventType.COMPLETED, jobId: id }
-          : { type: QueueEventType.FAILED, jobId: id, detail: reason ?? undefined },
-      ]);
+      const at = Number(job.now);
+      yield* trimEventsAfter(queue, [{ id: job.event_id }]);
       yield* settleKey(queue, job, at);
       yield* applyRetention(queue, state, id, retention, at);
       yield* settleParent(
         queue,
         job,
-        state === JobState.COMPLETED
-          ? { state: 'completed', value: result ?? 'null' }
-          : { state: 'failed', value: reason ?? '' },
+        isCompleted ? { state: 'completed', value: result ?? 'null' } : { state: 'failed', value: reason ?? '' },
         at,
       );
       return true;

@@ -14,6 +14,7 @@ import {
   Schedule,
   Schema,
   Stream,
+  Tracer,
 } from 'effect';
 import type { Scope } from 'effect';
 import { SqlClient } from 'effect/sql';
@@ -974,6 +975,25 @@ describe('postgres backend cost', () => {
       const last = yield* rowsRead(sql, prefix, finish('known-300'));
       expect((yield* backend.getCounts('known')).completed).toBe(301);
       expect(last.count).toBeLessThan(100);
+    }));
+
+  test('completing a job takes one statement in its transaction', (_sql, _prefix) =>
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      let requests = 0;
+      const counting = Tracer.make({
+        span: (options) => {
+          requests += options.kind === 'client' ? 1 : 0;
+          return new Tracer.NativeSpan(options);
+        },
+      });
+      yield* backend.claim('known', { token: 't', lockMs: 60_000 });
+      yield* backend
+        .complete('known', { id: 'known-0', token: 't', result: 'null', retention: false })
+        .pipe(Effect.withTracer(counting));
+      expect((yield* backend.getCounts('known')).completed).toBe(1);
+      // BEGIN, the statement and COMMIT.
+      expect(requests).toBe(3);
     }));
 
   for (const settle of ['complete', 'fail'] as const) {

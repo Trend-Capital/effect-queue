@@ -538,8 +538,10 @@ every execution it rejects.
   its result. A run in the middle of an activity lets it finish, then starts nothing new and completes as
   interrupted, running the compensations of the steps that finished. Children the workflow started are interrupted
   with it, except detached ones, and except children started from inside an activity.
-- **`interruptUnsafe` also compensates, and stops a run at once only in the process that performs it.** In another
-  process the execution ends as interrupted when its run next suspends or finishes, even if it would have succeeded.
+- **`interruptUnsafe` also compensates, and stops a run at once only in the process that performs it.** A run that
+  is replaying first gets back to where it was, so that it knows what to compensate, and one that is compensating
+  finishes that. In another process the execution ends as interrupted when its run next suspends or finishes, even if
+  it would have succeeded.
 - **A deferred completed in another process reaches a busy run within about a quarter of a second.** A run that is
   racing a deferred against an activity looks in the store for it that often; one completed in the run's own process
   cuts the run short at once. The activity it was racing is interrupted and, if it is reached again, runs again.

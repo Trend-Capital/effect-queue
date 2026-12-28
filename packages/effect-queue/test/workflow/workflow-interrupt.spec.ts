@@ -1062,6 +1062,76 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(yield* eventually(countsOf(engine), (counts) => counts.active === 0)).toEqual(NO_JOBS);
         }));
 
+      test('compensates every finished step when it stops a replay that is still on its way through them', (engine) =>
+        Effect.gen(function* () {
+          const STEPS = 100;
+          const log: Array<string> = [];
+          let undone = 0;
+          const isReading = yield* Deferred.make<void>();
+          const letGo = yield* Deferred.make<void>();
+          const workflows = Order.toLayer(() =>
+            Effect.gen(function* () {
+              for (let i = 0; i < STEPS; i++) {
+                yield* step(log, `step ${i}`).pipe(Order.withCompensation(() => Effect.sync(() => undone++)));
+              }
+              yield* DurableDeferred.await(Approved);
+              return yield* Effect.never;
+            }),
+          );
+          const backend = yield* hookedBackend({
+            beforeGetStateGroup: () => Effect.andThen(Deferred.succeed(isReading, undefined), Deferred.await(letGo)),
+          });
+          const app = yield* startProcess(withBackend(engineLayer(engine, workflows), backend));
+          const executionId = yield* app.run(Order.execute({ id: 'a' }, { discard: true }));
+          yield* awaitResult(app.run(Order.poll(executionId)), 'Suspended');
+          yield* app.run(complete(Approved, Order, executionId));
+          yield* Deferred.await(isReading);
+          yield* app.run(interruptUnsafe(Order, executionId));
+          yield* Deferred.succeed(letGo, undefined);
+          expect(isInterrupted(yield* awaitResult(app.run(Order.poll(executionId)), 'Complete'))).toBe(true);
+          expect(log).toHaveLength(STEPS);
+          expect(undone).toBe(STEPS);
+        }));
+
+      for (const ending of ['fails', 'is interrupted'] as const) {
+        test(`lets the activity of a compensation finish, after the workflow ${ending}`, (engine) =>
+          Effect.gen(function* () {
+            const log: Array<string> = [];
+            const isRefunding = yield* Deferred.make<void>();
+            const finish = yield* Deferred.make<void>();
+            const refund = Activity.make({
+              name: 'refund',
+              execute: Effect.gen(function* () {
+                yield* Deferred.succeed(isRefunding, undefined);
+                yield* Deferred.await(finish);
+                log.push('refunded');
+              }),
+            });
+            const workflows = Order.toLayer(() =>
+              Effect.gen(function* () {
+                yield* step(log, 'charge').pipe(Order.withCompensation(() => refund));
+                if (ending === 'fails') {
+                  return yield* new PaymentDeclined({ reason: 'chargeback' });
+                }
+                return yield* DurableDeferred.await(Approved);
+              }),
+            );
+            const app = yield* startProcess(engineLayer(engine, workflows));
+            const executionId = yield* app.run(Order.execute({ id: 'a' }, { discard: true }));
+            if (ending === 'is interrupted') {
+              yield* awaitResult(app.run(Order.poll(executionId)), 'Suspended');
+              yield* app.run(Order.interrupt(executionId));
+            }
+            yield* Deferred.await(isRefunding);
+            const interrupting = yield* Effect.forkScoped(app.run(interruptUnsafe(Order, executionId)));
+            yield* Effect.sleep(QUIET);
+            yield* Deferred.succeed(finish, undefined);
+            yield* Fiber.join(interrupting);
+            expect(isInterrupted(yield* awaitResult(app.run(Order.poll(executionId)), 'Complete'))).toBe(true);
+            expect(log).toEqual(['charge', 'refunded']);
+          }));
+      }
+
       test('waits for an activity that cannot be interrupted, then completes as interrupted', (engine) =>
         Effect.gen(function* () {
           const log: Array<string> = [];

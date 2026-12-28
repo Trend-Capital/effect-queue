@@ -71,6 +71,9 @@ const SETTLE_RECHECK = { firstMs: 10, growth: 1.5, maxMs: 5_000 } as const;
 const PARENT_WAKE_CONCURRENCY = 10;
 const LIST_PAGE_SIZE = 100;
 
+/** How an unsafe interrupt looks whether a replay still gets on, and after how many looks without progress it does not. */
+const REPLAY_CHECK = { intervalMs: 25, maxIdle: 10 } as const;
+
 /** How long the engine keeps trying to reach the store from inside a run, where giving up would fail the workflow. */
 const STORE_RETRY = Schedule.min([Schedule.exponential('200 millis', 1.5), Schedule.spaced('30 seconds')]);
 /** The same for the read a run makes as it exits, where a long wait would hold up a shutdown. */
@@ -197,6 +200,10 @@ type LocalRun = {
    * stored since, and is looked for in the store.
    */
   readonly history: ReadonlyMap<string, StateEntry>;
+  /** Keys of `history` with a result that the run has not come to yet. */
+  readonly unread: Set<string>;
+  /** An unsafe interrupt came once the body was over. The run finishes what it is doing, and ends as interrupted. */
+  isStoppedLate: boolean;
 };
 
 /** A job performing an execution's runs in this process. */
@@ -449,7 +456,9 @@ function make(
       key: string,
       ...others: ReadonlyArray<string>
     ): Effect.Effect<ReadonlyArray<StateEntry | undefined>> {
-      const known = localJobs.get(group)?.run?.history.get(key);
+      const run = localJobs.get(group)?.run;
+      const known = run?.history.get(key);
+      run?.unread.delete(key);
       return known === undefined
         ? durably(backend.getState(queue.name, group, [key, ...others]))
         : Effect.succeed([known]);
@@ -744,6 +753,9 @@ function make(
         const workflow = registration.workflow;
         const runScope = makeRunScope();
         const instance = WorkflowEngine.WorkflowInstance.initial(workflow, ref.executionId, { scope: runScope.scope });
+        const history: LocalRun['history'] = isReplay
+          ? yield* durably(backend.getStateGroup(queue.name, group))
+          : new Map();
         const run: LocalRun = {
           instance,
           runScope,
@@ -753,7 +765,9 @@ function make(
           pending: new Set(),
           isClosing: false,
           isWaitingToClose: false,
-          history: isReplay ? yield* durably(backend.getStateGroup(queue.name, group)) : new Map(),
+          history,
+          unread: resultKeysOf(history),
+          isStoppedLate: false,
         };
         local.run = run;
         const isRetried = (exit: Exit.Exit<unknown, unknown>): boolean =>
@@ -787,8 +801,7 @@ function make(
         );
         run.fiber = fiber;
         if (local.isStopRequested) {
-          instance.interrupted = true;
-          yield* Fiber.interrupt(fiber);
+          yield* Effect.forkChild(stopRun(run, fiber));
         }
         // A deferred completed in this process cuts the run short at once. One completed in another process is only
         // in the store, so the run looks there for the ones it is waiting on.
@@ -831,12 +844,18 @@ function make(
         if (Exit.isSuccess(exit)) {
           if (exit.value.result._tag === 'Suspended') {
             yield* releaseSuspended(runScope);
+            return exit.value.encoded;
           }
-          return exit.value.encoded;
-        }
-        if (Cause.hasInterruptsOnly(exit.cause) && instance.suspended) {
+          if (!run.isStoppedLate) {
+            return exit.value.encoded;
+          }
+        } else if (Cause.hasInterruptsOnly(exit.cause) && instance.suspended) {
           yield* releaseSuspended(runScope);
           return yield* encodeResult(registration, new Workflow.Suspended({}));
+        }
+        // A try that will be made again compensated nothing. The next one applies the interrupt.
+        if (Exit.isSuccess(exit) || (run.isStoppedLate && !runScope.isAbandoned)) {
+          return yield* encodeResult(registration, new Workflow.Complete({ exit: Exit.interrupt() }));
         }
         if (Cause.hasInterruptsOnly(exit.cause)) {
           // An unsafe interrupt stopped the run before it could report, or the workflow interrupted itself. Either
@@ -1205,8 +1224,7 @@ function make(
           if (run?.fiber === undefined) {
             return;
           }
-          run.instance.interrupted = true;
-          const stop = Fiber.interrupt(run.fiber);
+          const stop = stopRun(run, run.fiber);
           const caller = yield* Effect.serviceOption(WorkflowEngine.WorkflowInstance);
           // A workflow that interrupts itself cannot wait for its own run to end.
           yield* Option.isSome(caller) && caller.value.executionId === executionId ? Effect.forkIn(stop, scope) : stop;
@@ -1454,6 +1472,42 @@ function shareInterrupted(
   if (copy.scope === instance.scope) {
     Object.defineProperty(copy, 'interrupted', { get: () => instance.interrupted, configurable: true });
   }
+}
+
+/** The keys of a run's history that hold the result of a step. */
+function resultKeysOf(history: LocalRun['history']): Set<string> {
+  return new Set(
+    [...history]
+      .filter(([key, { value }]) => key !== EXECUTION_KEY && key !== PAYLOAD_KEY && value !== CHILD_STARTED)
+      .map(([key]) => key),
+  );
+}
+
+/**
+ * Stops a run for an unsafe interrupt, which is stored already. A replay first gets to the end of what the execution had
+ * done, as only then are its compensations known. It starts nothing new meanwhile. Some results are never read again (the
+ * activity that won a race, say), so it is also stopped once it gets no further. A run whose body is over is left to
+ * finish its compensations.
+ */
+function stopRun(run: LocalRun, fiber: Fiber.Fiber<unknown, unknown>): Effect.Effect<void> {
+  return Effect.gen(function* () {
+    let left = run.unread.size;
+    let idle = 0;
+    while (left > 0 && idle < REPLAY_CHECK.maxIdle && !run.isClosing) {
+      yield* Effect.sleep(REPLAY_CHECK.intervalMs);
+      idle = run.unread.size === left ? idle + 1 : 0;
+      left = run.unread.size;
+    }
+    // The step whose result was read last has its turn to register its compensation.
+    yield* Effect.yieldNow;
+    if (run.isClosing) {
+      run.isStoppedLate = fiber.pollUnsafe() === undefined;
+      yield* Fiber.await(fiber);
+    } else {
+      run.instance.interrupted = true;
+      yield* Fiber.interrupt(fiber);
+    }
+  });
 }
 
 /**

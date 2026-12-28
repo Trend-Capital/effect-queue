@@ -114,7 +114,10 @@ const EmailWorker = JobWorker.layer(
   { concurrency: 10, limiter: { max: 100, duration: '1 second' }, timeout: '30 seconds' },
 );
 
-const Backend = RedisBackend.layer().pipe(Layer.provide(BunRedis.layer({ url: 'redis://localhost:6379' })));
+const Backend = RedisBackend.layer().pipe(
+  // See "Redis notes" for `maxRetries`.
+  Layer.provide(BunRedis.layer({ url: 'redis://localhost:6379', maxRetries: 2 ** 32 - 1 })),
+);
 
 Layer.launch(EmailWorker.pipe(Layer.provide(Backend))).pipe(BunRuntime.runMain);
 ```
@@ -614,6 +617,9 @@ undefined; a page before that can be short or empty.
 
 - Each worker's idle wait and each `events()` stream uses one connection from `Redis.reserve`, so it never blocks other
   commands. Size the client's `maxConnections` (default 10) to cover your workers and event streams.
+- With `BunRedis`, set `maxRetries` as in the example above. By default Bun's client gives up after 20 attempts to
+  reconnect, about 30 seconds, and from then on every command fails until the process restarts, even with Redis back.
+  2^32 - 1 is the most it takes. `NodeRedis` keeps trying by default.
 - Keys live under `eq:{<queue>}:`; change the root with `RedisBackend.layer({ prefix })`. Every transition is a single
   Lua script. A state group is one hash, `eq:{<queue>}:state:<group>`.
 - No Redis Cluster support (Bun's client has none). Redis 6.0+ is required (fractional `BLPOP` timeouts); tested on 7.

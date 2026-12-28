@@ -880,6 +880,8 @@ describe('postgres backend when its connections drop', () => {
               yield* Effect.sleep('30 millis');
             }
           }
+          // A termination between two reads goes unnoticed, so go on until one has failed a read.
+          yield* eventually(terminateConnections(applicationName), () => loggedQueues.length > 0, '10 seconds');
           yield* backend.add(queue, [newJob('d')]).pipe(Effect.retry(retried));
           yield* eventually(
             Effect.sync(() => seen.length),

@@ -216,12 +216,12 @@ type Change<A> = {
 
 type Begun =
   | { readonly _tag: 'Skip' }
-  | { readonly _tag: 'Complete'; readonly parents: ReadonlyArray<ExecutionRef> }
+  | { readonly _tag: 'Complete'; readonly record: ExecutionRecord }
   | { readonly _tag: 'Run'; readonly payload: string; readonly isReplay: boolean };
 
 type Finished =
   | { readonly _tag: 'Superseded' | 'Done' | 'Rerun' }
-  | { readonly _tag: 'Complete'; readonly parents: ReadonlyArray<ExecutionRef> };
+  | { readonly _tag: 'Complete'; readonly record: ExecutionRecord };
 
 /**
  * Effect's `WorkflowEngine` on a `QueueBackend`: durable, Temporal-style workflows with nothing to run but the
@@ -470,23 +470,34 @@ function make(
 
     /**
      * Asks for a run. The request and the job that serves it are written together, so neither exists without the
-     * other. An execution that is complete, or that this kind of wake does not concern, is left alone.
+     * other. An execution that is complete, or that this kind of wake does not concern, is left alone. When `child`
+     * completed, its result is noted in the same write.
      */
-    function wake(ref: ExecutionRef, mode: WakeMode): Effect.Effect<void, QueueBackendError> {
-      return transact(groupOf(ref.workflowName, ref.executionId), [], (execution): Change<void> => {
+    function wake(
+      ref: ExecutionRef,
+      mode: WakeMode,
+      child?: { readonly group: string; readonly result: string },
+    ): Effect.Effect<void, QueueBackendError> {
+      const keys = child === undefined ? [] : [childKeyOf(child.group)];
+      return transact(groupOf(ref.workflowName, ref.executionId), keys, (execution, [noted]): Change<void> => {
         if (execution === undefined || isComplete(execution.record.result)) {
           return { result: undefined };
         }
+        // Noted even if the execution is not woken: it may only look at the child once the child's state has expired.
+        const writes =
+          child === undefined || (noted !== undefined && noted.value !== CHILD_STARTED)
+            ? []
+            : [{ key: childKeyOf(child.group), value: child.result, ifVersion: noted?.version ?? 0 }];
         const record = execution.record;
         if (record.run === undefined && isUnwakeable(record.result, mode)) {
-          return { result: undefined };
+          return { result: undefined, writes };
         }
         const requested = mergeWake(record.wake, mode);
         // Adding the job again is a no-op while it exists, and brings it back if it was lost.
         const jobs = [runJob(ref, record.generation)];
         return requested === record.wake
-          ? { result: undefined, jobs }
-          : { result: undefined, record: { ...record, wake: requested }, jobs };
+          ? { result: undefined, writes, jobs }
+          : { result: undefined, record: { ...record, wake: requested }, writes, jobs };
       });
     }
 
@@ -616,11 +627,12 @@ function make(
         );
       });
 
-    const wakeParents = (parents: ReadonlyArray<ExecutionRef>) =>
-      Effect.forEach(parents, (parent) => durably(wake(parent, WakeMode.AUTOMATIC)), {
-        concurrency: PARENT_WAKE_CONCURRENCY,
-        discard: true,
-      });
+    const wakeParents = (group: string, { parents, result }: ExecutionRecord) =>
+      Effect.forEach(
+        parents,
+        (parent) => durably(wake(parent, WakeMode.AUTOMATIC, { group, result: JSON.stringify(result) })),
+        { concurrency: PARENT_WAKE_CONCURRENCY, discard: true },
+      );
 
     /**
      * Waits until `read` finds what it looks for in the store, looking again each time a run of the execution ends,
@@ -847,7 +859,7 @@ function make(
           const record = execution.record;
           if (isComplete(record.result)) {
             // Reached when the process that completed it stopped before waking the parents.
-            return { result: { _tag: 'Complete', parents: record.parents } };
+            return { result: { _tag: 'Complete', record } };
           }
           if (record.generation !== generation) {
             return { result: { _tag: 'Skip' } };
@@ -883,9 +895,10 @@ function make(
           return { result: { _tag: 'Superseded' } };
         }
         if (isComplete(result)) {
+          const completed: ExecutionRecord = { ...record, result, run: undefined, wake: undefined };
           return {
-            result: { _tag: 'Complete', parents: record.parents },
-            record: { ...record, result, run: undefined, wake: undefined },
+            result: { _tag: 'Complete', record: completed },
+            record: completed,
             jobs: retentionMs === undefined ? [] : [expireJob(ref, retentionMs)],
           };
         }
@@ -918,13 +931,13 @@ function make(
           return;
         }
         if (begun._tag === 'Complete') {
-          return yield* wakeParents(begun.parents);
+          return yield* wakeParents(group, begun.record);
         }
         for (let { isReplay } = begun; ; isReplay = true) {
           const result = yield* runOnce(registration, ref, begun.payload, job, local, token, isReplay);
           const finished = yield* durably(finishRun(ref, token, result));
           if (finished._tag === 'Complete') {
-            return yield* wakeParents(finished.parents);
+            return yield* wakeParents(group, finished.record);
           }
           if (finished._tag !== 'Rerun') {
             return;
@@ -1026,7 +1039,8 @@ function make(
               ? undefined
               : { workflowName: options.parent.workflow._tag, executionId: options.parent.executionId };
           // A workflow that starts a child notes it in its own state, with the child's result once it has seen it.
-          // Its replays read that note, so they do not depend on how long the child's own state is kept.
+          // A child that completes notes its result there too. Replays read that note, so they do not depend on how long
+          // the child's own state is kept.
           const caller = isOwnChild ? undefined : options.parent;
           const callerGroup = caller === undefined ? undefined : groupOf(caller.workflow._tag, caller.executionId);
           const callerRun = callerGroup === undefined ? undefined : localJobs.get(callerGroup)?.run;
@@ -1050,39 +1064,54 @@ function make(
             return (options.discard ? undefined : new Workflow.Suspended({})) as never;
           }
           const payload = yield* encodePayload(workflow, options.payload);
-          const stored = yield* persist(
-            transact(group, [], (execution): Change<unknown> => {
-              if (execution === undefined) {
+          /** Returns the latest result, or undefined for an execution that is not there and may not be started. */
+          const start = (canStart: boolean) =>
+            persist(
+              transact(group, [], (execution): Change<{ readonly latest: unknown } | undefined> => {
+                if (execution === undefined) {
+                  return canStart
+                    ? {
+                        result: { latest: undefined },
+                        record: {
+                          id: incarnationId(Date.now(), Math.random()),
+                          workflowName: ref.workflowName,
+                          parents: parent === undefined ? [] : [parent],
+                          wake: WakeMode.EXPLICIT,
+                          generation: 0,
+                        },
+                        writes: [{ key: PAYLOAD_KEY, value: payload }],
+                        jobs: [runJob(ref, 0)],
+                      }
+                    : { result: undefined };
+                }
+                const record = execution.record;
+                const result = { latest: record.result };
+                if (isComplete(record.result)) {
+                  return { result };
+                }
+                const isKnownParent =
+                  parent === undefined ||
+                  record.parents.some(
+                    (known) => known.workflowName === parent.workflowName && known.executionId === parent.executionId,
+                  );
                 return {
-                  result: undefined,
-                  record: {
-                    id: incarnationId(Date.now(), Math.random()),
-                    workflowName: ref.workflowName,
-                    parents: parent === undefined ? [] : [parent],
-                    wake: WakeMode.EXPLICIT,
-                    generation: 0,
-                  },
-                  writes: [{ key: PAYLOAD_KEY, value: payload }],
-                  jobs: [runJob(ref, 0)],
+                  result,
+                  record: isKnownParent ? undefined : { ...record, parents: [...record.parents, parent] },
+                  // Brings back the job of a run that is owed, should it have been lost.
+                  jobs: record.wake === undefined && record.run === undefined ? [] : [runJob(ref, record.generation)],
                 };
-              }
-              const record = execution.record;
-              if (isComplete(record.result)) {
-                return { result: record.result };
-              }
-              const isKnownParent =
-                parent === undefined ||
-                record.parents.some(
-                  (known) => known.workflowName === parent.workflowName && known.executionId === parent.executionId,
-                );
-              return {
-                result: record.result,
-                record: isKnownParent ? undefined : { ...record, parents: [...record.parents, parent] },
-                // Brings back the job of a run that is owed, should it have been lost.
-                jobs: record.wake === undefined && record.run === undefined ? [] : [runJob(ref, record.generation)],
-              };
-            }),
-          );
+              }),
+            );
+          let started = yield* start(noted === undefined);
+          if (started === undefined && callerGroup !== undefined) {
+            // It was started, and is gone: it completed and expired since this run read the note, which has its result.
+            const [note] = yield* durably(backend.getState(queue.name, callerGroup, [childKey]));
+            if (note !== undefined && note.value !== CHILD_STARTED) {
+              return (yield* decodeResult(workflow, JSON.parse(note.value))) as never;
+            }
+            started = yield* start(true);
+          }
+          const stored = started?.latest;
           if (callerGroup !== undefined) {
             const value = isComplete(stored) ? JSON.stringify(stored) : CHILD_STARTED;
             if (noted === undefined || value !== CHILD_STARTED) {

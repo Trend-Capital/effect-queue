@@ -209,7 +209,9 @@ const ORDER_WRITES: ReadonlyArray<readonly [string, Target]> = [
     'wakes a parent',
     write(
       (call) =>
-        call.group.startsWith('Order/') && call.writes.length === 1 && executionWritten(call)?.wake === 'automatic',
+        call.group.startsWith('Order/') &&
+        call.writes.some(({ key }) => key.startsWith('child/')) &&
+        executionWritten(call)?.wake === 'automatic',
     ),
   ],
   ["stores a child's result", write((call) => call.group.startsWith('Shipment/') && isCompleteCommit(call))],

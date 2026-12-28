@@ -250,10 +250,10 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   child and reports `Suspended`; the child's completion wakes it. So the run worker needs only
   ordinary concurrency.
 - **A parent notes its children in its own state.** `child/<child group>` in the parent's group holds "started",
-  then the child's result once the parent has read it, and a replay reads the note before it looks at the child.
-  Without it a parent that replays after a child's `retention` has passed would find no child and start it again.
-  The one case left: a parent that cannot run for a whole retention period after its child completed never saw the
-  result, and runs the child again.
+  then the child's result, and a replay reads the note before it looks at the child. Without it a parent that replays
+  after a child's `retention` has passed would find no child and start it again. A child that completes writes its
+  result into the note together with the wake, so the parent has it however late it looks: it may be suspended on
+  something else, busy, or without a process to run it.
 - **A suspended run is closed as abandoned.** Its scope is closed at once with `instance.abandoned` set, which
   releases process-local resources and skips `Workflow.addFinalizer` callbacks and compensations; the run that
   completes the execution rebuilds them by replaying. Effect's in-memory engine keeps every suspended run's scope

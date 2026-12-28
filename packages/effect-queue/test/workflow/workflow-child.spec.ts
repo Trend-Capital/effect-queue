@@ -1136,7 +1136,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(parentRuns).toBeGreaterThan(1);
         }));
 
-      test('runs a child again when its state expired before the parent could read the result (the documented limit)', (engine) =>
+      test('has the result of a child that completed and expired while only another process could run', (engine) =>
         Effect.gen(function* () {
           let childCompletions = 0;
           const parentLayer = Parent.toLayer(({ id }) => Child.execute({ id }));
@@ -1156,7 +1156,6 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           yield* awaitResult(both.run(Child.poll(childId)), 'Suspended');
           yield* both.stop;
 
-          // Only the child can run here, so the parent stays unaware of its result for longer than it is kept.
           const childOnly = yield* startProcess(
             engineLayer(engine, childLayer, { retention: '200 millis', worker: QUICK_SHUTDOWN }),
           );
@@ -1166,18 +1165,61 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             (completions) => completions === 1,
           );
           yield* eventually(childOnly.run(Child.poll(childId)), Option.isNone);
-          expect(yield* storedValue(engine, Parent, executionId, childNoteKey(childId))).toBe('');
+          expect(yield* storedValue(engine, Parent, executionId, childNoteKey(childId))).toContain('run 1');
           yield* childOnly.stop;
 
           const again = yield* startProcess(engineLayer(engine, Layer.mergeAll(parentLayer, childLayer)));
-          const restartedId = yield* eventually(
-            again.run(Child.poll(childId)),
-            (result) => Option.isSome(result) && result.value._tag === 'Suspended',
-            '10 seconds',
-          ).pipe(Effect.as(childId));
-          yield* again.run(release(Released, Child, restartedId, 'run'));
-          expect(yield* awaitResult(again.run(Parent.poll(executionId)), 'Complete')).toEqual(succeeded('run 2'));
+          expect(yield* awaitResult(again.run(Parent.poll(executionId)), 'Complete')).toEqual(succeeded('run 1'));
+          expect(childCompletions).toBe(1);
         }));
+
+      for (const isBusy of [false, true]) {
+        test(`has the result of a child it started and forgot while it ${isBusy ? 'was busy in one run' : 'slept'}`, (engine) =>
+          Effect.gen(function* () {
+            let childRuns = 0;
+            const isForgotten = yield* Deferred.make<void>();
+            const workflows = Layer.mergeAll(
+              Parent.toLayer(({ id }) =>
+                Effect.gen(function* () {
+                  yield* Child.execute({ id }, { discard: true });
+                  yield* DurableDeferred.await(ParentReleased);
+                  if (isBusy) {
+                    yield* Activity.make({ name: 'busy', execute: Deferred.await(isForgotten) });
+                  }
+                  return yield* Child.execute({ id });
+                }),
+              ),
+              Child.toLayer(() =>
+                Effect.andThen(
+                  DurableDeferred.await(Released),
+                  Effect.sync(() => `run ${++childRuns}`),
+                ),
+              ),
+            );
+            const app = yield* startProcess(engineLayer(engine, workflows, { retention: '500 millis' }));
+            const executionId = yield* app.run(Parent.execute({ id: 'a' }, { discard: true }));
+            const waiting = yield* Effect.forkScoped(app.run(Parent.execute({ id: 'a' })));
+            const childId = yield* app.run(Child.executionId({ id: 'a' }));
+            yield* awaitResult(app.run(Parent.poll(executionId)), 'Suspended');
+            yield* awaitResult(app.run(Child.poll(childId)), 'Suspended');
+
+            const releaseParent = app.run(release(ParentReleased, Parent, executionId));
+            if (isBusy) {
+              // The run in progress when the child completes read what the parent has stored before that.
+              yield* releaseParent;
+              yield* eventually(
+                storedExecution(engine, Parent, executionId),
+                (record) => record?.run !== undefined && record.wake === undefined,
+              );
+              yield* Effect.sleep(QUIET);
+            }
+            yield* app.run(release(Released, Child, childId));
+            yield* eventually(storedExecution(engine, Child, childId), (record) => record === undefined);
+            yield* isBusy ? Deferred.succeed(isForgotten, undefined) : releaseParent;
+            expect(yield* Fiber.join(waiting)).toBe('run 1');
+            expect(childRuns).toBe(1);
+          }));
+      }
     });
   });
 }

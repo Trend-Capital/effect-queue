@@ -75,6 +75,7 @@ const LIST_PAGE_SIZE = 100;
 const STORE_RETRY = Schedule.min([Schedule.exponential('200 millis', 1.5), Schedule.spaced('30 seconds')]);
 /** The same for the read a run makes as it exits, where a long wait would hold up a shutdown. */
 const EXIT_RETRY = Schedule.min([Schedule.exponential('200 millis', 1.5), Schedule.spaced('1 second')]);
+const ABANDONED_CHECK = Duration.millis(100);
 
 const WorkflowJob = Schema.Union([
   Schema.TaggedStruct('Run', {
@@ -635,8 +636,10 @@ function make(
       // taken away: that run is thrown away, and the one that replaces it reads the interrupt itself.
       const read = readExecution(group).pipe(
         Effect.tapError((error) => Effect.logWarning('Workflow state is unreachable; retrying', error)),
-        Effect.retry({ schedule: EXIT_RETRY, while: () => !instance.abandoned }),
-        Effect.orElseSucceed(() => undefined),
+        Effect.retry(EXIT_RETRY),
+        Effect.orDie,
+        unlessAbandoned(instance),
+        Effect.map(Option.getOrUndefined),
       );
       return Effect.flatMap(read, (execution) => {
         if (execution !== undefined && execution.record.run !== token) {
@@ -1202,7 +1205,9 @@ function make(
           const deferredName = options.clock.deferred.name;
           const key = yield* keyFor('clock', deferredName, deferredKey);
           const delayMs = Duration.toMillis(options.clock.duration);
-          const [fired, execution] = yield* readStep(group, key, EXECUTION_KEY);
+          const instance = localJobs.get(group)?.run?.instance;
+          const step = yield* readStep(group, key, EXECUTION_KEY).pipe(unlessAbandoned(instance));
+          const [fired, execution] = Option.getOrElse(step, () => []);
           // An endless sleep needs no timer. Otherwise the job id keeps the first deadline when a replay asks again.
           if (fired !== undefined || execution === undefined || !Number.isFinite(delayMs)) {
             return;
@@ -1219,7 +1224,9 @@ function make(
             },
             Math.max(1, Math.ceil(delayMs)),
           );
-          yield* durably(backend.add(queue.name, [{ ...job, traceContext: yield* traceContext }]));
+          yield* durably(backend.add(queue.name, [{ ...job, traceContext: yield* traceContext }])).pipe(
+            unlessAbandoned(instance),
+          );
           // Not to be cut short: a sibling that suspends the run interrupts this one, and a sleep whose timer was
           // never set would only start counting in a later run.
         }).pipe(Effect.uninterruptible),
@@ -1301,6 +1308,23 @@ function incarnationOf(record: ExecutionRecord): string {
  */
 function discardRun(instance: WorkflowEngine.WorkflowInstance['Service']): void {
   Object.defineProperty(instance, 'abandoned', { get: () => true, set: () => {}, configurable: true });
+}
+
+/**
+ * Lets a call to the store that a run must not be interrupted in end, with None, once the run's job is taken away: a
+ * store that went silent never answers it, and the run would hold up a shutdown and keep its worker's slot.
+ */
+function unlessAbandoned(instance: WorkflowEngine.WorkflowInstance['Service'] | undefined) {
+  const isAbandoned = Effect.sync(() => instance?.abandoned === true);
+  return <A>(effect: Effect.Effect<A>): Effect.Effect<Option.Option<A>> =>
+    Effect.raceFirst(
+      Effect.asSome(effect),
+      Effect.sleep(ABANDONED_CHECK).pipe(
+        Effect.andThen(isAbandoned),
+        Effect.repeat({ until: (abandoned) => abandoned }),
+        Effect.as(Option.none()),
+      ),
+    );
 }
 
 /**

@@ -739,6 +739,44 @@ describe('QueueWorkflowEngine during a read outage', () => {
         );
         expect(log).toEqual(['before']);
       }));
+
+    for (const [where, outage] of [
+      ['never answers the read a run makes as it ends', 'silent'],
+      ['never answers while a timer is set', 'silent'],
+      ['keeps failing while a timer is set', 'failing'],
+    ] as const) {
+      test(`stops within its shutdown timeout when the store ${where}, and another process takes the run`, (engine) =>
+        Effect.gen(function* () {
+          const isTimer = where.endsWith('timer is set');
+          let isDown = false;
+          let isWaiting = false;
+          const meetOutage = Effect.suspend(() => {
+            isWaiting = isDown;
+            return !isDown ? Effect.void : outage === 'silent' ? Effect.never : Effect.fail(storeDown());
+          });
+          const cutOff = yield* hookedBackend({ beforeGetState: () => meetOutage, beforeAdd: () => meetOutage });
+          const workflows = (label: string) =>
+            Order.toLayer(() =>
+              Effect.gen(function* () {
+                isDown = label === 'one';
+                if (isTimer) {
+                  yield* durableSleep('nap', '10 millis');
+                }
+                return `finished by ${label}`;
+              }),
+            );
+          const one = yield* startProcess(withBackend(engineLayer(engine, workflows('one'), QUICK), cutOff));
+          const executionId = yield* one.run(Order.execute({ id: 'a' }, { discard: true }));
+          yield* until(() => isWaiting);
+          const [waited] = yield* timed(one.stop);
+          expect(waited).toBeLessThan(4_000);
+
+          const two = yield* startProcess(engineLayer(engine, workflows('two'), QUICK));
+          expect(yield* awaitResult(two.run(Order.poll(executionId)), 'Complete')).toEqual(
+            new Workflow.Complete({ exit: Exit.succeed('finished by two') }),
+          );
+        }));
+    }
   });
 
   describe('for a caller outside any workflow', () => {

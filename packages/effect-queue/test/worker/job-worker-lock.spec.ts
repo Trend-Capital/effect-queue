@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Effect, Exit, Layer, Option, Schema, Scope } from 'effect';
+import { Effect, Exit, Layer, Logger, Option, Schema, Scope } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
 import { JobState } from '../../src/job/job.type.ts';
@@ -534,6 +534,99 @@ describe('JobWorker lock renewal', () => {
       const { id: next } = yield* queue.dispatch({ label: 'b' });
       yield* awaitState(queue, next, JobState.COMPLETED);
       expect(runs).toBe(2);
+    }),
+  );
+
+  test(
+    'does not take a late answer about an earlier claim of a job for one about its new claim',
+    Effect.gen(function* () {
+      const queue = makeQueue();
+      let answer: (() => void) | undefined;
+      const answered = new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      let interrupted = 0;
+      let runs = 0;
+      let hasRenewed = false;
+      const slow = yield* wrapBackend((backend) => ({
+        extendLocks: (name, locks, lockMs) =>
+          Effect.suspend(() => {
+            if (locks.length === 0 || hasRenewed) {
+              return backend.extendLocks(name, locks, lockMs);
+            }
+            hasRenewed = true;
+            // The store looks at the locks after the first run has settled.
+            return Effect.promise(async () => await answered).pipe(
+              Effect.andThen(Effect.succeed(locks.map((lock) => lock.id))),
+            );
+          }),
+      }));
+      yield* JobWorker.run(
+        queue,
+        () =>
+          Effect.suspend(() => {
+            if (++runs === 1) {
+              return eventually(
+                Effect.sync(() => hasRenewed),
+                (isDone) => isDone,
+              ).pipe(Effect.orDie, Effect.andThen(Effect.die('first run fails')));
+            }
+            answer?.();
+            return Effect.sleep('300 millis').pipe(
+              Effect.onInterrupt(() => Effect.sync(() => interrupted++)),
+              Effect.as('second run'),
+            );
+          }),
+        { ...FAST, lockRenewInterval: '50 millis', backoff: () => 1 },
+      ).pipe(Effect.provideService(QueueBackend, slow), Effect.forkScoped);
+      const { id } = yield* queue.dispatch({ label: 'a' });
+      yield* eventually(
+        Effect.sync(() => runs === 2),
+        (isDone) => isDone,
+      );
+      yield* Effect.sleep('400 millis');
+      expect(interrupted).toBe(0);
+      expect(Option.getOrThrow(yield* queue.getJob(id)).state).toBe(JobState.COMPLETED);
+    }),
+  );
+
+  test(
+    'does not warn of a lost lock when a renewal crosses the settlement that ended it',
+    Effect.gen(function* () {
+      const queue = makeQueue();
+      const messages: Array<string> = [];
+      let renewed = 0;
+      const slow = yield* wrapBackend((backend) => ({
+        extendLocks: (name, locks, lockMs) =>
+          Effect.tap(backend.extendLocks(name, locks, lockMs), (lost) =>
+            Effect.sync(() => {
+              renewed += lost.length;
+            }),
+          ),
+        // Settled at once, with the answer under way for a while.
+        complete: (name, options) =>
+          Effect.andThen(
+            backend.complete(name, options),
+            eventually(
+              Effect.sync(() => renewed > 0),
+              (isDone) => isDone,
+            ).pipe(Effect.orDie),
+          ),
+      }));
+      yield* JobWorker.run(queue, () => Effect.succeed('done'), { ...FAST, lockRenewInterval: '50 millis' }).pipe(
+        Effect.provideService(QueueBackend, slow),
+        Effect.provide(Logger.layer([Logger.make(({ message }) => messages.push(String(message)))])),
+        Effect.forkScoped,
+      );
+      const { id } = yield* queue.dispatch({ label: 'a' });
+      yield* awaitState(queue, id, JobState.COMPLETED);
+      yield* eventually(
+        Effect.sync(() => renewed > 0),
+        (isDone) => isDone,
+      );
+      yield* Effect.sleep('50 millis');
+      expect(messages.filter((message) => message.includes('lock'))).toEqual([]);
+      expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, completed: 1 });
     }),
   );
 });

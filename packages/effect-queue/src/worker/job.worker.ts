@@ -162,6 +162,8 @@ type InFlight = {
   readonly token: string;
   /** Set when the lock was lost, so the job is abandoned rather than settled. */
   isLockLost: boolean;
+  /** The handler is done with it, and the store is being told the outcome. */
+  isSettling: boolean;
   /** The job type's name, once the payload is read. Undefined for a queue that is not a group. */
   name: string | undefined;
   fiber: Fiber.Fiber<void> | undefined;
@@ -268,13 +270,13 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
 
       const renewLocks = Effect.gen(function* () {
         const held = [...inFlight.values()].filter((job) => !job.isLockLost);
-        const lostIds = yield* backend.extendLocks(queue.name, held, config.lockMs);
-        for (const id of lostIds) {
-          const job = inFlight.get(id);
-          if (job !== undefined) {
+        const lostIds = new Set(yield* backend.extendLocks(queue.name, held, config.lockMs));
+        for (const job of held) {
+          // A job that is being settled may just have been, which also ends its lock. Its settlement will say.
+          if (lostIds.has(job.id) && !job.isSettling) {
             job.isLockLost = true;
             yield* Effect.logWarning('Lost the lock on a running job; interrupting it').pipe(
-              Effect.annotateLogs({ jobId: id }),
+              Effect.annotateLogs({ jobId: job.id }),
             );
             if (job.fiber !== undefined) {
               yield* Fiber.interrupt(job.fiber).pipe(Effect.forkDetach);
@@ -409,6 +411,7 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
           if (job.isLockLost) {
             return;
           }
+          job.isSettling = true;
           const lock = { id: record.id, token };
           if (Exit.isSuccess(exit)) {
             const encoded = yield* Effect.exit(queue.encodeResult(exit.value));
@@ -484,7 +487,10 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
         reason: string,
         cause: Cause.Cause<unknown>,
       ) =>
-        backend.fail(queue.name, { id: record.id, token, reason, retention: record.options.removeOnFail }).pipe(
+        Effect.suspend(() => {
+          job.isSettling = true;
+          return backend.fail(queue.name, { id: record.id, token, reason, retention: record.options.removeOnFail });
+        }).pipe(
           countSettled(job, JobOutcome.FAILED),
           Effect.tap(() => ErrorReporter.report(cause)),
           logSettlementError,
@@ -540,7 +546,14 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
               yield* Fiber.interrupt(earlier.fiber).pipe(Effect.forkDetach);
             }
           }
-          const job: InFlight = { id: record.id, token, isLockLost: false, name: undefined, fiber: undefined };
+          const job: InFlight = {
+            id: record.id,
+            token,
+            isLockLost: false,
+            isSettling: false,
+            name: undefined,
+            fiber: undefined,
+          };
           inFlight.set(record.id, job);
           job.fiber = yield* FiberSet.run(jobFibers, processJob(record, token, job));
         });

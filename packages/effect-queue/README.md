@@ -582,7 +582,7 @@ undefined; a page before that can be short or empty.
 - **Fenced settlement.** Every claim gets a fresh lock token. A worker whose lock lapsed cannot complete or fail a job
   that another worker has since claimed, and its handler is interrupted.
 - **Crash recovery.** Locks expire after `lockDuration` (30 s) unless renewed. A throttled sweep requeues jobs whose
-  lock expired, and fails them after `maxStalledCount` stalls.
+  lock expired, and fails one that stalls more than `maxStalledCount` times.
 - **Ordering.** Lower `priority` first, FIFO within a priority. Released and stalled jobs keep their original place.
 - **Time comes from the store**, never the client clock: Redis `TIME`, or `Clock` in memory, which works with
   `TestClock`. Clock skew between hosts does not shift delays.

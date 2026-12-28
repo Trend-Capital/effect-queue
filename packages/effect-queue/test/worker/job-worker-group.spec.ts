@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Context, Data, Effect, Fiber, Metric, Option, Schema } from 'effect';
+import { Context, Data, Effect, ErrorReporter, Fiber, Metric, Option, References, Schema } from 'effect';
 import type { Scope, Tracer } from 'effect';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import * as JobType from '../../src/job/job-type.definition.ts';
@@ -240,6 +240,41 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect([id, yield* total(id, 'lead-process'), yield* total(id, 'click-check')]).toEqual([id, 1, 2]);
         }
         expect(spans.map((span) => span.attributes.get('jobName'))).toEqual(['click-check', 'click-check']);
+      }).pipe(Effect.provideService(Metric.MetricRegistry, new Map())),
+    );
+
+    test(
+      "puts the job type's name on the metrics and the report of a job it does not run",
+      Effect.gen(function* () {
+        const work = makeGroup();
+        const reported: Array<unknown> = [];
+        const reporter = ErrorReporter.make(({ fiber }) => {
+          reported.push(fiber.getRef(References.CurrentLogAnnotations)['jobName']);
+        });
+        yield* JobQueue.define({ name: work.name, payload: Schema.Unknown }).dispatchMany([
+          { payload: { name: 'lead-process', payload: { leadId: 'one' } } },
+          { payload: { name: 'lead-export', payload: {} } },
+        ]);
+        yield* JobWorker.runGroup(work, { 'lead-process': sell, 'click-check': check }, FAST).pipe(
+          Effect.provide(ErrorReporter.layer([reporter])),
+          Effect.forkScoped,
+        );
+        const settled = yield* eventually(
+          Effect.map(Metric.snapshot, (snapshots) =>
+            snapshots
+              .filter(({ id }) => id === 'effect_queue_jobs_settled_total' || id === 'effect_queue_job_wait_ms')
+              .map(({ attributes }) => `${attributes?.['job']} ${attributes?.['outcome'] ?? 'waited'}`)
+              .sort(),
+          ),
+          (found) => found.length === 4 && reported.length === 1,
+        );
+        expect(settled).toEqual([
+          'lead-export released',
+          'lead-export waited',
+          'lead-process failed',
+          'lead-process waited',
+        ]);
+        expect(reported).toEqual(['lead-process']);
       }).pipe(Effect.provideService(Metric.MetricRegistry, new Map())),
     );
   });

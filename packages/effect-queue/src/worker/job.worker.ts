@@ -126,8 +126,10 @@ type HandlerServices<Handlers> = {
 type JobNaming<Payload> = {
   /** The job type's name, for metrics, logs and spans. */
   readonly nameOf: (payload: Payload) => string;
-  /** The name of the job type in `data`, if it is one this worker has no handler for. */
-  readonly unknownNameOf: (data: string) => string | undefined;
+  /** The name of the job type in `data`, for a payload that does not decode. */
+  readonly storedNameOf: (data: string) => string | undefined;
+  /** Whether this worker has a handler for the job type. */
+  readonly isKnown: (name: string) => boolean;
 };
 
 /** The handler ran longer than the worker's `timeout`. */
@@ -160,7 +162,7 @@ type InFlight = {
   readonly token: string;
   /** Set when the lock was lost, so the job is abandoned rather than settled. */
   isLockLost: boolean;
-  /** The job type's name, once the payload is decoded. Undefined for a queue that is not a group. */
+  /** The job type's name, once the payload is read. Undefined for a queue that is not a group. */
   name: string | undefined;
   fiber: Fiber.Fiber<void> | undefined;
 };
@@ -239,10 +241,8 @@ export function runGroup<T extends AnyJobType, Handlers extends GroupHandlers<T>
     { ...options, backoff: (job, error) => byName.get(job.payload.name)?.backoff?.(toGroupContext(job), error) },
     {
       nameOf: (payload) => payload.name,
-      unknownNameOf: (data) => {
-        const name = envelopeName(data);
-        return name === undefined || names.has(name) ? undefined : name;
-      },
+      storedNameOf: envelopeName,
+      isKnown: (name) => names.has(name),
     },
   );
 }
@@ -332,9 +332,7 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
         Effect.uninterruptibleMask((restore) =>
           Effect.gen(function* () {
             const decoded = yield* Effect.exit(restore(queue.decodePayload(record.data)));
-            if (Exit.isSuccess(decoded)) {
-              job.name = naming?.nameOf(decoded.value);
-            }
+            job.name = Exit.isSuccess(decoded) ? naming?.nameOf(decoded.value) : naming?.storedNameOf(record.data);
             if (record.attemptsStarted === 1 && record.processedAt !== undefined) {
               const dueAt = record.processAt ?? record.createdAt;
               yield* Metric.update(
@@ -346,9 +344,8 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
               if (Cause.hasInterruptsOnly(decoded.cause)) {
                 return yield* settle(record, token, job, decoded, undefined);
               }
-              const unknownName = naming?.unknownNameOf(record.data);
-              if (unknownName !== undefined) {
-                return yield* releaseUnknown(record, token, job, unknownName);
+              if (job.name !== undefined && naming?.isKnown(job.name) === false) {
+                return yield* releaseUnknown(record, token, job, job.name);
               }
               return yield* settleFailure(
                 record,
@@ -356,7 +353,7 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
                 job,
                 `invalid payload: ${describeCause(decoded.cause)}`,
                 decoded.cause,
-              );
+              ).pipe(annotateJobName(job));
             }
             const context: JobContext<P['Type']> = {
               id: record.id,

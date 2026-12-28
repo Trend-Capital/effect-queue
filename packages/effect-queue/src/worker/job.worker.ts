@@ -29,6 +29,7 @@ import { toMillis } from '../job/job-options.util.ts';
 import type { Any as AnyJobType } from '../job/job-type.definition.ts';
 import { RetryLaterError, UnrecoverableError } from '../job/job.error.ts';
 import { jobDuration, JobOutcome, jobsSettled, jobsStalled, jobWait, StalledOutcome } from '../job/job.metric.ts';
+import { JobState } from '../job/job.type.ts';
 import type { JobRecord } from '../job/job.type.ts';
 import { fromTraceContext } from '../job/trace-context.util.ts';
 import { envelopeName } from '../queue/job-envelope.util.ts';
@@ -42,6 +43,14 @@ const BACKEND_RETRY_DELAY = Duration.seconds(1);
 const STORE_GRACE_MS = 5_000;
 /** How long a job of a type this worker does not know is put back for, so that a worker that knows it can take it. */
 const UNKNOWN_JOB_DELAY_MS = 5_000;
+
+/** The states each outcome leaves a job in. */
+const SETTLED_STATES: Readonly<Record<JobOutcome, ReadonlyArray<JobState>>> = {
+  [JobOutcome.COMPLETED]: [JobState.COMPLETED],
+  [JobOutcome.FAILED]: [JobState.FAILED],
+  [JobOutcome.RETRIED]: [JobState.WAITING, JobState.DELAYED],
+  [JobOutcome.RELEASED]: [JobState.WAITING, JobState.DELAYED],
+};
 
 /** What a handler sees for the job it is processing. */
 export type JobContext<Payload> = {
@@ -507,7 +516,7 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
                 encoded.cause,
               );
             }
-            return yield* settleAs(JobOutcome.COMPLETED, job, () =>
+            return yield* settleAs(JobOutcome.COMPLETED, record, job, () =>
               backend.complete(queue.name, {
                 ...lock,
                 result: encoded.value,
@@ -516,13 +525,13 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
             );
           }
           if (Cause.hasInterruptsOnly(exit.cause)) {
-            return yield* settleAs(JobOutcome.RELEASED, job, () =>
+            return yield* settleAs(JobOutcome.RELEASED, record, job, () =>
               backend.retry(queue.name, { ...lock, delayMs: 0, reason: undefined, isAttempt: false }),
             );
           }
           const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
           if (error instanceof RetryLaterError) {
-            return yield* settleAs(JobOutcome.RELEASED, job, () =>
+            return yield* settleAs(JobOutcome.RELEASED, record, job, () =>
               backend.retry(queue.name, {
                 ...lock,
                 // An invalid delay must not leave the job unsettled; release it at once instead.
@@ -539,7 +548,7 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
           }
           const customMs = context === undefined ? undefined : yield* customBackoff(context, exit.cause);
           const delayMs = customMs ?? backoffDelay(record.options.backoff, attempt, yield* Random.next);
-          return yield* settleAs(JobOutcome.RETRIED, job, () =>
+          return yield* settleAs(JobOutcome.RETRIED, record, job, () =>
             backend.retry(queue.name, { ...lock, delayMs, reason, isAttempt: true }),
           );
         });
@@ -567,6 +576,7 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
        */
       const settleAs = (
         outcome: JobOutcome,
+        record: JobRecord,
         job: InFlight,
         settlement: () => Effect.Effect<void, QueueBackendError | LockLostError>,
       ): Effect.Effect<boolean> =>
@@ -575,7 +585,19 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
             return false;
           }
           job.isSettling = true;
+          let isAnswerMissing = false;
           const exit = yield* Effect.suspend(settlement).pipe(
+            Effect.tapErrorTag('QueueBackendError', () =>
+              Effect.sync(() => {
+                isAnswerMissing = true;
+              }),
+            ),
+            // An earlier try may have settled the job, which ended the lock, with only its answer lost.
+            Effect.catchTag('LockLostError', (error) =>
+              Effect.flatMap(isAnswerMissing ? wasSettledAs(outcome, record) : Effect.succeed(false), (wasSettled) =>
+                wasSettled ? Effect.void : Effect.fail(error),
+              ),
+            ),
             Effect.retry({
               schedule: Schedule.exponential('100 millis'),
               times: 5,
@@ -589,7 +611,11 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
             return true;
           }
           if (job.isLockLost || (Result.isFailure(exit) && exit.failure._tag === 'LockLostError')) {
-            yield* Effect.logWarning('Could not settle the job: its lock was lost');
+            yield* Effect.logWarning(
+              isAnswerMissing && !job.isLockLost
+                ? 'Could not settle the job: its lock was lost, or an earlier try that got no answer settled it'
+                : 'Could not settle the job: its lock was lost',
+            );
           } else if (Result.isFailure(exit)) {
             yield* Effect.logError('Could not settle the job; the stalled sweep will recover it', exit.failure);
           } else {
@@ -600,6 +626,22 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
           return false;
         });
 
+      /**
+       * Whether the store has the job as this claim of it would have left it. Any other end of the claim shows: the
+       * stalled sweep and the next claim are counted on the job. False if it cannot be known, as for a deleted job.
+       */
+      const wasSettledAs = (outcome: JobOutcome, claimed: JobRecord) =>
+        Effect.map(
+          backend.getJob(queue.name, claimed.id),
+          Option.exists(
+            (job) =>
+              SETTLED_STATES[outcome].includes(job.state) &&
+              job.createdAt === claimed.createdAt &&
+              job.attemptsStarted === claimed.attemptsStarted &&
+              job.stalledCount === claimed.stalledCount,
+          ),
+        );
+
       /** Fails the job for good. Only once the store accepts it is the cause reported: a lost lock means it is not ours. */
       const settleFailure = (
         record: JobRecord,
@@ -608,7 +650,7 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
         reason: string,
         cause: Cause.Cause<unknown>,
       ) =>
-        settleAs(JobOutcome.FAILED, job, () =>
+        settleAs(JobOutcome.FAILED, record, job, () =>
           backend.fail(queue.name, { id: record.id, token, reason, retention: record.options.removeOnFail }),
         ).pipe(Effect.flatMap((isSettled) => (isSettled ? ErrorReporter.report(cause) : Effect.void)));
 
@@ -617,7 +659,7 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
         Effect.logWarning('No handler for this type of job; putting it back').pipe(
           Effect.annotateLogs({ jobName }),
           Effect.andThen(
-            settleAs(JobOutcome.RELEASED, job, () =>
+            settleAs(JobOutcome.RELEASED, record, job, () =>
               backend.retry(queue.name, {
                 id: record.id,
                 token,

@@ -1,8 +1,8 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Effect, ErrorReporter, Exit, Metric, Option, References, Schedule, Schema } from 'effect';
+import { Effect, ErrorReporter, Exit, Logger, Metric, Option, References, Schedule, Schema } from 'effect';
 import type { Duration, Layer, Scope, Tracer } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
-import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import { QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
 import * as JobFlow from '../../src/flow/job-flow.definition.ts';
 import { RetryLaterError, UnrecoverableError } from '../../src/job/job.error.ts';
 import { JobState } from '../../src/job/job.type.ts';
@@ -11,7 +11,7 @@ import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import type { JobWorkerOptions } from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { eventually } from '../support/job-test.util.ts';
+import { eventually, NO_JOBS } from '../support/job-test.util.ts';
 import { POSTGRES_BACKENDS } from '../support/postgres.util.ts';
 import { REDIS_BACKENDS } from '../support/redis.util.ts';
 import { wrapBackend } from '../support/worker-test.util.ts';
@@ -478,6 +478,114 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
         yield* Effect.sleep('100 millis');
         expect(reports).toEqual([]);
       }),
+    );
+
+    test(
+      'counts and reports a settlement that the store applied without its answer arriving',
+      Effect.gen(function* () {
+        const reports: Array<Report> = [];
+        const reporter = ErrorReporter.make(({ error, fiber }) => {
+          reports.push({ message: error.message, annotations: fiber.getRef(References.CurrentLogAnnotations) });
+        });
+        const queue = makeQueue();
+        const unanswered = new Set<string>();
+        /** Applies the first settlement of each kind and loses its answer. */
+        const loseAnswer = <E>(kind: string, settlement: Effect.Effect<void, E>) =>
+          Effect.suspend(() => {
+            if (unanswered.has(kind)) {
+              return settlement;
+            }
+            unanswered.add(kind);
+            return Effect.andThen(settlement, Effect.fail(new QueueBackendError({ message: 'connection reset' })));
+          });
+        const flaky = yield* wrapBackend((backend) => ({
+          complete: (name, options) => loseAnswer('complete', backend.complete(name, options)),
+          retry: (name, options) => loseAnswer(options.isAttempt ? 'retry' : 'release', backend.retry(name, options)),
+          fail: (name, options) => loseAnswer('fail', backend.fail(name, options)),
+        }));
+        const later = () => new RetryLaterError({ delay: '1 minute' });
+        const again = () => new Error('try again');
+        yield* JobWorker.run(
+          queue,
+          ({ payload }) => {
+            switch (payload.kind) {
+              case 'broken':
+                return Effect.fail(new UnrecoverableError({ message: 'broken for good' }));
+              case 'later':
+                return Effect.fail(later());
+              case 'again':
+                return Effect.fail(again());
+              default:
+                return Effect.succeed('ok');
+            }
+          },
+          { ...FAST, backoff: () => '1 minute' },
+        ).pipe(
+          Effect.provideService(QueueBackend, flaky),
+          Effect.provide(ErrorReporter.layer([reporter])),
+          Effect.forkScoped,
+        );
+        yield* queue.dispatchMany(['ok', 'broken', 'later', 'again'].map((kind) => ({ payload: { kind } })));
+        const settled = Effect.map(Metric.snapshot, (snapshots) =>
+          ['completed', 'failed', 'released', 'retried'].map((outcome) =>
+            counterValue(snapshots, 'effect_queue_jobs_settled_total', { queue: queue.name, outcome }),
+          ),
+        );
+        expect(yield* eventually(settled, (counts) => counts.every((count) => count > 0))).toEqual([1, 1, 1, 1]);
+        yield* eventually(
+          Effect.sync(() => reports.length),
+          (count) => count > 0,
+        );
+        expect(reports.map((report) => report.message)).toEqual(['broken for good']);
+        expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, completed: 1, failed: 1, delayed: 2 });
+      }).pipe(Effect.provideService(Metric.MetricRegistry, new Map())),
+    );
+
+    test(
+      'counts nothing when another worker settled the job while this one could not reach the store',
+      Effect.gen(function* () {
+        const queue = makeQueue();
+        let tries = 0;
+        let isTakenOver = false;
+        const cutOff = yield* wrapBackend((backend) => ({
+          // Not told that its renewals come to nothing, so that it goes on trying to settle the job.
+          extendLocks: () => Effect.succeed([]),
+          claim: (name, options) =>
+            tries > 0 ? Effect.succeed({ _tag: 'Paused' as const }) : backend.claim(name, options),
+          recoverStalled: () => Effect.succeed({ requeued: [], failed: [] }),
+          complete: (name, options) =>
+            Effect.suspend(() => {
+              tries++;
+              return isTakenOver
+                ? backend.complete(name, options)
+                : Effect.fail(new QueueBackendError({ message: 'connection refused' }));
+            }),
+        }));
+        const messages: Array<string> = [];
+        yield* JobWorker.run(queue, () => Effect.succeed('cut off'), { ...FAST, lockDuration: '100 millis' }).pipe(
+          Effect.provideService(QueueBackend, cutOff),
+          Effect.provide(Logger.layer([Logger.make(({ message }) => messages.push(String(message)))])),
+          Effect.forkScoped,
+        );
+        const { id } = yield* queue.dispatch({ kind: 'ok' });
+        yield* eventually(
+          Effect.sync(() => tries),
+          (count) => count > 0,
+        );
+        // Not counted either: this worker has a registry of its own.
+        yield* JobWorker.run(queue, () => Effect.succeed('taken over'), FAST).pipe(
+          Effect.provideService(Metric.MetricRegistry, new Map()),
+          Effect.forkScoped,
+        );
+        yield* awaitState(queue, id, JobState.COMPLETED);
+        isTakenOver = true;
+        yield* eventually(
+          Effect.sync(() => messages.some((message) => message.includes('its lock was lost'))),
+          (isLost) => isLost,
+        );
+        expect(Option.getOrThrow(yield* queue.getJob(id)).result).toBe('taken over');
+        expect(counterValue(yield* Metric.snapshot, 'effect_queue_jobs_settled_total', { queue: queue.name })).toBe(0);
+      }).pipe(Effect.provideService(Metric.MetricRegistry, new Map())),
     );
   });
 }

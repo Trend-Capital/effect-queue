@@ -170,6 +170,10 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   (`ctid = ANY(ARRAY(SELECT ... FOR UPDATE SKIP LOCKED))`). The planner's statistics know nothing of a queue that is new
   or was empty until now, and with `id IN (SELECT ...)` it then read the whole queue on every claim, or ran the
   subquery once for each job: with 20,000 jobs waiting, a sweep of 500 stalled ones took 1.9 s, and now takes 12 ms.
+- **On Postgres a retention count is approximate.** Finding the jobs past the limit means reading those within it, and
+  doing so after every job took three quarters of the database's time at the default of 1,000. A process now trims once
+  in every tenth of the limit. Keeping the exact number in a counter would make the settlements of a queue wait for
+  each other's commits.
 - **Workflows implement Effect's `WorkflowEngine`, not an API of our own.** `effect/workflow` already has the
   authoring model (`Workflow`, `Activity`, `DurableClock`, `DurableDeferred`) and treats the engine as a service:
   `WorkflowEngine.makeUnsafe` (`workflow/WorkflowEngine.ts:516`) turns a small encoded contract into the typed one.

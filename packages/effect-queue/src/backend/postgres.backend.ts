@@ -28,6 +28,8 @@ const EVENT_BATCH = 100;
 const EVENT_RETRY_DELAY = Duration.seconds(1);
 /** Bounds the rows one transition touches, like the Redis scripts' `LIMIT 0 1000`. */
 const BATCH = 1_000;
+/** The most finished jobs between two trims of a queue: less than `BATCH`, so that trimming keeps up. */
+const MAX_TRIM_INTERVAL = 500;
 const DEFAULT_POLL_INTERVAL_MS = 500;
 
 /** The store clock in epoch milliseconds. `clock_timestamp()`, unlike `now()`, is not frozen at transaction start. */
@@ -240,6 +242,9 @@ function makePostgresBackend(
   const now = sql.literal(NOW_MS);
   const columns = (alias: string) => sql.literal(JOB_COLUMNS.map((column) => `${alias}.${column}`).join(', '));
 
+  /** How many more jobs this process finishes before it trims again, by queue, state and limit. */
+  const finishesUntilTrim = new Map<string, number>();
+
   const readNow = Effect.map(sql<{ readonly now: Int }>`SELECT ${now} AS now`, ([row]) => Number(row?.now ?? 0));
 
   function held(token: string, at: number): Statement.Fragment {
@@ -304,40 +309,79 @@ function makePostgresBackend(
       return Effect.void;
     }
     if (retention === true) {
-      return deleteJobs(queue, sql`id = ${id}`);
+      return deleteJobs(queue, sql`queue = ${queue} AND id = ${id}`);
     }
     const byAge =
       retention.age === undefined
         ? Effect.void
-        : deleteJobs(
+        : deleteFinished(
             queue,
-            sql`state = ${state} AND id IN (
-              SELECT id FROM ${jobTable}
-              WHERE queue = ${queue} AND state = ${state} AND finished_at < ${at - whole(retention.age)}
+            state,
+            // Up to the oldest one to keep, so that this reads only what it deletes.
+            sql`finish_sequence < (
+              SELECT finish_sequence FROM ${jobTable} WHERE queue = ${queue} AND state = ${sql.literal(`'${state}'`)}
+              AND finished_at >= ${at - whole(retention.age)}
               ORDER BY finish_sequence
-              LIMIT ${BATCH}
+              LIMIT 1
             )`,
           );
+    const count = Math.max(0, Math.floor(retention.count ?? 0));
     const byCount =
-      retention.count === undefined
+      retention.count === undefined || !isTrimDue(queue, state, count)
         ? Effect.void
-        : deleteJobs(
+        : deleteFinished(
             queue,
-            sql`state = ${state} AND id IN (
-              SELECT id FROM ${jobTable}
-              WHERE queue = ${queue} AND state = ${state}
+            state,
+            sql`finish_sequence <= (
+              SELECT finish_sequence FROM ${jobTable} WHERE queue = ${queue} AND state = ${sql.literal(`'${state}'`)}
               ORDER BY finish_sequence DESC
-              OFFSET ${Math.max(0, Math.floor(retention.count))}
-              LIMIT ${BATCH}
+              OFFSET ${count}
+              LIMIT 1
             )`,
           );
     return Effect.andThen(byAge, byCount);
   }
 
+  /**
+   * Whether this finish is the one that trims its queue to `count`. Finding what is past the limit reads every job
+   * within it, so with a large limit only the first finish does, and then one in every tenth of the limit.
+   */
+  function isTrimDue(queue: string, state: JobState, count: number): boolean {
+    const every = Math.min(MAX_TRIM_INTERVAL, Math.floor(count / 10));
+    if (every <= 1) {
+      return true;
+    }
+    const key = pairKey(queue, `${state}/${count}`);
+    const left = finishesUntilTrim.get(key) ?? 0;
+    finishesUntilTrim.set(key, left === 0 ? every - 1 : left - 1);
+    return left === 0;
+  }
+
+  /**
+   * Deletes the oldest finished jobs that match, leaving out any that another settlement is deleting. The state is a
+   * literal, so that a plan made for any parameters can use the partial index.
+   */
+  function deleteFinished(
+    queue: string,
+    state: JobState.COMPLETED | JobState.FAILED,
+    condition: Statement.Fragment,
+  ): Effect.Effect<void, SqlError.SqlError> {
+    return deleteJobs(
+      queue,
+      sql`ctid = ANY(ARRAY(
+        SELECT ctid FROM ${jobTable}
+        WHERE queue = ${queue} AND state = ${sql.literal(`'${state}'`)} AND ${condition}
+        ORDER BY finish_sequence
+        LIMIT ${BATCH}
+        FOR UPDATE SKIP LOCKED
+      ))`,
+    );
+  }
+
   /** Deletes jobs of a queue, with what they recorded of their children. */
   function deleteJobs(queue: string, condition: Statement.Fragment): Effect.Effect<void, SqlError.SqlError> {
     return sql<{ readonly id: string; readonly child_count: Int }>`
-      DELETE FROM ${jobTable} WHERE queue = ${queue} AND ${condition} RETURNING id, child_count
+      DELETE FROM ${jobTable} WHERE ${condition} RETURNING id, child_count
     `.pipe(
       Effect.flatMap((rows) => {
         const parents = rows.filter((row) => Number(row.child_count) > 0).map((row) => row.id);
@@ -575,7 +619,7 @@ function makePostgresBackend(
       }
       const at = yield* readNow;
       yield* settleKey(queue, job, at, true);
-      yield* deleteJobs(queue, sql`id = ${id}`);
+      yield* deleteJobs(queue, sql`queue = ${queue} AND id = ${id}`);
       yield* emit(queue, at, [{ type: QueueEventType.REMOVED, jobId: id }]);
       yield* settleParent(queue, job, { state: 'failed', value: REMOVED_REASON }, at);
       return 'removed';

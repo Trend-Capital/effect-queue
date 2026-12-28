@@ -22,7 +22,7 @@ import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
 import { QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
 import type { NewJob } from '../../src/backend/queue-backend.service.ts';
 import { JobState, QueueEventType } from '../../src/job/job.type.ts';
-import type { QueueEvent, StoredJobOptions } from '../../src/job/job.type.ts';
+import type { QueueEvent, Retention, StoredJobOptions } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
@@ -959,6 +959,63 @@ describe('postgres backend cost', () => {
       expect(sweep.value.requeued).toHaveLength(20);
       expect(sweep.count).toBeLessThan(10_000);
     }));
+
+  test('a retention age does not read the jobs it keeps', (sql, prefix) =>
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      const finish = (id: string) =>
+        backend.complete('known', { id, token: 't', result: 'null', retention: { age: 3_600_000 } });
+      yield* backend.claim('known', { token: 't', lockMs: 60_000, count: 301 });
+      yield* Effect.forEach(
+        Array.from({ length: 300 }, (_, i) => `known-${i}`),
+        finish,
+        { concurrency: 10, discard: true },
+      );
+      const last = yield* rowsRead(sql, prefix, finish('known-300'));
+      expect((yield* backend.getCounts('known')).completed).toBe(301);
+      expect(last.count).toBeLessThan(100);
+    }));
+
+  for (const settle of ['complete', 'fail'] as const) {
+    test(`${settle} trims to a large count now and then, reading the kept jobs once`, (sql, prefix, queue) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const limit = 200;
+        const finish = (retention: Retention) =>
+          Effect.gen(function* () {
+            const claim = yield* backend.claim(queue, { token: 't', lockMs: 60_000, count: 1 });
+            const id = claim._tag === 'Claimed' ? claim.jobs[0].id : 'none';
+            yield* settle === 'complete'
+              ? backend.complete(queue, { id, token: 't', result: 'null', retention })
+              : backend.fail(queue, { id, token: 't', reason: 'boom', retention });
+            return id;
+          });
+        const finished = Effect.map(backend.getCounts(queue), (counts) => counts.completed + counts.failed);
+        yield* backend.add(
+          queue,
+          Array.from({ length: 300 }, (_, i) => newJob(`job-${i}`)),
+        );
+        yield* Effect.repeat(finish(false), { times: 209 });
+
+        // The first finish trims what an earlier process left.
+        const first = yield* rowsRead(sql, prefix, finish({ count: limit }));
+        expect(yield* finished).toBe(limit);
+        expect(first.count).toBeLessThan(1_000);
+        // The next ones leave it to every tenth of the limit.
+        const counts: Array<number> = [];
+        for (let i = 0; i < 40; i++) {
+          yield* finish({ count: limit });
+          counts.push(yield* finished);
+        }
+        expect(Math.max(...counts)).toBe(limit + 19);
+        expect(counts.filter((count) => count === limit)).toHaveLength(2);
+        // A small limit is exact at once.
+        const last = [yield* finish({ count: 3 }), yield* finish({ count: 3 }), yield* finish({ count: 3 })];
+        const state = settle === 'complete' ? JobState.COMPLETED : JobState.FAILED;
+        const kept = yield* backend.getJobs(queue, state, { offset: 0, limit: 10 });
+        expect(kept.map((job) => job.id)).toEqual(last.toReversed());
+      }));
+  }
 });
 
 describe('postgres backend schema', () => {

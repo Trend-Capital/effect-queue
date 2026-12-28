@@ -632,6 +632,61 @@ describe('postgres backend deduplication locks', () => {
     }));
 });
 
+describe('postgres backend id locks', () => {
+  it.live(
+    'dispatches that share custom ids in a different order add each job once, and keep their own order',
+    () => {
+      const queue = uniqueQueueName('pg-id-lock');
+      return runTest(
+        TRANSACTIONAL,
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const idsOf = (round: string) => Array.from({ length: 300 }, (_, i) => `${round}-${i}`);
+          const results = yield* Effect.forEach(['a', 'b', 'c'], (round) => {
+            const ids = idsOf(round);
+            return Effect.all(
+              [ids, ids.toReversed()].map((order) =>
+                backend.add(
+                  queue,
+                  order.map((id) => newJob(id)),
+                ),
+              ),
+              { concurrency: 'unbounded' },
+            );
+          });
+          expect(results.flat(2).filter((result) => !result.isDuplicate)).toHaveLength(900);
+
+          const leaf = (id: string) => ({ queue, job: newJob(id), children: [], onFailure: 'fail' }) as const;
+          const flows = yield* Effect.forEach(['d', 'e', 'f'], (round) => {
+            const children = idsOf(round).map(leaf);
+            return Effect.all(
+              [
+                backend.addFlow({ queue, job: newJob(`${round}-one`), children }),
+                backend.addFlow({ queue, job: newJob(`${round}-two`), children: children.toReversed() }),
+              ],
+              { concurrency: 'unbounded' },
+            );
+          });
+          expect(flows.map((round) => round.map((result) => result._tag).sort())).toEqual(
+            Array.from({ length: 3 }, () => ['Added', 'Conflict']),
+          );
+          yield* backend.obliterate(queue);
+
+          const ordered = idsOf('g').toReversed();
+          yield* backend.add(
+            queue,
+            ordered.map((id) => newJob(id)),
+          );
+          const page = { offset: 0, limit: 1_000 };
+          expect((yield* backend.getJobs(queue, JobState.WAITING, page)).map((job) => job.id)).toEqual(ordered);
+          yield* backend.obliterate(queue);
+        }),
+      );
+    },
+    30_000,
+  );
+});
+
 describe('postgres backend flow locks', () => {
   it.live(
     'a stalled sweep and failures in the same flow do not deadlock on the parents they share',

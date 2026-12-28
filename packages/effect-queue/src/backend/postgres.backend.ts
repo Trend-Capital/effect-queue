@@ -349,8 +349,8 @@ function makePostgresBackend(
   }
 
   /**
-   * Adds the jobs of a flow, or fails with what already exists. The rows go in as one statement, so two dispatches of
-   * the same flow take their ids in the same order.
+   * Adds the jobs of a flow, or fails with what already exists. The rows go in as one statement and by id, as in
+   * `insertJobs`.
    */
   function addFlow(entries: ReadonlyArray<FlowEntry>): Effect.Effect<void, SqlError.SqlError | FlowConflictError> {
     return Effect.gen(function* () {
@@ -376,14 +376,17 @@ function makePostgresBackend(
       const inserted = yield* sql<{ readonly queue: string; readonly id: string }>`
         INSERT INTO ${jobTable} (queue, id, state, data, options, priority, sequence, created_at, process_at,
           trace_context, parent_queue, parent_id, child_position, child_count, pending_children, release_delay)
-        SELECT queue, id, state, data, options, priority, nextval(${sequence}::regclass), ${at}, process_at,
+        SELECT queue, id, state, data, options, priority, sequence, ${at}, process_at,
           trace_context, parent_queue, parent_id, child_position, child_count, child_count, release_delay
         FROM (
-          SELECT * FROM json_to_recordset(${jobs}::json) AS j(ord integer, queue text, id text, state text, data text,
-            options text, priority integer, process_at bigint, trace_context text, parent_queue text, parent_id text,
-            child_position integer, child_count integer, release_delay bigint)
-          ORDER BY ord
+          SELECT *, nextval(${sequence}::regclass) AS sequence FROM (
+            SELECT * FROM json_to_recordset(${jobs}::json) AS j(ord integer, queue text, id text, state text, data text,
+              options text, priority integer, process_at bigint, trace_context text, parent_queue text, parent_id text,
+              child_position integer, child_count integer, release_delay bigint)
+            ORDER BY ord
+          ) AS ordered
         ) AS input
+        ORDER BY queue, id
         ON CONFLICT (queue, id) DO NOTHING
         RETURNING queue, id
       `;
@@ -958,23 +961,28 @@ function makePostgresBackend(
     );
     // One statement, so `add` is atomic on its own and joins the caller's transaction without a savepoint. It never
     // locks the queue row, so a long caller transaction does not hold up claims. pg_notify is delivered on commit.
+    // The sequence follows the order of the jobs, but the rows go in by id: an insert waits for another one of the same
+    // id, so two dispatches that share ids in a different order would wait for each other.
     return sql<{ readonly id: string }>`
       WITH clock AS (SELECT ${now} AS now),
       input AS (
-        SELECT i.*, clock.now
-        FROM json_to_recordset(${input}::json)
-          AS i(ord integer, id text, data text, options text, priority integer, delay_ms bigint, trace_context text,
-            deduplication_id text)
-        CROSS JOIN clock
-        ORDER BY i.ord
+        SELECT ordered.*, nextval(${sequence}::regclass) AS sequence
+        FROM (
+          SELECT i.*, clock.now
+          FROM json_to_recordset(${input}::json)
+            AS i(ord integer, id text, data text, options text, priority integer, delay_ms bigint, trace_context text,
+              deduplication_id text)
+          CROSS JOIN clock
+          ORDER BY i.ord
+        ) AS ordered
       ),
       inserted AS (
         INSERT INTO ${jobTable} (queue, id, state, data, options, priority, sequence, created_at, process_at, trace_context,
           deduplication_id)
         SELECT ${queue}, id, CASE WHEN delay_ms > 0 THEN 'delayed' ELSE 'waiting' END, data, options, priority,
-          nextval(${sequence}::regclass), now, CASE WHEN delay_ms > 0 THEN now + delay_ms END, trace_context,
-          deduplication_id
+          sequence, now, CASE WHEN delay_ms > 0 THEN now + delay_ms END, trace_context, deduplication_id
         FROM input
+        ORDER BY id, ord
         ON CONFLICT (queue, id) DO NOTHING
         RETURNING id, state, sequence, created_at, process_at
       ),

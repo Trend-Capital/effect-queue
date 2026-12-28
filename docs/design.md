@@ -139,7 +139,8 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   other jobs in it, 4 times out of 4 in a test. Jobs that have a parent now get a transaction each.
 - **Blocking wake-ups, not polling.** Producers push a token onto a marker list. Idle workers block on it with `BLPOP`
   over a connection from `Redis.reserve`, so the shared connection is never stalled. A claim that leaves more work
-  re-arms the marker, so one wake-up chains through every idle worker.
+  re-arms the marker, so one wake-up chains through every idle worker. It also does when it leaves a delayed job that no
+  idle worker was told to wait for: the queue remembers the due time it last gave a worker with nothing to claim.
 - **A lost lock interrupts the handler**, rather than letting it run on with only its result rejected, because
   another worker may already own the job.
 - **Release without spending an attempt.** A handler can fail with `RetryLaterError({ delay })` (rate limited, circuit

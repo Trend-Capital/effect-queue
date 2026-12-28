@@ -2428,6 +2428,15 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expect(yield* timeWait(waiter, 5_000, retry)).toBeLessThan(2_500);
         }).pipe(Effect.scoped));
 
+      test('wakes a second waiter for the delayed job that a claim leaves behind, so it can reschedule its wait', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const [first, second] = [yield* backend.waiter(queue), yield* backend.waiter(queue)];
+          yield* backend.add(queue, [newJob('a'), newJob('later', { delayMs: 60_000 })]);
+          yield* first.await(5_000);
+          expect(yield* timeWait(second, 5_000, claim(queue, 't1'))).toBeLessThan(2_500);
+        }).pipe(Effect.scoped));
+
       test('wakes a waiter when a failed job is retried on request', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;

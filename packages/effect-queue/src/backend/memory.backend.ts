@@ -71,6 +71,8 @@ type MemoryQueue = {
   failed: Array<string>;
   isPaused: boolean;
   sequence: number;
+  /** The due time that the last worker with nothing to claim was told to wait for. */
+  awaitedDue: number | undefined;
   limiterWindowEndsAt: number;
   limiterCount: number;
   nextStalledSweepAt: number;
@@ -114,6 +116,7 @@ function makeMemoryBackend(): QueueBackendShape {
         failed: [],
         isPaused: false,
         sequence: 0,
+        awaitedDue: undefined,
         limiterWindowEndsAt: 0,
         limiterCount: 0,
         nextStalledSweepAt: 0,
@@ -177,8 +180,11 @@ function makeMemoryBackend(): QueueBackendShape {
         }
         promoteDue(state, now);
         if (state.ready.length === 0) {
-          const next = state.delayed[0];
-          return { _tag: 'Empty', nextDelayedInMs: next?.processAt === undefined ? undefined : next.processAt - now };
+          state.awaitedDue = state.delayed[0]?.processAt;
+          return {
+            _tag: 'Empty',
+            nextDelayedInMs: state.awaitedDue === undefined ? undefined : state.awaitedDue - now,
+          };
         }
         let granted = Math.min(Math.max(1, Math.floor(count)), state.ready.length);
         if (limiter !== undefined && limiter.max > 0) {
@@ -201,7 +207,11 @@ function makeMemoryBackend(): QueueBackendShape {
           emit(state, QueueEventType.ACTIVE, job.id, undefined, now);
           return toRecord(job);
         });
-        wakeIfReady(state);
+        // Work is left that no idle worker knows of: a ready job, or a delayed one that none was told to wait for.
+        const nextDue = state.delayed[0]?.processAt;
+        if (state.ready.length > 0 || (nextDue !== undefined && nextDue !== state.awaitedDue)) {
+          wake(state);
+        }
         const [first, ...rest] = claimed;
         return first === undefined
           ? { _tag: 'Empty', nextDelayedInMs: undefined }
@@ -487,6 +497,7 @@ function makeMemoryBackend(): QueueBackendShape {
         state.completed = [];
         state.failed = [];
         state.isPaused = false;
+        state.awaitedDue = undefined;
         state.limiterCount = 0;
         state.limiterWindowEndsAt = 0;
         state.nextStalledSweepAt = 0;

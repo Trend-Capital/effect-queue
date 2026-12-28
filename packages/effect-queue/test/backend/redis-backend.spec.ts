@@ -300,6 +300,21 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         yield* backend.obliterate(queue);
       }));
 
+    test('leaves no wake-up token for a delayed job that an idle worker already waits for', (queue, prefix) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const waiter = yield* backend.waiter(queue);
+        const markerLength = Effect.map(send<number>('LLEN', `${prefix}marker`), Number);
+        yield* backend.add(queue, [newJob('later', { delayMs: 60_000 })]);
+        yield* waiter.await(1_000);
+        expect((yield* backend.claim(queue, { token: 't1', lockMs: LOCK_MS }))._tag).toBe('Empty');
+        yield* backend.add(queue, [newJob('a')]);
+        yield* waiter.await(1_000);
+        expect((yield* backend.claim(queue, { token: 't2', lockMs: LOCK_MS }))._tag).toBe('Claimed');
+        expect(yield* markerLength).toBe(0);
+        yield* backend.obliterate(queue);
+      }));
+
     test('never leaves more than one wake-up token on the marker', (queue, prefix) =>
       Effect.gen(function* () {
         const backend = yield* QueueBackend;

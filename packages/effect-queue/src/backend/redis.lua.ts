@@ -19,7 +19,8 @@ import { REMOVED_REASON } from './backend.util.ts';
  *   active     set     claimed jobs
  *   completed  zset    finished jobs, scored by finish time (ms)
  *   failed     zset    same, for failed jobs
- *   meta       hash    paused flag, sequence counter
+ *   meta       hash    paused flag, sequence counter, score of the last job to finish, and the due time that the last
+ *                      worker with nothing to claim was told to wait for
  *   marker     list    at most one wake-up token for idle workers
  *   limiter    string  claims in the current rate-limit window
  *   stalled-check string  throttles the stalled sweep across workers
@@ -569,13 +570,14 @@ for _, id in ipairs(due) do
   redis.call('ZREM', key('delayed'), id)
   toReady(id)
 end
+local nextDue = redis.call('ZRANGE', key('delayed'), 0, 0, 'WITHSCORES')[2]
 local ready = redis.call('ZCARD', key('ready'))
 if ready == 0 then
-  local delayed = redis.call('ZRANGE', key('delayed'), 0, 0, 'WITHSCORES')
-  if #delayed == 0 then
+  if not nextDue then
     return { 'empty', -1 }
   end
-  return { 'empty', int(math.max(0, tonumber(delayed[2]) - now)) }
+  redis.call('HSET', key('meta'), 'awaitedDue', nextDue)
+  return { 'empty', int(math.max(0, tonumber(nextDue) - now)) }
 end
 local granted = math.min(tonumber(ARGV[6]), ready)
 local limiterMax = tonumber(ARGV[4])
@@ -607,7 +609,9 @@ for _, id in ipairs(ids) do
   emit('active', id, nil)
   table.insert(result, redis.call('HGETALL', jobKey(id)))
 end
-if redis.call('ZCARD', key('ready')) > 0 then
+-- Work is left that no idle worker knows of: a ready job, or a delayed one that none was told to wait for.
+if redis.call('ZCARD', key('ready')) > 0
+  or (nextDue and nextDue ~= redis.call('HGET', key('meta'), 'awaitedDue')) then
   wake()
 end
 return result

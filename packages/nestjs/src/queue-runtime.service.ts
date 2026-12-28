@@ -1,7 +1,8 @@
 import { Logger as NestLogger } from '@nestjs/common';
 import type { OnApplicationShutdown } from '@nestjs/common';
-import { Cause, Effect, Fiber, Layer, Logger, ManagedRuntime, References } from 'effect';
+import { Cause, Effect, Exit, Fiber, Layer, Logger, ManagedRuntime, References, Stream } from 'effect';
 import type { Context } from 'effect';
+import { QueueBackendError } from 'effect-queue';
 import type { QueueBackend } from 'effect-queue';
 
 /** The library's logs through Nest's logger, so they end up wherever the app's own do. */
@@ -31,14 +32,20 @@ const nestLogger = Logger.make<unknown, void>(({ cause, fiber, logLevel, message
   }
 });
 
+function closedError(): QueueBackendError {
+  return new QueueBackendError({ message: 'the app has closed its connection to the queues' });
+}
+
 /** The queue's storage, connected once per app and shared by its queues and workers. */
 export class QueueRuntime implements OnApplicationShutdown {
   private readonly workers: Array<Fiber.Fiber<never, unknown>> = [];
+  private readonly iterators = new Set<AsyncIterator<unknown>>();
   private stopping: Promise<void> | undefined;
+  private isClosed = false;
 
   private constructor(
     private readonly runtime: ManagedRuntime.ManagedRuntime<QueueBackend, unknown>,
-    public readonly context: Context.Context<QueueBackend>,
+    private readonly context: Context.Context<QueueBackend>,
   ) {}
 
   /** Connects to the store. Rejects, which stops the app from starting, if it cannot. */
@@ -53,7 +60,33 @@ export class QueueRuntime implements OnApplicationShutdown {
   }
 
   public async run<A, E>(effect: Effect.Effect<A, E, QueueBackend>): Promise<A> {
-    return await this.runtime.runPromise(effect);
+    if (this.isClosed) {
+      throw closedError();
+    }
+    const exit = await this.runtime.runPromiseExit(effect);
+    if (Exit.isSuccess(exit)) {
+      return exit.value;
+    }
+    // Set while the effect ran: closing interrupts whatever is still in progress.
+    const { isClosed } = this;
+    throw isClosed && Cause.hasInterruptsOnly(exit.cause) ? closedError() : Cause.squash(exit.cause);
+  }
+
+  /** `stream` as an async iterable, which ends when the app closes. */
+  public iterate<A, E>(stream: Stream.Stream<A, E, QueueBackend>): AsyncIterable<A> {
+    return {
+      [Symbol.asyncIterator]: () => {
+        const tracked: Stream.Stream<A, E | QueueBackendError, QueueBackend> = this.isClosed
+          ? Stream.fail(closedError())
+          : Stream.ensuring(
+              stream,
+              Effect.sync(() => this.iterators.delete(iterator)),
+            );
+        const iterator: AsyncIterator<A> = Stream.toAsyncIterableWith(tracked, this.context)[Symbol.asyncIterator]();
+        this.iterators.add(iterator);
+        return iterator;
+      },
+    };
   }
 
   /** Runs a worker until `stopWorkers`. Only a bug can end it sooner, and nobody waits for it, so that is logged. */
@@ -79,8 +112,16 @@ export class QueueRuntime implements OnApplicationShutdown {
     await this.stopping;
   }
 
+  /** Ends what still reads from the store, then disconnects from it. */
+  public async close(): Promise<void> {
+    await this.stopWorkers();
+    this.isClosed = true;
+    await Promise.allSettled([...this.iterators].map(async (iterator) => await iterator.return?.()));
+    await this.runtime.dispose();
+  }
+
   /** The last of Nest's shutdown hooks: until then, services that are being destroyed can still dispatch. */
   public async onApplicationShutdown(): Promise<void> {
-    await this.runtime.dispose();
+    await this.close();
   }
 }

@@ -1,5 +1,5 @@
 import { Inject } from '@nestjs/common';
-import { Effect, Option, Stream } from 'effect';
+import { Effect, Option } from 'effect';
 import type {
   AddResult,
   DispatchOptions,
@@ -48,7 +48,10 @@ export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>,
   readonly getDeduplicationJob: (id: string) => Promise<string | undefined>;
   /** Frees a deduplication key before its time. Returns whether a job held it. */
   readonly releaseDeduplication: (id: string) => Promise<boolean>;
-  /** The queue's events from now on, or from after an event id. Leaving the `for await` loop ends the stream. */
+  /**
+   * The queue's events from now on, or from after an event id. Leaving the `for await` loop ends the stream,
+   * and closing the app ends the loop.
+   */
   readonly events: (options?: { readonly after?: string | undefined }) => AsyncIterable<QueueEvent>;
   /** Deletes every job and setting of this queue. */
   readonly obliterate: () => Promise<void>;
@@ -73,7 +76,7 @@ export function makePromiseQueue<T extends AnyJobType>(
     retryJob: async (id) => await run(group.retryJob(id)),
     getDeduplicationJob: async (id) => await run(Effect.map(group.getDeduplicationJob(id), Option.getOrUndefined)),
     releaseDeduplication: async (id) => await run(group.releaseDeduplication(id)),
-    events: (options) => Stream.toAsyncIterableWith(group.events(options), runtime.context),
+    events: (options) => runtime.iterate(group.events(options)),
     obliterate: async () => await run(group.obliterate()),
   };
 }

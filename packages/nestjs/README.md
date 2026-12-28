@@ -135,6 +135,9 @@ is 30 s too.
 A promise cannot be stopped from outside. When `shutdownTimeout` or `timeout` runs out, or the job's lock is lost, the
 job is put back or retried and `signal` is aborted, but code that ignores the signal runs on.
 
+The connection closes last: services can dispatch in their own shutdown hooks. Loops over `queue.events()` end then, and
+later calls to a queue are rejected.
+
 ## Test
 
 Use the memory backend, or replace a queue: `overrideProvider(getQueueToken(Work)).useValue(stub)`.

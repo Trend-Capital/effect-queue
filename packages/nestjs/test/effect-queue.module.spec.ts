@@ -291,6 +291,34 @@ for (const [backendName, backend] of Object.entries(BACKENDS)) {
       await reading;
       expect(seen).toEqual(['added', 'active', 'completed']);
     });
+
+    it('ends the events and rejects calls once the app has closed', async () => {
+      const error = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+      try {
+        const work = makeWork();
+        const { app, queueOf } = await startApp({ backend, imports: [EffectQueueModule.forFeature([work])] });
+        const queue = queueOf(work);
+        const seen: Array<string> = [];
+        const reading = (async () => {
+          for await (const event of queue.events()) {
+            seen.push(event.type);
+          }
+        })();
+        await vi.waitFor(async () => {
+          await queue.dispatch(ClickCheck, { clickId: 'c' });
+          expect(seen).toContain('added');
+        }, 5_000);
+        await app.close();
+        await reading;
+        const dispatching = queue.dispatch(ClickCheck, { clickId: 'c' });
+        await expect(dispatching).rejects.toBeInstanceOf(QueueBackendError);
+        await expect(dispatching).rejects.toThrow(/the app has closed/);
+        await expect(queue.events()[Symbol.asyncIterator]().next()).rejects.toThrow(/the app has closed/);
+        expect(error).not.toHaveBeenCalled();
+      } finally {
+        error.mockRestore();
+      }
+    });
   });
 }
 

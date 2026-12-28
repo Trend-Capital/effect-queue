@@ -147,14 +147,14 @@ function startCrashableProcess<E>(layer: Layer.Layer<WorkflowEngine.WorkflowEngi
 }
 
 /**
- * The backend for a process that loses touch with the queue after its first claim: it renews no lock and claims
- * nothing more, while its state reads and writes still arrive. Its run goes on without learning it was taken over,
- * as in the moment between a partition healing and the next lock renewal.
+ * The backend for a process that loses touch with the queue after its first claim: it renews no lock, without being
+ * told, and claims nothing more, while its state reads and writes still arrive. Its run goes on without learning it was
+ * taken over, as on a host that was suspended and whose monotonic clock stood still meanwhile.
  */
 const outOfTouch = Effect.sync(() => ({ hasClaimed: false })).pipe(
   Effect.flatMap((seen) =>
     wrapBackend((backend) => ({
-      extendLocks: () => Effect.fail(storeDown('cannot renew')),
+      extendLocks: () => Effect.succeed([]),
       claim: (queue, options) =>
         Effect.suspend(() =>
           seen.hasClaimed
@@ -859,7 +859,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(log).toEqual(['slow']);
         }));
 
-      test('interrupts a run once it learns its lock was lost, compensating nothing, and the process that took over finishes it', (engine) =>
+      test('interrupts a run whose lock has lapsed, compensating nothing, and the process that took over finishes it', (engine) =>
         Effect.gen(function* () {
           const log: Array<string> = [];
           let isCutShort = false;
@@ -900,10 +900,9 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(yield* awaitResult(two.run(Order.poll(executionId)), 'Complete')).toEqual(
             new Workflow.Complete({ exit: Exit.succeed('finished by two') }),
           );
-          expect(isCutShort).toBe(false);
-          // Its renewals reach the store again, which tells it the job is no longer its own.
-          yield* one.recover;
+          // Its renewals did not reach the store, so it knows that its lock has lapsed without being told.
           yield* until(() => isCutShort);
+          yield* one.recover;
           yield* Effect.sleep('300 millis');
           expect(log).toEqual(['charge', 'one slow', 'two slow']);
           expect(yield* two.run(Order.poll(executionId))).toEqual(

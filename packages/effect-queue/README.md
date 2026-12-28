@@ -592,7 +592,8 @@ undefined; a page before that can be short or empty.
   Handlers must be idempotent.
 
 - **Fenced settlement.** Every claim gets a fresh lock token. A worker whose lock lapsed cannot complete or fail a job
-  that another worker has since claimed, and its handler is interrupted.
+  that another worker has since claimed, and its handler is interrupted. That needs no answer from the store: a worker
+  that is cut off interrupts its handlers when their locks must have lapsed.
 - **Crash recovery.** Locks expire after `lockDuration` (30 s) unless renewed. A throttled sweep requeues jobs whose
   lock expired, and fails one that stalls more than `maxStalledCount` times.
 - **Ordering.** Lower `priority` first, FIFO within a priority. Released and stalled jobs keep their original place.

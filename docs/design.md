@@ -52,6 +52,7 @@ JobQueue.define({ name, payload, result, defaults })  -- typed definition, no ru
 JobWorker.run(queue, handler, options)                -- scoped; JobWorker.layer wraps it
   ├─ claim loop (one claim fills every free concurrency slot; blocking wait for work)
   ├─ lock renewal fiber (extends every held lock; interrupts a handler whose lock was lost)
+  ├─ lock lapse fiber (interrupts a handler whose lock must have lapsed, when the store does not answer)
   ├─ stalled-job sweep fiber (throttled across workers by the backend)
   └─ settles each job: complete / retry / fail, from the handler's Exit
 QueueBackend (service)
@@ -143,7 +144,9 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   idle worker was told to wait for: the queue remembers the due time it last gave a worker with nothing to claim. A
   reply that is 5 s overdue means the connection is dead, and it is replaced.
 - **A lost lock interrupts the handler**, rather than letting it run on with only its result rejected, because
-  another worker may already own the job.
+  another worker may already own the job. The store may be out of reach when that happens, so the worker also counts
+  for itself: a lock must have lapsed `lockDuration` after its claim, or its last confirmed renewal, was sent, by the
+  monotonic clock. A lapsed lock cannot be renewed in any backend, so nothing is lost by giving it up.
 - **Release without spending an attempt.** A handler can fail with `RetryLaterError({ delay })` (rate limited, circuit
   open), and shutdown interrupts in-flight jobs. Both put the job back without counting an attempt. This is the
   `CircuitBreaker` integration pattern verified in `research/effect-circuit-breaker.md`.
@@ -291,10 +294,10 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   matter most: a run that stored its final result finds itself "no longer running" and would skip waking the parents;
   one that stored "suspended, run again" finds its request gone and would stop. So the engine remembers the record
   of a write that got no answer, and reading back exactly that record means the first decision stands.
-- **A run that was taken over does not finalize.** A process that cannot renew its lock but still reaches the store
-  keeps running after another job has taken the execution. Its result was already ignored; as it exits it now also
-  sees that the record names another run, and is thrown away like a try that will be retried, so a workflow that
-  fails compensates once, in the run that replaced it.
+- **A run that was taken over does not finalize.** A process whose lock lapsed without its noticing (its host was
+  suspended) keeps running after another job has taken the execution. Its result was already ignored; as it exits it
+  now also sees that the record names another run, and is thrown away like a try that will be retried, so a workflow
+  that fails compensates once, in the run that replaced it.
 - **Jobs the engine adds carry the trace context** of the span that started, woke or scheduled, as dispatched jobs
   do, so a run's `effect-queue.process` span links back to it. They are added with state writes and not through
   `dispatch`, so they do not count in `effect_queue_jobs_dispatched_total`.

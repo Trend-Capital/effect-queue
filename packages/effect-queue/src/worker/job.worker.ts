@@ -13,6 +13,7 @@ import {
   Metric,
   Option,
   Random,
+  Result,
   Schedule,
   Scope,
   Semaphore,
@@ -159,13 +160,15 @@ type ResolvedOptions = {
 type InFlight = {
   readonly id: string;
   readonly token: string;
+  /** When its lock must have lapsed, by the monotonic clock, unless a renewal is confirmed before. */
+  lapsesAt: number;
   /** Set when the lock was lost, so the job is abandoned rather than settled. */
   isLockLost: boolean;
   /** The handler is done with it, and the store is being told the outcome. */
   isSettling: boolean;
   /** The job type's name, once the payload is read. Undefined for a queue that is not a group. */
   name: string | undefined;
-  fiber: Fiber.Fiber<void> | undefined;
+  fiber: Fiber.Fiber<unknown> | undefined;
 };
 
 /**
@@ -267,23 +270,72 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
       // For every log line and error report of this fiber and the ones it forks, but not of the scope's finalizers.
       yield* Effect.annotateLogsScoped(annotations);
 
+      /** How to stop waiting for each settlement under way. */
+      const settlements = new Map<InFlight, () => void>();
+
+      /** Another worker may own the job by now: interrupts its handler, or stops waiting for its settlement. */
+      const loseLock = (job: InFlight, message: string) =>
+        Effect.gen(function* () {
+          job.isLockLost = true;
+          settlements.get(job)?.();
+          if (job.isSettling) {
+            return;
+          }
+          yield* Effect.logWarning(message).pipe(Effect.annotateLogs({ ...annotations, jobId: job.id }));
+          if (job.fiber !== undefined) {
+            yield* Fiber.interrupt(job.fiber).pipe(Effect.forkDetach);
+          }
+        });
+
       const renewLocks = Effect.gen(function* () {
         const held = [...inFlight.values()].filter((job) => !job.isLockLost);
+        const sentAt = yield* monotonicMillis;
         const lostIds = new Set(yield* backend.extendLocks(queue.name, held, config.lockMs));
         for (const job of held) {
-          // A job that is being settled may just have been, which also ends its lock. Its settlement will say.
-          if (lostIds.has(job.id) && !job.isSettling) {
-            job.isLockLost = true;
-            yield* Effect.logWarning('Lost the lock on a running job; interrupting it').pipe(
-              Effect.annotateLogs({ jobId: job.id }),
-            );
-            if (job.fiber !== undefined) {
-              yield* Fiber.interrupt(job.fiber).pipe(Effect.forkDetach);
-            }
+          if (!lostIds.has(job.id)) {
+            job.lapsesAt = Math.max(job.lapsesAt, sentAt + config.lockMs);
+          } else if (!job.isLockLost && !job.isSettling) {
+            // A job that is being settled may just have been, which also ends its lock. Its settlement will say.
+            yield* loseLock(job, 'Lost the lock on a running job; interrupting it');
           }
         }
       }).pipe(logBackendError('renew locks'));
-      yield* renewLocks.pipe(Effect.repeat(Schedule.spaced(config.renewInterval)), Effect.forkScoped);
+      // A renewal that gets no answer does not hold up the next, which may go over another connection. Three at most
+      // are under way: after `lockMs` an answer is of no use.
+      yield* Effect.gen(function* () {
+        const renewal = yield* abandonable(renewLocks).pipe(Effect.timeoutOption(config.lockMs), Effect.forkChild);
+        yield* Effect.sleep(config.renewInterval);
+        yield* Fiber.await(renewal).pipe(
+          Effect.timeoutOption(Math.max(0, config.lockMs / 3 - Duration.toMillis(config.renewInterval))),
+        );
+      }).pipe(Effect.forever, Effect.forkScoped);
+
+      // The store is not needed to know that a lock has lapsed, and may be out of reach when it does.
+      yield* Effect.gen(function* () {
+        const checkMs = Math.max(1, config.lockMs / 10);
+        let notBefore = 0;
+        for (;;) {
+          const now = yield* monotonicMillis;
+          let wakeAt = now + checkMs;
+          for (const job of [...inFlight.values()].filter((held) => !held.isLockLost)) {
+            const lapsesAt = Math.max(job.lapsesAt, notBefore);
+            if (lapsesAt > now) {
+              wakeAt = Math.min(wakeAt, lapsesAt);
+            } else {
+              yield* loseLock(
+                job,
+                'The lock on a running job lapsed without an answer from the store; interrupting it',
+              );
+            }
+          }
+          yield* Effect.sleep(Math.ceil(wakeAt - now));
+          const wokeAt = yield* monotonicMillis;
+          if (wokeAt - wakeAt > checkMs) {
+            // The process was held up, so a renewal may have been answered that nobody has read yet.
+            notBefore = wokeAt + checkMs;
+          }
+        }
+      }).pipe(Effect.forkScoped);
 
       const sweepStalled = backend
         .recoverStalled(queue.name, {
@@ -410,7 +462,6 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
           if (job.isLockLost) {
             return;
           }
-          job.isSettling = true;
           const lock = { id: record.id, token };
           if (Exit.isSuccess(exit)) {
             const encoded = yield* Effect.exit(queue.encodeResult(exit.value));
@@ -423,26 +474,30 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
                 encoded.cause,
               );
             }
-            return yield* backend
-              .complete(queue.name, { ...lock, result: encoded.value, retention: record.options.removeOnComplete })
-              .pipe(countSettled(job, JobOutcome.COMPLETED));
+            return yield* settleAs(JobOutcome.COMPLETED, job, () =>
+              backend.complete(queue.name, {
+                ...lock,
+                result: encoded.value,
+                retention: record.options.removeOnComplete,
+              }),
+            );
           }
           if (Cause.hasInterruptsOnly(exit.cause)) {
-            return yield* backend
-              .retry(queue.name, { ...lock, delayMs: 0, reason: undefined, isAttempt: false })
-              .pipe(countSettled(job, JobOutcome.RELEASED));
+            return yield* settleAs(JobOutcome.RELEASED, job, () =>
+              backend.retry(queue.name, { ...lock, delayMs: 0, reason: undefined, isAttempt: false }),
+            );
           }
           const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
           if (error instanceof RetryLaterError) {
-            return yield* backend
-              .retry(queue.name, {
+            return yield* settleAs(JobOutcome.RELEASED, job, () =>
+              backend.retry(queue.name, {
                 ...lock,
                 // An invalid delay must not leave the job unsettled; release it at once instead.
                 delayMs: toMillis(error.delay) ?? 0,
                 reason: error.reason,
                 isAttempt: false,
-              })
-              .pipe(countSettled(job, JobOutcome.RELEASED));
+              }),
+            );
           }
           const reason = describeCause(exit.cause);
           const attempt = record.attemptsMade + 1;
@@ -451,10 +506,10 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
           }
           const customMs = context === undefined ? undefined : yield* customBackoff(context, exit.cause);
           const delayMs = customMs ?? backoffDelay(record.options.backoff, attempt, yield* Random.next);
-          return yield* backend
-            .retry(queue.name, { ...lock, delayMs, reason, isAttempt: true })
-            .pipe(countSettled(job, JobOutcome.RETRIED));
-        }).pipe(logSettlementError);
+          return yield* settleAs(JobOutcome.RETRIED, job, () =>
+            backend.retry(queue.name, { ...lock, delayMs, reason, isAttempt: true }),
+          );
+        });
 
       /** Milliseconds from the worker's `backoff` option, or undefined when the job's own backoff applies. */
       const customBackoff = (context: JobContext<P['Type']>, cause: Cause.Cause<unknown>) =>
@@ -473,10 +528,41 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
           Effect.catchDefect((defect) => Effect.as(Effect.logError('The backoff function threw', defect), undefined)),
         );
 
-      const countSettled =
-        (job: InFlight, outcome: JobOutcome) =>
-        <E>(effect: Effect.Effect<void, E>): Effect.Effect<void, E> =>
-          Effect.tap(effect, () => count(jobsSettled, { ...metricAttributes(job), outcome }));
+      /**
+       * Tells the store what became of a job. The job is still tracked while this retries, so its lock keeps being
+       * renewed. Giving up leaves it to the stalled sweep, which runs the handler again. Returns whether it is settled.
+       */
+      const settleAs = (
+        outcome: JobOutcome,
+        job: InFlight,
+        settlement: () => Effect.Effect<void, QueueBackendError | LockLostError>,
+      ): Effect.Effect<boolean> =>
+        Effect.gen(function* () {
+          if (job.isLockLost) {
+            return false;
+          }
+          job.isSettling = true;
+          const exit = yield* Effect.suspend(settlement).pipe(
+            Effect.retry({
+              schedule: Schedule.exponential('100 millis'),
+              times: 5,
+              while: (error) => error._tag === 'QueueBackendError',
+            }),
+            (call) => abandonable(call, (giveUp) => settlements.set(job, giveUp)),
+            Effect.ensuring(Effect.sync(() => settlements.delete(job))),
+            Effect.result,
+          );
+          if (Result.isSuccess(exit) && Option.isSome(exit.success)) {
+            yield* count(jobsSettled, { ...metricAttributes(job), outcome });
+            return true;
+          }
+          if (job.isLockLost || (Result.isFailure(exit) && exit.failure._tag === 'LockLostError')) {
+            yield* Effect.logWarning('Could not settle the job: its lock was lost');
+          } else if (Result.isFailure(exit)) {
+            yield* Effect.logError('Could not settle the job; the stalled sweep will recover it', exit.failure);
+          }
+          return false;
+        });
 
       /** Fails the job for good. Only once the store accepts it is the cause reported: a lost lock means it is not ours. */
       const settleFailure = (
@@ -486,30 +572,25 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
         reason: string,
         cause: Cause.Cause<unknown>,
       ) =>
-        Effect.suspend(() => {
-          job.isSettling = true;
-          return backend.fail(queue.name, { id: record.id, token, reason, retention: record.options.removeOnFail });
-        }).pipe(
-          countSettled(job, JobOutcome.FAILED),
-          Effect.tap(() => ErrorReporter.report(cause)),
-          logSettlementError,
-        );
+        settleAs(JobOutcome.FAILED, job, () =>
+          backend.fail(queue.name, { id: record.id, token, reason, retention: record.options.removeOnFail }),
+        ).pipe(Effect.flatMap((isSettled) => (isSettled ? ErrorReporter.report(cause) : Effect.void)));
 
       /** Puts back a job of a type that is not in the group, for a worker that has its handler. */
       const releaseUnknown = (record: JobRecord, token: string, job: InFlight, jobName: string) =>
         Effect.logWarning('No handler for this type of job; putting it back').pipe(
           Effect.annotateLogs({ jobName }),
           Effect.andThen(
-            backend.retry(queue.name, {
-              id: record.id,
-              token,
-              delayMs: UNKNOWN_JOB_DELAY_MS,
-              reason: `no handler for job type ${jobName}`,
-              isAttempt: false,
-            }),
+            settleAs(JobOutcome.RELEASED, job, () =>
+              backend.retry(queue.name, {
+                id: record.id,
+                token,
+                delayMs: UNKNOWN_JOB_DELAY_MS,
+                reason: `no handler for job type ${jobName}`,
+                isAttempt: false,
+              }),
+            ),
           ),
-          countSettled(job, JobOutcome.RELEASED),
-          logSettlementError,
         );
 
       const annotateJobName =
@@ -531,23 +612,18 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
         };
       };
 
-      const startJob = (record: JobRecord, token: string) =>
+      const startJob = (record: JobRecord, token: string, lapsesAt: number) =>
         Effect.gen(function* () {
           const earlier = inFlight.get(record.id);
           if (earlier !== undefined) {
             // The store gave this worker a job it still runs: the earlier claim's lock lapsed, and the renewal that
             // would have said so has not run or could not reach the store. That handler no longer owns the job.
-            earlier.isLockLost = true;
-            yield* Effect.logWarning('Claimed a job this worker was still running; interrupting the earlier run').pipe(
-              Effect.annotateLogs({ jobId: record.id }),
-            );
-            if (earlier.fiber !== undefined) {
-              yield* Fiber.interrupt(earlier.fiber).pipe(Effect.forkDetach);
-            }
+            yield* loseLock(earlier, 'Claimed a job this worker was still running; interrupting the earlier run');
           }
           const job: InFlight = {
             id: record.id,
             token,
+            lapsesAt,
             isLockLost: false,
             isSettling: false,
             name: undefined,
@@ -561,32 +637,59 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
 
       /**
        * Claims up to `count` jobs, one slot each, and gives back the slots it could not fill. Uninterruptible, so
-       * shutdown can never land between claiming a job and tracking it.
+       * shutdown can never land between claiming a job and tracking it. Returns undefined if the claim failed.
        */
       const claim = (count: number) =>
         Effect.uninterruptible(
           Effect.gen(function* () {
             const token = `${workerId}:${++claims}`;
-            const result: ClaimResult = yield* backend
+            const sentAt = yield* monotonicMillis;
+            const result: ClaimResult | undefined = yield* backend
               .claim(queue.name, { token, lockMs: config.lockMs, limiter: config.limiter, count })
               .pipe(
                 Effect.catchTag('QueueBackendError', (error) =>
-                  Effect.logError('Failed to claim a job', error).pipe(
-                    Effect.andThen(Effect.sleep(BACKEND_RETRY_DELAY)),
-                    Effect.as<ClaimResult>({ _tag: 'Empty', nextDelayedInMs: 0 }),
-                  ),
+                  Effect.as(Effect.logError('Failed to claim a job', error), undefined),
                 ),
               );
-            const jobs = result._tag === 'Claimed' ? result.jobs : [];
-            for (const job of jobs) {
-              yield* startJob(job, token);
+            const jobs = result?._tag === 'Claimed' ? yield* confirmLate(result.jobs, token, sentAt) : [];
+            for (const { lapsesAt, record } of jobs) {
+              yield* startJob(record, token, lapsesAt);
             }
             if (jobs.length < count) {
               yield* slots.release(count - jobs.length);
             }
             return result;
-          }),
+          }).pipe(Effect.annotateLogs(annotations)),
         );
+
+      /**
+       * The claimed jobs, with when their locks lapse. After a slow claim that may be very soon, or seem past when the
+       * claim only reached the store late, so the locks are renewed before the jobs start.
+       */
+      const confirmLate = (records: ReadonlyArray<JobRecord>, token: string, sentAt: number) =>
+        Effect.gen(function* () {
+          const claimed = records.map((record) => ({ record, lapsesAt: sentAt + config.lockMs }));
+          const now = yield* monotonicMillis;
+          if (now - sentAt < config.lockMs / 3) {
+            return claimed;
+          }
+          const lostIds = yield* backend
+            .extendLocks(
+              queue.name,
+              records.map(({ id }) => ({ id, token })),
+              config.lockMs,
+            )
+            .pipe(
+              Effect.catchTag('QueueBackendError', (error) =>
+                Effect.as(Effect.logError('Failed to renew locks', error), undefined),
+              ),
+            );
+          return lostIds === undefined
+            ? claimed
+            : claimed
+                .filter(({ record }) => !lostIds.includes(record.id))
+                .map(({ record }) => ({ record, lapsesAt: now + config.lockMs }));
+        });
 
       const claimNext: Effect.Effect<void, never, R | P['DecodingServices'] | Res['EncodingServices']> = Effect.gen(
         function* () {
@@ -597,7 +700,9 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
             count++;
           }
           const result = yield* claim(count);
-          switch (result._tag) {
+          switch (result?._tag) {
+            case undefined:
+              return yield* Effect.sleep(BACKEND_RETRY_DELAY);
             case 'Claimed':
               return;
             case 'RateLimited':
@@ -749,21 +854,30 @@ function logBackendError<A, R>(action: string) {
     );
 }
 
-function logSettlementError<R>(
-  effect: Effect.Effect<void, QueueBackendError | LockLostError, R>,
-): Effect.Effect<void, never, R> {
-  return effect.pipe(
-    // The job is still tracked while this retries, so its lock keeps being renewed. Giving up leaves it to the
-    // stalled sweep, which runs the handler again.
-    Effect.retry({
-      schedule: Schedule.exponential('100 millis'),
-      times: 5,
-      while: (error) => error._tag === 'QueueBackendError',
-    }),
-    Effect.catchTags({
-      LockLostError: () => Effect.logWarning('Could not settle the job: its lock was lost'),
-      QueueBackendError: (error) =>
-        Effect.logError('Could not settle the job; the stalled sweep will recover it', error),
-    }),
+/** Monotonic, so that a corrected system clock neither ends locks early nor keeps them. */
+const monotonicMillis = Effect.map(Clock.monotonicTimeNanos, (nanos) => Number(nanos) / 1e6);
+
+/**
+ * Runs a call to the store in a fiber of its own, so that whoever waits for it can stop at once: by interruption, or
+ * with None through the function given to `onStart`. Interrupting the call itself can take seconds, because a client
+ * may wait for the store there too. That goes on in the background.
+ */
+function abandonable<A, E, R>(
+  call: Effect.Effect<A, E, R>,
+  onStart?: (giveUp: () => void) => void,
+): Effect.Effect<Option.Option<A>, E, R> {
+  return Effect.uninterruptibleMask((restore) =>
+    Effect.flatMap(Effect.forkDetach(call, { startImmediately: true }), (fiber) =>
+      restore(
+        Effect.callback<Option.Option<A>, E>((resume) => {
+          fiber.addObserver((exit) => resume(Exit.map(exit, Option.some)));
+          onStart?.(() => {
+            resume(Effect.succeedNone);
+            fiber.interruptUnsafe();
+          });
+          return Effect.sync(() => fiber.interruptUnsafe());
+        }),
+      ),
+    ),
   );
 }

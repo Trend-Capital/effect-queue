@@ -69,6 +69,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - **Stored schedules**, which the queue's workers run: `JobScheduler.upsert`, `sync` for those declared in code, `get`, `list`,
   `trigger`, `pause`, `resume` and `remove`, also from NestJS. A due time gives one job, whatever crashes when.
   `JobScheduler.run` and `layer`, which store nothing, stay.
+- **Several stores in one program**: `QueueStore.named('emails')` is a store next to the default one, and `store: Emails` in a
+  definition keeps a queue there. A layer that is missing is a type error.
 - **Children from a handler**: `JobFlow.runChildren(job, key, children)` adds children to the job that runs, frees its slot
   until they are done, and returns their results. Also from NestJS and in a sandbox.
 - **More on flows**: `onFailure: 'continue'` and `'remove'`, `JobFlow.dispatchMany`, `getFlow`, `getChildrenPage`,

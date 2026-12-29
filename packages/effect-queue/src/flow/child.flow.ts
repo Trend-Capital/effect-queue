@@ -1,8 +1,9 @@
 import { Effect, Option, Stream } from 'effect';
 import type { Schema } from 'effect';
 import type { ChildCounts, DetachResult } from '../backend/contract/flow.type.ts';
-import { QueueBackend } from '../backend/queue-backend.service.ts';
-import type { ChildRecord, QueueBackendError } from '../backend/queue-backend.service.ts';
+import type { ChildRecord, QueueBackend, QueueBackendError } from '../backend/queue-backend.service.ts';
+import { storeOf } from '../backend/queue-store.definition.ts';
+import type { QueueAddress } from '../backend/queue-store.definition.ts';
 import type { ChildFailurePolicy } from '../job/job.type.ts';
 import type { JobQueue } from '../queue/job-queue.definition.ts';
 
@@ -76,17 +77,17 @@ export function decodeChild<Result, E, R>(
  * name. The outcomes are stored with the parent, so they are there even if the children have been deleted. For more
  * children than fit in memory there are `streamChildren` and `getChildrenPage`.
  */
-export function getChildren<R extends Schema.Constraint, E extends Schema.Constraint>(
-  parent: { readonly name: string },
+export function getChildren<R extends Schema.Constraint, E extends Schema.Constraint, Store = QueueBackend>(
+  parent: QueueAddress<Store>,
   parentId: string,
   child: ChildQueue<R, E>,
 ): Effect.Effect<
   ReadonlyArray<FlowChild<R['Type'], E['Type']>>,
   QueueBackendError | Schema.SchemaError,
-  QueueBackend | R['DecodingServices'] | E['DecodingServices']
+  Store | R['DecodingServices'] | E['DecodingServices']
 > {
   return Effect.gen(function* () {
-    const backend = yield* QueueBackend;
+    const backend = yield* Effect.service(storeOf(parent));
     const records = yield* backend.getChildren(parent.name, parentId);
     return yield* Effect.forEach(
       records.filter((record) => record.queue === child.name),
@@ -99,18 +100,18 @@ export function getChildren<R extends Schema.Constraint, E extends Schema.Constr
  * A page of `getChildren`, with the number of children there are in each state. A page can be short, or empty, and still
  * have a `next`: it says so if some of its children are on other queues.
  */
-export function getChildrenPage<R extends Schema.Constraint, E extends Schema.Constraint>(
-  parent: { readonly name: string },
+export function getChildrenPage<R extends Schema.Constraint, E extends Schema.Constraint, Store = QueueBackend>(
+  parent: QueueAddress<Store>,
   parentId: string,
   child: ChildQueue<R, E>,
   options: FlowChildPageOptions = {},
 ): Effect.Effect<
   FlowChildPage<R['Type'], E['Type']>,
   QueueBackendError | Schema.SchemaError,
-  QueueBackend | R['DecodingServices'] | E['DecodingServices']
+  Store | R['DecodingServices'] | E['DecodingServices']
 > {
   return Effect.gen(function* () {
-    const backend = yield* QueueBackend;
+    const backend = yield* Effect.service(storeOf(parent));
     const page = yield* backend.getChildPage(parent.name, parentId, {
       from: Math.max(0, Math.floor(options.from ?? 0)),
       limit: Math.min(MAX_PAGE, Math.max(1, Math.floor(options.limit ?? DEFAULT_PAGE))),
@@ -127,14 +128,14 @@ export function getChildrenPage<R extends Schema.Constraint, E extends Schema.Co
 }
 
 /** `getChildren` page by page, for a parent with very many. Not one moment's view: children end while it reads. */
-export function streamChildren<R extends Schema.Constraint, E extends Schema.Constraint>(
-  parent: { readonly name: string },
+export function streamChildren<R extends Schema.Constraint, E extends Schema.Constraint, Store = QueueBackend>(
+  parent: QueueAddress<Store>,
   parentId: string,
   child: ChildQueue<R, E>,
 ): Stream.Stream<
   FlowChild<R['Type'], E['Type']>,
   QueueBackendError | Schema.SchemaError,
-  QueueBackend | R['DecodingServices'] | E['DecodingServices']
+  Store | R['DecodingServices'] | E['DecodingServices']
 > {
   return Stream.paginate(0, (from) =>
     Effect.map(getChildrenPage(parent, parentId, child, { from, limit: MAX_PAGE }), ({ children, next }) => [
@@ -148,11 +149,11 @@ export function streamChildren<R extends Schema.Constraint, E extends Schema.Con
  * Makes a job independent of its parent, which forgets it: the parent no longer waits for it, nor hears of its outcome.
  * A parent that this child has failed stays failed, but can be retried then. Answers `'no-parent'` for a job without one.
  */
-export function detach(
-  queue: { readonly name: string },
+export function detach<Store = QueueBackend>(
+  queue: QueueAddress<Store>,
   id: string,
-): Effect.Effect<DetachResult, QueueBackendError, QueueBackend> {
-  return Effect.flatMap(Effect.service(QueueBackend), (backend) => backend.detachChild(queue.name, id));
+): Effect.Effect<DetachResult, QueueBackendError, Store> {
+  return Effect.flatMap(Effect.service(storeOf(queue)), (backend) => backend.detachChild(queue.name, id));
 }
 
 /**
@@ -160,11 +161,11 @@ export function detach(
  * were. The parent forgets them, and goes on if it waited for nothing else. A child that runs, has finished, or has a
  * running job below it stays. Not one atomic step, but it can be repeated.
  */
-export function removeUnprocessedChildren(
-  parent: { readonly name: string },
+export function removeUnprocessedChildren<Store = QueueBackend>(
+  parent: QueueAddress<Store>,
   parentId: string,
-): Effect.Effect<number, QueueBackendError, QueueBackend> {
-  return Effect.flatMap(Effect.service(QueueBackend), (backend) =>
+): Effect.Effect<number, QueueBackendError, Store> {
+  return Effect.flatMap(Effect.service(storeOf(parent)), (backend) =>
     backend.removePendingChildren(parent.name, parentId),
   );
 }

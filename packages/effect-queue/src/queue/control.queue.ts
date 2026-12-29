@@ -8,8 +8,8 @@ import type {
   RemoveResult,
   RetryResult,
 } from '../backend/contract/control.type.ts';
-import { QueueBackend } from '../backend/queue-backend.service.ts';
-import type { QueueBackendError } from '../backend/queue-backend.service.ts';
+import type { QueueBackend, QueueBackendError, QueueBackendShape } from '../backend/queue-backend.service.ts';
+import type { QueueStore } from '../backend/queue-store.definition.ts';
 import { isCount, toMillis } from '../job/job-options.util.ts';
 import { invalidPriority } from '../job/job-priority.util.ts';
 import { JobState } from '../job/job.type.ts';
@@ -23,49 +23,49 @@ const CLEANABLE: ReadonlySet<JobState> = new Set([
   JobState.WAITING_CHILDREN,
 ]);
 
-type Control<A> = Effect.Effect<A, QueueBackendError, QueueBackend>;
-type CheckedControl<A> = Effect.Effect<A, QueueBackendError | InvalidJobOptionsError, QueueBackend>;
+type Control<A, Store> = Effect.Effect<A, QueueBackendError, Store>;
+type CheckedControl<A, Store> = Effect.Effect<A, QueueBackendError | InvalidJobOptionsError, Store>;
 
 /**
  * What the owner of a queue does to its jobs. The methods for one job are one atomic step, and answer with what came of
  * it. Those for many (`promoteAll`, `retryJobs`, `removeMany`, `drain` and `clean`) go in batches, so that workers and
  * dispatches carry on meanwhile. Interrupt one, and calling it again does the rest.
  */
-export type ControlMethods = {
+export type ControlMethods<Store = QueueBackend> = {
   /** Puts a delayed job in line at once, whether it waits for its first run or for a retry. */
-  readonly promote: (id: string) => Control<PromoteResult>;
+  readonly promote: (id: string) => Control<PromoteResult, Store>;
   /** Promotes every job that is delayed now. Returns how many. */
-  readonly promoteAll: () => Control<number>;
+  readonly promoteAll: () => Control<number, Store>;
   /**
    * Makes a job due after `delay` from now, whether it is delayed or already in line. A parent that waits for its children
    * has the delay changed that follows them.
    */
-  readonly changeDelay: (id: string, delay: Duration.Input) => CheckedControl<EditResult>;
+  readonly changeDelay: (id: string, delay: Duration.Input) => CheckedControl<EditResult, Store>;
   /** Gives a job the place in line that it would have, had it been dispatched with this priority. */
-  readonly changePriority: (id: string, priority: number) => CheckedControl<EditResult>;
+  readonly changePriority: (id: string, priority: number) => CheckedControl<EditResult, Store>;
   /**
    * Moves a finished job back to waiting, as if it had never run. In a flow, a parent that still waits for its children
    * waits for this one again, and so does a parent that its failure had failed. A parent that a child failed is
    * `'failed-by-child'`: retry the child.
    */
-  readonly retryJob: (id: string) => Control<RetryResult>;
+  readonly retryJob: (id: string) => Control<RetryResult, Store>;
   /** `retryJob` for the jobs that are in a state now, or the first `limit` of them to have ended. Returns how many. */
   readonly retryJobs: (options: {
     readonly state: FinishedState;
     readonly limit?: number | undefined;
-  }) => CheckedControl<number>;
+  }) => CheckedControl<number, Store>;
   /**
    * Removes a job that is not active, and frees its deduplication key. The jobs below it in a flow run on by themselves,
    * unless `children` removes them too. Then nothing is removed if any of them is active.
    */
-  readonly remove: (id: string, options?: { readonly children?: boolean | undefined }) => Control<RemoveResult>;
+  readonly remove: (id: string, options?: { readonly children?: boolean | undefined }) => Control<RemoveResult, Store>;
   /** `remove` for several jobs. Returns what came of each, in order. */
-  readonly removeMany: (ids: ReadonlyArray<string>) => Control<ReadonlyArray<RemoveResult>>;
+  readonly removeMany: (ids: ReadonlyArray<string>) => Control<ReadonlyArray<RemoveResult>, Store>;
   /**
    * Removes the jobs that wait now, and with `delayed` those that are delayed, so that nothing dispatched before is left to
    * start. Running and finished jobs stay, and parents that wait for a child elsewhere. Returns how many it removed.
    */
-  readonly drain: (options?: { readonly delayed?: boolean | undefined }) => Control<number>;
+  readonly drain: (options?: { readonly delayed?: boolean | undefined }) => Control<number, Store>;
   /**
    * Removes the jobs in a state that ended at least `olderThan` ago, or for a state that is not final, that were
    * dispatched that long ago. At most `limit`, for finished jobs those that ended first. Returns how many.
@@ -74,14 +74,20 @@ export type ControlMethods = {
     readonly state: CleanableState;
     readonly olderThan: Duration.Input;
     readonly limit?: number | undefined;
-  }) => CheckedControl<number>;
+  }) => CheckedControl<number, Store>;
   /** Deletes the queue's events but the last `count`. Returns how many. */
-  readonly trimEvents: (count: number) => CheckedControl<number>;
+  readonly trimEvents: (count: number) => CheckedControl<number, Store>;
 };
 
-export function controlMethods(queue: string): ControlMethods {
-  const withBackend = <A, E>(f: (backend: QueueBackend['Service']) => Effect.Effect<A, E>) =>
-    Effect.flatMap(Effect.service(QueueBackend), f);
+export function controlMethods<Store>({
+  name: queue,
+  store,
+}: {
+  readonly name: string;
+  readonly store: QueueStore<Store>;
+}): ControlMethods<Store> {
+  const withBackend = <A, E>(f: (backend: QueueBackendShape) => Effect.Effect<A, E>) =>
+    Effect.flatMap(Effect.service(store), f);
   return {
     promote: (id) => withBackend((backend) => backend.promote(queue, id)),
     promoteAll: () => withBackend((backend) => backend.promoteAll(queue)),

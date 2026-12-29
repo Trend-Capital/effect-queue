@@ -25,15 +25,20 @@ type Restore = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, 
  * Makes what reads a claimed job for whoever works on it. A job that is not to be worked on is settled right away, and
  * gives undefined: its payload does not decode, it was started too often, or its type is one this worker does not know.
  */
-export function makeOpenJob<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint>(
+export function makeOpenJob<
+  P extends Schema.Constraint,
+  Res extends Schema.Constraint,
+  Err extends Schema.Constraint,
+  Store,
+>(
   internals: WorkerInternals,
-  queue: JobQueue<P, Res, Err>,
+  queue: JobQueue<P, Res, Err, never, never, Store>,
   settlement: Settlement<P['Type'], Res['EncodingServices'] | Err['EncodingServices']>,
   naming: JobNaming<P['Type']> | undefined,
 ): (
   job: InFlight,
   restore: Restore,
-) => Effect.Effect<JobContext<P['Type']> | undefined, QueueBackendError | LockLostError, P['DecodingServices']> {
+) => Effect.Effect<JobContext<P['Type'], Store> | undefined, QueueBackendError | LockLostError, P['DecodingServices']> {
   const { backend, config, metricsOf } = internals;
 
   const countWait = ({ name, record }: InFlight) => {
@@ -42,11 +47,12 @@ export function makeOpenJob<P extends Schema.Constraint, Res extends Schema.Cons
     }
   };
 
-  const contextOf = (job: InFlight, payload: P['Type']): JobContext<P['Type']> => {
+  const contextOf = (job: InFlight, payload: P['Type']): JobContext<P['Type'], Store> => {
     const log = logOf(internals, job);
     return {
       id: job.id,
       queue: queue.name,
+      store: queue.store,
       payload,
       attempt: job.record.attemptsMade + 1,
       maxAttempts: job.record.options.attempts,
@@ -105,10 +111,11 @@ export function makeProcessJob<
   Err extends Schema.Constraint,
   E,
   R,
+  Store,
 >(
   internals: WorkerInternals,
-  queue: JobQueue<P, Res, Err>,
-  handler: JobHandler<P['Type'], Res['Type'], E, R>,
+  queue: JobQueue<P, Res, Err, never, never, Store>,
+  handler: JobHandler<P['Type'], Res['Type'], E, R, Store>,
   settlement: Settlement<P['Type'], Res['EncodingServices'] | Err['EncodingServices']>,
   naming: JobNaming<P['Type']> | undefined,
 ): (
@@ -134,7 +141,7 @@ export function makeProcessJob<
     };
   };
 
-  const runHandler = (job: InFlight, context: JobContext<P['Type']>, restore: Restore) => {
+  const runHandler = (job: InFlight, context: JobContext<P['Type'], Store>, restore: Restore) => {
     const startedAt = currentTimeMillis();
     // Suspended, so a handler that throws before returning its Effect fails the attempt like any defect.
     const attempt = withTimeout(

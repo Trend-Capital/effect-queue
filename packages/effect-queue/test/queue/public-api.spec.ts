@@ -87,6 +87,7 @@ describe('public API', () => {
       'QueueBackendError',
       'QueueEventType',
       'QueueMonitor',
+      'QueueStore',
       'RateLimitedError',
       'RetryLaterError',
       'UnrecoverableError',

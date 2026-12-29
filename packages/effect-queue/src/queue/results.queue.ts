@@ -1,8 +1,8 @@
 import { Duration, Effect, Option } from 'effect';
 import type { Schema, Scope } from 'effect';
 import type { AwaitedJob, JobEnd } from '../backend/contract/results.type.ts';
-import { QueueBackend } from '../backend/queue-backend.service.ts';
-import type { QueueBackendError } from '../backend/queue-backend.service.ts';
+import type { QueueBackend, QueueBackendError } from '../backend/queue-backend.service.ts';
+import type { QueueStore } from '../backend/queue-store.definition.ts';
 import {
   AwaitTimeoutError,
   JobCancelledError,
@@ -39,7 +39,12 @@ export type ExecuteOptions = DispatchOptions & {
   readonly cancelOnInterrupt?: boolean | undefined;
 };
 
-export type ResultMethods<P extends Schema.Constraint, R extends Schema.Constraint, E extends Schema.Constraint> = {
+export type ResultMethods<
+  P extends Schema.Constraint,
+  R extends Schema.Constraint,
+  E extends Schema.Constraint,
+  Store = QueueBackend,
+> = {
   /**
    * Waits until a job has finished and returns its result, or fails: with the error of its handler if the `error` schema
    * has it, and else with `JobFailedError`, `JobCancelledError`, `JobRemovedError` or `JobNotFoundError`. A job that will be
@@ -50,11 +55,7 @@ export type ResultMethods<P extends Schema.Constraint, R extends Schema.Constrai
   readonly awaitResult: (
     id: string,
     options?: AwaitResultOptions,
-  ) => Effect.Effect<
-    R['Type'],
-    E['Type'] | AwaitResultError,
-    QueueBackend | R['DecodingServices'] | E['DecodingServices']
-  >;
+  ) => Effect.Effect<R['Type'], E['Type'] | AwaitResultError, Store | R['DecodingServices'] | E['DecodingServices']>;
 
   /**
    * `dispatch` and `awaitResult` in one: waits for the result of the job that stands for the dispatch, also if that was
@@ -66,7 +67,7 @@ export type ResultMethods<P extends Schema.Constraint, R extends Schema.Constrai
   ) => Effect.Effect<
     R['Type'],
     E['Type'] | AwaitResultError | InvalidJobOptionsError,
-    QueueBackend | P['EncodingServices'] | R['DecodingServices'] | E['DecodingServices']
+    Store | P['EncodingServices'] | R['DecodingServices'] | E['DecodingServices']
   >;
 };
 
@@ -74,8 +75,9 @@ export type ResultMethods<P extends Schema.Constraint, R extends Schema.Constrai
 const CANCEL_TIMEOUT = Duration.seconds(5);
 
 /** What `ResultMethods` need of their queue. */
-type ResultSource<P extends Schema.Constraint, R extends Schema.Constraint, E extends Schema.Constraint> = {
+type ResultSource<P extends Schema.Constraint, R extends Schema.Constraint, E extends Schema.Constraint, Store> = {
   readonly name: string;
+  readonly store: QueueStore<Store>;
   readonly decodeResult: (data: string) => Effect.Effect<R['Type'], Schema.SchemaError, R['DecodingServices']>;
   readonly decodeError: (data: string) => Effect.Effect<Option.Option<E['Type']>, never, E['DecodingServices']>;
   /** Dispatches a job, with a wait for its end. */
@@ -85,16 +87,22 @@ type ResultSource<P extends Schema.Constraint, R extends Schema.Constraint, E ex
   ) => Effect.Effect<
     AwaitedJob,
     QueueBackendError | Schema.SchemaError | InvalidJobOptionsError,
-    QueueBackend | P['EncodingServices'] | Scope.Scope
+    Store | P['EncodingServices'] | Scope.Scope
   >;
 };
 
-export function resultMethods<P extends Schema.Constraint, R extends Schema.Constraint, E extends Schema.Constraint>({
+export function resultMethods<
+  P extends Schema.Constraint,
+  R extends Schema.Constraint,
+  E extends Schema.Constraint,
+  Store,
+>({
   decodeError,
   decodeResult,
   dispatchAwaited,
   name,
-}: ResultSource<P, R, E>): ResultMethods<P, R, E> {
+  store,
+}: ResultSource<P, R, E, Store>): ResultMethods<P, R, E, Store> {
   const read = (
     id: string,
     end: JobEnd,
@@ -138,9 +146,9 @@ export function resultMethods<P extends Schema.Constraint, R extends Schema.Cons
 
   return {
     awaitResult: (id, { timeout } = {}) =>
-      Effect.flatMap(Effect.service(QueueBackend), (backend) =>
-        within(id, backend.awaitResult(name, id), timeout),
-      ).pipe(Effect.flatMap((end) => read(id, end))),
+      Effect.flatMap(Effect.service(store), (backend) => within(id, backend.awaitResult(name, id), timeout)).pipe(
+        Effect.flatMap((end) => read(id, end)),
+      ),
 
     execute: (payload, { cancelOnInterrupt = false, waitTimeout, ...options } = {}) =>
       Effect.scoped(
@@ -152,7 +160,7 @@ export function resultMethods<P extends Schema.Constraint, R extends Schema.Cons
             const outcome = yield* restore(within(id, end, waitTimeout)).pipe(
               Effect.onError(() =>
                 cancelOnInterrupt && !isDuplicate
-                  ? cancelMethods(name)
+                  ? cancelMethods({ name, store })
                       .cancel(id, { reason: 'nobody waits for its result any more' })
                       .pipe(Effect.timeoutOption(CANCEL_TIMEOUT), Effect.ignore)
                   : Effect.void,

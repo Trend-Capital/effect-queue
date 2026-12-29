@@ -6,8 +6,10 @@ import type {
   ScheduleRecord,
   ScheduleTemplate,
 } from '../backend/contract/schedule.type.ts';
-import { QueueBackend, QueueBackendError } from '../backend/queue-backend.service.ts';
-import type { AddResult } from '../backend/queue-backend.service.ts';
+import { QueueBackendError } from '../backend/queue-backend.service.ts';
+import type { AddResult, QueueBackend } from '../backend/queue-backend.service.ts';
+import { storeOf } from '../backend/queue-store.definition.ts';
+import type { QueueAddress } from '../backend/queue-store.definition.ts';
 import { scheduleJobId } from '../backend/schedule.util.ts';
 import { generateJobId, invalidJobId } from '../job/job-id.util.ts';
 import { indexedValues } from '../job/job-metadata.util.ts';
@@ -95,9 +97,14 @@ export type SyncResult = {
   readonly isOutdated: boolean;
 };
 
-type Named = { readonly name: string };
-type Producer<P extends Schema.Constraint> = Pick<JobProducer<P>, 'name' | 'payload' | 'prepare'>;
-type Reader<P extends Schema.Constraint> = Pick<JobQueue<P, Schema.Constraint>, 'name' | 'payload' | 'decodePayload'>;
+type Producer<P extends Schema.Constraint, Store> = Pick<
+  JobProducer<P, Schema.Constraint, Schema.Constraint, Store>,
+  'name' | 'store' | 'payload' | 'prepare'
+>;
+type Reader<P extends Schema.Constraint, Store> = Pick<
+  JobQueue<P, Schema.Constraint, Schema.Constraint, never, never, Store>,
+  'name' | 'store' | 'payload' | 'decodePayload'
+>;
 type ChangeError = QueueBackendError | Schema.SchemaError | InvalidJobOptionsError | InvalidScheduleError;
 
 /** A schedule that is checked and encoded. */
@@ -113,12 +120,12 @@ type Declaration = ScheduleTemplate & Pick<SchedulePut, 'id' | 'timing'> & { rea
  *
  * To schedule one job type of a group, pass `group.producer(type)` as the queue.
  */
-export function upsert<P extends Schema.Constraint>(
-  queue: Producer<P>,
+export function upsert<P extends Schema.Constraint, Store = QueueBackend>(
+  queue: Producer<P, Store>,
   schedule: StoredScheduleOptions<P['Type']>,
-): Effect.Effect<UpsertResult, ChangeError, QueueBackend | P['EncodingServices']> {
+): Effect.Effect<UpsertResult, ChangeError, Store | P['EncodingServices']> {
   return Effect.gen(function* () {
-    const backend = yield* QueueBackend;
+    const backend = yield* Effect.service(storeOf(queue));
     const declaration = yield* declare(schedule, (payload, options) => queue.prepare(payload, options));
     return yield* untilStored(queue.name, (slackMs) =>
       Effect.gen(function* () {
@@ -144,20 +151,20 @@ export function upsert<P extends Schema.Constraint>(
  * once, the one that calls it last wins. To let the newer one win whatever the order, give it a higher `version`: the
  * older one then does nothing and gets `isOutdated`.
  */
-export function sync<P extends Schema.Constraint>(
-  queue: Producer<P>,
+export function sync<P extends Schema.Constraint, Store = QueueBackend>(
+  queue: Producer<P, Store>,
   group: string,
   schedules: ReadonlyArray<StoredScheduleOptions<P['Type']>>,
   options?: { readonly version?: number | undefined },
-): Effect.Effect<SyncResult, ChangeError, QueueBackend | P['EncodingServices']>;
-export function sync<T extends AnyJobType>(
-  queue: JobQueueGroup<T>,
+): Effect.Effect<SyncResult, ChangeError, Store | P['EncodingServices']>;
+export function sync<T extends AnyJobType, Store = QueueBackend>(
+  queue: JobQueueGroup<T, never, never, Store>,
   group: string,
   schedules: ReadonlyArray<GroupScheduleOptions<T>>,
   options?: { readonly version?: number | undefined },
-): Effect.Effect<SyncResult, ChangeError, QueueBackend | T['payload']['EncodingServices']>;
+): Effect.Effect<SyncResult, ChangeError, Store | T['payload']['EncodingServices']>;
 export function sync(
-  queue: Producer<Schema.Constraint> | JobQueueGroup<AnyJobType>,
+  queue: Producer<Schema.Constraint, unknown> | JobQueueGroup<AnyJobType, never, never, unknown>,
   group: string,
   schedules: ReadonlyArray<StoredScheduleOptions<unknown> & { readonly type?: AnyJobType }>,
   { version }: { readonly version?: number | undefined } = {},
@@ -174,7 +181,7 @@ export function sync(
     if (invalid !== undefined) {
       return yield* new InvalidScheduleError({ message: invalid });
     }
-    const backend = yield* QueueBackend;
+    const backend = yield* Effect.service(storeOf(queue));
     const declarations = yield* Effect.forEach(schedules, (schedule) =>
       declare(schedule, (payload, options) => prepareFor(queue, schedule.type).prepare(payload, options)),
     );
@@ -228,27 +235,27 @@ function toSyncResult(answer: PutSchedulesResult, result: SyncResult): Option.Op
 }
 
 /** Reads one schedule. Fails with a SchemaError for one whose payload the schema cannot decode. */
-export function get<P extends Schema.Constraint>(
-  queue: Reader<P>,
+export function get<P extends Schema.Constraint, Store = QueueBackend>(
+  queue: Reader<P, Store>,
   id: string,
 ): Effect.Effect<
   Option.Option<StoredSchedule<P['Type']>>,
   QueueBackendError | Schema.SchemaError,
-  QueueBackend | P['DecodingServices']
+  Store | P['DecodingServices']
 >;
-export function get<T extends AnyJobType>(
-  queue: JobQueueGroup<T>,
+export function get<T extends AnyJobType, Store = QueueBackend>(
+  queue: JobQueueGroup<T, never, never, Store>,
   id: string,
 ): Effect.Effect<
   Option.Option<GroupSchedule<T>>,
   QueueBackendError | Schema.SchemaError,
-  QueueBackend | T['payload']['DecodingServices']
+  Store | T['payload']['DecodingServices']
 >;
 export function get(
-  queue: Reader<Schema.Constraint> | JobQueueGroup<AnyJobType>,
+  queue: Reader<Schema.Constraint, unknown> | JobQueueGroup<AnyJobType, never, never, unknown>,
   id: string,
 ): Effect.Effect<Option.Option<unknown>, QueueBackendError | Schema.SchemaError, unknown> {
-  return Effect.flatMap(Effect.service(QueueBackend), (backend) => backend.getSchedules(queue.name, [id])).pipe(
+  return Effect.flatMap(Effect.service(storeOf(queue)), (backend) => backend.getSchedules(queue.name, [id])).pipe(
     Effect.flatMap(({ schedules: [record] }) =>
       record === undefined ? Effect.succeedNone : Effect.asSome(decode(queue, record)),
     ),
@@ -256,22 +263,22 @@ export function get(
 }
 
 /** Reads a page of the schedules of a queue, sorted by id. */
-export function list<P extends Schema.Constraint>(
-  queue: Reader<P>,
+export function list<P extends Schema.Constraint, Store = QueueBackend>(
+  queue: Reader<P, Store>,
   page?: SchedulePageOptions,
-): Effect.Effect<SchedulePage<StoredSchedule<P['Type']>>, QueueBackendError, QueueBackend | P['DecodingServices']>;
-export function list<T extends AnyJobType>(
-  queue: JobQueueGroup<T>,
+): Effect.Effect<SchedulePage<StoredSchedule<P['Type']>>, QueueBackendError, Store | P['DecodingServices']>;
+export function list<T extends AnyJobType, Store = QueueBackend>(
+  queue: JobQueueGroup<T, never, never, Store>,
   page?: SchedulePageOptions,
-): Effect.Effect<SchedulePage<GroupSchedule<T>>, QueueBackendError, QueueBackend | T['payload']['DecodingServices']>;
+): Effect.Effect<SchedulePage<GroupSchedule<T>>, QueueBackendError, Store | T['payload']['DecodingServices']>;
 export function list(
-  queue: Reader<Schema.Constraint> | JobQueueGroup<AnyJobType>,
+  queue: Reader<Schema.Constraint, unknown> | JobQueueGroup<AnyJobType, never, never, unknown>,
   { after, group, limit = 100 }: SchedulePageOptions = {},
 ): Effect.Effect<SchedulePage<unknown>, QueueBackendError, unknown> {
   // The stores take a whole number only, so `limit: Infinity`, for every schedule, becomes a large one.
   const size = Math.min(MAX_PAGE_SIZE, Math.max(1, Math.floor(limit)));
   return Effect.gen(function* () {
-    const backend = yield* QueueBackend;
+    const backend = yield* Effect.service(storeOf(queue));
     const records = yield* backend.listSchedules(queue.name, { after, group, limit: size + 1 });
     const page = records.slice(0, size);
     const [schedules, unreadable] = yield* Effect.partition(page, (record) =>
@@ -284,20 +291,23 @@ export function list(
 const MAX_PAGE_SIZE = 1_000_000;
 
 /** Removes a schedule. Jobs that it added stay. Returns false if there is none with this id. */
-export function remove(queue: Named, id: string): Effect.Effect<boolean, QueueBackendError, QueueBackend> {
-  return Effect.flatMap(Effect.service(QueueBackend), (backend) => backend.removeSchedule(queue.name, id));
+export function remove<Store = QueueBackend>(
+  queue: QueueAddress<Store>,
+  id: string,
+): Effect.Effect<boolean, QueueBackendError, Store> {
+  return Effect.flatMap(Effect.service(storeOf(queue)), (backend) => backend.removeSchedule(queue.name, id));
 }
 
 /**
  * Adds a job of the schedule now, also if it is paused or has ended. Its next run stays when it is, and this one does
  * not count for its `limit`. None if there is no such schedule.
  */
-export function trigger(
-  queue: Named,
+export function trigger<Store = QueueBackend>(
+  queue: QueueAddress<Store>,
   id: string,
-): Effect.Effect<Option.Option<AddResult>, QueueBackendError, QueueBackend> {
+): Effect.Effect<Option.Option<AddResult>, QueueBackendError, Store> {
   return Effect.gen(function* () {
-    const backend = yield* QueueBackend;
+    const backend = yield* Effect.service(storeOf(queue));
     const { now, schedules } = yield* backend.getSchedules(queue.name, [id]);
     const [schedule] = schedules;
     if (schedule === undefined) {
@@ -317,13 +327,19 @@ export function trigger(
 }
 
 /** Stops a schedule from running until it is resumed, whoever declares it meanwhile. Returns false if there is none. */
-export function pause(queue: Named, id: string): Effect.Effect<boolean, QueueBackendError, QueueBackend> {
-  return Effect.flatMap(Effect.service(QueueBackend), (backend) => backend.pauseSchedule(queue.name, id));
+export function pause<Store = QueueBackend>(
+  queue: QueueAddress<Store>,
+  id: string,
+): Effect.Effect<boolean, QueueBackendError, Store> {
+  return Effect.flatMap(Effect.service(storeOf(queue)), (backend) => backend.pauseSchedule(queue.name, id));
 }
 
 /** Lets a schedule run again from its next due time on, without the runs it missed. Returns false if there is none. */
-export function resume(queue: Named, id: string): Effect.Effect<boolean, QueueBackendError, QueueBackend> {
-  return Effect.flatMap(Effect.service(QueueBackend), (backend) =>
+export function resume<Store = QueueBackend>(
+  queue: QueueAddress<Store>,
+  id: string,
+): Effect.Effect<boolean, QueueBackendError, Store> {
+  return Effect.flatMap(Effect.service(storeOf(queue)), (backend) =>
     untilStored(queue.name, (slackMs) =>
       Effect.gen(function* () {
         const { now, schedules } = yield* backend.getSchedules(queue.name, [id]);
@@ -344,14 +360,14 @@ export function resume(queue: Named, id: string): Effect.Effect<boolean, QueueBa
 }
 
 function prepareFor(
-  queue: Producer<Schema.Constraint> | JobQueueGroup<AnyJobType>,
+  queue: Producer<Schema.Constraint, unknown> | JobQueueGroup<AnyJobType, never, never, unknown>,
   type: AnyJobType | undefined,
-): Pick<Producer<Schema.Constraint>, 'prepare'> {
+): Pick<Producer<Schema.Constraint, unknown>, 'prepare'> {
   return 'producer' in queue ? queue.producer(type as AnyJobType) : queue;
 }
 
 function decode(
-  queue: Reader<Schema.Constraint> | JobQueueGroup<AnyJobType>,
+  queue: Reader<Schema.Constraint, unknown> | JobQueueGroup<AnyJobType, never, never, unknown>,
   record: ScheduleRecord,
 ): Effect.Effect<unknown, Schema.SchemaError, unknown> {
   const { data, jobName: _jobName, revision: _revision, tags, ...stored } = record;

@@ -19,7 +19,7 @@ export type { JobSearch, JobSearchPage } from './queue/search.queue.ts';
 export type { AwaitResultError, AwaitResultOptions, ExecuteOptions } from './queue/results.queue.ts';
 export * as JobFlow from './flow/job-flow.definition.ts';
 export type { FlowChild, FlowChildPage, FlowChildPageOptions, OutcomeDecoder } from './flow/child.flow.ts';
-export type { FlowJobOptions } from './flow/job-flow.definition.ts';
+export type { AnyJobFlow, FlowJobOptions } from './flow/job-flow.definition.ts';
 export type { PreparedFlow } from './flow/prepared-flow.util.ts';
 export type { ChildOutcome, RunChildrenMode, RunChildrenOptions, RunChildrenOutput } from './flow/run.flow.ts';
 export type { FlowTree, FlowTreeOptions } from './flow/tree.flow.ts';
@@ -62,6 +62,8 @@ export type { ScheduleTimes } from './scheduler/schedule-timing.util.ts';
 export * as QueueMonitor from './monitor/queue-monitor.definition.ts';
 export type { QueueSelection } from './monitor/queue-monitor.definition.ts';
 export * as JobMetric from './job/job.metric.ts';
+export * as QueueStore from './backend/queue-store.definition.ts';
+export type { QueueAddress } from './backend/queue-store.definition.ts';
 export * as MemoryBackend from './backend/memory.backend.ts';
 export type { CancelOptions, CancelResult } from './backend/contract/cancel.type.ts';
 export type {

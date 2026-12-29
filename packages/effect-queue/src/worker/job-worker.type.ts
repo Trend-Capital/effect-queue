@@ -1,15 +1,18 @@
 import type { Duration, Effect, Stream } from 'effect';
 import type { CancelOptions, CancelResult } from '../backend/contract/cancel.type.ts';
-import type { LockLostError, QueueBackendError } from '../backend/queue-backend.service.ts';
+import type { LockLostError, QueueBackend, QueueBackendError } from '../backend/queue-backend.service.ts';
+import type { QueueStore } from '../backend/queue-store.definition.ts';
 import type { Any as AnyJobType } from '../job/job-type.definition.ts';
 import type { JobRecord, JobScheduleReference, Retention } from '../job/job.type.ts';
 import type { SlotPool } from './slot.worker.ts';
 
-/** What a handler sees for the job it is processing. */
-export type JobContext<Payload> = {
+/** What a handler sees for the job it is processing. `Store` is where its queue is kept, see `QueueStore`. */
+export type JobContext<Payload, Store = QueueBackend> = {
   readonly id: string;
   /** The name of its queue. */
   readonly queue: string;
+  /** Where the job is stored: that of its queue. Undefined means the default. */
+  readonly store?: QueueStore<Store> | undefined;
   readonly payload: Payload;
   /**
    * 1 on the first attempt. Releases (`RetryLaterError`, `RateLimitedError`, shutdown) and waits for children
@@ -30,7 +33,12 @@ export type JobContext<Payload> = {
   readonly log: (line: string) => Effect.Effect<void>;
 };
 
-export type JobHandler<Payload, Result, E, R> = (job: JobContext<Payload>) => Effect.Effect<Result, E, R>;
+/** What is known of a job when it is settled, where its store does not matter. */
+export type SettledJobContext<Payload> = Omit<JobContext<Payload>, 'store'>;
+
+export type JobHandler<Payload, Result, E, R, Store = QueueBackend> = (
+  job: JobContext<Payload, Store>,
+) => Effect.Effect<Result, E, R>;
 
 export type JobWorkerOptions<Payload = unknown> = {
   /** What to call this worker, in its logs. Need not be unique. */
@@ -87,7 +95,7 @@ export type JobWorkerOptions<Payload = unknown> = {
    * also happens, with an error logged, if this throws or returns an invalid delay. It is not called when there is no
    * attempt left, or for `UnrecoverableError`, `RetryLaterError`, `RateLimitedError` and `WaitForChildrenError`.
    */
-  readonly backoff?: ((job: JobContext<Payload>, error: unknown) => Duration.Input | undefined) | undefined;
+  readonly backoff?: ((job: SettledJobContext<Payload>, error: unknown) => Duration.Input | undefined) | undefined;
   /**
    * How each attempt's span relates to the span that dispatched the job. `'link'` (the
    * default) starts a new trace with a link back to the dispatcher, as OpenTelemetry recommends for messaging: a
@@ -167,17 +175,21 @@ export type JobWorker = {
 };
 
 /** What a group's handler sees: the job, with its type's name. `record.data` is the group's stored form. */
-export type GroupJobContext<T extends AnyJobType> = JobContext<T['payload']['Type']> & { readonly name: T['name'] };
+export type GroupJobContext<T extends AnyJobType, Store = QueueBackend> = JobContext<T['payload']['Type'], Store> & {
+  readonly name: T['name'];
+};
 
-export type GroupHandler<T extends AnyJobType, E, R> = {
-  readonly handler: (job: GroupJobContext<T>) => Effect.Effect<T['result']['Type'], E, R>;
+export type GroupHandler<T extends AnyJobType, E, R, Store = QueueBackend> = {
+  readonly handler: (job: GroupJobContext<T, Store>) => Effect.Effect<T['result']['Type'], E, R>;
   /** `JobWorkerOptions.backoff`, for this job type. */
-  readonly backoff?: ((job: GroupJobContext<T>, error: unknown) => Duration.Input | undefined) | undefined;
+  readonly backoff?:
+    | ((job: Omit<GroupJobContext<T>, 'store'>, error: unknown) => Duration.Input | undefined)
+    | undefined;
 };
 
 /** A handler for every job type of a group, by name. */
-export type GroupHandlers<T extends AnyJobType> = {
-  readonly [Name in T['name']]: GroupHandler<Extract<T, { readonly name: Name }>, unknown, unknown>;
+export type GroupHandlers<T extends AnyJobType, Store = QueueBackend> = {
+  readonly [Name in T['name']]: GroupHandler<Extract<T, { readonly name: Name }>, unknown, unknown, Store>;
 };
 
 /** Makes a handler for a name that is not in the group a type error. */

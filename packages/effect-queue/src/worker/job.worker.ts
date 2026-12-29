@@ -1,6 +1,6 @@
 import { Cause, Clock, Context, Effect, Exit, Fiber, Layer, Option, References, Schedule, Scope, Stream } from 'effect';
 import type { Schema } from 'effect';
-import { QueueBackend } from '../backend/queue-backend.service.ts';
+import type { QueueBackend } from '../backend/queue-backend.service.ts';
 import type { Any as AnyJobType } from '../job/job-type.definition.ts';
 import type { JobQueue, JobQueueGroup } from '../queue/job-queue.definition.ts';
 import { cancelRunning, watchCancelRequests } from './cancel.worker.ts';
@@ -76,14 +76,21 @@ type RunningWorker = JobWorker & {
  * settlements and handler times are recorded as metrics (`JobMetric`), and the cause of every job that fails for
  * good is passed to `ErrorReporter.report`, with `queue`, `workerId` and `jobId` in the fiber's log annotations.
  */
-export function make<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R>(
-  queue: JobQueue<P, Res, Err>,
-  handler: JobHandler<P['Type'], Res['Type'], E, R>,
+export function make<
+  P extends Schema.Constraint,
+  Res extends Schema.Constraint,
+  Err extends Schema.Constraint,
+  E,
+  R,
+  Store = QueueBackend,
+>(
+  queue: JobQueue<P, Res, Err, never, never, Store>,
+  handler: JobHandler<P['Type'], Res['Type'], E, R, Store>,
   options: JobWorkerOptions<P['Type']> = {},
 ): Effect.Effect<
   JobWorker,
   never,
-  Scope.Scope | QueueBackend | R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
+  Scope.Scope | Store | R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
 > {
   return start(queue, handler, options, undefined);
 }
@@ -97,55 +104,61 @@ export function make<P extends Schema.Constraint, Res extends Schema.Constraint,
  *
  * Throws a RangeError, before it starts, if `handlers` does not have exactly one handler per job type.
  */
-export function makeGroup<T extends AnyJobType, Handlers extends GroupHandlers<T>>(
-  group: JobQueueGroup<T>,
+export function makeGroup<T extends AnyJobType, Handlers extends GroupHandlers<T, Store>, Store = QueueBackend>(
+  group: JobQueueGroup<T, never, never, Store>,
   handlers: Handlers & NoOtherHandlers<T, Handlers>,
   options: Omit<JobWorkerOptions, 'backoff'> = {},
-): Effect.Effect<JobWorker, never, Scope.Scope | GroupServices<T, Handlers>> {
+): Effect.Effect<JobWorker, never, Scope.Scope | GroupServices<T, Handlers, Store>> {
   return startGroup(group, handlers, options);
 }
 
 /** `make`, as an Effect that runs until it is interrupted. */
-export function run<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R>(
-  queue: JobQueue<P, Res, Err>,
-  handler: JobHandler<P['Type'], Res['Type'], E, R>,
+export function run<
+  P extends Schema.Constraint,
+  Res extends Schema.Constraint,
+  Err extends Schema.Constraint,
+  E,
+  R,
+  Store = QueueBackend,
+>(
+  queue: JobQueue<P, Res, Err, never, never, Store>,
+  handler: JobHandler<P['Type'], Res['Type'], E, R, Store>,
   options: JobWorkerOptions<P['Type']> = {},
-): Effect.Effect<
-  never,
-  never,
-  QueueBackend | R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
-> {
+): Effect.Effect<never, never, Store | R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']> {
   return Effect.scoped(Effect.flatMap(start(queue, handler, options, undefined), ({ join }) => join));
 }
 
 /** `makeGroup`, as an Effect that runs until it is interrupted. */
-export function runGroup<T extends AnyJobType, Handlers extends GroupHandlers<T>>(
-  group: JobQueueGroup<T>,
+export function runGroup<T extends AnyJobType, Handlers extends GroupHandlers<T, Store>, Store = QueueBackend>(
+  group: JobQueueGroup<T, never, never, Store>,
   handlers: Handlers & NoOtherHandlers<T, Handlers>,
   options: Omit<JobWorkerOptions, 'backoff'> = {},
-): Effect.Effect<never, never, GroupServices<T, Handlers>> {
+): Effect.Effect<never, never, GroupServices<T, Handlers, Store>> {
   return Effect.scoped(Effect.flatMap(startGroup(group, handlers, options), ({ join }) => join));
 }
 
 /** `make` as a layer: the worker starts when the layer is built and shuts down gracefully when it is released. */
-export function layer<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R>(
-  queue: JobQueue<P, Res, Err>,
-  handler: JobHandler<P['Type'], Res['Type'], E, R>,
+export function layer<
+  P extends Schema.Constraint,
+  Res extends Schema.Constraint,
+  Err extends Schema.Constraint,
+  E,
+  R,
+  Store = QueueBackend,
+>(
+  queue: JobQueue<P, Res, Err, never, never, Store>,
+  handler: JobHandler<P['Type'], Res['Type'], E, R, Store>,
   options: JobWorkerOptions<P['Type']> = {},
-): Layer.Layer<
-  never,
-  never,
-  QueueBackend | R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
-> {
+): Layer.Layer<never, never, Store | R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']> {
   return Layer.effectDiscard(make(queue, handler, options));
 }
 
 /** `makeGroup` as a layer: the worker starts when the layer is built and shuts down gracefully when it is released. */
-export function layerGroup<T extends AnyJobType, Handlers extends GroupHandlers<T>>(
-  group: JobQueueGroup<T>,
+export function layerGroup<T extends AnyJobType, Handlers extends GroupHandlers<T, Store>, Store = QueueBackend>(
+  group: JobQueueGroup<T, never, never, Store>,
   handlers: Handlers & NoOtherHandlers<T, Handlers>,
   options: Omit<JobWorkerOptions, 'backoff'> = {},
-): Layer.Layer<never, never, GroupServices<T, Handlers>> {
+): Layer.Layer<never, never, GroupServices<T, Handlers, Store>> {
   return Layer.effectDiscard(startGroup(group, handlers, options));
 }
 
@@ -157,41 +170,44 @@ export function sharedConcurrency(concurrency: number): SharedConcurrency {
   return { slots: makeSlotPool(integerOption('concurrency', concurrency, 1)) };
 }
 
-type GroupServices<T extends AnyJobType, Handlers> =
-  | QueueBackend
+type GroupServices<T extends AnyJobType, Handlers, Store> =
+  | Store
   | HandlerServices<Handlers>
   | T['payload']['DecodingServices']
   | T['result']['EncodingServices']
   | T['error']['EncodingServices'];
 
-function startGroup<T extends AnyJobType, Handlers extends GroupHandlers<T>>(
-  group: JobQueueGroup<T>,
+function startGroup<T extends AnyJobType, Handlers extends GroupHandlers<T, Store>, Store>(
+  group: JobQueueGroup<T, never, never, Store>,
   handlers: Handlers,
   options: Omit<JobWorkerOptions, 'backoff'>,
-): Effect.Effect<RunningWorker, never, Scope.Scope | GroupServices<T, Handlers>> {
+): Effect.Effect<RunningWorker, never, Scope.Scope | GroupServices<T, Handlers, Store>> {
   const { backoff, handler } = dispatchByName(group, handlers);
   const queue: JobQueue<
     (typeof group.queue)['payload'],
     (typeof group.queue)['result'],
-    (typeof group.queue)['error']
+    (typeof group.queue)['error'],
+    never,
+    never,
+    Store
   > = group.queue;
   return start(queue, handler, { ...options, backoff }, namingOf(group));
 }
 
-function start<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R>(
-  queue: JobQueue<P, Res, Err>,
-  handler: JobHandler<P['Type'], Res['Type'], E, R>,
+function start<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R, Store>(
+  queue: JobQueue<P, Res, Err, never, never, Store>,
+  handler: JobHandler<P['Type'], Res['Type'], E, R, Store>,
   options: JobWorkerOptions<P['Type']>,
   naming: JobNaming<P['Type']> | undefined,
 ): Effect.Effect<
   RunningWorker,
   never,
-  Scope.Scope | QueueBackend | R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
+  Scope.Scope | Store | R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
 > {
   const config = resolveOptions(options);
   return Effect.gen(function* () {
     const internals = makeWorkerInternals(
-      yield* QueueBackend,
+      yield* Effect.service(queue.store),
       queue.name,
       config,
       yield* Clock.Clock,
@@ -321,7 +337,7 @@ function start<P extends Schema.Constraint, Res extends Schema.Constraint, Err e
             })),
         ),
         cancel: (id, cancelOptions) =>
-          cancelRunning(inFlight, id, Effect.provideService(queue.cancel(id, cancelOptions), QueueBackend, backend)),
+          cancelRunning(inFlight, id, Effect.provideService(queue.cancel(id, cancelOptions), queue.store, backend)),
         awaitIdle: claimer.awaitIdle(() => hasEnded),
         state: Effect.sync(state),
         changes: Stream.paginate(undefined as JobWorkerState | undefined, (last) =>

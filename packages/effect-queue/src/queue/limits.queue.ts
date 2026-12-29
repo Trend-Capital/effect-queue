@@ -1,8 +1,8 @@
 import { Data, Effect, Formatter } from 'effect';
 import type { Duration } from 'effect';
 import type { StoredLimits } from '../backend/contract/limits.type.ts';
-import { QueueBackend } from '../backend/queue-backend.service.ts';
-import type { QueueBackendError } from '../backend/queue-backend.service.ts';
+import type { QueueBackend, QueueBackendError, QueueBackendShape } from '../backend/queue-backend.service.ts';
+import type { QueueStore } from '../backend/queue-store.definition.ts';
 import { toMillis } from '../job/job-options.util.ts';
 
 /** A hundred years: what a store can add to the time of day without losing a millisecond. */
@@ -26,36 +26,38 @@ export class InvalidLimitsError extends Data.TaggedError('InvalidLimitsError')<{
   readonly message: string;
 }> {}
 
-export type LimitMethods = {
+export type LimitMethods<Store = QueueBackend> = {
   /**
    * Sets how much of the queue may run, on all workers together, from now on. It replaces both limits: `{}` lifts them.
    * Jobs that run already are left alone, and count.
    *
    * They hold next to each worker's own `concurrency` and `limiter`: a job starts when all of them have room.
    */
-  readonly setLimits: (
-    limits: QueueLimits,
-  ) => Effect.Effect<void, QueueBackendError | InvalidLimitsError, QueueBackend>;
-  readonly getLimits: () => Effect.Effect<StoredQueueLimits, QueueBackendError, QueueBackend>;
+  readonly setLimits: (limits: QueueLimits) => Effect.Effect<void, QueueBackendError | InvalidLimitsError, Store>;
+  readonly getLimits: () => Effect.Effect<StoredQueueLimits, QueueBackendError, Store>;
   /**
    * Lets no worker start a job of this queue for `duration`. Jobs that run already go on. If the queue is stopped for
    * longer, it stays so. A handler does this by failing with `RateLimitedError`.
    */
-  readonly rateLimit: (
-    duration: Duration.Input,
-  ) => Effect.Effect<void, QueueBackendError | InvalidLimitsError, QueueBackend>;
+  readonly rateLimit: (duration: Duration.Input) => Effect.Effect<void, QueueBackendError | InvalidLimitsError, Store>;
   /**
    * Milliseconds until `rateLimit` and the queue's `rate` let a job start: 0 if they do now. A worker's own `limiter` is
    * not in it.
    */
-  readonly getRateLimitDelay: () => Effect.Effect<number, QueueBackendError, QueueBackend>;
+  readonly getRateLimitDelay: () => Effect.Effect<number, QueueBackendError, Store>;
   /** Ends what `rateLimit` or a `RateLimitedError` began, and starts the window of the queue's `rate` afresh. */
-  readonly clearRateLimit: () => Effect.Effect<void, QueueBackendError, QueueBackend>;
+  readonly clearRateLimit: () => Effect.Effect<void, QueueBackendError, Store>;
 };
 
-export function limitMethods(queue: string): LimitMethods {
-  const withBackend = <A, E>(f: (backend: QueueBackend['Service']) => Effect.Effect<A, E>) =>
-    Effect.flatMap(Effect.service(QueueBackend), f);
+export function limitMethods<Store>({
+  name: queue,
+  store,
+}: {
+  readonly name: string;
+  readonly store: QueueStore<Store>;
+}): LimitMethods<Store> {
+  const withBackend = <A, E>(f: (backend: QueueBackendShape) => Effect.Effect<A, E>) =>
+    Effect.flatMap(Effect.service(store), f);
   return {
     setLimits: (limits) =>
       Effect.flatMap(resolveLimits(limits), (stored) => withBackend((backend) => backend.setLimits(queue, stored))),

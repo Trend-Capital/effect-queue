@@ -776,6 +776,11 @@ do cannot wait for each other.
   workflow tests were written to wait on state instead, and run in parallel as a second project (113 s instead of
   about 9 minutes; 3 of 3 runs clean after two order-dependent assertions were fixed). Everything in parallel at
   once takes 166 s and failed 5 of the queue's timing tests in the one run measured, so there is no script for it.
+- **A queue names its store with the key of a service**, so the types say which layers a program needs. The default store is
+  `QueueBackend` itself, and `JobQueue<P, R, E>` still means a queue in it. The store is in the types of a handler's job as
+  well: `runChildren` reads what the job waited for, and would otherwise look in the default store, where another job
+  may have that queue and id. A worker never provides its own store as `QueueBackend`, as a handler that dispatches to
+  a queue of the default store has to reach that one.
 - **Defaults** (the library's call; override per queue or per job):
   - `attempts: 3`;
   - exponential backoff from 1 s, capped at 5 min, with jitter;

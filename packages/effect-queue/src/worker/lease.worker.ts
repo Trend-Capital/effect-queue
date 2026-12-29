@@ -1,7 +1,7 @@
 import { Clock, Deferred, Duration, Effect, Exit, Fiber, Option, Scope, Semaphore } from 'effect';
 import type { Schema } from 'effect';
-import { LockLostError, QueueBackend } from '../backend/queue-backend.service.ts';
-import type { QueueBackendError, QueueBackendShape, Waiter } from '../backend/queue-backend.service.ts';
+import { LockLostError } from '../backend/queue-backend.service.ts';
+import type { QueueBackend, QueueBackendError, QueueBackendShape, Waiter } from '../backend/queue-backend.service.ts';
 import type { Any as AnyJobType } from '../job/job-type.definition.ts';
 import type { JobState } from '../job/job.type.ts';
 import type { JobQueue, JobQueueGroup } from '../queue/job-queue.definition.ts';
@@ -46,7 +46,10 @@ export type LeaseRevocation = 'lock-lost' | 'cancelled';
  * left the job in, which is `CANCELLED` if the job was to be cancelled, and fails with `LockLostError` if the job is
  * no longer held: it was settled before, or its lock was lost. With a `QueueBackendError` it is still held.
  */
-export type JobLease<Payload, Result, ResultServices = never, ErrorServices = never> = JobContext<Payload> & {
+export type JobLease<Payload, Result, ResultServices = never, ErrorServices = never, Store = QueueBackend> = JobContext<
+  Payload,
+  Store
+> & {
   /** Fails with a `SchemaError` if the result does not fit the queue's schema. The job is still held then. */
   readonly complete: (
     result: Result,
@@ -66,8 +69,8 @@ export type JobLease<Payload, Result, ResultServices = never, ErrorServices = ne
 };
 
 /** A lease of a job of one of a group's types. Tell them apart by `name`. */
-export type GroupJobLease<T extends AnyJobType> = T extends AnyJobType
-  ? GroupJobContext<T> &
+export type GroupJobLease<T extends AnyJobType, Store = QueueBackend> = T extends AnyJobType
+  ? GroupJobContext<T, Store> &
       Omit<
         JobLease<
           T['payload']['Type'],
@@ -92,26 +95,31 @@ const lastSweeps = new WeakMap<QueueBackendShape, Map<string, number>>();
  * Takers look after the queue as workers do: jobs with a payload that does not decode are failed and skipped, and a
  * queue that only has takers has its stalled jobs recovered, as long as somebody takes from it.
  */
-export function take<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint>(
-  queue: JobQueue<P, Res, Err>,
+export function take<
+  P extends Schema.Constraint,
+  Res extends Schema.Constraint,
+  Err extends Schema.Constraint,
+  Store = QueueBackend,
+>(
+  queue: JobQueue<P, Res, Err, never, never, Store>,
   options: TakeOptions<P['Type']> = {},
 ): Effect.Effect<
-  Option.Option<JobLease<P['Type'], Res['Type'], Res['EncodingServices'], Err['EncodingServices']>>,
+  Option.Option<JobLease<P['Type'], Res['Type'], Res['EncodingServices'], Err['EncodingServices'], Store>>,
   QueueBackendError,
-  Scope.Scope | QueueBackend | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
+  Scope.Scope | Store | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
 > {
   return takeJob(queue, options, undefined);
 }
 
 /** `take` for a group: a job of any of its types. One of a type that is not in the group is put back, as by a worker. */
-export function takeGroup<T extends AnyJobType>(
-  group: JobQueueGroup<T>,
+export function takeGroup<T extends AnyJobType, Store = QueueBackend>(
+  group: JobQueueGroup<T, never, never, Store>,
   options: Omit<TakeOptions, 'backoff'> = {},
 ): Effect.Effect<
-  Option.Option<GroupJobLease<T>>,
+  Option.Option<GroupJobLease<T, Store>>,
   QueueBackendError,
   | Scope.Scope
-  | QueueBackend
+  | Store
   | T['payload']['DecodingServices']
   | T['result']['EncodingServices']
   | T['error']['EncodingServices']
@@ -119,26 +127,29 @@ export function takeGroup<T extends AnyJobType>(
   const queue: JobQueue<
     (typeof group.queue)['payload'],
     (typeof group.queue)['result'],
-    (typeof group.queue)['error']
+    (typeof group.queue)['error'],
+    never,
+    never,
+    Store
   > = group.queue;
   return Effect.map(
     takeJob(queue, options, namingOf(group)),
     Option.map(
       (lease) =>
         ({
-          ...toGroupContext<T>(lease),
+          ...toGroupContext<T, Store>(lease),
           complete: (result: T['result']['Type']) =>
             lease.complete({ name: lease.payload.name, result } as (typeof group.queue)['result']['Type']),
           fail: lease.fail,
           release: lease.release,
           awaitRevoked: lease.awaitRevoked,
-        }) as GroupJobLease<T>,
+        }) as GroupJobLease<T, Store>,
     ),
   );
 }
 
-function takeJob<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint>(
-  queue: JobQueue<P, Res, Err>,
+function takeJob<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, Store>(
+  queue: JobQueue<P, Res, Err, never, never, Store>,
   options: TakeOptions<P['Type']>,
   naming: JobNaming<P['Type']> | undefined,
 ) {
@@ -146,7 +157,7 @@ function takeJob<P extends Schema.Constraint, Res extends Schema.Constraint, Err
   const waitMs = millisOption('waitFor', options.waitFor, 0, 0);
   return Effect.gen(function* () {
     const internals = makeWorkerInternals(
-      yield* QueueBackend,
+      yield* Effect.service(queue.store),
       queue.name,
       config,
       yield* Clock.Clock,
@@ -295,13 +306,13 @@ function sweepIfDue(internals: WorkerInternals): Effect.Effect<void> {
   });
 }
 
-function makeLease<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint>(
+function makeLease<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, Store>(
   internals: WorkerInternals,
-  queue: JobQueue<P, Res, Err>,
+  queue: JobQueue<P, Res, Err, never, never, Store>,
   settlement: Settlement<P['Type'], Res['EncodingServices'] | Err['EncodingServices']>,
   scope: Scope.Closeable,
   job: InFlight,
-  context: JobContext<P['Type']>,
+  context: JobContext<P['Type'], Store>,
   workerAnnotations: Readonly<Record<string, string>>,
 ) {
   const { currentTimeMillis, inFlight, metricsOf } = internals;
@@ -342,7 +353,7 @@ function makeLease<P extends Schema.Constraint, Res extends Schema.Constraint, E
       isSettled ? Effect.fail(new LockLostError({ jobId: job.id })) : settleWith(settle),
     ).pipe((next) => turn.withPermit(next), Effect.uninterruptible, Effect.annotateLogs(annotations));
 
-  const lease: JobLease<P['Type'], Res['Type'], Res['EncodingServices'], Err['EncodingServices']> = {
+  const lease: JobLease<P['Type'], Res['Type'], Res['EncodingServices'], Err['EncodingServices'], Store> = {
     ...context,
     complete: (result) =>
       Effect.flatMap(queue.encodeResult(result), (encoded) => settleOnce(settlement.complete(job, encoded))),

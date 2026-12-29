@@ -16,7 +16,7 @@ import { InvalidJobOptionsError } from '../queue/job-queue.definition.ts';
 import type { JobQueue } from '../queue/job-queue.definition.ts';
 import { MAX_RATE_LIMIT_MS } from '../queue/limits.queue.ts';
 import type { InFlight, WorkerInternals } from './internal.worker.ts';
-import type { JobContext, JobNaming, JobWorkerOptions } from './job-worker.type.ts';
+import type { SettledJobContext, JobNaming, JobWorkerOptions } from './job-worker.type.ts';
 
 /** How long a job of a type this worker does not know is put back for, so that a worker that knows it can take it. */
 const UNKNOWN_JOB_DELAY_MS = 5_000;
@@ -50,7 +50,7 @@ export type Settlement<Payload, Services> = {
   readonly settle: (
     job: InFlight,
     exit: Exit.Exit<unknown, unknown>,
-    context: JobContext<Payload> | undefined,
+    context: SettledJobContext<Payload> | undefined,
   ) => Effect.Effect<JobState, QueueBackendError | LockLostError, Services>;
   /** Completes a job with a result that is encoded already. `onSent` runs once that is on its way to the store. */
   readonly complete: (job: InFlight, result: string, onSent?: () => void) => Settled;
@@ -78,9 +78,10 @@ export function makeSettlement<
   P extends Schema.Constraint,
   Res extends Schema.Constraint,
   Err extends Schema.Constraint,
+  Store,
 >(
   { backend, callStore, config, metricsOf, workerId }: WorkerInternals,
-  queue: JobQueue<P, Res, Err>,
+  queue: JobQueue<P, Res, Err, never, never, Store>,
   backoff: JobWorkerOptions<P['Type']>['backoff'],
   naming: JobNaming<P['Type']> | undefined,
   onCompletionSent?: (job: InFlight) => void,
@@ -130,7 +131,7 @@ export function makeSettlement<
     job: InFlight,
     error: unknown,
     cause: Cause.Cause<unknown>,
-    context: JobContext<P['Type']> | undefined,
+    context: SettledJobContext<P['Type']> | undefined,
   ): Effect.Effect<JobState, QueueBackendError | LockLostError, Err['EncodingServices']> => {
     const attempt = job.record.attemptsMade + 1;
     const isLast = error instanceof UnrecoverableError || attempt >= job.record.options.attempts;
@@ -220,7 +221,7 @@ export function makeSettlement<
   const suspend = (
     job: InFlight,
     { children, key }: WaitForChildrenError,
-    context: JobContext<P['Type']> | undefined,
+    context: SettledJobContext<P['Type']> | undefined,
   ) => {
     let conflict: JobReference | undefined;
     const suspension = send(JobOutcome.SUSPENDED, job, () =>
@@ -263,7 +264,7 @@ export function makeSettlement<
     job: InFlight,
     attempt: number,
     cause: Cause.Cause<unknown>,
-    context: JobContext<P['Type']> | undefined,
+    context: SettledJobContext<P['Type']> | undefined,
   ) =>
     Effect.gen(function* () {
       const customMs = context === undefined ? undefined : yield* customBackoff(context, cause);
@@ -282,7 +283,7 @@ export function makeSettlement<
     });
 
   /** Milliseconds from the worker's `backoff` option, or undefined when the job's own backoff applies. */
-  const customBackoff = (context: JobContext<P['Type']>, cause: Cause.Cause<unknown>) =>
+  const customBackoff = (context: SettledJobContext<P['Type']>, cause: Cause.Cause<unknown>) =>
     Effect.gen(function* () {
       const input = backoff?.(context, Cause.squash(cause));
       if (input === undefined) {

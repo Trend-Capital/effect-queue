@@ -25,14 +25,14 @@ type declarations, for TypeScript 5.8 or later with `moduleResolution` `bundler`
 
 ### Entry points
 
-| Import                  | Exports                                                                                                                    | Loads                                                           |
-| ----------------------- | -------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| `effect-queue`          | `JobQueue`, `JobType`, `JobFlow`, `JobWorker`, `JobScheduler`, `JobMetric`, `MemoryBackend`, `QueueBackend`, errors, types | `effect`, `effect/http/Headers`, `effect/http/HttpTraceContext` |
-| `effect-queue/redis`    | `RedisBackend`, `RedisRelay`                                                                                               | `effect/persistence`                                            |
-| `effect-queue/postgres` | `PostgresBackend`, `PostgresRelay`, their options                                                                          | `effect/sql`                                                    |
-| `effect-queue/sandbox`  | `Sandbox`, `SandboxError`                                                                                                  | `effect/rpc`, `effect/workers`                                  |
-| `effect-queue/relay`    | `Relay`, `Topic`, `MemoryRelay`, `RelayStore`, errors, types                                                               | nothing more                                                    |
-| `effect-queue/workflow` | `QueueWorkflowEngine`, `JobStep`, types                                                                                    | `effect/workflow`                                               |
+| Import                  | Exports                                                                                                                                  | Loads                                                           |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `effect-queue`          | `JobQueue`, `JobType`, `JobFlow`, `JobWorker`, `JobScheduler`, `JobMetric`, `QueueStore`, `MemoryBackend`, `QueueBackend`, errors, types | `effect`, `effect/http/Headers`, `effect/http/HttpTraceContext` |
+| `effect-queue/redis`    | `RedisBackend`, `RedisRelay`                                                                                                             | `effect/persistence`                                            |
+| `effect-queue/postgres` | `PostgresBackend`, `PostgresRelay`, their options                                                                                        | `effect/sql`                                                    |
+| `effect-queue/sandbox`  | `Sandbox`, `SandboxError`                                                                                                                | `effect/rpc`, `effect/workers`                                  |
+| `effect-queue/relay`    | `Relay`, `Topic`, `MemoryRelay`, `RelayStore`, errors, types                                                                             | nothing more                                                    |
+| `effect-queue/workflow` | `QueueWorkflowEngine`, `JobStep`, types                                                                                                  | `effect/workflow`                                               |
 
 The root never imports a subpath, so an app on `MemoryBackend` alone never loads or type checks the Redis, Postgres,
 sandbox, relay or workflow code.
@@ -538,6 +538,35 @@ yield* JobFlow.removeUnprocessedChildren(ReportQueue, id); // how many were remo
   `children: true` are one script each: 10,000 children stop the server for 0.15 to 0.3 seconds.
 - Upgrade every process before you use `runChildren`, `detach` or the policies `continue` and `remove`: an older worker treats
   these two as `ignore`.
+
+## Several stores
+
+A program can keep some queues in another store than the rest: orders in Postgres, where they are dispatched in the
+transaction that makes them, and emails in Redis. Name the other store, and bind queues to it:
+
+```ts
+import { QueueStore } from 'effect-queue';
+
+const Emails = QueueStore.named('emails');
+
+const OrderQueue = JobQueue.define({ name: 'order-ship', payload: Order }); // in the default store
+const EmailQueue = JobQueue.define({ name: 'email-send', payload: Email, store: Emails });
+
+program.pipe(
+  Effect.provide(PostgresBackend.layer()), // the default store
+  Effect.provide(QueueStore.layer(Emails, RedisBackend.layer())),
+);
+```
+
+- Whatever uses `EmailQueue`, a dispatch as much as a worker, requires `Emails` where it otherwise requires `QueueBackend`.
+  So a missing layer is a type error, and a program with one store has nothing to do with any of this.
+- `JobQueue.group` takes a `store` too. Schedules, flows, leases and sandboxes go by the store of their queue.
+- A store is known by its name: call it the same in every program that uses it.
+- A handler that is typed on its own names the store of its job, for `runChildren`:
+  `(job: JobContext<Email, typeof Emails.Identifier>) => …`.
+- `QueueWorkflowEngine` and `@effect-queue/nestjs` use the default store. So does `QueueMonitor`, unless you provide it
+  another: `QueueMonitor.overviews().pipe(Effect.provideServiceEffect(QueueBackend, Emails))`.
+- The jobs of a flow have to be in one store. One that mixes them is refused with `InvalidJobOptionsError`.
 
 ## Sandboxed handlers
 

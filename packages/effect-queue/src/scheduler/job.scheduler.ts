@@ -1,6 +1,6 @@
 import { Duration, Effect, Layer } from 'effect';
 import type { Schema } from 'effect';
-import { QueueBackend } from '../backend/queue-backend.service.ts';
+import type { QueueBackend } from '../backend/queue-backend.service.ts';
 import { invalidJobId } from '../job/job-id.util.ts';
 import type { DispatchOptions } from '../job/job.type.ts';
 import type { JobProducer } from '../queue/job-queue.definition.ts';
@@ -55,10 +55,10 @@ export type JobSchedulerOptions<Payload> = JobSchedule & {
  *
  * Throws a RangeError for an invalid schedule or id, before it starts.
  */
-export function run<P extends Schema.Constraint>(
-  queue: Pick<JobProducer<P>, 'name' | 'payload' | 'dispatch'>,
+export function run<P extends Schema.Constraint, Store = QueueBackend>(
+  queue: Pick<JobProducer<P, Schema.Constraint, Schema.Constraint, Store>, 'name' | 'store' | 'payload' | 'dispatch'>,
   options: JobSchedulerOptions<P['Type']>,
-): Effect.Effect<never, never, QueueBackend | P['EncodingServices']> {
+): Effect.Effect<never, never, Store | P['EncodingServices']> {
   const next = nextFireTime(options);
   // Checked as the longest job id a run can get, so a bad id fails here and not on every dispatch.
   const invalidId =
@@ -72,7 +72,7 @@ export function run<P extends Schema.Constraint>(
       : options.payload;
 
   return Effect.gen(function* () {
-    const backend = yield* QueueBackend;
+    const backend = yield* Effect.service(queue.store);
     // The latest fire time dispatched, so a store clock that reads slightly early never schedules a run twice.
     let lastFiresAt = 0;
 
@@ -102,9 +102,9 @@ function retryLater(error: unknown): Effect.Effect<void> {
 }
 
 /** `run` as a layer: the scheduler starts when the layer is built and stops when it is released. */
-export function layer<P extends Schema.Constraint>(
-  queue: Pick<JobProducer<P>, 'name' | 'payload' | 'dispatch'>,
+export function layer<P extends Schema.Constraint, Store = QueueBackend>(
+  queue: Pick<JobProducer<P, Schema.Constraint, Schema.Constraint, Store>, 'name' | 'store' | 'payload' | 'dispatch'>,
   options: JobSchedulerOptions<P['Type']>,
-): Layer.Layer<never, never, QueueBackend | P['EncodingServices']> {
+): Layer.Layer<never, never, Store | P['EncodingServices']> {
   return Layer.effectDiscard(Effect.forkScoped(run(queue, options)));
 }

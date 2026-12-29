@@ -2,8 +2,8 @@ import { Data, Effect, Formatter } from 'effect';
 import type { Duration } from 'effect';
 import type { EndedCounts, StoredCounts } from '../backend/contract/counts.type.ts';
 import { firstToRead, MINUTE_MS, minuteOf, NO_ENDED } from '../backend/counts.util.ts';
-import { QueueBackend } from '../backend/queue-backend.service.ts';
-import type { QueueBackendError } from '../backend/queue-backend.service.ts';
+import type { QueueBackend, QueueBackendError } from '../backend/queue-backend.service.ts';
+import type { QueueStore } from '../backend/queue-store.definition.ts';
 import { toMillis } from '../job/job-options.util.ts';
 
 const MAX_KEEP_MS = 366 * 24 * 60 * MINUTE_MS;
@@ -35,7 +35,7 @@ export class InvalidMinuteCountsError extends Data.TaggedError('InvalidMinuteCou
   readonly message: string;
 }> {}
 
-export type CountMethods = {
+export type CountMethods<Store = QueueBackend> = {
   /**
    * Counts the jobs that end from now on, by the minute, and keeps each minute for `keepFor`, up to 366 days. `false` stops it
    * and deletes the counts. The store counts in the step that ends a job, whichever process that is, so nothing else needs
@@ -43,25 +43,31 @@ export type CountMethods = {
    */
   readonly keepMinuteCounts: (
     keepFor: Duration.Input | false,
-  ) => Effect.Effect<void, QueueBackendError | InvalidMinuteCountsError, QueueBackend>;
+  ) => Effect.Effect<void, QueueBackendError | InvalidMinuteCountsError, Store>;
   /** The counts of the `last` hour, or as long as you say. Undefined if the queue keeps none. */
   readonly getMinuteCounts: (options?: {
     readonly last?: Duration.Input | undefined;
-  }) => Effect.Effect<MinuteCounts | undefined, QueueBackendError | InvalidMinuteCountsError, QueueBackend>;
+  }) => Effect.Effect<MinuteCounts | undefined, QueueBackendError | InvalidMinuteCountsError, Store>;
 };
 
-export function countMethods(queue: string): CountMethods {
+export function countMethods<Store>({
+  name: queue,
+  store,
+}: {
+  readonly name: string;
+  readonly store: QueueStore<Store>;
+}): CountMethods<Store> {
   return {
     keepMinuteCounts: (keepFor) =>
       Effect.gen(function* () {
         const keepMs = keepFor === false ? undefined : yield* resolveDuration('keepFor', keepFor, MINUTE_MS);
-        const backend = yield* QueueBackend;
+        const backend = yield* Effect.service(store);
         yield* backend.keepMinuteCounts(queue, keepMs);
       }),
     getMinuteCounts: ({ last = DEFAULT_LAST } = {}) =>
       Effect.gen(function* () {
         const lastMs = yield* resolveDuration('last', last, 0);
-        const backend = yield* QueueBackend;
+        const backend = yield* Effect.service(store);
         const counts = yield* backend.getMinuteCounts(queue, lastMs);
         return counts === undefined ? undefined : toMinuteCounts(counts, lastMs);
       }),

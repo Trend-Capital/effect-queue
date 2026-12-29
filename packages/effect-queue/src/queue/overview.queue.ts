@@ -2,8 +2,8 @@ import { Effect } from 'effect';
 import type { EndedCounts } from '../backend/contract/counts.type.ts';
 import type { StoredOverview } from '../backend/contract/overview.type.ts';
 import type { LiveWorker } from '../backend/contract/workers.type.ts';
-import { QueueBackend } from '../backend/queue-backend.service.ts';
-import type { QueueBackendError } from '../backend/queue-backend.service.ts';
+import type { QueueBackend, QueueBackendError, QueueBackendShape } from '../backend/queue-backend.service.ts';
+import type { QueueStore } from '../backend/queue-store.definition.ts';
 import type { JobCounts } from '../job/job.type.ts';
 import { toQueueLimits } from './limits.queue.ts';
 import type { StoredQueueLimits } from './limits.queue.ts';
@@ -27,14 +27,14 @@ export type QueueOverview = {
   readonly version: string | undefined;
 };
 
-export type OverviewMethods = {
+export type OverviewMethods<Store = QueueBackend> = {
   /** Reads the queue's counts, settings and how long its jobs wait. `QueueMonitor` does so for many queues at once. */
-  readonly getOverview: () => Effect.Effect<QueueOverview, QueueBackendError, QueueBackend>;
+  readonly getOverview: () => Effect.Effect<QueueOverview, QueueBackendError, Store>;
   /**
    * The workers of the queue that are alive, in every process, in the order in which they started. What each says of itself
    * is up to a `heartbeatInterval` old (10 seconds by default), and one that died is listed for up to three of them.
    */
-  readonly getWorkers: () => Effect.Effect<ReadonlyArray<LiveWorker>, QueueBackendError, QueueBackend>;
+  readonly getWorkers: () => Effect.Effect<ReadonlyArray<LiveWorker>, QueueBackendError, Store>;
   /**
    * Sends an event of your own, of the type `custom`, to everyone who reads the queue's `events`. `detail` is any text, such
    * as JSON. With `jobId` it is about a job, which need not exist.
@@ -42,12 +42,18 @@ export type OverviewMethods = {
   readonly publishEvent: (
     detail: string,
     options?: { readonly jobId?: string | undefined },
-  ) => Effect.Effect<void, QueueBackendError, QueueBackend>;
+  ) => Effect.Effect<void, QueueBackendError, Store>;
 };
 
-export function overviewMethods(queue: string): OverviewMethods {
-  const withBackend = <A, E>(f: (backend: QueueBackend['Service']) => Effect.Effect<A, E>) =>
-    Effect.flatMap(Effect.service(QueueBackend), f);
+export function overviewMethods<Store>({
+  name: queue,
+  store,
+}: {
+  readonly name: string;
+  readonly store: QueueStore<Store>;
+}): OverviewMethods<Store> {
+  const withBackend = <A, E>(f: (backend: QueueBackendShape) => Effect.Effect<A, E>) =>
+    Effect.flatMap(Effect.service(store), f);
   return {
     getOverview: () =>
       Effect.flatMap(

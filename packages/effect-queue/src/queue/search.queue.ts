@@ -1,7 +1,7 @@
 import { DateTime, Effect, Formatter, Option } from 'effect';
 import type { PriorityCount, RecordSearch } from '../backend/contract/search.type.ts';
-import { QueueBackend } from '../backend/queue-backend.service.ts';
-import type { QueueBackendError } from '../backend/queue-backend.service.ts';
+import type { QueueBackend, QueueBackendError } from '../backend/queue-backend.service.ts';
+import type { QueueStore } from '../backend/queue-store.definition.ts';
 import { defaultOrder, InvalidSearchError } from '../backend/search.util.ts';
 import { invalidMetadataValue } from '../job/job-metadata.util.ts';
 import type { JobMetadata, JobOrder, JobPage, JobRecord, JobState } from '../job/job.type.ts';
@@ -57,30 +57,41 @@ export type JobSearchPage<ReadableJob> = JobPage<ReadableJob> & {
   readonly next: string | undefined;
 };
 
-export type SearchMethods = {
+export type SearchMethods<Store = QueueBackend> = {
   /** How many jobs wait with each priority that any has, the first to run first. Delayed jobs are not among them. */
-  readonly getCountsByPriority: () => Effect.Effect<ReadonlyArray<PriorityCount>, QueueBackendError, QueueBackend>;
+  readonly getCountsByPriority: () => Effect.Effect<ReadonlyArray<PriorityCount>, QueueBackendError, Store>;
 };
 
-export function searchMethods(queue: string): SearchMethods {
+export function searchMethods<Store>({
+  name: queue,
+  store,
+}: {
+  readonly name: string;
+  readonly store: QueueStore<Store>;
+}): SearchMethods<Store> {
   return {
-    getCountsByPriority: () =>
-      Effect.flatMap(Effect.service(QueueBackend), (backend) => backend.getCountsByPriority(queue)),
+    getCountsByPriority: () => Effect.flatMap(Effect.service(store), (backend) => backend.getCountsByPriority(queue)),
   };
 }
 
 /** Checks a search and runs it. `index` has the fields that can be searched by, and `isNamed` says if `name` can. */
-export function searchRecords(
+export function searchRecords<Store>(
   {
     index,
     isNamed,
     queue,
-  }: { readonly queue: string; readonly index: ReadonlyArray<string>; readonly isNamed: boolean },
+    store,
+  }: {
+    readonly queue: string;
+    readonly store: QueueStore<Store>;
+    readonly index: ReadonlyArray<string>;
+    readonly isNamed: boolean;
+  },
   options: UncheckedSearch,
 ): Effect.Effect<
   { readonly jobs: ReadonlyArray<JobRecord>; readonly next: string | undefined },
   QueueBackendError | InvalidSearchError,
-  QueueBackend
+  Store
 > {
   return Effect.gen(function* () {
     const { cursor, limit = DEFAULT_LIMIT, name, state } = options;
@@ -123,7 +134,7 @@ export function searchRecords(
       limit,
       cursor,
     };
-    const backend = yield* QueueBackend;
+    const backend = yield* Effect.service(store);
     return yield* backend.search(queue, search);
   });
 }

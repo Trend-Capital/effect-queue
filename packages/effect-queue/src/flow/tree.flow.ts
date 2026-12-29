@@ -1,7 +1,8 @@
 import { Effect, Option } from 'effect';
 import type { ChildCounts } from '../backend/contract/flow.type.ts';
-import { QueueBackend } from '../backend/queue-backend.service.ts';
-import type { ChildRecord, QueueBackendError } from '../backend/queue-backend.service.ts';
+import type { ChildRecord, QueueBackend, QueueBackendError } from '../backend/queue-backend.service.ts';
+import { storeOf } from '../backend/queue-store.definition.ts';
+import type { QueueAddress } from '../backend/queue-store.definition.ts';
 import type { JobRecord } from '../job/job.type.ts';
 import { MAX_PAGE } from './child.flow.ts';
 
@@ -40,13 +41,13 @@ type Node = Omit<FlowTree, 'children' | 'counts'> & { children: Array<Node>; cou
  * `counts` of a job. To read a flow from its root, follow `job.record.parent` up first. It is not one moment's view: the
  * flow goes on while it is read.
  */
-export function getFlow(
-  queue: { readonly name: string },
+export function getFlow<Store = QueueBackend>(
+  queue: QueueAddress<Store>,
   id: string,
   options: FlowTreeOptions = {},
-): Effect.Effect<Option.Option<FlowTree>, QueueBackendError, QueueBackend> {
+): Effect.Effect<Option.Option<FlowTree>, QueueBackendError, Store> {
   return Effect.gen(function* () {
-    const backend = yield* QueueBackend;
+    const backend = yield* Effect.service(storeOf(queue));
     const job = Option.getOrUndefined(yield* backend.getJob(queue.name, id));
     if (job === undefined) {
       return Option.none();

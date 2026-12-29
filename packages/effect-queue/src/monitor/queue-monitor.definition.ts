@@ -50,7 +50,7 @@ export function minuteCounts(
   queue: string,
   options?: Parameters<CountMethods['getMinuteCounts']>[0],
 ): ReturnType<CountMethods['getMinuteCounts']> {
-  return countMethods(queue).getMinuteCounts(options);
+  return countMethods({ name: queue, store: QueueBackend }).getMinuteCounts(options);
 }
 
 /**

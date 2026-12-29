@@ -1,13 +1,15 @@
 import { Clock, Effect, Formatter, Option, Schema, Stream } from 'effect';
 import type { EditResult } from '../backend/contract/control.type.ts';
-import { QueueBackend } from '../backend/queue-backend.service.ts';
 import type {
   AddResult,
   NewDeduplication,
   NewJob,
+  QueueBackend,
   QueueBackendError,
   QueueBackendShape,
 } from '../backend/queue-backend.service.ts';
+import { storeOf } from '../backend/queue-store.definition.ts';
+import type { QueueStore } from '../backend/queue-store.definition.ts';
 import type { InvalidSearchError } from '../backend/search.util.ts';
 import { bytesOver, idOfKey, invalidJobTraits, keyOfType } from '../job/job-definition.util.ts';
 import type { JobTraits, MetadataOf } from '../job/job-definition.util.ts';
@@ -88,23 +90,25 @@ export type JobPageOptions = {
 };
 
 /** What a queue and a group both get from the slices of the store. */
-type SharedMethods = CancelMethods &
-  ControlMethods &
-  CountMethods &
-  HistoryMethods &
-  LimitMethods &
-  OverviewMethods &
-  SearchMethods;
+type SharedMethods<Store> = CancelMethods<Store> &
+  ControlMethods<Store> &
+  CountMethods<Store> &
+  HistoryMethods<Store> &
+  LimitMethods<Store> &
+  OverviewMethods<Store> &
+  SearchMethods<Store>;
 
 /** What a queue gets from them. */
 type QueueMethods<
   P extends Schema.Constraint,
   R extends Schema.Constraint,
   E extends Schema.Constraint,
-> = SharedMethods & ResultMethods<P, R, E>;
+  Store,
+> = SharedMethods<Store> & ResultMethods<P, R, E, Store>;
 
 /**
- * A typed queue. It holds no state: every method reads or writes through the `QueueBackend` in context, so the same
+ * A typed queue. It holds no state: every method reads or writes through its `store` in context, by default the
+ * `QueueBackend`, so the same
  * definition serves producers, workers and dashboards in any process.
  *
  * `Field` and `Name` are the metadata fields and the job type names that `search` can find jobs by.
@@ -115,8 +119,11 @@ export type JobQueue<
   E extends Schema.Constraint = typeof Schema.Never,
   Field extends string = never,
   Name extends string = never,
-> = QueueMethods<P, R, E> & {
+  Store = QueueBackend,
+> = QueueMethods<P, R, E, Store> & {
   readonly name: string;
+  /** Where its jobs are: `QueueBackend`, or the `store` of its definition. */
+  readonly store: QueueStore<Store>;
   readonly payload: P;
   readonly result: R;
   /** `Schema.Never` for a queue without an `error` schema. */
@@ -133,7 +140,7 @@ export type JobQueue<
   ) => Effect.Effect<
     AddResult,
     QueueBackendError | Schema.SchemaError | InvalidJobOptionsError,
-    QueueBackend | P['EncodingServices']
+    Store | P['EncodingServices']
   >;
 
   /** Adds many jobs in one atomic call. */
@@ -142,7 +149,7 @@ export type JobQueue<
   ) => Effect.Effect<
     ReadonlyArray<AddResult>,
     QueueBackendError | Schema.SchemaError | InvalidJobOptionsError,
-    QueueBackend | P['EncodingServices']
+    Store | P['EncodingServices']
   >;
 
   /** Checks and encodes a job without adding it. `JobFlow` builds its flows from these. */
@@ -157,7 +164,7 @@ export type JobQueue<
   ) => Effect.Effect<
     Option.Option<Job<P['Type'], R['Type'], E['Type']>>,
     QueueBackendError | Schema.SchemaError,
-    QueueBackend | P['DecodingServices'] | R['DecodingServices'] | E['DecodingServices']
+    Store | P['DecodingServices'] | R['DecodingServices'] | E['DecodingServices']
   >;
 
   /**
@@ -171,7 +178,7 @@ export type JobQueue<
   ) => Effect.Effect<
     JobPage<Job<P['Type'], R['Type'], E['Type']>>,
     QueueBackendError,
-    QueueBackend | P['DecodingServices'] | R['DecodingServices'] | E['DecodingServices']
+    Store | P['DecodingServices'] | R['DecodingServices'] | E['DecodingServices']
   >;
 
   /**
@@ -184,13 +191,13 @@ export type JobQueue<
   ) => Effect.Effect<
     JobSearchPage<Job<P['Type'], R['Type'], E['Type']>>,
     QueueBackendError | InvalidSearchError,
-    QueueBackend | P['DecodingServices'] | R['DecodingServices'] | E['DecodingServices']
+    Store | P['DecodingServices'] | R['DecodingServices'] | E['DecodingServices']
   >;
 
-  readonly getCounts: () => Effect.Effect<JobCounts, QueueBackendError, QueueBackend>;
-  readonly pause: () => Effect.Effect<void, QueueBackendError, QueueBackend>;
-  readonly resume: () => Effect.Effect<void, QueueBackendError, QueueBackend>;
-  readonly isPaused: () => Effect.Effect<boolean, QueueBackendError, QueueBackend>;
+  readonly getCounts: () => Effect.Effect<JobCounts, QueueBackendError, Store>;
+  readonly pause: () => Effect.Effect<void, QueueBackendError, Store>;
+  readonly resume: () => Effect.Effect<void, QueueBackendError, Store>;
+  readonly isPaused: () => Effect.Effect<boolean, QueueBackendError, Store>;
   /**
    * Replaces the payload of a job that is not running. That of a finished job is replaced too, for `retryJob`. `'changed'`
    * means that its next run gets the new one, also if a worker is about to claim it. The job's id stays. The fields that
@@ -202,20 +209,20 @@ export type JobQueue<
   ) => Effect.Effect<
     Exclude<EditResult, 'finished'>,
     QueueBackendError | InvalidJobOptionsError | Schema.SchemaError,
-    QueueBackend | P['EncodingServices']
+    Store | P['EncodingServices']
   >;
   /** The id of the job that holds a deduplication key. */
-  readonly getDeduplicationJob: (id: string) => Effect.Effect<Option.Option<string>, QueueBackendError, QueueBackend>;
+  readonly getDeduplicationJob: (id: string) => Effect.Effect<Option.Option<string>, QueueBackendError, Store>;
   /**
    * Frees a deduplication key before its time, and returns whether a job held it. A `keep-last` dispatch that was
    * waiting for the running job is added at once.
    */
-  readonly releaseDeduplication: (id: string) => Effect.Effect<boolean, QueueBackendError, QueueBackend>;
+  readonly releaseDeduplication: (id: string) => Effect.Effect<boolean, QueueBackendError, Store>;
   readonly events: (options?: {
     readonly after?: string | undefined;
-  }) => Stream.Stream<QueueEvent, QueueBackendError, QueueBackend>;
+  }) => Stream.Stream<QueueEvent, QueueBackendError, Store>;
   /** Deletes every job and setting of this queue. */
-  readonly obliterate: () => Effect.Effect<void, QueueBackendError, QueueBackend>;
+  readonly obliterate: () => Effect.Effect<void, QueueBackendError, Store>;
 
   /** Encodes a value with the payload schema, as stored. Used by workers and sandboxes. */
   readonly encodePayload: (payload: P['Type']) => Effect.Effect<string, Schema.SchemaError, P['EncodingServices']>;
@@ -244,7 +251,8 @@ export function define<
   R extends Schema.Constraint = typeof Schema.Void,
   E extends Schema.Constraint = typeof Schema.Never,
   const Field extends string = never,
->(config: QueueConfig<P, R, E, Field> & JobTraits<P, E>): JobQueue<P, R, E, Field> {
+  Store = QueueBackend,
+>(config: QueueConfig<P, R, E, Field, Store> & JobTraits<P, E>): JobQueue<P, R, E, Field, never, Store> {
   const { idempotencyKey, maxPayloadBytes, metadata, retryable } = config;
   const invalidTraits = invalidJobTraits(config);
   if (invalidTraits !== undefined) {
@@ -265,8 +273,11 @@ type QueueConfig<
   R extends Schema.Constraint,
   E extends Schema.Constraint,
   Field extends string,
+  Store,
 > = {
   readonly name: string;
+  /** Where its jobs are kept, if not in the default store. See `QueueStore.named`. */
+  readonly store?: QueueStore<Store> | undefined;
   readonly payload: P;
   readonly result?: R;
   readonly error?: E;
@@ -294,11 +305,13 @@ function make<
   E extends Schema.Constraint,
   Field extends string,
   Name extends string,
+  Store,
 >(
-  config: QueueConfig<P, R, E, Field>,
+  config: QueueConfig<P, R, E, Field, Store>,
   { isNamed, jobNameOf, keyOf, maxBytesOf, metadataOf, retryable }: PayloadTraits<P, E>,
 ) {
   const name = config.name;
+  const store = storeOf(config);
   const invalidName = invalidQueueName(name);
   if (invalidName !== undefined) {
     throw new RangeError(`JobQueue.define: ${invalidName}`);
@@ -410,7 +423,7 @@ function make<
     const [firstName] = jobNames;
     const isOneType = firstName !== undefined && jobNames.every((jobName) => jobName === firstName);
     return Effect.gen(function* () {
-      const backend = yield* QueueBackend;
+      const backend = yield* Effect.service(store);
       const now = yield* Clock.currentTimeMillis;
       const traceContext = yield* currentTraceContext;
       const jobs = yield* Effect.forEach(items, (item) => toNewJob(item, now, traceContext));
@@ -467,11 +480,12 @@ function make<
       ([jobs, unreadable]) => ({ jobs, unreadable }),
     );
 
-  const withBackend = <A, E>(f: (backend: QueueBackend['Service']) => Effect.Effect<A, E>) =>
-    Effect.flatMap(Effect.service(QueueBackend), f);
+  const withBackend = <A, E>(f: (backend: QueueBackendShape) => Effect.Effect<A, E>) =>
+    Effect.flatMap(Effect.service(store), f);
 
-  const queue: JobQueue<P, R, E, Field, Name> = {
+  const queue: JobQueue<P, R, E, Field, Name, Store> = {
     name,
+    store,
     payload: config.payload,
     result: resultSchema,
     error: errorSchema,
@@ -505,8 +519,9 @@ function make<
         }),
       ).pipe(Effect.flatMap(decodePage)),
     search: (options) =>
-      Effect.flatMap(searchRecords({ queue: name, index, isNamed }, options as UncheckedSearch), ({ jobs, next }) =>
-        Effect.map(decodePage(jobs), (page) => ({ ...page, next })),
+      Effect.flatMap(
+        searchRecords({ queue: name, store, index, isNamed }, options as UncheckedSearch),
+        ({ jobs, next }) => Effect.map(decodePage(jobs), (page) => ({ ...page, next })),
       ),
     getCounts: () => withBackend((backend) => backend.getCounts(name)),
     pause: () => withBackend((backend) => backend.pause(name)),
@@ -514,7 +529,7 @@ function make<
     isPaused: () => withBackend((backend) => backend.isPaused(name)),
     updatePayload: (id, payload) =>
       Effect.gen(function* () {
-        const backend = yield* QueueBackend;
+        const backend = yield* Effect.service(store);
         const data = yield* toData(payload);
         if (metadataOf === undefined && !isNamed) {
           return yield* backend.updatePayload(name, id, data);
@@ -532,17 +547,16 @@ function make<
         Option.fromUndefinedOr,
       ),
     releaseDeduplication: (id) => withBackend((backend) => backend.releaseDeduplication(name, id)),
-    events: (options) =>
-      Stream.unwrap(Effect.map(Effect.service(QueueBackend), (backend) => backend.events(name, options))),
+    events: (options) => Stream.unwrap(Effect.map(Effect.service(store), (backend) => backend.events(name, options))),
     obliterate: () => withBackend((backend) => backend.obliterate(name)),
-    ...cancelMethods(name),
-    ...historyMethods(name),
-    ...limitMethods(name),
-    ...countMethods(name),
-    ...overviewMethods(name),
-    ...searchMethods(name),
-    ...controlMethods(name),
-    ...resultMethods<P, R, E>({ name, decodeResult, decodeError, dispatchAwaited }),
+    ...cancelMethods({ name, store }),
+    ...historyMethods({ name, store }),
+    ...limitMethods({ name, store }),
+    ...countMethods({ name, store }),
+    ...overviewMethods({ name, store }),
+    ...searchMethods({ name, store }),
+    ...controlMethods({ name, store }),
+    ...resultMethods<P, R, E, Store>({ name, store, decodeResult, decodeError, dispatchAwaited }),
     encodePayload,
     decodePayload,
     encodeResult,
@@ -558,19 +572,21 @@ export type JobProducer<
   P extends Schema.Constraint,
   R extends Schema.Constraint = Schema.Constraint,
   E extends Schema.Constraint = Schema.Constraint,
+  Store = QueueBackend,
 > = {
   readonly name: string;
+  readonly store: QueueStore<Store>;
   readonly payload: P;
   readonly result: R;
   readonly error: E;
-  readonly dispatch: JobQueue<P, Schema.Constraint>['dispatch'];
-  readonly dispatchMany: JobQueue<P, Schema.Constraint>['dispatchMany'];
+  readonly dispatch: JobQueue<P, Schema.Constraint, Schema.Constraint, never, never, Store>['dispatch'];
+  readonly dispatchMany: JobQueue<P, Schema.Constraint, Schema.Constraint, never, never, Store>['dispatchMany'];
   readonly prepare: JobQueue<P, Schema.Constraint>['prepare'];
   /** Decodes the stored result of one of its jobs. Fails for a job of another type. */
   readonly decodeResult: JobQueue<P, R>['decodeResult'];
   /** Decodes the stored error of one of its jobs. None for a job of another type. */
   readonly decodeError: JobQueue<P, R, E>['decodeError'];
-} & ResultMethods<P, R, E>;
+} & ResultMethods<P, R, E, Store>;
 
 /** A group's job as application code sees it: a job with its type's name, payload and result. */
 export type GroupJob<T extends AnyJobType> = T extends AnyJobType
@@ -594,21 +610,28 @@ export type GroupError<T extends AnyJobType> = T extends AnyJobType
   ? { readonly name: T['name']; readonly error: T['error']['Type'] }
   : never;
 
-type GroupQueue<T extends AnyJobType, Field extends string, Name extends string> = JobQueue<
+type GroupQueue<T extends AnyJobType, Field extends string, Name extends string, Store> = JobQueue<
   Schema.Codec<GroupPayload<T>, unknown, T['payload']['DecodingServices'], T['payload']['EncodingServices']>,
   Schema.Codec<GroupResult<T>, unknown, T['result']['DecodingServices'], T['result']['EncodingServices']>,
   Schema.Codec<GroupError<T>, unknown, T['error']['DecodingServices'], T['error']['EncodingServices']>,
   Field,
-  Name
+  Name,
+  Store
 >;
 
 /**
  * One queue holding several named job types, which share its workers, their concurrency and one priority order. Like
  * `JobQueue`, it holds no state.
  */
-export type JobQueueGroup<T extends AnyJobType, Field extends string = never, Name extends string = never> = Pick<
-  GroupQueue<T, Field, Name>,
+export type JobQueueGroup<
+  T extends AnyJobType,
+  Field extends string = never,
+  Name extends string = never,
+  Store = QueueBackend,
+> = Pick<
+  GroupQueue<T, Field, Name, Store>,
   | 'name'
+  | 'store'
   | 'getCounts'
   | 'pause'
   | 'resume'
@@ -618,10 +641,10 @@ export type JobQueueGroup<T extends AnyJobType, Field extends string = never, Na
   | 'events'
   | 'obliterate'
 > &
-  SharedMethods & {
+  SharedMethods<Store> & {
     readonly jobs: ReadonlyArray<T>;
     /** The queue underneath, whose payloads and results carry the job type's name. `JobWorker.runGroup` processes it. */
-    readonly queue: GroupQueue<T, Field, Name>;
+    readonly queue: GroupQueue<T, Field, Name, Store>;
 
     /** Adds a job of `type`. Its options come from `options`, then the type's defaults, then the group's. */
     readonly dispatch: <U extends T>(
@@ -631,7 +654,7 @@ export type JobQueueGroup<T extends AnyJobType, Field extends string = never, Na
     ) => Effect.Effect<
       AddResult,
       QueueBackendError | Schema.SchemaError | InvalidJobOptionsError,
-      QueueBackend | U['payload']['EncodingServices']
+      Store | U['payload']['EncodingServices']
     >;
 
     /** Adds many jobs, of any of the types, in one atomic call. */
@@ -640,7 +663,7 @@ export type JobQueueGroup<T extends AnyJobType, Field extends string = never, Na
     ) => Effect.Effect<
       ReadonlyArray<AddResult>,
       QueueBackendError | Schema.SchemaError | InvalidJobOptionsError,
-      QueueBackend | T['payload']['EncodingServices']
+      Store | T['payload']['EncodingServices']
     >;
 
     /** Waits for a job of `type`, as `JobQueue.awaitResult`. Fails with a SchemaError if it is one of another type. */
@@ -651,7 +674,7 @@ export type JobQueueGroup<T extends AnyJobType, Field extends string = never, Na
     ) => Effect.Effect<
       U['result']['Type'],
       U['error']['Type'] | AwaitResultError,
-      QueueBackend | U['result']['DecodingServices'] | U['error']['DecodingServices']
+      Store | U['result']['DecodingServices'] | U['error']['DecodingServices']
     >;
 
     /** Dispatches a job of `type` and waits for its result, as `JobQueue.execute`. */
@@ -662,11 +685,11 @@ export type JobQueueGroup<T extends AnyJobType, Field extends string = never, Na
     ) => Effect.Effect<
       U['result']['Type'],
       U['error']['Type'] | AwaitResultError | InvalidJobOptionsError,
-      QueueBackend | U['payload']['EncodingServices'] | U['result']['DecodingServices'] | U['error']['DecodingServices']
+      Store | U['payload']['EncodingServices'] | U['result']['DecodingServices'] | U['error']['DecodingServices']
     >;
 
     /** `dispatch` and `dispatchMany` for one job type, for `JobScheduler` or anything else that needs only that type. */
-    readonly producer: <U extends T>(type: U) => JobProducer<U['payload'], U['result'], U['error']>;
+    readonly producer: <U extends T>(type: U) => JobProducer<U['payload'], U['result'], U['error'], Store>;
 
     /** `JobQueue.updatePayload`. The job is one of `type` from then on. */
     readonly updatePayload: <U extends T>(
@@ -676,7 +699,7 @@ export type JobQueueGroup<T extends AnyJobType, Field extends string = never, Na
     ) => Effect.Effect<
       Exclude<EditResult, 'finished'>,
       QueueBackendError | InvalidJobOptionsError | Schema.SchemaError,
-      QueueBackend | U['payload']['EncodingServices']
+      Store | U['payload']['EncodingServices']
     >;
 
     readonly getJob: (
@@ -684,7 +707,7 @@ export type JobQueueGroup<T extends AnyJobType, Field extends string = never, Na
     ) => Effect.Effect<
       Option.Option<GroupJob<T>>,
       QueueBackendError | Schema.SchemaError,
-      QueueBackend | T['payload']['DecodingServices'] | T['result']['DecodingServices'] | T['error']['DecodingServices']
+      Store | T['payload']['DecodingServices'] | T['result']['DecodingServices'] | T['error']['DecodingServices']
     >;
 
     readonly getJobs: (
@@ -693,7 +716,7 @@ export type JobQueueGroup<T extends AnyJobType, Field extends string = never, Na
     ) => Effect.Effect<
       JobPage<GroupJob<T>>,
       QueueBackendError,
-      QueueBackend | T['payload']['DecodingServices'] | T['result']['DecodingServices'] | T['error']['DecodingServices']
+      Store | T['payload']['DecodingServices'] | T['result']['DecodingServices'] | T['error']['DecodingServices']
     >;
 
     /** Like `search` of a queue, and with `indexName` also by the name of a job type. */
@@ -702,7 +725,7 @@ export type JobQueueGroup<T extends AnyJobType, Field extends string = never, Na
     ) => Effect.Effect<
       JobSearchPage<GroupJob<T>>,
       QueueBackendError | InvalidSearchError,
-      QueueBackend | T['payload']['DecodingServices'] | T['result']['DecodingServices'] | T['error']['DecodingServices']
+      Store | T['payload']['DecodingServices'] | T['result']['DecodingServices'] | T['error']['DecodingServices']
     >;
   };
 
@@ -717,8 +740,11 @@ export function group<
   const Jobs extends ReadonlyArray<AnyJobType>,
   const Field extends string = never,
   const IsNamed extends boolean = false,
+  Store = QueueBackend,
 >(config: {
   readonly name: string;
+  /** Where its jobs are kept, if not in the default store. See `QueueStore.named`. */
+  readonly store?: QueueStore<Store> | undefined;
   readonly jobs: Jobs;
   /** Defaults of every type in the group, below the type's own. */
   readonly defaults?: JobTypeDefaults;
@@ -731,7 +757,7 @@ export function group<
   readonly index?: ReadonlyArray<Field>;
   /** Whether `search` can find jobs by the name of their type, for one more index entry per job. */
   readonly indexName?: IsNamed;
-}): JobQueueGroup<Jobs[number], Field, IsNamed extends true ? Jobs[number]['name'] : never> {
+}): JobQueueGroup<Jobs[number], Field, IsNamed extends true ? Jobs[number]['name'] : never, Store> {
   type T = Jobs[number];
   type Name = IsNamed extends true ? T['name'] : never;
   const groupDefaults = config.defaults ?? {};
@@ -761,17 +787,19 @@ export function group<
     withErrors.map((type) => Schema.Struct({ name: Schema.Literal(type.name), error: type.error })),
   );
   const made = make<
-    GroupQueue<T, Field, Name>['payload'],
-    GroupQueue<T, Field, Name>['result'],
-    GroupQueue<T, Field, Name>['error'],
+    GroupQueue<T, Field, Name, Store>['payload'],
+    GroupQueue<T, Field, Name, Store>['result'],
+    GroupQueue<T, Field, Name, Store>['error'],
     Field,
-    Name
+    Name,
+    Store
   >(
     {
       name: config.name,
-      payload: payload as GroupQueue<T, Field, Name>['payload'],
-      result: result as GroupQueue<T, Field, Name>['result'],
-      ...(withErrors.length === 0 ? {} : { error: error as GroupQueue<T, Field, Name>['error'] }),
+      store: config.store,
+      payload: payload as GroupQueue<T, Field, Name, Store>['payload'],
+      result: result as GroupQueue<T, Field, Name, Store>['result'],
+      ...(withErrors.length === 0 ? {} : { error: error as GroupQueue<T, Field, Name, Store>['error'] }),
       defaults: queueDefaults,
       index: config.index ?? [],
     },
@@ -792,7 +820,7 @@ export function group<
       isNamed: config.indexName === true,
     },
   );
-  const queue: GroupQueue<T, Field, Name> = made.queue;
+  const queue: GroupQueue<T, Field, Name, Store> = made.queue;
 
   const toItem = ({ options, payload, type }: GroupDispatchItem<AnyJobType>) => ({
     payload: { name: type.name, payload } as GroupPayload<T>,
@@ -807,7 +835,7 @@ export function group<
       error: error?.error,
     }) as GroupJob<T>;
 
-  const producer = <U extends T>(type: U): JobProducer<U['payload'], U['result'], U['error']> => {
+  const producer = <U extends T>(type: U): JobProducer<U['payload'], U['result'], U['error'], Store> => {
     const itemOf = (payload: U['payload']['Type'], options: DispatchOptions | undefined) =>
       toItem({ type, payload, options });
     const decodeResult = (data: string) => decodeResultOf(type, data);
@@ -818,6 +846,7 @@ export function group<
       );
     return {
       name: queue.name,
+      store: queue.store,
       payload: type.payload,
       result: type.result,
       error: type.error,
@@ -832,8 +861,9 @@ export function group<
       },
       decodeResult,
       decodeError,
-      ...resultMethods<U['payload'], U['result'], U['error']>({
+      ...resultMethods<U['payload'], U['result'], U['error'], Store>({
         name: queue.name,
+        store: queue.store,
         decodeResult,
         decodeError,
         dispatchAwaited: (payload, options) => {
@@ -844,10 +874,11 @@ export function group<
     };
   };
 
-  const { name, getCounts, isPaused, pause, resume, events, obliterate } = queue;
+  const { name, store, getCounts, isPaused, pause, resume, events, obliterate } = queue;
   const { getDeduplicationJob, releaseDeduplication } = queue;
   return {
     name,
+    store,
     getCounts,
     isPaused,
     pause,
@@ -856,13 +887,13 @@ export function group<
     releaseDeduplication,
     events,
     obliterate,
-    ...cancelMethods(name),
-    ...historyMethods(name),
-    ...limitMethods(name),
-    ...countMethods(name),
-    ...overviewMethods(name),
-    ...searchMethods(name),
-    ...controlMethods(name),
+    ...cancelMethods({ name, store }),
+    ...historyMethods({ name, store }),
+    ...limitMethods({ name, store }),
+    ...countMethods({ name, store }),
+    ...overviewMethods({ name, store }),
+    ...searchMethods({ name, store }),
+    ...controlMethods({ name, store }),
     jobs: config.jobs,
     queue,
     producer,

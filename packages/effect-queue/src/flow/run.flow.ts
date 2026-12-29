@@ -1,15 +1,15 @@
 import { Data, Effect } from 'effect';
 import type { Schema } from 'effect';
-import { QueueBackend } from '../backend/queue-backend.service.ts';
-import type { QueueBackendError } from '../backend/queue-backend.service.ts';
+import type { QueueBackend, QueueBackendError } from '../backend/queue-backend.service.ts';
+import { nameOf, storeOf } from '../backend/queue-store.definition.ts';
 import { WaitForChildrenError } from '../job/job.error.ts';
 import type { ChildWait, JobReference } from '../job/job.type.ts';
 import { InvalidJobOptionsError } from '../queue/job-queue.definition.ts';
 import type { JobContext } from '../worker/job-worker.type.ts';
 import { decodeChild, MAX_PAGE } from './child.flow.ts';
 import type { FlowChild, OutcomeDecoder } from './child.flow.ts';
-import type { JobFlow } from './job-flow.definition.ts';
-import { repeatedId } from './prepared-flow.util.ts';
+import type { AnyJobFlow, JobFlow } from './job-flow.definition.ts';
+import { checkStore, repeatedId } from './prepared-flow.util.ts';
 
 const MAX_KEY_LENGTH = 200;
 
@@ -23,12 +23,10 @@ export class ChildResultMissingError extends Data.TaggedError('ChildResultMissin
 }> {}
 
 /** The job that a handler was given. */
-type RunningJob = Pick<JobContext<unknown>, 'id' | 'queue' | 'record'>;
+type RunningJob<Store> = Pick<JobContext<unknown, Store>, 'id' | 'queue' | 'store' | 'record'>;
 
-type AnyChild = JobFlow<unknown>;
-
-type ServicesOf<Child> = Child extends JobFlow<infer R> ? R : never;
-type DecodingServicesOf<Child> = Child extends JobFlow<unknown, unknown, unknown, infer R> ? R : never;
+type ServicesOf<Child> = Child extends AnyJobFlow<infer R> ? R : never;
+type DecodingServicesOf<Child> = Child extends JobFlow<unknown, unknown, unknown, infer R, unknown> ? R : never;
 
 /** What became of one of the children: `FlowChild`, or `removed` if the parent has forgotten it. */
 export type ChildOutcome<Result, E> = FlowChild<Result, E> | { readonly state: 'removed' };
@@ -49,12 +47,18 @@ export type RunChildrenMode = 'results' | 'outcomes' | 'discard';
 
 /** What `runChildren` returns: for the children, in order, or nothing. */
 export type RunChildrenOutput<
-  Children extends ReadonlyArray<AnyChild>,
+  Children extends ReadonlyArray<AnyJobFlow>,
   Mode extends RunChildrenMode,
 > = Mode extends 'discard'
   ? void
   : {
-      readonly [Place in keyof Children]: Children[Place] extends JobFlow<unknown, infer Result, infer E>
+      readonly [Place in keyof Children]: Children[Place] extends JobFlow<
+        unknown,
+        infer Result,
+        infer E,
+        unknown,
+        unknown
+      >
         ? Mode extends 'outcomes'
           ? ChildOutcome<Result, E>
           : Result
@@ -89,10 +93,11 @@ export type RunChildrenOutput<
  * the attempt fails.
  */
 export function runChildren<
-  const Children extends ReadonlyArray<AnyChild>,
+  const Children extends ReadonlyArray<AnyJobFlow>,
   const Mode extends RunChildrenMode = 'results',
+  Store = QueueBackend,
 >(
-  job: RunningJob,
+  job: RunningJob<Store>,
   key: string,
   children: Children,
   options: RunChildrenOptions<Mode> = {},
@@ -103,16 +108,16 @@ export function runChildren<
   | Schema.SchemaError
   | (Mode extends 'discard' ? never : QueueBackendError)
   | (Mode extends 'results' ? ChildResultMissingError : never),
-  ServicesOf<Children[number]> | (Mode extends 'discard' ? never : QueueBackend | DecodingServicesOf<Children[number]>)
+  ServicesOf<Children[number]> | (Mode extends 'discard' ? never : Store | DecodingServicesOf<Children[number]>)
 > {
   // Typed for the caller above. TypeScript cannot follow the mode through the body.
   return runAny(job, key, children, options.mode ?? 'results') as never;
 }
 
-function runAny(
-  job: RunningJob,
+function runAny<Store>(
+  job: RunningJob<Store>,
   key: string,
-  children: ReadonlyArray<AnyChild>,
+  children: ReadonlyArray<AnyJobFlow>,
   mode: RunChildrenMode,
 ): Effect.Effect<
   unknown,
@@ -125,6 +130,7 @@ function runAny(
       if (children.length === 0) {
         return mode === 'discard' ? undefined : [];
       }
+      yield* checkStore(nameOf(storeOf(job)), children);
       const prepared = yield* Effect.forEach(children, (child) => child.prepare);
       const repeated = repeatedId(prepared);
       if (repeated !== undefined) {
@@ -152,8 +158,8 @@ function runAny(
  * `onFailure: 'continue'` has failed. If another such child fails meanwhile, the job runs then, with children still
  * pending; to wait for those takes another key.
  */
-export function waitForChildren(
-  job: RunningJob,
+export function waitForChildren<Store = QueueBackend>(
+  job: RunningJob<Store>,
   key: string,
 ): Effect.Effect<void, WaitForChildrenError | InvalidJobOptionsError> {
   return Effect.gen(function* () {
@@ -163,7 +169,10 @@ export function waitForChildren(
   });
 }
 
-function findWait({ record }: RunningJob, key: string): Effect.Effect<ChildWait | undefined, InvalidJobOptionsError> {
+function findWait(
+  { record }: Pick<RunningJob<unknown>, 'record'>,
+  key: string,
+): Effect.Effect<ChildWait | undefined, InvalidJobOptionsError> {
   return key.length === 0 || key.length > MAX_KEY_LENGTH
     ? Effect.fail(
         new InvalidJobOptionsError({ message: `the key of a wait must have 1 to ${MAX_KEY_LENGTH} characters` }),
@@ -177,9 +186,13 @@ type ReadOutcome = {
 };
 
 /** Reads the children of a wait, in order. What decodes each is what the handler has at its place. */
-function readOutcomes(job: RunningJob, { count, from, key }: ChildWait, children: ReadonlyArray<AnyChild>) {
+function readOutcomes<Store>(
+  job: RunningJob<Store>,
+  { count, from, key }: ChildWait,
+  children: ReadonlyArray<AnyJobFlow>,
+) {
   return Effect.gen(function* () {
-    const backend = yield* QueueBackend;
+    const backend = yield* Effect.service(storeOf(job));
     const outcomes = Array.from({ length: count }, (): ReadOutcome => ({
       child: undefined,
       outcome: { state: 'removed' },

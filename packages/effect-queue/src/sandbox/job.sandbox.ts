@@ -273,21 +273,27 @@ function isEventTarget(value: unknown): value is EventTarget {
  * Progress and log lines reported in the thread reach the job, and so does the error that its handler failed with. A
  * crashed thread fails the job's attempt and is respawned.
  */
-export function handler<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint>(
-  queue: JobQueue<P, Res, Err>,
+export function handler<
+  P extends Schema.Constraint,
+  Res extends Schema.Constraint,
+  Err extends Schema.Constraint,
+  Store = QueueBackend,
+>(
+  queue: JobQueue<P, Res, Err, never, never, Store>,
 ): Effect.Effect<
   JobHandler<
     P['Type'],
     Res['Type'],
     Err['Type'] | SandboxError | UnrecoverableError | RetryLaterError | RateLimitedError | WaitForChildrenError,
-    Res['DecodingServices'] | Err['DecodingServices']
+    Res['DecodingServices'] | Err['DecodingServices'],
+    Store
   >,
   never,
   RpcClient.Protocol | Scope.Scope
 > {
   return Effect.map(
     RpcClient.make(SandboxRpcs),
-    (client) => (context: JobContext<P['Type']>) =>
+    (client) => (context: JobContext<P['Type'], Store>) =>
       client.Process({ queue: context.queue, record: JSON.stringify(context.record) }).pipe(
         Stream.runFoldEffect(
           () => Option.none<string>(),
@@ -323,13 +329,18 @@ export function handler<P extends Schema.Constraint, Res extends Schema.Constrai
  * Runs `queue`'s jobs in a pool of `size` sandbox threads: `handler` plus `layerPool` plus `JobWorker.layer`, with the
  * worker's concurrency matched to the pool.
  */
-export function layer<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint>(
-  queue: JobQueue<P, Res, Err>,
+export function layer<
+  P extends Schema.Constraint,
+  Res extends Schema.Constraint,
+  Err extends Schema.Constraint,
+  Store = QueueBackend,
+>(
+  queue: JobQueue<P, Res, Err, never, never, Store>,
   options: SandboxOptions & JobWorkerOptions<P['Type']>,
 ): Layer.Layer<
   never,
   WorkerError.WorkerError,
-  | QueueBackend
+  | Store
   | Worker.WorkerPlatform
   | Worker.Spawner
   | P['DecodingServices']
@@ -355,9 +366,16 @@ export function layer<P extends Schema.Constraint, Res extends Schema.Constraint
  *
  * `captureLogs` is the worker's option of that name, which only sees what is logged on the worker's own thread.
  */
-export function serve<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R>(
-  queue: JobQueue<P, Res, Err>,
-  handle: JobHandler<P['Type'], Res['Type'], E, R>,
+export function serve<
+  P extends Schema.Constraint,
+  Res extends Schema.Constraint,
+  Err extends Schema.Constraint,
+  E,
+  R,
+  Store = QueueBackend,
+>(
+  queue: JobQueue<P, Res, Err, never, never, Store>,
+  handle: JobHandler<P['Type'], Res['Type'], E, R, Store>,
   options: Pick<JobWorkerOptions, 'captureLogs'> = {},
 ): Layer.Layer<
   never,
@@ -398,9 +416,10 @@ function processInSandbox<
   Err extends Schema.Constraint,
   E,
   R,
+  Store,
 >(
-  queue: JobQueue<P, Res, Err>,
-  handle: JobHandler<P['Type'], Res['Type'], E, R>,
+  queue: JobQueue<P, Res, Err, never, never, Store>,
+  handle: JobHandler<P['Type'], Res['Type'], E, R, Store>,
   { captureLogs = false }: Pick<JobWorkerOptions, 'captureLogs'>,
   queueName: string,
   record: JobRecord,
@@ -431,9 +450,10 @@ function processInSandbox<
       }
       waiting.add(line);
     };
-    const context: JobContext<P['Type']> = {
+    const context: JobContext<P['Type'], Store> = {
       id: record.id,
       queue: queueName,
+      store: queue.store,
       payload: payload.value,
       attempt: record.attemptsMade + 1,
       maxAttempts: record.options.attempts,

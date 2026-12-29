@@ -143,6 +143,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 
 ### Fixed
 
+- NestJS 12.8 changed the order in which modules start and stop: workers started before the app had, and stopped after what their jobs use.
+  They start last and stop first again.
 - On Redis, each idle worker held a pooled connection. From the eleventh on, workers never heard of their jobs. They now share
   four at most, and poll, with a warning, if the client has none left.
 - A settlement whose answer was lost counted as a lost lock if the job was deleted when it ended. It was missing from the

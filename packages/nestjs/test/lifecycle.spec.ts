@@ -1,6 +1,6 @@
 import { NodeRedis } from '@effect/platform-node';
 import { afterEach, describe, expect, it, vi } from '@effect/vitest';
-import { Global, Injectable } from '@nestjs/common';
+import { Global, Inject, Injectable } from '@nestjs/common';
 import type { INestApplicationContext } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
@@ -8,9 +8,18 @@ import { Effect, Layer, Schema } from 'effect';
 import { JobQueue, JobType, MemoryBackend, QueueBackend } from 'effect-queue';
 import type { QueueEvent } from 'effect-queue';
 import { RedisBackend } from 'effect-queue/redis';
+import { MemoryRelay } from 'effect-queue/relay';
 import { fileURLToPath } from 'node:url';
-import { EffectQueueModule, InjectQueue, OnQueueEvent, Processor, QueueHealthService } from '../src/index.ts';
-import type { JobProcessor, ProcessorJob, PromiseQueue } from '../src/index.ts';
+import {
+  EffectQueueModule,
+  InjectQueue,
+  InjectWorker,
+  OnQueueEvent,
+  Processor,
+  QueueHealthService,
+} from '../src/index.ts';
+import type { JobProcessor, ProcessorJob, PromiseQueue, PromiseWorker } from '../src/index.ts';
+import { RelayModule, RelayService } from '../src/relay.ts';
 import type { WorkerSandbox } from '../src/worker-sandbox.type.ts';
 import {
   closeApps,
@@ -94,10 +103,31 @@ describe('the lifecycle of an app', () => {
         }),
       ),
     ).pipe(Layer.provide(MemoryBackend.layer));
-    const deep = makeModule({ imports: [EffectQueueModule.worker(first)], providers: [logging('leaf')] });
+    const worker = EffectQueueModule.worker(first);
+    const deep = makeModule({ imports: [worker], providers: [logging('leaf')] });
+    // Since 12.8 Nest puts the modules that a global one injects from before all others.
+    @Injectable()
+    class Operator {
+      constructor(
+        @InjectWorker(first) public readonly worker: PromiseWorker,
+        @InjectQueue(first) public readonly queue: PromiseQueue<typeof first>,
+        @Inject(QueueHealthService) public readonly health: QueueHealthService,
+        @Inject(RelayService) public readonly relay: RelayService,
+      ) {}
+    }
+    const everywhere = makeModule({
+      imports: [worker, EffectQueueModule.forFeature([first])],
+      providers: [Operator, logging('global')],
+    });
+    Global()(everywhere);
     const app: INestApplicationContext = await startApp(
       {
-        imports: [makeModule({ imports: [deep] }), EffectQueueModule.worker(second)],
+        imports: [
+          everywhere,
+          RelayModule.forRoot({ store: MemoryRelay.layer }),
+          makeModule({ imports: [deep] }),
+          EffectQueueModule.worker(second),
+        ],
         providers: [TaskProcessor, logging('root')],
       },
       watching,
@@ -105,14 +135,17 @@ describe('the lifecycle of an app', () => {
     await vi.waitFor(() => expect(seen.size).toBe(2));
     await app.close();
     expect(log).toEqual([
+      'global ready',
       'leaf ready',
       'root ready',
+      'global started',
       'leaf started',
       'root started',
       'worker claims',
       'worker claims',
       'root closed, workers stopped and stopped',
       'leaf closed, workers stopped and stopped',
+      'global closed, workers stopped and stopped',
     ]);
   });
 

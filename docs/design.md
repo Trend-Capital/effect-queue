@@ -573,8 +573,11 @@ do cannot wait for each other.
 - **One module of the NestJS adapter starts and stops everything that a Nest app does with its queues.** Nest starts
   modules by their distance from the root, the furthest first, and destroys them the other way round and one after
   another. So by default the services of the root module are destroyed while jobs still use them, and one worker claims
-  jobs while the app waits for another. `QueueLifecycleModule` is given distance 0: it starts last and stops first, with
-  all workers at once. It checks every worker before it starts any. The connections are in a module of their own, which
+  jobs while the app waits for another. `QueueHooksModule` is given distance 0: it starts last and stops first, with
+  all workers at once. Since 12.8 Nest puts global modules before all others, and with them every module that they inject
+  from. So nothing injects from this one, and what others need of the workers is in `QueueRuntimeModule`. Nest promises no
+  place that is before the root module's own hooks, so this leans on `distance`, which is not documented. The package
+  check runs an app that is told to stop during a job on Nest 11.0.0, 12.7.6 and the newest. It checks every worker before it starts any. The connections are in a module of their own, which
   is given the greatest distance, so Nest destroys it last, after the global modules too. Workers start paused and go on
   once all are there: if one cannot start, the app does not, and no job has been done. Streams end between the workers
   and the server, since the server waits for the responses that they feed.

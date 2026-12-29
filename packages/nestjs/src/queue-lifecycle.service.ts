@@ -1,5 +1,4 @@
 import { Logger } from '@nestjs/common';
-import type { OnApplicationBootstrap, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Cause, Effect, Stream } from 'effect';
 import type { Scope } from 'effect';
 import type { JobWorker, JobWorkerState } from 'effect-queue';
@@ -41,11 +40,8 @@ type Listening = Effect.Effect<unknown, unknown, unknown>;
 
 type RunningWorker = { readonly worker: JobWorker.JobWorker; readonly close: () => Promise<void> };
 
-/**
- * Starts what the app does with its queues after everything else, and stops it first. Its module is given distance 0 for that,
- * see `QueueLifecycleModule`.
- */
-export class QueueLifecycle implements OnModuleInit, OnApplicationBootstrap, OnModuleDestroy {
+/** Starts and stops what the app does with its queues, when `QueueHooks` says so. */
+export class QueueLifecycle {
   private readonly logger = new Logger('EffectQueue');
   private readonly workers: Array<ManagedWorker> = [];
   private readonly running = new Map<ManagedWorker, RunningWorker>();
@@ -78,7 +74,7 @@ export class QueueLifecycle implements OnModuleInit, OnApplicationBootstrap, OnM
    * Rejects, which stops the app from starting, if a worker is misconfigured. That is before any worker starts, and
    * disconnects from the stores: `NestFactory.createApplicationContext` leaves its caller no app to close.
    */
-  public async onModuleInit(): Promise<void> {
+  public async prepare(): Promise<void> {
     if (this.servesSandbox) {
       return;
     }
@@ -93,22 +89,22 @@ export class QueueLifecycle implements OnModuleInit, OnApplicationBootstrap, OnM
   }
 
   /** Rejects, with nothing left running, if a sandbox does not start. */
-  public async onApplicationBootstrap(): Promise<void> {
+  public async start(): Promise<void> {
     if (this.servesSandbox) {
       return;
     }
-    this.starting = this.start();
+    this.starting = this.startAll();
     await this.starting;
   }
 
-  private async start(): Promise<void> {
+  private async startAll(): Promise<void> {
     try {
       // First, so that they hear of the jobs that the workers find.
       await this.startListeners();
       await this.startWorkers();
       this.tellOfIdleProcessors();
     } catch (error) {
-      await this.stop();
+      await this.stopAll();
       await this.runtime.close();
       throw error;
     }
@@ -118,14 +114,14 @@ export class QueueLifecycle implements OnModuleInit, OnApplicationBootstrap, OnM
    * Stops every worker of the app at once, and waits up to their `shutdownTimeout` for the jobs in progress. Nest
    * destroys one module at a time, so stopping each with its own would leave the others claiming jobs meanwhile.
    */
-  public async onModuleDestroy(): Promise<void> {
+  public async stop(): Promise<void> {
     this.isStopping = true;
     // Whatever is being connected or started is there to be stopped once this is done.
     await Promise.allSettled([this.starting]);
-    await this.stop();
+    await this.stopAll();
   }
 
-  private async stop(): Promise<void> {
+  private async stopAll(): Promise<void> {
     // Nest 11 calls this again for a second `close()`.
     this.stopping ??= (async () => {
       await Promise.all([...this.running.values()].map(async ({ close }) => await close()));

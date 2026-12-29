@@ -165,6 +165,15 @@ async function runSignalled(command: ReadonlyArray<string>, extra: Record<string
   }
 }
 
+/** What `nest-signal` says. */
+const STOPPED_IN_ORDER = [
+  'job done',
+  'module destroyed',
+  'global module destroyed, worker stopped',
+  'SIGTERM, 1 job completed',
+  '',
+].join('\n');
+
 /** Runs every program of the consumer on one runtime and one store. */
 async function runPrograms(project: string, runtime: 'node' | 'bun', store: string) {
   const program = (name: string) => [runtime, path.join(project, `build/${name}.js`)];
@@ -190,12 +199,34 @@ async function runPrograms(project: string, runtime: 'node' | 'bun', store: stri
   };
   await Promise.all([
     queue(),
-    runSignalled(program('nest-signal'), on('nest-signal'), 'job done\nmodule destroyed\nSIGTERM, 1 job completed\n'),
+    runSignalled(program('nest-signal'), on('nest-signal'), STOPPED_IN_ORDER),
     ...['sandbox', 'workflow', 'nest', 'nest-server', 'dashboard'].map(
       async (name) => await run(project, program(name), on(name)),
     ),
   ]);
   say(`  ${runtime} on ${store}: producer and worker, sandbox, workflow, dashboard, NestJS with Express and Fastify`);
+}
+
+/**
+ * Runs the NestJS programs on older versions of Nest, which have other orders for the hooks of modules: before 12.8 it is only the
+ * distance from the root that counts.
+ */
+async function runOlderNests(project: string) {
+  for (const version of ['12.7.6', '11.0.0']) {
+    // The very first of Nest's platforms for 11 asks for Nest 10.
+    const companions = ['platform-express', 'platform-fastify', 'testing', 'terminus'].map(
+      (name) => `@nestjs/${name}@${version.startsWith('11.') ? '^11.0.0' : name === 'terminus' ? '^12.0.0' : version}`,
+    );
+    const wanted = [`@nestjs/common@${version}`, `@nestjs/core@${version}`, ...companions];
+    await run(project, ['npm', 'install', '--ignore-scripts', '--no-audit', '--no-fund', ...wanted]);
+    const on = (name: string) => ({ STORE: 'redis', RUN: `${name}-${crypto.randomUUID()}` });
+    const program = (name: string) => ['node', path.join(project, `build/${name}.js`)];
+    await Promise.all([
+      runSignalled(program('nest-signal'), on('nest-signal'), STOPPED_IN_ORDER),
+      ...['nest', 'nest-server'].map(async (name) => await run(project, program(name), on(name))),
+    ]);
+    say(`  node on redis: NestJS ${await versionIn(project, '@nestjs/core')} with Express and Fastify`);
+  }
 }
 
 /** Runs the conformance suite that the package has for the authors of backends, on the test runner of the runtime. */
@@ -304,6 +335,11 @@ async function copiesOf(project: string, name: string) {
   return copies;
 }
 
+async function versionIn(project: string, name: string): Promise<string> {
+  const manifest = Bun.file(path.join(project, 'node_modules', name, 'package.json'));
+  return ((await manifest.json()) as { version: string }).version;
+}
+
 async function check(project: string, runtime: 'node' | 'bun') {
   const manifest = await consumerManifest();
   await fs.cp(path.join(ROOT, 'consumer/src'), path.join(project, 'src'), { recursive: true });
@@ -322,11 +358,9 @@ async function check(project: string, runtime: 'node' | 'bun') {
       ? ['npm', 'install', '--ignore-scripts', '--no-audit', '--no-fund']
       : ['bun', 'install', '--ignore-scripts'],
   );
-  const versionOf = async (name: string) =>
-    ((await Bun.file(path.join(project, 'node_modules', name, 'package.json')).json()) as { version: string }).version;
   const installed = ['effect', ...(hasPostgres ? ['@effect/sql-pg'] : []), '@nestjs/core', 'typescript'];
   const version = (await run(project, [runtime, '--version'])).trim();
-  const versions = await Promise.all(installed.map(async (name) => `${name} ${await versionOf(name)}`));
+  const versions = await Promise.all(installed.map(async (name) => `${name} ${await versionIn(project, name)}`));
   say(`${runtime} ${version}: ${versions.join(', ')}`);
   for (const name of ['effect', 'effect-queue']) {
     const copies = await copiesOf(project, name);
@@ -345,6 +379,9 @@ async function check(project: string, runtime: 'node' | 'bun') {
     await checkParts(project);
     for (const { manifest } of packages) {
       await checkFiles(project, manifest.name);
+    }
+    if (!isLowest) {
+      await runOlderNests(project);
     }
   }
 }

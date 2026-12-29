@@ -1,8 +1,8 @@
 // A NestJS app that is told to stop while it does a job, by the job itself: it has to finish that first.
 import 'reflect-metadata';
-import { EffectQueueModule, getQueueToken, InjectQueue, Processor } from '@effect-queue/nestjs';
-import type { JobProcessor, PromiseQueue } from '@effect-queue/nestjs';
-import { Injectable, Module } from '@nestjs/common';
+import { EffectQueueModule, getQueueToken, InjectQueue, InjectWorker, Processor } from '@effect-queue/nestjs';
+import type { JobProcessor, PromiseQueue, PromiseWorker } from '@effect-queue/nestjs';
+import { Global, Injectable, Module } from '@nestjs/common';
 import type { OnModuleDestroy } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { Schema } from 'effect';
@@ -30,6 +30,23 @@ class StopProcessor implements JobProcessor<typeof Stop>, OnModuleDestroy {
   }
 }
 
+// A global module that injects something of the queue, which changes the order that Nest has for its modules.
+const WorkModule = EffectQueueModule.worker(Work);
+
+@Injectable()
+class Operator implements OnModuleDestroy {
+  constructor(@InjectWorker(Work) private readonly worker: PromiseWorker) {}
+
+  public async onModuleDestroy(): Promise<void> {
+    const { status } = await this.worker.state();
+    say(`global module destroyed, worker ${status}`);
+  }
+}
+
+@Global()
+@Module({ imports: [WorkModule], providers: [Operator] })
+class OperatorModule {}
+
 @Injectable()
 class Farewell {
   constructor(@InjectQueue(Work) private readonly queue: PromiseQueue<typeof Work>) {}
@@ -46,7 +63,8 @@ class Farewell {
   imports: [
     EffectQueueModule.forRoot({ backend: Store }),
     EffectQueueModule.forFeature([Work]),
-    EffectQueueModule.worker(Work),
+    WorkModule,
+    OperatorModule,
   ],
   providers: [StopProcessor, Farewell],
 })

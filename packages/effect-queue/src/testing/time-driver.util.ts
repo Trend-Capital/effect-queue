@@ -27,9 +27,13 @@ export function makeTimeDriver(clock: TestClock.TestClock, watch: FiberWatch, st
   const settle = (isBounded: () => boolean) =>
     Effect.gen(function* () {
       let waited = 0;
+      let resumptions: number | undefined;
       for (let turns = 0; ; turns++) {
         yield* Effect.yieldNow;
-        if (watch.isBusy()) {
+        const before = resumptions;
+        resumptions = watch.resumptions();
+        // What wakes a fiber can be a task of the scheduler, which no fiber shows. It has run after one more turn.
+        if (watch.isBusy() || resumptions !== before) {
           if (turns > EAGER_TURNS) {
             yield* pauseFor(0);
           }

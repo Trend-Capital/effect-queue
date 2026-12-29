@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it, vi } from '@effect/vitest';
 import { Injectable } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { Effect, Layer, Schema } from 'effect';
-import { JobQueue, JobType, QueueBackend, QueueStore } from 'effect-queue';
-import { EffectQueueModule, InjectQueue, Processor } from '../src/index.ts';
+import { JobFlow, JobQueue, JobType, QueueBackend, QueueStore } from 'effect-queue';
+import { EffectQueueModule, FlowService, InjectQueue, Processor } from '../src/index.ts';
 import type { EffectQueueOptions, JobProcessor, ProcessorJob, PromiseQueue } from '../src/index.ts';
 import { getTestQueues, makeTestJob, useTestStore } from '../src/testing.ts';
 import { closeApps, closeLater, makeModule, queueOf } from './support/nest-app.util.ts';
@@ -56,6 +56,7 @@ const AppModule = makeModule({
   imports: [
     EffectQueueModule.forRootAsync({ useFactory: connect }),
     EffectQueueModule.forRootAsync({ store: Emails, useFactory: connect }),
+    EffectQueueModule.link(Emails),
     EffectQueueModule.forFeature([Work, Mail]),
     EffectQueueModule.worker(Work),
     EffectQueueModule.worker(Mail),
@@ -107,6 +108,15 @@ describe('useTestStore', () => {
     expect((await queues.ended(Mail))[0]).toMatchObject({ attemptsMade: 3, finishedAt: 3 * 86_400_000 + 7_200_000 });
     const refused = queues.fastForward(async () => await Promise.reject(new Error('no')));
     await expect(refused).rejects.toThrow('no');
+  });
+
+  it('runs a flow over two stores that the app links', async () => {
+    const { app, queues } = await start();
+    const children = [JobFlow.job(Mail.producer(Welcome), { to: 'ada' })];
+    await app.get(FlowService).dispatch(JobFlow.job(Work.producer(Report), new Date(0), { children }));
+    await queues.awaitIdle();
+    expect(await queues.ended(Mail)).toMatchObject([{ result: 'sent to ada' }]);
+    expect(await queues.ended(Work)).toMatchObject([{ state: 'completed' }]);
   });
 
   it('has the store fail', async () => {

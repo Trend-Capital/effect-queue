@@ -19,9 +19,17 @@ export function makeFiberWatch() {
   const drivers = new Set<AnyFiber>();
   /** Those that wait for something outside the program, which has taken too long already. */
   const overdue = new Set<AnyFiber>();
+  let resumptions = 0;
+
+  const noteResumption = (fiber: AnyFiber) => {
+    if (!drivers.has(fiber)) {
+      resumptions += 1;
+    }
+  };
 
   const supervisor: Supervisor.Supervisor = {
     onStart: (fiber) => {
+      noteResumption(fiber);
       runnable.add(fiber);
     },
     onEnd: (fiber) => {
@@ -34,6 +42,7 @@ export function makeFiberWatch() {
     onUnblock: (fiber) => {
       blocked.delete(fiber);
       overdue.delete(fiber);
+      noteResumption(fiber);
       runnable.add(fiber);
     },
   };
@@ -44,6 +53,9 @@ export function makeFiberWatch() {
   return {
     supervisor,
     drivers,
+
+    /** How often a fiber has started or gone on. As long as that changes, the program is not idle. */
+    resumptions: (): number => resumptions,
 
     /** Whether any fiber can still get on without the clock. */
     isBusy: (): boolean => {

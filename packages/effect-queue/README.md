@@ -315,6 +315,7 @@ yield* step.pipe(Effect.tapError(Effect.logError), Effect.retry(Schedule.spaced(
 | `startPaused`                      | `false`  | claim nothing until `resume`                                                                                |
 | `timeout`                          | none     | longest that an attempt may run                                                                             |
 | `backoff`                          |          | see [Custom retry delays](#custom-retry-delays)                                                             |
+| `onSettled`                        |          | called with the job, its new state and the cause of a failure after each run, for logs and alerts           |
 | `limiter`                          | none     | `{ max, duration }`: claims per window, across the queue's workers                                          |
 | `maxAttemptsStarted`               | none     | fail a job that was started more often, also if it never failed: releases and stalls count here             |
 | `removeOnComplete`, `removeOnFail` | by job   | what to keep, for jobs whose dispatch and definition do not say (or say the library's [default](#defaults)) |
@@ -566,7 +567,7 @@ program.pipe(
 - A store is known by its name: call it the same in every program that uses it.
 - A handler that is typed on its own names the store of its job, for `runChildren`:
   `(job: JobContext<Email, typeof Emails.Identifier>) => …`.
-- `QueueWorkflowEngine` and `@effect-queue/nestjs` use the default store. So does `QueueMonitor`, unless you provide it
+- `QueueWorkflowEngine` uses the default store. So does `QueueMonitor`, unless you provide it
   another: `QueueMonitor.overviews().pipe(Effect.provideServiceEffect(QueueBackend, Emails))`.
 - The jobs of a flow have to be in one store. One that mixes them is refused with `InvalidJobOptionsError`.
 

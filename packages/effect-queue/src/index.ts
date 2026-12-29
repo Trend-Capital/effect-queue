@@ -35,6 +35,7 @@ export type {
   GroupJobContext,
   GroupJobLease,
   JobContext,
+  JobGroupWorkerOptions,
   JobHandler,
   JobLease,
   JobWorkerOptions,

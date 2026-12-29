@@ -1,115 +1,174 @@
+import type { DynamicModule, FactoryProvider, InjectionToken, ModuleMetadata, Provider, Type } from '@nestjs/common';
 import { Module } from '@nestjs/common';
-import type { DynamicModule, FactoryProvider, ModuleMetadata, Provider } from '@nestjs/common';
-import { ModuleRef, ModulesContainer } from '@nestjs/core';
 import type { Layer } from 'effect';
+import { QueueStore } from 'effect-queue';
 import type { JobQueueGroup, QueueBackend } from 'effect-queue';
-import { FlowService } from './flow.service.ts';
 import type { AnyJobType } from './job-processor.type.ts';
-import { MonitorService } from './monitor.service.ts';
-import { getQueueToken, makePromiseQueue } from './promise-queue.service.ts';
-import { getWorkerToken } from './promise-worker.service.ts';
+import { makePromiseQueue } from './promise-queue.service.ts';
+import { ProviderLookup } from './provider-lookup.service.ts';
+import { EffectQueueCoreModule } from './queue-core.module.ts';
+import { QueueLifecycle } from './queue-lifecycle.service.ts';
 import { QueueRuntime } from './queue-runtime.service.ts';
 import { QueueWorker } from './queue-worker.service.ts';
-import type { QueueWorkerConfig } from './queue-worker.service.ts';
+import type { QueueWorkerConfig, SharedWorkerOptions } from './queue-worker.service.ts';
+import { describeStore, getOptionsToken, getQueueToken, getWorkerToken, storeNameOf } from './token.util.ts';
+import type { QueueReference } from './token.util.ts';
 
 export type EffectQueueOptions = {
-  /** Where jobs are stored: `RedisBackend`, `PostgresBackend` or, for tests, `MemoryBackend`, with its client. */
+  /**
+   * Where jobs are kept: `redis({ url })` from `@effect-queue/nestjs/redis`, `postgres({ url })` from
+   * `@effect-queue/nestjs/postgres`, or any `QueueBackend` layer with its client.
+   */
   readonly backend: Layer.Layer<QueueBackend, unknown>;
+  /** Options for every worker of this app on the store. Those of a worker win over them, one by one. */
+  readonly defaultWorkerOptions?: SharedWorkerOptions | undefined;
 };
 
-export type EffectQueueAsyncOptions = Pick<ModuleMetadata, 'imports'> & {
+type StoreOption = {
+  /** For an app that keeps queues in several stores: the one that this is, made with `QueueStore.named`. */
+  readonly store?: QueueStore.QueueStore<unknown> | undefined;
+};
+
+type Factory<Value> = Pick<ModuleMetadata, 'imports'> & {
   readonly inject?: FactoryProvider['inject'];
   // The arguments are whatever `inject` lists, which Nest's own types do not relate either.
   // oxlint-disable-next-line typescript/no-explicit-any
-  readonly useFactory: (...args: Array<any>) => EffectQueueOptions | Promise<EffectQueueOptions>;
+  readonly useFactory: (...args: Array<any>) => Value | Promise<Value>;
 };
+
+/** An injectable class that makes the options of `forRootAsync`. */
+export type EffectQueueOptionsFactory = {
+  readonly createEffectQueueOptions: () => EffectQueueOptions | Promise<EffectQueueOptions>;
+};
+
+export type EffectQueueAsyncOptions = StoreOption &
+  (
+    | Factory<EffectQueueOptions>
+    | (Pick<ModuleMetadata, 'imports'> & {
+        /** Makes the options, as a provider of this module: it can inject what `imports` export. */
+        readonly useClass: Type<EffectQueueOptionsFactory>;
+      })
+    | (Pick<ModuleMetadata, 'imports'> & {
+        /** The same with a provider that `imports` export, or that is global. */
+        readonly useExisting: InjectionToken<EffectQueueOptionsFactory>;
+      })
+  );
+
+export type QueueWorkerAsyncConfig = Factory<QueueWorkerConfig & { readonly name?: never }> & {
+  /** What to call the worker, for its logs and `@InjectWorker(group, name)`. */
+  readonly name?: string | undefined;
+};
+
+/** A group of any job types whose schemas need no Effect services. */
+type AnyGroup = QueueReference & { readonly jobs: ReadonlyArray<AnyJobType> };
 
 /**
  * effect-queue in a Nest app. `forRoot` once, `forFeature` where a queue is dispatched to, and `worker` in the
  * processes that run jobs. The app connects to the store as it starts and fails to start if it cannot.
  */
 export class EffectQueueModule {
-  /** Connects the app to its store. Import it once, in the root module; it is global. */
-  public static forRoot(options: EffectQueueOptions): DynamicModule {
-    return EffectQueueModule.forRootAsync({ useFactory: () => options });
+  /** Connects the app to its store. Import it once for each store, in the root module; it is global. */
+  public static forRoot({ store, ...options }: EffectQueueOptions & StoreOption): DynamicModule {
+    return EffectQueueModule.forRootAsync({ store, useFactory: () => options });
   }
 
-  /** `forRoot` with options from a factory, for a backend configured by other providers. */
-  public static forRootAsync({ imports = [], inject = [], useFactory }: EffectQueueAsyncOptions): DynamicModule {
-    const runtime: Provider = {
-      provide: QueueRuntime,
-      inject,
-      useFactory: async (...args: ReadonlyArray<unknown>) =>
-        await QueueRuntime.make((await useFactory(...args)).backend),
-    };
-    const flows: Provider = {
-      provide: FlowService,
-      inject: [QueueRuntime],
-      useFactory: (queueRuntime: QueueRuntime) => new FlowService(queueRuntime),
-    };
-    const monitor: Provider = {
-      provide: MonitorService,
-      inject: [QueueRuntime],
-      useFactory: (queueRuntime: QueueRuntime) => new MonitorService(queueRuntime),
+  /** `forRoot` with options that other providers have a part in: from a factory, or from a class that makes them. */
+  public static forRootAsync(config: EffectQueueAsyncOptions): DynamicModule {
+    const { imports = [], store = QueueStore.storeOf({}) } = config;
+    const optionsToken = getOptionsToken(store);
+    const connection: Provider = {
+      provide: describeStore(storeNameOf({ store })),
+      inject: [QueueRuntime, optionsToken],
+      useFactory: async (runtime: QueueRuntime, options: EffectQueueOptions) => {
+        await runtime.connect(store, options.backend);
+        return options;
+      },
     };
     return {
       module: EffectQueueModule,
       global: true,
-      imports,
-      providers: [runtime, flows, monitor],
-      exports: [QueueRuntime, FlowService, MonitorService],
+      imports: [...imports, EffectQueueCoreModule],
+      providers: [...optionProviders(optionsToken, config), connection],
+      exports: [connection.provide],
     };
   }
 
   /** Makes each group's `PromiseQueue` injectable with `@InjectQueue(group)` in the importing module. */
-  public static forFeature<Types extends ReadonlyArray<AnyJobType>>(groups: {
-    readonly [Index in keyof Types]: JobQueueGroup<Types[Index]>;
-  }): DynamicModule {
+  public static forFeature(groups: ReadonlyArray<AnyGroup>): DynamicModule {
     const providers = groups.map((group) => ({
       provide: getQueueToken(group),
-      inject: [QueueRuntime],
-      useFactory: (runtime: QueueRuntime) => makePromiseQueue(group, runtime),
+      // The connection is not used here: it is there once this is created.
+      inject: [QueueRuntime, describeStore(storeNameOf(group))],
+      useFactory: (runtime: QueueRuntime) =>
+        makePromiseQueue(group as JobQueueGroup<AnyJobType, string, string, unknown>, runtime),
     }));
-    return { module: EffectQueueModule, providers, exports: providers.map(({ provide }) => provide) };
+    return {
+      module: EffectQueueModule,
+      imports: [EffectQueueCoreModule],
+      providers,
+      exports: providers.map(({ provide }) => provide),
+    };
   }
 
   /**
-   * Runs a worker for `group` in this app. It starts once every module is initialised. When the app closes its workers
-   * are the first thing to stop: they claim no more and wait up to `shutdownTimeout` (30 s) for the jobs in progress.
-   * For that to happen on a signal, call `app.enableShutdownHooks()`.
+   * Runs a worker for `group` in this app, with the `@Processor` classes that its modules provide. It starts once every
+   * module is initialised. When the app closes its workers are the first thing to stop: they claim no more and wait up
+   * to `shutdownTimeout` (30 s) for the jobs in progress. For that to happen on a signal, call `app.enableShutdownHooks()`.
    *
-   * `@InjectWorker(group)` gives its `PromiseWorker`, to control it, in the importing module.
+   * `@InjectWorker(group)` gives its `PromiseWorker`, to control it, in the importing module. Of two workers for one group in an
+   * app, give one a `name`.
    */
-  public static worker<T extends AnyJobType>(group: JobQueueGroup<T>, config: QueueWorkerConfig): DynamicModule {
-    const token = Symbol(`EffectQueueWorker:${group.name}`);
+  public static worker(
+    group: AnyGroup,
+    { name, ...config }: QueueWorkerConfig & { readonly name?: string | undefined } = {},
+  ): DynamicModule {
+    return EffectQueueModule.workerAsync(group, { name, useFactory: () => config });
+  }
+
+  /** `worker` with options from a factory, such as a `concurrency` that comes from the configuration. */
+  public static workerAsync(
+    group: AnyGroup,
+    { imports = [], inject = [], name, useFactory }: QueueWorkerAsyncConfig,
+  ): DynamicModule {
+    const optionsToken = `${getWorkerToken(group, name)} options`;
+    const options: Provider = { provide: optionsToken, inject, useFactory };
     const worker: Provider = {
-      provide: token,
-      inject: [ModuleRef, QueueRuntime, ModulesContainer],
-      useFactory: (moduleRef: ModuleRef, runtime: QueueRuntime, modules: ModulesContainer) => {
-        startLastAndStopFirst(token, modules);
-        return new QueueWorker(group, config, moduleRef, runtime);
+      provide: getWorkerToken(group, name),
+      inject: [describeStore(storeNameOf(group)), optionsToken, QueueRuntime, ProviderLookup, QueueLifecycle],
+      useFactory: (
+        { defaultWorkerOptions }: EffectQueueOptions,
+        config: QueueWorkerConfig,
+        runtime: QueueRuntime,
+        providers: ProviderLookup,
+        lifecycle: QueueLifecycle,
+      ) => {
+        const host = { runtime, providers, lifecycle };
+        const merged = withDefaults(defaultWorkerOptions, config);
+        return new QueueWorker(group as JobQueueGroup<AnyJobType, never, never, unknown>, name, merged, host).handle;
       },
     };
-    const handle: Provider = {
-      provide: getWorkerToken(group, config.name),
-      inject: [token],
-      useFactory: (queueWorker: QueueWorker<T>) => queueWorker.handle,
+    return {
+      module: EffectQueueModule,
+      imports: [...imports, EffectQueueCoreModule],
+      providers: [options, worker],
+      exports: [worker.provide],
     };
-    return { module: EffectQueueModule, providers: [worker, handle], exports: [handle.provide] };
   }
 }
 
-/**
- * Nest destroys modules by their distance from the root module, the root itself first. A worker has to stop before
- * all of them, or a job in progress loses the database it is using. Distances are set before any provider is created
- * and read after, so this is the time to change one; the root's is 1.
- */
-function startLastAndStopFirst(token: symbol, modules: ModulesContainer): void {
-  for (const module of modules.values()) {
-    if (module.providers.has(token)) {
-      module.distance = 0;
-    }
+function optionProviders(provide: string, config: EffectQueueAsyncOptions): ReadonlyArray<Provider> {
+  if ('useFactory' in config) {
+    return [{ provide, inject: config.inject ?? [], useFactory: config.useFactory }];
   }
+  const useFactory = async (factory: EffectQueueOptionsFactory) => await factory.createEffectQueueOptions();
+  return 'useClass' in config
+    ? [config.useClass, { provide, inject: [config.useClass], useFactory }]
+    : [{ provide, inject: [config.useExisting], useFactory }];
+}
+
+/** `options` over `defaults`. An option that is there but undefined does not hide its default. */
+function withDefaults(defaults: SharedWorkerOptions | undefined, options: QueueWorkerConfig): QueueWorkerConfig {
+  return { ...defaults, ...Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined)) };
 }
 
 // Called rather than written as a decorator, so the source needs no decorator settings from whoever compiles it.

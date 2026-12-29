@@ -1,9 +1,9 @@
-import type { Duration, Effect, Stream } from 'effect';
+import type { Cause, Duration, Effect, Stream } from 'effect';
 import type { CancelOptions, CancelResult } from '../backend/contract/cancel.type.ts';
 import type { LockLostError, QueueBackend, QueueBackendError } from '../backend/queue-backend.service.ts';
 import type { QueueStore } from '../backend/queue-store.definition.ts';
 import type { Any as AnyJobType } from '../job/job-type.definition.ts';
-import type { JobRecord, JobScheduleReference, Retention } from '../job/job.type.ts';
+import type { JobRecord, JobScheduleReference, JobState, Retention } from '../job/job.type.ts';
 import type { SlotPool } from './slot.worker.ts';
 
 /** What a handler sees for the job it is processing. `Store` is where its queue is kept, see `QueueStore`. */
@@ -97,6 +97,15 @@ export type JobWorkerOptions<Payload = unknown> = {
    */
   readonly backoff?: ((job: SettledJobContext<Payload>, error: unknown) => Duration.Input | undefined) | undefined;
   /**
+   * Called after each run of the handler, once the store has its outcome. `state` is the one that it left the job in, so
+   * `waiting` or `delayed` for a job that is tried again, and `cause` is what the handler failed with, if it did. It is for logs
+   * and alerts: nothing waits for it, and what it throws is logged. It is not called for a run whose lock was lost, nor for a
+   * job that ends without a run: cancelled while it waits, stalled too often, or with a payload that does not decode.
+   */
+  readonly onSettled?:
+    | ((job: SettledJobContext<Payload>, state: JobState, cause: Cause.Cause<unknown> | undefined) => void)
+    | undefined;
+  /**
    * How each attempt's span relates to the span that dispatched the job. `'link'` (the
    * default) starts a new trace with a link back to the dispatcher, as OpenTelemetry recommends for messaging: a
    * delayed or retried job may run long after the request that dispatched it. `'parent'` continues the
@@ -177,6 +186,18 @@ export type JobWorker = {
 /** What a group's handler sees: the job, with its type's name. `record.data` is the group's stored form. */
 export type GroupJobContext<T extends AnyJobType, Store = QueueBackend> = JobContext<T['payload']['Type'], Store> & {
   readonly name: T['name'];
+};
+
+/** `JobWorkerOptions` for a group. Each of its handlers has a `backoff` of its own. */
+export type JobGroupWorkerOptions<T extends AnyJobType> = Omit<JobWorkerOptions, 'backoff' | 'onSettled'> & {
+  /** `JobWorkerOptions.onSettled`, for the jobs of every type. */
+  readonly onSettled?:
+    | ((
+        job: T extends AnyJobType ? Omit<GroupJobContext<T>, 'store'> : never,
+        state: JobState,
+        cause: Cause.Cause<unknown> | undefined,
+      ) => void)
+    | undefined;
 };
 
 export type GroupHandler<T extends AnyJobType, E, R, Store = QueueBackend> = {

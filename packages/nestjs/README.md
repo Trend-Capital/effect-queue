@@ -61,7 +61,25 @@ export class LeadService {
 }
 ```
 
-`forRoot({ backend })` takes the options directly. The app connects as it starts, and fails to start if it cannot.
+`forRoot({ backend })` takes the options directly. `forRootAsync` also takes a class that makes them, with `useClass` or
+`useExisting`: one with a method `createEffectQueueOptions`. The app connects as it starts, and fails to start if it cannot.
+Both are global: import one of them once, in the root module.
+
+### Several stores
+
+Import `forRoot` once for each store, and name the ones besides the default:
+
+```ts
+// The definition of the queue says where it is kept.
+export const Emails = QueueStore.named('emails');
+export const EmailQueue = JobQueue.group({ name: 'email', jobs: [EmailSend], store: Emails });
+
+EffectQueueModule.forRoot({ backend: jobs }),
+EffectQueueModule.forRoot({ store: Emails, backend: emails }), // forRootAsync takes `store` too
+```
+
+Everything else stays the same, as `forFeature`, `worker` and the decorators go by the store of their queue. `MonitorService` is
+about the default store, and `monitor.in(Emails)` about another.
 
 To get a job's result where it was dispatched, wait for it:
 
@@ -105,7 +123,7 @@ export class LeadProcessor implements JobProcessor<typeof LeadProcess> {
 }
 
 @Module({
-  imports: [EffectQueueModule.worker(Work, { processors: [LeadProcessor], around: JobLogger, concurrency: 6 })],
+  imports: [EffectQueueModule.worker(Work, { around: JobLogger, concurrency: 6 })],
   providers: [LeadProcessor, JobLogger],
 })
 export class WorkerModule {}
@@ -116,8 +134,10 @@ export class WorkerModule {}
   queue for a while, as when a provider answers 429.
 - `job.log('...')` adds a line to the job's log. It returns at once, and the job is settled once its last line is stored.
   `queue.getLogs(id)` reads the log, and `queue.getAttempts(id)` the runs that went wrong, each with its error and stack.
-- List every processor in `processors` **and** in some module's `providers`. The app does not start if a job type has no
-  processor, or if a processor is missing its decorator, not provided, or request-scoped.
+- The worker finds the processors of its job types among the providers of every module. The app does not start if a type has none,
+  or has two. For an app that has several on purpose, `processors: [LeadProcessor]` says which ones a worker uses.
+- A request-scoped processor, or one that injects something request-scoped, is made anew for each attempt. Injecting
+  `REQUEST` gives it the `ProcessorJob`, and `job.record.metadata` has what the dispatcher noted, such as a tenant.
 - `around` is an injectable class that wraps every job, for shared logging and the like:
 
   ```ts
@@ -136,7 +156,36 @@ export class WorkerModule {}
   }
   ```
 
-- The other worker options (`name`, `lockDuration`, `limiter`, `timeout`, ...) are those of `JobWorker`.
+- The other worker options (`name`, `lockDuration`, `limiter`, `timeout`, ...) are those of `JobWorker`. `defaultWorkerOptions` of
+  `forRoot` are for all workers of the app on that store, and those of a worker win over them, one by one.
+- `EffectQueueModule.workerAsync(Work, { imports, inject, useFactory })` takes the options from a factory, such as a `concurrency` from
+  the configuration.
+- To run workers in some processes only, import their module there, or with `ConditionalModule.registerWhen` of `@nestjs/config`.
+
+### Listen
+
+```ts
+@Processor(LeadProcess)
+export class LeadProcessor implements JobProcessor<typeof LeadProcess> {
+  // This worker, and the jobs of this type. In the class of `around`: all jobs of the worker.
+  @OnWorkerEvent('failed')
+  public onFailed(job: ProcessorJob<typeof LeadProcess>, error: unknown): void {
+    this.alerts.send(`lead ${job.payload.leadId} failed for good`, error);
+  }
+}
+
+@Injectable()
+export class Audit {
+  // Every worker of the queue, in any process. On any provider or controller.
+  @OnQueueEvent(Work, 'completed')
+  public async onCompleted({ jobId }: QueueEvent): Promise<void> { ... }
+}
+```
+
+`@OnWorkerEvent` knows `active`, `completed` (with the result), `retrying` and `failed` (with the error) and `cancelled`. It is called once
+the store has the outcome. `@OnQueueEvent` knows every event of a queue; each instance of the app gets each of them, one after another.
+Both are for logs, metrics and notices: an event is lost if no process is there to hear it. What must happen belongs in the
+processor or in a job of its own. What a method throws is logged.
 
 ### Control a running worker
 
@@ -257,6 +306,28 @@ export class MetricsController {
 
 The library's README lists the metrics and says what each number means.
 
+## Health
+
+`QueueHealthService` is injectable everywhere. `check()` asks every store for a sign of life and every worker of this app what it
+does, and does not reject. With `@nestjs/terminus`:
+
+```ts
+@Get('health')
+@HealthCheck()
+public async health() {
+  return await this.terminus.check([
+    async () => {
+      const { isHealthy, stores, workers } = await this.queues.check({ timeout: '2 seconds' });
+      const indicator = this.indicators.check('queues'); // HealthIndicatorService
+      return isHealthy ? indicator.up({ stores, workers }) : indicator.down({ stores, workers });
+    },
+  ]);
+}
+```
+
+A paused worker is healthy, and one that has stopped for good is not. Think twice before you use this for a liveness probe: a store that is
+down for a minute is no reason to restart every process that uses it. The workers go on by themselves once it is back.
+
 ## Shutdown
 
 Call `app.enableShutdownHooks()` for this to happen on a signal. The app's workers are the first thing to stop, all at
@@ -300,6 +371,8 @@ To replace a queue alone: `overrideProvider(getQueueToken(Work)).useValue(stub)`
 - `search` finds jobs by state, creation time and what the group indexes: `index` for metadata fields, `indexName` for
   the names of job types. Pass a page's `next` as the `cursor` of the next search. The library's README has the rules.
 - The library's own logs go to Nest's `Logger`, under the context `EffectQueue`.
+- For what has no promise here, `QueueRuntime` is injectable: `runtime.run(effect)` runs any Effect of the library with the stores
+  of the app.
 - Dispatches are not linked to spans made with OpenTelemetry outside Effect.
 - To keep jobs with the same subject from piling up, dispatch with `deduplication: { id, mode }`. The library's README
   describes the modes.

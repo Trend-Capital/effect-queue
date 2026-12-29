@@ -1,6 +1,6 @@
 import { NodeRedis } from '@effect/platform-node';
 import { afterEach, describe, expect, it, vi } from '@effect/vitest';
-import { Inject, Injectable, Logger, Module, Scope } from '@nestjs/common';
+import { Inject, Injectable, Logger, Module } from '@nestjs/common';
 import type { DynamicModule, OnModuleDestroy, OnModuleInit, Provider } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { Effect, Layer, Schema } from 'effect';
@@ -119,10 +119,12 @@ class JobLogger implements JobWrapper {
     try {
       return await next();
     } finally {
-      this.log.push(`around ${job.name} of ${job.queueName.slice(0, 5)}`);
+      this.log.push(`around ${job.name} of ${job.queue.slice(0, 5)}`);
     }
   }
 }
+
+type WorkerConfig = NonNullable<Parameters<typeof EffectQueueModule.worker>[1]>;
 
 type App = { readonly close: () => Promise<void> };
 const apps: Array<App> = [];
@@ -157,7 +159,7 @@ async function startApp(options: {
   return { app, log, queueOf: (work: Work) => app.get<PromiseQueue<Work>>(getQueueToken(work), { strict: false }) };
 }
 
-function workerOf(work: Work, options: Partial<Parameters<typeof EffectQueueModule.worker>[1]> = {}): DynamicModule {
+function workerOf(work: Work, options: WorkerConfig = {}): DynamicModule {
   return EffectQueueModule.worker(work, { processors: [LeadProcessor, ClickProcessor], ...FAST, ...options });
 }
 
@@ -175,7 +177,7 @@ function memoryWithClaim(change: (claim: ReturnType<Claim>) => ReturnType<Claim>
 
 for (const [backendName, backend] of Object.entries(BACKENDS)) {
   describe(`EffectQueueModule on ${backendName}`, () => {
-    async function start(options: Partial<Parameters<typeof EffectQueueModule.worker>[1]> = {}) {
+    async function start(options: WorkerConfig = {}) {
       const work = makeWork();
       const started = await startApp({
         backend,
@@ -494,7 +496,7 @@ for (const [backendName, backend] of Object.entries(BACKENDS)) {
       const { id } = await queue.dispatch(LeadProcess, { leadId: 1 });
       {
         await using lease = await queue.take();
-        expect(lease).toMatchObject({ id, name: 'lead-process', payload: { leadId: 1 }, queueName: work.name });
+        expect(lease).toMatchObject({ id, name: 'lead-process', payload: { leadId: 1 }, queue: work.name });
         await lease?.updateProgress('halfway');
         lease?.log('half of it');
       }
@@ -866,18 +868,16 @@ describe('EffectQueueModule', () => {
   });
 
   it('fails to start when the store cannot be reached', async () => {
-    const error = new QueueBackendError({ message: 'cannot connect', cause: new Error('no store') });
+    const error = new QueueBackendError({ message: 'no route', cause: new Error('no store') });
     const backend = Layer.effect(QueueBackend, Effect.fail(error));
-    await expect(startApp({ backend, imports: [] })).rejects.toBe(error);
+    await expect(startApp({ backend, imports: [] })).rejects.toMatchObject({
+      message: 'EffectQueueModule.forRoot() cannot connect: no route',
+      cause: error,
+    });
   });
 
   it('fails to start when the processors do not cover the job types, or cannot be used', async () => {
     const work = makeWork();
-    @Injectable({ scope: Scope.REQUEST })
-    @Processor(ClickCheck)
-    class PerRequest implements JobProcessor<typeof ClickCheck> {
-      public async process(): Promise<void> {}
-    }
     @Injectable()
     class Unmarked implements JobProcessor<typeof ClickCheck> {
       public async process(): Promise<void> {}
@@ -886,13 +886,12 @@ describe('EffectQueueModule', () => {
     class Unprovided implements JobProcessor<typeof ClickCheck> {
       public async process(): Promise<void> {}
     }
-    const starting = async (processors: Parameters<typeof EffectQueueModule.worker>[1]['processors']) =>
-      await startApp({ imports: [workerOf(work, { processors })], providers: [PerRequest, Unmarked] });
-    await expect(starting([LeadProcessor])).rejects.toThrow(/no handler for click-check/);
+    const starting = async (processors: WorkerConfig['processors']) =>
+      await startApp({ imports: [workerOf(work, { processors })], providers: [Unmarked] });
+    await expect(starting([LeadProcessor])).rejects.toThrow(/no processor for click-check/);
     await expect(starting([LeadProcessor, ClickProcessor, ClickProcessor])).rejects.toThrow(/second processor/);
     await expect(starting([LeadProcessor, Unmarked])).rejects.toThrow(/Unmarked has no @Processor/);
-    await expect(starting([LeadProcessor, Unprovided])).rejects.toThrow(/Unprovided must be a singleton provider/);
-    await expect(starting([LeadProcessor, PerRequest])).rejects.toThrow(/PerRequest must be a singleton provider/);
+    await expect(starting([LeadProcessor, Unprovided])).rejects.toThrow(/Unprovided is not in the `providers`/);
   });
 
   it('starts no worker and disconnects from the store when one of its workers is misconfigured', async () => {

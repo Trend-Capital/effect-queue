@@ -1,5 +1,5 @@
 import type { Duration, Schema } from 'effect';
-import type { GroupJobContext, JobType, JobWorkerOptions } from 'effect-queue';
+import type { GroupJobContext, JobType, JobWorkerOptions, QueueStore } from 'effect-queue';
 
 /** A schema that needs no Effect services to encode or decode: Nest code has nowhere to provide them. */
 type SelfContained = Schema.Constraint & { readonly DecodingServices: never; readonly EncodingServices: never };
@@ -12,8 +12,9 @@ export type AnyJobType = JobType.Any & {
 };
 
 /** What a processor sees: the job of type `T`, with promises where the library has Effects. */
-export type ProcessorJob<T extends AnyJobType> = Omit<GroupJobContext<T>, 'updateProgress' | 'log'> & {
-  readonly queueName: string;
+export type ProcessorJob<T extends AnyJobType> = Omit<GroupJobContext<T>, 'updateProgress' | 'log' | 'store'> & {
+  /** The store of its queue. Undefined means the default one. */
+  readonly store?: QueueStore.QueueStore<unknown> | undefined;
   /**
    * Aborted when the job is taken away from this run: the worker's `shutdownTimeout` or `timeout` ran out, its lock was
    * lost, or it was cancelled. Unless it was cancelled, the job is retried elsewhere, whether or not the promise ever
@@ -52,4 +53,5 @@ export type JobWrapper = {
   readonly around: <Result>(job: ProcessorJob<AnyJobType>, next: () => Promise<Result>) => Promise<Result>;
 };
 
-export type WorkerOptions = Omit<JobWorkerOptions, 'backoff'>;
+/** The options of `JobWorker`. A processor has a `backoff` of its own, and `@OnWorkerEvent` is for what `onSettled` tells. */
+export type WorkerOptions = Omit<JobWorkerOptions, 'backoff' | 'onSettled'>;

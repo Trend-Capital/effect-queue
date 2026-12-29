@@ -1,4 +1,4 @@
-import { Cause, Data, Duration, Effect, identity, Option } from 'effect';
+import { Cause, Data, Duration, Effect, Exit, identity, Option } from 'effect';
 import type { Schema } from 'effect';
 import type { LockLostError, QueueBackendError } from '../backend/queue-backend.service.ts';
 import { describeCause } from '../job/job-failure.util.ts';
@@ -10,7 +10,7 @@ import type { JobQueue } from '../queue/job-queue.definition.ts';
 import { capturingLogs, logOf, SkippedLines } from './history.worker.ts';
 import { annotateJobName } from './internal.worker.ts';
 import type { AttemptTimer, InFlight, WorkerInternals } from './internal.worker.ts';
-import type { JobContext, JobHandler, JobNaming } from './job-worker.type.ts';
+import type { JobContext, JobHandler, JobNaming, JobWorkerOptions } from './job-worker.type.ts';
 import { logUnsettled } from './settle.worker.ts';
 import type { Settlement } from './settle.worker.ts';
 
@@ -118,6 +118,7 @@ export function makeProcessJob<
   handler: JobHandler<P['Type'], Res['Type'], E, R, Store>,
   settlement: Settlement<P['Type'], Res['EncodingServices'] | Err['EncodingServices']>,
   naming: JobNaming<P['Type']> | undefined,
+  onSettled: JobWorkerOptions<P['Type']>['onSettled'],
 ): (
   job: InFlight,
 ) => Effect.Effect<void, never, R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']> {
@@ -155,7 +156,17 @@ export function makeProcessJob<
     return annotateJobName(job)(
       Effect.flatMap(Effect.exit(restore(attempt)), (exit) => {
         metricsOf(job.name).ran(currentTimeMillis() - startedAt);
-        return job.isLockLost ? Effect.void : settlement.settle(job, exit, context);
+        if (job.isLockLost) {
+          return Effect.void;
+        }
+        const settled = settlement.settle(job, exit, context);
+        return onSettled === undefined
+          ? settled
+          : Effect.tap(settled, (state) =>
+              Effect.sync(() => onSettled(context, state, Exit.isFailure(exit) ? exit.cause : undefined)).pipe(
+                Effect.catchDefect((defect) => Effect.logError('The onSettled function threw', defect)),
+              ),
+            );
       }),
     );
   };

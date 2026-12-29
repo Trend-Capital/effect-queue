@@ -22,6 +22,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - `retryJob` answers with a word (`'retried'`, `'unfinished'`, `'failed-by-child'`, `'not-found'`) and no longer with a
   boolean. `if (yield* queue.retryJob(id))` is now always true.
 - `retryJob` also takes completed and cancelled jobs, which it used to leave alone.
+- NestJS: a `ProcessorJob` has the name of its queue in `queue`, as every other job has, and no longer in `queueName`. The tokens that
+  `getQueueToken` returns are other strings.
 - There is a new job state and event, `cancelled`. `getCounts` includes it, and a `switch` over all states needs a case for it.
 - Sandboxes: build the entry files together with the worker, because the two no longer speak Effect RPC. `Sandbox.serve` takes no
   options: set `captureLogs` on the worker. `killAfter` replaces Effect's `Worker.CloseTimeout`. The layer fails if its
@@ -82,6 +84,10 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   them (`minSize`) and lets them go (`idleTimeout`). `SandboxPool` says what it is doing.
 - **Worker options** `name`, `startPaused`, `maxAttemptsStarted`, `removeOnComplete` and `removeOnFail`.
 - **NestJS**: `@InjectWorker` for the worker's handle, and `queue.take` for jobs by hand.
+- **NestJS**, more of it: several stores in one app (`forRoot({ store })`), `useClass` and `useExisting` for `forRootAsync`, `workerAsync`,
+  `defaultWorkerOptions`, processors that the worker finds by itself, one per job if they are request-scoped, `@OnWorkerEvent` and
+  `@OnQueueEvent`, `QueueHealthService` for `@nestjs/terminus`, and errors that say what to import.
+- **`onSettled`**, an option of workers: called after each run with the state that the job was left in.
 - **Tests of your own code**, `effect-queue/testing`: `TestQueue` is a store with a clock that the test moves. It lists what was
   dispatched, runs the jobs through the real handler until none is left, with every delay and retry passing at once, and makes
   the store fail. For any test runner, and with workflows and NestJS too.

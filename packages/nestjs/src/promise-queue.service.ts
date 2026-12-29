@@ -28,7 +28,6 @@ import type {
   MinuteCounts,
   PriorityCount,
   PromoteResult,
-  QueueBackend,
   QueueEvent,
   QueueLimits,
   QueueOverview,
@@ -46,6 +45,8 @@ import type { AnyJobType } from './job-processor.type.ts';
 import { takeJob } from './promise-lease.service.ts';
 import type { PromiseLease } from './promise-lease.service.ts';
 import type { QueueRuntime } from './queue-runtime.service.ts';
+import { getQueueToken } from './token.util.ts';
+import type { QueueReference } from './token.util.ts';
 
 type WithSignal = { readonly signal?: AbortSignal | undefined };
 
@@ -216,11 +217,11 @@ export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>,
   readonly obliterate: () => Promise<void>;
 };
 
-export function makePromiseQueue<T extends AnyJobType, Field extends string, Name extends string>(
-  group: JobQueueGroup<T, Field, Name>,
+export function makePromiseQueue<T extends AnyJobType, Field extends string, Name extends string, Store>(
+  group: JobQueueGroup<T, Field, Name, Store>,
   runtime: QueueRuntime,
-): PromiseQueue<JobQueueGroup<T, Field, Name>, T> {
-  const run = async <A, E>(effect: Effect.Effect<A, E, QueueBackend>, signal?: AbortSignal) =>
+): PromiseQueue<JobQueueGroup<T, Field, Name, Store>, T> {
+  const run = async <A, E>(effect: Effect.Effect<A, E, Store>, signal?: AbortSignal) =>
     await runtime.run(effect, signal);
   return {
     name: group.name,
@@ -281,12 +282,7 @@ export function makePromiseQueue<T extends AnyJobType, Field extends string, Nam
   };
 }
 
-/** The injection token of a group's `PromiseQueue`, to override it in a test. */
-export function getQueueToken(group: { readonly name: string }): string {
-  return `EffectQueue:${group.name}`;
-}
-
 /** Injects the `PromiseQueue` of a group registered with `EffectQueueModule.forFeature`. */
-export function InjectQueue(group: { readonly name: string }): ParameterDecorator & PropertyDecorator {
+export function InjectQueue(group: QueueReference): ParameterDecorator & PropertyDecorator {
   return Inject(getQueueToken(group));
 }

@@ -1,6 +1,8 @@
 import { Inject } from '@nestjs/common';
 import type { ActiveJob, CancelOptions, CancelResult, JobWorker, JobWorkerState } from 'effect-queue';
 import type { QueueRuntime } from './queue-runtime.service.ts';
+import { getWorkerToken } from './token.util.ts';
+import type { QueueReference } from './token.util.ts';
 
 /**
  * A worker of this app, to look at it and control it while it runs. It starts once the app has: calls before that are
@@ -48,12 +50,7 @@ export function makePromiseWorker(
   };
 }
 
-/** The injection token of a worker's `PromiseWorker`. `name` is that of its options. */
-export function getWorkerToken(group: { readonly name: string }, name?: string): string {
-  return name === undefined ? `EffectQueueWorker:${group.name}` : `EffectQueueWorker:${group.name}:${name}`;
-}
-
 /** Injects the `PromiseWorker` of a worker that the module imports, or one of its imports exports. */
-export function InjectWorker(group: { readonly name: string }, name?: string): ParameterDecorator & PropertyDecorator {
+export function InjectWorker(group: QueueReference, name?: string): ParameterDecorator & PropertyDecorator {
   return Inject(getWorkerToken(group, name));
 }

@@ -506,9 +506,21 @@ do cannot wait for each other.
   other conditions outside that lookup: inside it, a table without statistics made Postgres read every job of the state
   for each candidate (1.3 s instead of 2 ms).
 - **Adapters are packages of their own.** The repository is a workspace, so the library keeps `effect` as its only
-  dependency and `@effect-queue/nestjs` brings Nest. In a Nest app the worker's module is given distance 0, so that Nest
-  stops it before every other module: by default the root module's services are destroyed while jobs still use them.
-  Nest destroys modules one after another, so the first worker to stop stops them all.
+  dependency and `@effect-queue/nestjs` brings Nest.
+- **One module of the NestJS adapter starts and stops everything that a Nest app does with its queues.** Nest starts modules by
+  their distance from the root, the furthest first, and destroys them the other way round and one after another. So by default
+  the services of the root module are destroyed while jobs still use them, and one worker claims jobs while the app waits
+  for another. `QueueLifecycleModule` is given distance 0: it starts last and stops first, with all workers at once. It checks
+  every worker before it starts any. The connections are in a module of their own, which is global, and Nest destroys those
+  last.
+- **The NestJS adapter finds processors by the job type in their decorator**, over all modules of the app, as `@nestjs/bullmq` does,
+  rather than by a list in the worker's options. A list had to name every class twice, and the check that every job type has exactly one
+  processor needs no list. `processors` remains, to choose between two.
+- **Injection tokens in the adapter are sentences**, `EffectQueueModule.forFeature([work])`, because Nest puts the token that it cannot find into
+  its error. So the message says what to import. The connection of a store is a provider like any other, on which its queues and
+  workers depend: that gives the order in which they start, and the error for a store that nobody connected.
+- **`@OnWorkerEvent` is told by `onSettled` of the worker, not by the wrapper around the processor.** Around the processor, `completed`
+  would come before the store has it, and nothing there knows whether a failure is retried.
 - **A worker puts back a job type it does not know**, instead of failing it like any payload it cannot decode. In a
   rolling deploy, new producers and old workers run side by side.
 - **Single ready set ordered by `priority * 2^32 + sequence`.** Lower priority values run first; equal priorities are

@@ -21,17 +21,24 @@ import type { QueueRuntime } from './queue-runtime.service.ts';
 /** A flow job whose schemas need no Effect services. */
 type SelfContainedFlow = JobFlow.JobFlow<never, unknown, unknown, never>;
 
-/** `JobFlow` with promises. `EffectQueueModule.forRoot` makes it injectable everywhere. */
+/** A flow in any store. */
+type AnyFlow = JobFlow.JobFlow<never, unknown, unknown, unknown, unknown>;
+
+/** `JobFlow` with promises. `EffectQueueModule` makes it injectable everywhere. */
 export class FlowService {
   constructor(private readonly runtime: QueueRuntime) {}
 
   /** Adds every job of a flow made with `JobFlow.job(Work.producer(LeadProcess), ...)`, or none of them. */
-  public async dispatch(flow: JobFlow.JobFlow): Promise<AddResult> {
+  public async dispatch(flow: AnyFlow): Promise<AddResult> {
+    this.runtime.requireStore(flow.store);
     return await this.runtime.run(JobFlow.dispatch(flow));
   }
 
   /** Adds many flows, all of them or none. */
-  public async dispatchMany(flows: ReadonlyArray<JobFlow.JobFlow>): Promise<ReadonlyArray<AddResult>> {
+  public async dispatchMany(flows: ReadonlyArray<AnyFlow>): Promise<ReadonlyArray<AddResult>> {
+    for (const { store } of flows) {
+      this.runtime.requireStore(store);
+    }
     return await this.runtime.run(JobFlow.dispatchMany(flows));
   }
 

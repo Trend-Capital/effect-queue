@@ -8,7 +8,8 @@ type ProcessorClass<T extends AnyJobType> = abstract new (...args: never) => Job
 
 /**
  * Marks a class as the processor of one job type. The class must fit `JobProcessor<typeof type>`. It is a provider
- * like any other: list it in a module's `providers`, and in the `processors` of `EffectQueueModule.worker`.
+ * like any other: list it in a module's `providers`, and `EffectQueueModule.worker` for the group finds it. Request-scoped, there is
+ * an instance for each job, and injecting `REQUEST` gives it the `ProcessorJob`.
  */
 export function Processor<T extends AnyJobType>(type: T): (target: ProcessorClass<T>) => void {
   return (target) => {

@@ -56,7 +56,7 @@ class GreetService {
   imports: [
     EffectQueueModule.forRoot({ backend: Store }),
     EffectQueueModule.forFeature([Work]),
-    EffectQueueModule.worker(Work, { processors: [GreetProcessor] }),
+    EffectQueueModule.worker(Work),
   ],
   providers: [Greeting, GreetProcessor, GreetService],
 })

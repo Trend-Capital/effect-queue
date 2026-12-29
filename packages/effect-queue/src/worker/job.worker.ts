@@ -6,13 +6,14 @@ import type { JobQueue, JobQueueGroup } from '../queue/job-queue.definition.ts';
 import { cancelRunning, watchCancelRequests } from './cancel.worker.ts';
 import { makeClaimer } from './claim.worker.ts';
 import type { Claimer } from './claim.worker.ts';
-import { dispatchByName, namingOf } from './group.worker.ts';
+import { dispatchByName, namingOf, toGroupContext } from './group.worker.ts';
 import { abandonable, CurrentRun, makeWorkerInternals } from './internal.worker.ts';
 import type { InFlight, WorkerInternals } from './internal.worker.ts';
 import { JobWorkerStatus } from './job-worker.type.ts';
 import type {
   GroupHandlers,
   HandlerServices,
+  JobGroupWorkerOptions,
   JobHandler,
   JobNaming,
   JobWorker,
@@ -37,6 +38,7 @@ export type {
   GroupHandlers,
   GroupJobContext,
   JobContext,
+  JobGroupWorkerOptions,
   JobHandler,
   JobWorker,
   JobWorkerOptions,
@@ -107,7 +109,7 @@ export function make<
 export function makeGroup<T extends AnyJobType, Handlers extends GroupHandlers<T, Store>, Store = QueueBackend>(
   group: JobQueueGroup<T, never, never, Store>,
   handlers: Handlers & NoOtherHandlers<T, Handlers>,
-  options: Omit<JobWorkerOptions, 'backoff'> = {},
+  options: JobGroupWorkerOptions<T> = {},
 ): Effect.Effect<JobWorker, never, Scope.Scope | GroupServices<T, Handlers, Store>> {
   return startGroup(group, handlers, options);
 }
@@ -132,7 +134,7 @@ export function run<
 export function runGroup<T extends AnyJobType, Handlers extends GroupHandlers<T, Store>, Store = QueueBackend>(
   group: JobQueueGroup<T, never, never, Store>,
   handlers: Handlers & NoOtherHandlers<T, Handlers>,
-  options: Omit<JobWorkerOptions, 'backoff'> = {},
+  options: JobGroupWorkerOptions<T> = {},
 ): Effect.Effect<never, never, GroupServices<T, Handlers, Store>> {
   return Effect.scoped(Effect.flatMap(startGroup(group, handlers, options), ({ join }) => join));
 }
@@ -157,7 +159,7 @@ export function layer<
 export function layerGroup<T extends AnyJobType, Handlers extends GroupHandlers<T, Store>, Store = QueueBackend>(
   group: JobQueueGroup<T, never, never, Store>,
   handlers: Handlers & NoOtherHandlers<T, Handlers>,
-  options: Omit<JobWorkerOptions, 'backoff'> = {},
+  options: JobGroupWorkerOptions<T> = {},
 ): Layer.Layer<never, never, GroupServices<T, Handlers, Store>> {
   return Layer.effectDiscard(startGroup(group, handlers, options));
 }
@@ -180,7 +182,7 @@ type GroupServices<T extends AnyJobType, Handlers, Store> =
 function startGroup<T extends AnyJobType, Handlers extends GroupHandlers<T, Store>, Store>(
   group: JobQueueGroup<T, never, never, Store>,
   handlers: Handlers,
-  options: Omit<JobWorkerOptions, 'backoff'>,
+  options: JobGroupWorkerOptions<T>,
 ): Effect.Effect<RunningWorker, never, Scope.Scope | GroupServices<T, Handlers, Store>> {
   const { backoff, handler } = dispatchByName(group, handlers);
   const queue: JobQueue<
@@ -191,7 +193,23 @@ function startGroup<T extends AnyJobType, Handlers extends GroupHandlers<T, Stor
     never,
     Store
   > = group.queue;
-  return start(queue, handler, { ...options, backoff }, namingOf(group));
+  const { onSettled } = options;
+  return start(
+    queue,
+    handler,
+    {
+      ...options,
+      backoff,
+      onSettled:
+        onSettled &&
+        ((job, state, cause) => {
+          // That of one of the types, which TypeScript cannot tell from the name in the envelope.
+          const typed: unknown = toGroupContext({ ...job, store: group.store });
+          onSettled(typed as Parameters<typeof onSettled>[0], state, cause);
+        }),
+    },
+    namingOf(group),
+  );
 }
 
 function start<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R, Store>(
@@ -240,7 +258,7 @@ function start<P extends Schema.Constraint, Res extends Schema.Constraint, Err e
 
       const slots = slotsFor(options.concurrency);
       const settlement = makeSettlement(internals, queue, options.backoff, naming, slots.leaveUnconfirmed);
-      const processJob = makeProcessJob(internals, queue, handler, settlement, naming);
+      const processJob = makeProcessJob(internals, queue, handler, settlement, naming, options.onSettled);
       const context = yield* Effect.context<
         R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
       >();

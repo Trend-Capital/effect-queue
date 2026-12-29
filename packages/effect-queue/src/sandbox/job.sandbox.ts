@@ -14,7 +14,13 @@ import { isCapturing, SkippedLines } from '../worker/history.worker.ts';
 import { CurrentRun } from '../worker/internal.worker.ts';
 import type { NoOtherHandlers } from '../worker/job-worker.type.ts';
 import * as JobWorker from '../worker/job.worker.ts';
-import type { GroupJobContext, JobContext, JobHandler, JobWorkerOptions } from '../worker/job.worker.ts';
+import type {
+  GroupJobContext,
+  JobContext,
+  JobGroupWorkerOptions,
+  JobHandler,
+  JobWorkerOptions,
+} from '../worker/job.worker.ts';
 import { integerOption, millisOption } from '../worker/worker-options.util.ts';
 import { makePool, SandboxPool } from './pool.sandbox.ts';
 import type { JobOutcome, PoolOptions, SandboxError } from './pool.sandbox.ts';
@@ -71,7 +77,7 @@ export type SandboxedGroupHandlers<T extends AnyJobType, Store = QueueBackend> =
 };
 
 /** `JobWorkerOptions` for a group whose handlers run in a sandbox, with the `backoff` of each type that has one. */
-export type SandboxGroupOptions<T extends AnyJobType> = Omit<JobWorkerOptions, 'backoff'> & {
+export type SandboxGroupOptions<T extends AnyJobType> = JobGroupWorkerOptions<T> & {
   readonly backoff?:
     | {
         readonly [Name in T['name']]?: (

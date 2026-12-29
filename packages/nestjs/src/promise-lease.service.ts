@@ -1,7 +1,7 @@
 import { Effect, Option } from 'effect';
 import type { Scope } from 'effect';
 import { JobWorker } from 'effect-queue';
-import type { JobLease, JobQueueGroup, JobState, QueueBackend, QueueBackendError, TakeOptions } from 'effect-queue';
+import type { JobLease, JobQueueGroup, JobState, QueueBackendError, TakeOptions } from 'effect-queue';
 import type { AnyJobType, ProcessorJob } from './job-processor.type.ts';
 import type { QueueRuntime } from './queue-runtime.service.ts';
 
@@ -24,8 +24,8 @@ export type PromiseLease<T extends AnyJobType> = T extends AnyJobType
 type Lease = JobWorker.GroupJobLease<AnyJobType>;
 
 /** Takes one job of the group, or resolves to undefined if there is none. */
-export async function takeJob<T extends AnyJobType>(
-  group: JobQueueGroup<T>,
+export async function takeJob<T extends AnyJobType, Store>(
+  group: JobQueueGroup<T, never, never, Store>,
   options: Omit<TakeOptions, 'backoff'> | undefined,
   runtime: QueueRuntime,
 ): Promise<PromiseLease<T> | undefined> {
@@ -34,7 +34,7 @@ export async function takeJob<T extends AnyJobType>(
   const take = JobWorker.takeGroup(group, options) as Effect.Effect<
     Option.Option<Lease>,
     QueueBackendError,
-    QueueBackend | Scope.Scope
+    Scope.Scope
   >;
   const controller = new AbortController();
   let isSettled = false;
@@ -69,7 +69,6 @@ export async function takeJob<T extends AnyJobType>(
   const { awaitRevoked: _, complete, fail, log, release, updateProgress, ...job } = taken.value;
   const promised: PromiseLease<AnyJobType> = {
     ...job,
-    queueName: group.name,
     signal: controller.signal,
     updateProgress: async (progress) => await runtime.run(updateProgress(progress)),
     log: (line) => Effect.runSync(log(line)),

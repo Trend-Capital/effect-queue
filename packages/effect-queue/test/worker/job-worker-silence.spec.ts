@@ -1,6 +1,6 @@
 import { PgClient } from '@effect/sql-pg';
 import { describe, expect, it } from '@effect/vitest';
-import { Cause, Effect, Exit, Layer, Logger, Option, Redacted, Schema, Scope } from 'effect';
+import { Cause, Deferred, Effect, Exit, Layer, Logger, Option, Redacted, Schema, Scope } from 'effect';
 import { TestClock } from 'effect/testing';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
@@ -141,9 +141,19 @@ for (const [backendName, { at, url }] of Object.entries(NETWORKED)) {
       'shuts down in bounded time when the store never answers, and says what it left behind',
       Effect.gen(function* () {
         const queue = makeQueue();
-        const cutOff = yield* startCutOffWorker(queue, () => Effect.never, { concurrency: 2, shutdownTimeout: 0 });
+        let isRunning = false;
+        const cutOff = yield* startCutOffWorker(
+          queue,
+          () =>
+            Effect.suspend(() => {
+              isRunning = true;
+              return Effect.never;
+            }),
+          { concurrency: 2, shutdownTimeout: 0 },
+        );
         const { id } = yield* queue.dispatch('a');
-        yield* awaitState(queue, id, JobState.ACTIVE);
+        // Not for the job to be active in the store: the worker may not have the answer to its claim by then.
+        yield* until(() => isRunning);
         cutOff.proxy.silence();
         // Long enough for the worker's idle slot to be waiting for the store, on Redis for the end of a `BLPOP`.
         yield* Effect.sleep('300 millis');
@@ -182,6 +192,103 @@ describe('JobWorker with a slow or silent store', () => {
       const job = yield* awaitState(queue, id, JobState.COMPLETED);
       expect(job.stalledCount).toBe(0);
       expect(job.attemptsStarted).toBe(1);
+    }),
+  );
+
+  test(
+    'starts the next job without waiting for the store to confirm the last, but only one per slot',
+    Effect.gen(function* () {
+      const queue = makeQueue();
+      const started: Array<string> = [];
+      const answers = yield* Deferred.make<void>();
+      const slow = yield* wrapBackend((backend) => ({
+        complete: (name, options) => Effect.andThen(Deferred.await(answers), backend.complete(name, options)),
+      }));
+      yield* JobWorker.run(queue, (job) => Effect.sync(() => `${started.push(job.payload)}`), FAST).pipe(
+        Effect.provideService(QueueBackend, slow),
+        Effect.forkScoped,
+      );
+      const jobs = yield* queue.dispatchMany(['a', 'b', 'c', 'd'].map((payload) => ({ payload })));
+      yield* until(() => started.length === 2);
+      yield* Effect.sleep('300 millis');
+      expect(started).toEqual(['a', 'b']);
+      yield* Deferred.succeed(answers, undefined);
+      for (const { id } of jobs) {
+        expect((yield* awaitState(queue, id, JobState.COMPLETED)).attemptsStarted).toBe(1);
+      }
+      expect(started).toEqual(['a', 'b', 'c', 'd']);
+    }),
+  );
+
+  test(
+    'keeps the slot of a job that failed until the store has it',
+    Effect.gen(function* () {
+      const queue = makeQueue();
+      const started: Array<string> = [];
+      const answers = yield* Deferred.make<void>();
+      const slow = yield* wrapBackend((backend) => ({
+        retry: (name, options) => Effect.andThen(Deferred.await(answers), backend.retry(name, options)),
+        fail: (name, options) => Effect.andThen(Deferred.await(answers), backend.fail(name, options)),
+      }));
+      yield* JobWorker.run(
+        queue,
+        (job) => {
+          started.push(job.payload);
+          return Effect.fail(new Error('broken'));
+        },
+        FAST,
+      ).pipe(Effect.provideService(QueueBackend, slow), Effect.forkScoped);
+      yield* queue.dispatchMany([{ payload: 'a' }, { payload: 'b' }]);
+      yield* until(() => started.length === 1);
+      yield* Effect.sleep('300 millis');
+      expect(started).toEqual(['a']);
+      yield* Deferred.succeed(answers, undefined);
+      yield* until(() => started.includes('b'));
+    }),
+  );
+
+  test(
+    'stops at once when its first job is what stops it, before the store is done answering',
+    Effect.gen(function* () {
+      const queue = makeQueue();
+      const stop = yield* Deferred.make<void>();
+      yield* queue.dispatch('a');
+      const scope = yield* Scope.make();
+      // The memory store answers without a pause, so the job runs, and closes the scope, while the worker still starts.
+      const [elapsed] = yield* timed(
+        Effect.gen(function* () {
+          yield* JobWorker.run(queue, () => Effect.as(Deferred.succeed(stop, undefined), 'done'), {
+            blockTimeout: '100 millis',
+          }).pipe(Effect.forkIn(scope));
+          yield* Deferred.await(stop);
+          yield* Scope.close(scope, Exit.void);
+        }),
+      );
+      expect(elapsed).toBeLessThan(5_000);
+    }),
+  );
+
+  test(
+    'waits in a shutdown for a completion that is still to be confirmed',
+    Effect.gen(function* () {
+      const queue = makeQueue();
+      let isSettling = false;
+      const slow = yield* wrapBackend((backend) => ({
+        complete: (name, options) =>
+          Effect.suspend(() => {
+            isSettling = true;
+            return Effect.andThen(Effect.sleep('400 millis'), backend.complete(name, options));
+          }),
+      }));
+      const { id } = yield* queue.dispatch('a');
+      const scope = yield* Scope.make();
+      yield* JobWorker.run(queue, () => Effect.succeed('done'), FAST).pipe(
+        Effect.provideService(QueueBackend, slow),
+        Effect.forkIn(scope),
+      );
+      yield* until(() => isSettling);
+      yield* Scope.close(scope, Exit.void);
+      expect(Option.getOrThrow(yield* queue.getJob(id)).state).toBe(JobState.COMPLETED);
     }),
   );
 

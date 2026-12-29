@@ -1,8 +1,8 @@
 import { Duration, Effect, Exit, Layer, Option, Scope, Stream } from 'effect';
 import type { Fiber } from 'effect';
 import { Redis } from 'effect/persistence';
-import { packJobOptions, unpackJobOptions } from '../job/job-options-codec.util.ts';
-import type { JobRecord, QueueEvent, QueueEventType, Retention, StoredJobOptions } from '../job/job.type.ts';
+import { packJobOptions } from '../job/job-options-codec.util.ts';
+import type { QueueEvent, QueueEventType } from '../job/job.type.ts';
 import { JobState } from '../job/job.type.ts';
 import { flattenFlow, stalledReason } from './backend.util.ts';
 import type { FlowEntry } from './backend.util.ts';
@@ -11,13 +11,13 @@ import type {
   AddFlowResult,
   ChildRecord,
   ClaimResult,
-  NewJob,
   QueueBackendShape,
   RemoveResult,
   StateGroupPage,
 } from './queue-backend.service.ts';
 import * as Lua from './redis.lua.ts';
-import type { ClaimArgs, RetentionArgs, SettlementArgs } from './redis.lua.ts';
+import type { ClaimArgs, SettlementArgs } from './redis.lua.ts';
+import { jobArgs, makeRedisInternals, parseJob, retentionArgs, toFieldMap, whole } from './redis/internal.redis.ts';
 
 const EVENT_BLOCK_MS = 5_000;
 /** Jobs and state groups deleted by one `obliterate` script: about a millisecond of the server's time. */
@@ -55,18 +55,8 @@ export function layer(options: RedisBackendOptions = {}): Layer.Layer<QueueBacke
 }
 
 function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): QueueBackendShape {
-  // The braces form a hash tag, so a queue's keys would share a slot on a cluster.
-  const prefixOf = (queue: string) => `${rootPrefix}:{${queue}}:`;
-
-  function run<A, R>(
-    effect: Effect.Effect<A, Redis.RedisError, R>,
-    action: string,
-  ): Effect.Effect<A, QueueBackendError, R> {
-    return Effect.mapError(
-      effect,
-      (error) => new QueueBackendError({ message: `Redis backend failed to ${action}`, cause: error.cause }),
-    );
-  }
+  const internals = makeRedisInternals(redis, rootPrefix);
+  const { prefixOf, run } = internals;
 
   /** What waits to be sent, by queue. */
   const batches = new Map<string, Array<Settlement>>();
@@ -521,30 +511,6 @@ type PendingClaim = {
   readonly resume: (result: Effect.Effect<ClaimResult, QueueBackendError>) => void;
 };
 
-/**
- * Scripts pass these values to Redis commands that only take integers, and a script that errors partway is not
- * rolled back. So every number is made a whole, non-negative value before it reaches Lua.
- */
-function whole(value: number): number {
-  return Number.isFinite(value) ? Math.max(0, Math.ceil(value)) : 0;
-}
-
-/** Ten script arguments per job, in the order the `addJobs` Lua function reads them. */
-function jobArgs(jobs: ReadonlyArray<NewJob>): ReadonlyArray<string | number> {
-  return jobs.flatMap((job) => [
-    job.id,
-    job.data,
-    packJobOptions(job.options),
-    Math.floor(job.priority),
-    whole(job.delayMs),
-    job.traceContext ?? '',
-    job.deduplication?.id ?? '',
-    job.deduplication?.mode ?? '',
-    whole(job.deduplication?.ttlMs ?? 0),
-    job.deduplication?.isExtended === true ? 1 : 0,
-  ]);
-}
-
 /** Twelve script arguments per job, in the order the `addFlow` script reads them. */
 function flowArgs({ childCount, job, parent, queue }: FlowEntry): ReadonlyArray<string | number> {
   return [
@@ -585,18 +551,6 @@ function parseStatePage([next, ...fields]: ReadonlyArray<string>): StateGroupPag
   return { groups, next: next === '' ? undefined : String(next) };
 }
 
-function retentionArgs(retention: Retention): RetentionArgs {
-  if (retention === true) {
-    return ['remove', -1, -1];
-  }
-  if (retention === false) {
-    return ['keep', -1, -1];
-  }
-  const count = retention.count === undefined ? -1 : Math.max(0, Math.floor(retention.count));
-  const age = retention.age === undefined ? -1 : whole(retention.age);
-  return ['limit', count, age];
-}
-
 function parseClaim(reply: unknown): ClaimResult {
   const [tag, ...rest] = (Array.isArray(reply) ? reply : []) as ReadonlyArray<unknown>;
   switch (tag) {
@@ -615,52 +569,6 @@ function parseClaim(reply: unknown): ClaimResult {
       return { _tag: 'Empty', nextDelayedInMs: next < 0 ? undefined : next };
     }
   }
-}
-
-function toFieldMap(fields: ReadonlyArray<unknown>): Map<string, string> {
-  const map = new Map<string, string>();
-  for (let i = 0; i + 1 < fields.length; i += 2) {
-    map.set(String(fields[i]), String(fields[i + 1]));
-  }
-  return map;
-}
-
-/** The options read last. Most jobs of a queue have the same ones. */
-let lastOptions: { readonly packed: string; readonly options: StoredJobOptions } | undefined;
-
-function parseOptions(packed: string): StoredJobOptions {
-  if (lastOptions?.packed !== packed) {
-    lastOptions = { packed, options: unpackJobOptions(packed) };
-  }
-  return lastOptions.options;
-}
-
-function parseJob(fields: ReadonlyArray<unknown>): JobRecord {
-  const map = toFieldMap(fields);
-  const text = (field: string) => map.get(field);
-  const number = (field: string) => Number(map.get(field) ?? 0);
-  const optionalNumber = (field: string) => (map.has(field) ? Number(map.get(field)) : undefined);
-  const [, priority, , createdAt, options = ''] = /^(\d+);(\d+);(\d+);(.*)$/.exec(text('meta') ?? '') ?? [];
-  return {
-    id: text('id') ?? '',
-    data: text('data') ?? 'null',
-    state: (text('state') ?? JobState.WAITING) as JobState,
-    priority: Number(priority),
-    options: parseOptions(options),
-    attemptsMade: number('made'),
-    attemptsStarted: number('started'),
-    stalledCount: number('stalls'),
-    createdAt: Number(createdAt),
-    processAt: optionalNumber('processAt'),
-    processedAt: optionalNumber('processedAt'),
-    finishedAt: optionalNumber('finishedAt'),
-    result: text('result'),
-    failedReason: text('failedReason'),
-    progress: text('progress'),
-    traceContext: text('trace'),
-    deduplicationId: text('dedup'),
-    parent: map.has('parentQueue') ? { queue: text('parentQueue') ?? '', id: text('parentId') ?? '' } : undefined,
-  };
 }
 
 /**

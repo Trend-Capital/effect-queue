@@ -1,12 +1,34 @@
 import { Clock, Data, Duration, Effect, Formatter, Layer, Option, Queue, Stream } from 'effect';
 import type { Scope } from 'effect';
 import { SqlClient } from 'effect/sql';
-import type { SqlError, Statement } from 'effect/sql';
+import type { SqlError } from 'effect/sql';
 import { toMillis } from '../job/job-options.util.ts';
-import type { JobRecord, QueueEvent, Retention, StoredJobOptions } from '../job/job.type.ts';
+import type { QueueEvent, Retention } from '../job/job.type.ts';
 import { JobState, QueueEventType } from '../job/job.type.ts';
-import { childFailedReason, flattenFlow, REMOVED_REASON, stalledReason } from './backend.util.ts';
+import { flattenFlow, REMOVED_REASON, stalledReason } from './backend.util.ts';
 import type { FlowEntry } from './backend.util.ts';
+import {
+  BATCH,
+  channelOf,
+  limitIdle,
+  makePostgresInternals,
+  pairKey,
+  parseNext,
+  run,
+  storable,
+  toRecord,
+  whole,
+} from './postgres/internal.postgres.ts';
+import type {
+  ChildRow,
+  FailableRow,
+  Int,
+  JobRow,
+  KeyRow,
+  LinkedRow,
+  Names,
+  NewEvent,
+} from './postgres/internal.postgres.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
 import type {
   AddFlowResult,
@@ -21,44 +43,9 @@ import type {
   Waiter,
 } from './queue-backend.service.ts';
 
-const MAX_EVENTS = 10_000;
-/** Events are trimmed when an inserted event id is a multiple of this, so trimming stays approximate and cheap. */
-const TRIM_EVERY = 500;
 const EVENT_BATCH = 100;
 const EVENT_RETRY_DELAY = Duration.seconds(1);
-/** Bounds the rows one transition touches, like the Redis scripts' `LIMIT 0 1000`. */
-const BATCH = 1_000;
-/** The most finished jobs between two trims of a queue: less than `BATCH`, so that trimming keeps up. */
-const MAX_TRIM_INTERVAL = 500;
 const DEFAULT_POLL_INTERVAL_MS = 500;
-/** Bounds how long a transaction of our own may wait for its next statement before Postgres ends its session. */
-const MAX_IDLE_MS = 30_000;
-const MIN_IDLE_MS = 1_000;
-
-/** The store clock in epoch milliseconds. `clock_timestamp()`, unlike `now()`, is not frozen at transaction start. */
-const NOW_MS = 'floor(extract(epoch from clock_timestamp()) * 1000)::bigint';
-
-const JOB_COLUMNS = [
-  'id',
-  'state',
-  'data',
-  'options',
-  'priority',
-  'attempts_made',
-  'attempts_started',
-  'stalled_count',
-  'created_at',
-  'process_at',
-  'processed_at',
-  'finished_at',
-  'result',
-  'failed_reason',
-  'progress',
-  'trace_context',
-  'deduplication_id',
-  'parent_queue',
-  'parent_id',
-];
 
 /** Columns the job table gained after its first version, with their types. */
 const ADDED_JOB_COLUMNS = {
@@ -85,73 +72,11 @@ export type PostgresBackendOptions = {
   readonly pollInterval?: Duration.Input | undefined;
 };
 
-/** Postgres returns `int8` as `bigint` and `int4` as `number`. */
-type Int = bigint | number | string;
-
-type JobRow = {
-  readonly id: string;
-  readonly state: string;
-  readonly data: string;
-  readonly options: string;
-  readonly priority: Int;
-  readonly attempts_made: Int;
-  readonly attempts_started: Int;
-  readonly stalled_count: Int;
-  readonly created_at: Int;
-  readonly process_at: Int | null;
-  readonly processed_at: Int | null;
-  readonly finished_at: Int | null;
-  readonly result: string | null;
-  readonly failed_reason: string | null;
-  readonly progress: string | null;
-  readonly trace_context: string | null;
-  readonly deduplication_id: string | null;
-  readonly parent_queue: string | null;
-  readonly parent_id: string | null;
-};
-
-/** What it takes to find a job's record with its parent. */
-type LinkedRow = Pick<JobRow, 'id' | 'parent_queue' | 'parent_id'> & { readonly child_position: Int | null };
-
-/** What it takes to fail a job. */
-type FailableRow = LinkedRow & Pick<JobRow, 'options' | 'deduplication_id'>;
-
-/**
- * A job with children, whose row stays locked while its children's records change. `pending_children` counts those it
- * waits for, and `failed_children` those whose failure fails it.
- */
-type ParentRow = FailableRow &
-  Pick<JobRow, 'state'> & {
-    readonly pending_children: Int;
-    readonly failed_children: Int;
-    readonly release_delay: Int;
-  };
-
-type ChildRow = {
-  readonly queue: string;
-  readonly id: string;
-  readonly on_failure: string;
-  readonly state: string;
-  readonly value: string | null;
-};
-
-type ChildOutcome = { readonly state: 'completed' | 'failed'; readonly value: string };
-
 /** Rolls back a flow that found ids of its own already there. */
 class FlowConflictError extends Data.TaggedError('FlowConflictError')<{ readonly result: AddFlowResult }> {}
 
 /** Rolls back a dispatch that found the job it may have to replace locked. */
 class HolderLockedError extends Data.TaggedError('HolderLockedError')<{ readonly jobId: string }> {}
-
-/** A deduplication key. `job_id` is empty in a row that was only added to lock the key. */
-type KeyRow = {
-  readonly id: string;
-  readonly job_id: string;
-  readonly mode: string;
-  readonly expires_at: Int | null;
-  /** The dispatch `keep-last` adds once the job finishes: a `NewJob` as JSON. */
-  readonly next: string | null;
-};
 
 type EventRow = {
   readonly xid: string;
@@ -162,38 +87,10 @@ type EventRow = {
   readonly at: Int;
 };
 
-type NewEvent = {
-  readonly type: QueueEventType;
-  readonly jobId?: string | undefined;
-  readonly detail?: string | undefined;
-};
-
 /** Position in the event table: events are read in `(xid, id)` order. */
 type EventCursor = { readonly xid: string; readonly id: string };
 
 type Listen = (channel: string) => Effect.Effect<Queue.Dequeue<unknown, unknown>, unknown, Scope.Scope>;
-
-type Names = {
-  readonly prefix: string;
-  readonly sequence: string;
-  readonly queue: string;
-  readonly job: string;
-  readonly event: string;
-  readonly state: string;
-  readonly key: string;
-  readonly child: string;
-  readonly indexes: {
-    readonly jobWaiting: string;
-    readonly jobDelayed: string;
-    readonly jobActive: string;
-    readonly jobFinished: string;
-    readonly eventRead: string;
-    readonly eventTrim: string;
-    readonly keyExpiry: string;
-    readonly jobWaitingChildren: string;
-    readonly stateList: string;
-  };
-};
 
 /**
  * `QueueBackend` on Effect's portable `SqlClient`, for **Postgres only** (it uses `FOR UPDATE SKIP LOCKED`,
@@ -235,183 +132,36 @@ function makePostgresBackend(
   listen: Listen | undefined,
   pollMs: number,
 ): QueueBackendShape {
-  const jobTable = sql(names.job);
-  const queueTable = sql(names.queue);
-  const eventTable = sql(names.event);
-  const stateTable = sql(names.state);
-  const keyTable = sql(names.key);
-  const childTable = sql(names.child);
-  const sequence = quoteIdentifier(names.sequence);
-  const now = sql.literal(NOW_MS);
-  const columns = (alias: string) => sql.literal(JOB_COLUMNS.map((column) => `${alias}.${column}`).join(', '));
-
-  /** How many more jobs this process finishes before it trims again, by queue, state and limit. */
-  const finishesUntilTrim = new Map<string, number>();
-
-  const readNow = Effect.map(sql<{ readonly now: Int }>`SELECT ${now} AS now`, ([row]) => Number(row?.now ?? 0));
-
-  /** `readNow` as the first statement of a transaction. */
-  const begin = Effect.flatMap(limitIdle(sql), (idleLimit) =>
-    Effect.map(sql<{ readonly now: Int }>`SELECT ${now} AS now, ${idleLimit} AS idle_limit`, ([row]) =>
-      Number(row?.now ?? 0),
-    ),
-  );
-
-  function held(token: string, at: number | Statement.Fragment): Statement.Fragment {
-    return sql`state = 'active' AND lock_token = ${token} AND lock_expires_at > ${at}`;
-  }
-
-  function emit(queue: string, at: number, events: ReadonlyArray<NewEvent>): Effect.Effect<void, SqlError.SqlError> {
-    if (events.length === 0) {
-      return Effect.void;
-    }
-    const input = JSON.stringify(
-      events.map((event, ord) => ({
-        ord,
-        type: event.type,
-        job_id: event.jobId ?? null,
-        detail: event.detail ?? null,
-      })),
-    );
-    return sql<{ readonly id: Int }>`
-      INSERT INTO ${eventTable} (queue, type, job_id, detail, at)
-      SELECT ${queue}, e.type, e.job_id, e.detail, ${at}
-      FROM json_to_recordset(${input}::json) AS e(ord integer, type text, job_id text, detail text)
-      ORDER BY e.ord
-      RETURNING id
-    `.pipe(Effect.flatMap((rows) => trimEventsAfter(queue, rows)));
-  }
-
-  /** Trims a queue's events if one of those just recorded is due to. */
-  function trimEventsAfter(
-    queue: string,
-    recorded: ReadonlyArray<{ readonly id: Int }>,
-  ): Effect.Effect<void, SqlError.SqlError> {
-    return recorded.some((event) => Number(event.id) % TRIM_EVERY === 0) ? trimEvents(queue) : Effect.void;
-  }
-
-  /** Leaves out events that another transaction is trimming: it may trim the events of a second queue, as a flow does. */
-  function trimEvents(queue: string): Effect.Effect<void, SqlError.SqlError> {
-    return Effect.asVoid(sql`
-      DELETE FROM ${eventTable} WHERE ctid = ANY(ARRAY(
-        SELECT ctid FROM ${eventTable}
-        WHERE queue = ${queue}
-        AND id <= (SELECT id FROM ${eventTable} WHERE queue = ${queue} ORDER BY id DESC OFFSET ${MAX_EVENTS} LIMIT 1)
-        FOR UPDATE SKIP LOCKED
-      ))
-    `);
-  }
-
-  /** Notifies the queue's waiters, on commit, unless the queue is paused. */
-  function wake(queue: string, condition?: Statement.Fragment): Effect.Effect<void, SqlError.SqlError> {
-    return Effect.asVoid(sql`
-      SELECT count(*) AS woken FROM (
-        SELECT pg_notify(${channelOf(names.prefix, queue)}, '')
-        WHERE NOT EXISTS (SELECT 1 FROM ${queueTable} WHERE name = ${queue} AND is_paused)
-        ${condition === undefined ? sql`` : sql`AND ${condition}`}
-      ) AS notified
-    `);
-  }
-
-  const hasReadyOrDelayed = (queue: string) =>
-    sql`EXISTS (SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND state IN ('waiting', 'delayed'))`;
-
-  function applyRetention(
-    queue: string,
-    state: JobState.COMPLETED | JobState.FAILED,
-    id: string,
-    retention: Retention,
-    at: number,
-  ): Effect.Effect<void, SqlError.SqlError> {
-    if (retention === false) {
-      return Effect.void;
-    }
-    if (retention === true) {
-      return deleteJobs(queue, sql`queue = ${queue} AND id = ${id}`);
-    }
-    const byAge =
-      retention.age === undefined
-        ? Effect.void
-        : deleteFinished(
-            queue,
-            state,
-            // Up to the oldest one to keep, so that this reads only what it deletes.
-            sql`finish_sequence < (
-              SELECT finish_sequence FROM ${jobTable} WHERE queue = ${queue} AND state = ${sql.literal(`'${state}'`)}
-              AND finished_at >= ${at - whole(retention.age)}
-              ORDER BY finish_sequence
-              LIMIT 1
-            )`,
-          );
-    const count = Math.max(0, Math.floor(retention.count ?? 0));
-    const byCount =
-      retention.count === undefined || !isTrimDue(queue, state, count)
-        ? Effect.void
-        : deleteFinished(
-            queue,
-            state,
-            sql`finish_sequence <= (
-              SELECT finish_sequence FROM ${jobTable} WHERE queue = ${queue} AND state = ${sql.literal(`'${state}'`)}
-              ORDER BY finish_sequence DESC
-              OFFSET ${count}
-              LIMIT 1
-            )`,
-          );
-    return Effect.andThen(byAge, byCount);
-  }
-
-  /**
-   * Whether this finish is the one that trims its queue to `count`. Finding what is past the limit reads every job
-   * within it, so with a large limit only the first finish does, and then one in every tenth of the limit.
-   */
-  function isTrimDue(queue: string, state: JobState, count: number): boolean {
-    const every = Math.min(MAX_TRIM_INTERVAL, Math.floor(count / 10));
-    if (every <= 1) {
-      return true;
-    }
-    const key = pairKey(queue, `${state}/${count}`);
-    const left = finishesUntilTrim.get(key) ?? 0;
-    finishesUntilTrim.set(key, left === 0 ? every - 1 : left - 1);
-    return left === 0;
-  }
-
-  /**
-   * Deletes the oldest finished jobs that match, leaving out any that another settlement is deleting. The state is a
-   * literal, so that a plan made for any parameters can use the partial index.
-   */
-  function deleteFinished(
-    queue: string,
-    state: JobState.COMPLETED | JobState.FAILED,
-    condition: Statement.Fragment,
-  ): Effect.Effect<void, SqlError.SqlError> {
-    return deleteJobs(
-      queue,
-      sql`ctid = ANY(ARRAY(
-        SELECT ctid FROM ${jobTable}
-        WHERE queue = ${queue} AND state = ${sql.literal(`'${state}'`)} AND ${condition}
-        ORDER BY finish_sequence
-        LIMIT ${BATCH}
-        FOR UPDATE SKIP LOCKED
-      ))`,
-    );
-  }
-
-  /** Deletes jobs of a queue, with what they recorded of their children. */
-  function deleteJobs(queue: string, condition: Statement.Fragment): Effect.Effect<void, SqlError.SqlError> {
-    return sql<{ readonly id: string; readonly child_count: Int }>`
-      DELETE FROM ${jobTable} WHERE ${condition} RETURNING id, child_count
-    `.pipe(
-      Effect.flatMap((rows) => {
-        const parents = rows.filter((row) => Number(row.child_count) > 0).map((row) => row.id);
-        return parents.length === 0
-          ? Effect.void
-          : Effect.asVoid(sql`
-              DELETE FROM ${childTable} WHERE parent_queue = ${queue}
-              AND parent_id IN (SELECT json_array_elements_text(${JSON.stringify(parents)}::json))
-            `);
-      }),
-    );
-  }
+  const internals = makePostgresInternals(sql, names);
+  const {
+    jobTable,
+    queueTable,
+    eventTable,
+    stateTable,
+    keyTable,
+    childTable,
+    sequence,
+    now,
+    columns,
+    readNow,
+    begin,
+    held,
+    emit,
+    trimEventsAfter,
+    wake,
+    hasReadyOrDelayed,
+    applyRetention,
+    deleteJobs,
+    settleParent,
+    settleFailed,
+    reopen,
+    inIds,
+    lockKeys,
+    takeKey,
+    freeKey,
+    settleKey,
+    insertJobs,
+  } = internals;
 
   /**
    * Adds the jobs of a flow, or fails with what already exists. The rows go in as one statement and by id, as in
@@ -504,120 +254,6 @@ function makePostgresBackend(
         if (own.some((entry) => entry.childCount === 0)) {
           yield* wake(queue);
         }
-      }
-    });
-  }
-
-  /**
-   * Locks a job's parent, and moves what it recorded of the job from one state to another. Undefined if the job has no
-   * parent, the parent is gone, or its record is not in the state `from`.
-   *
-   * A flow's rows are always locked from child to parent. Every job has one parent, so transactions that each start
-   * from one job cannot wait for each other in a circle.
-   */
-  function changeRecord(queue: string, job: LinkedRow, from: ChildRow['state'], to: ChildRow['state'], value?: string) {
-    return Effect.gen(function* () {
-      const { parent_id: parentId, parent_queue: parentQueue } = job;
-      if (parentQueue === null || parentId === null) {
-        return undefined;
-      }
-      const [parent] = yield* sql<ParentRow>`
-        SELECT id, state, options, deduplication_id, parent_queue, parent_id, child_position, pending_children,
-          failed_children, release_delay
-        FROM ${jobTable} WHERE queue = ${parentQueue} AND id = ${parentId} FOR UPDATE
-      `;
-      const [record] = yield* sql<{ readonly on_failure: string }>`
-        UPDATE ${childTable} SET state = ${to}, value = ${value ?? null}
-        WHERE parent_queue = ${parentQueue} AND parent_id = ${parentId} AND position = ${Number(job.child_position)}
-        AND queue = ${queue} AND id = ${job.id} AND state = ${from}
-        RETURNING on_failure
-      `;
-      if (parent === undefined || record === undefined) {
-        return undefined;
-      }
-      const pending = Number(parent.pending_children) + (to === 'pending' ? 1 : -1);
-      const failure = record.on_failure === 'fail' ? Number(to === 'failed') - Number(from === 'failed') : 0;
-      const failed = Number(parent.failed_children) + failure;
-      yield* sql`
-        UPDATE ${jobTable} SET pending_children = ${pending}, failed_children = ${failed}
-        WHERE queue = ${parentQueue} AND id = ${parentId}
-      `;
-      return { parent, parentQueue, pending, failed, isFailure: failure !== 0 };
-    });
-  }
-
-  /** Records how a child ended with its parent, and fails the parent or puts it in line if that decides it. */
-  function settleParent(
-    queue: string,
-    job: LinkedRow,
-    { state, value }: ChildOutcome,
-    at: number,
-  ): Effect.Effect<void, SqlError.SqlError> {
-    return Effect.gen(function* () {
-      const change = yield* changeRecord(queue, job, 'pending', state, value);
-      if (change?.parent.state !== JobState.WAITING_CHILDREN) {
-        return;
-      }
-      const { isFailure, parent, parentQueue, pending } = change;
-      if (isFailure) {
-        const reason = childFailedReason(queue, job.id, value);
-        yield* sql`
-          UPDATE ${jobTable} SET state = 'failed', failed_reason = ${reason}, finished_at = ${at},
-            finish_sequence = nextval(${sequence}::regclass)
-          WHERE queue = ${parentQueue} AND id = ${parent.id}
-        `;
-        yield* emit(parentQueue, at, [{ type: QueueEventType.FAILED, jobId: parent.id, detail: reason }]);
-        yield* settleFailed(parentQueue, parent, reason, at);
-      } else if (pending === 0) {
-        const delay = Number(parent.release_delay);
-        // Set without a delay as well: it is due from now, not from when it was dispatched.
-        yield* sql`
-          UPDATE ${jobTable} SET state = ${delay > 0 ? 'delayed' : 'waiting'}, process_at = ${at + delay}
-          WHERE queue = ${parentQueue} AND id = ${parent.id}
-        `;
-        yield* emit(parentQueue, at, [
-          delay > 0
-            ? { type: QueueEventType.DELAYED, jobId: parent.id, detail: String(delay) }
-            : { type: QueueEventType.ADDED, jobId: parent.id },
-        ]);
-        yield* wake(parentQueue);
-      }
-    });
-  }
-
-  /** What follows once a job has failed for good, other than its own attempt: its key, its retention and its parent. */
-  function settleFailed(
-    queue: string,
-    job: FailableRow,
-    reason: string,
-    at: number,
-  ): Effect.Effect<void, SqlError.SqlError> {
-    const { removeOnFail } = JSON.parse(job.options) as StoredJobOptions;
-    return settleKey(queue, job, at).pipe(
-      Effect.andThen(applyRetention(queue, JobState.FAILED, job.id, removeOnFail, at)),
-      Effect.andThen(settleParent(queue, job, { state: 'failed', value: reason }, at)),
-    );
-  }
-
-  /** Takes a failed job that is locked back to waiting, for its turn or for its children, as if it had never run. */
-  function reopen(queue: string, job: LinkedRow, pending: number, at: number): Effect.Effect<void, SqlError.SqlError> {
-    return Effect.gen(function* () {
-      const isParent = pending > 0;
-      yield* sql`
-        UPDATE ${jobTable}
-        SET state = ${isParent ? 'waiting-children' : 'waiting'}, attempts_made = 0, stalled_count = 0,
-          finished_at = NULL, finish_sequence = NULL
-        WHERE queue = ${queue} AND id = ${job.id}
-      `;
-      yield* emit(queue, at, [
-        { type: isParent ? QueueEventType.WAITING_CHILDREN : QueueEventType.ADDED, jobId: job.id },
-      ]);
-      if (!isParent) {
-        yield* wake(queue);
-      }
-      const change = yield* changeRecord(queue, job, 'failed', 'pending');
-      if (change?.isFailure === true && change.parent.state === JobState.FAILED && change.failed === 0) {
-        yield* reopen(change.parentQueue, change.parent, change.pending, at);
       }
     });
   }
@@ -900,24 +536,6 @@ function makePostgresBackend(
     });
   }
 
-  function inIds(ids: ReadonlyArray<string>): Statement.Fragment {
-    return sql`id = ANY(ARRAY(SELECT json_array_elements_text(${JSON.stringify(ids)}::json)))`;
-  }
-
-  /** Locks the keys of several jobs, in one order for every caller, so that no two wait for each other. */
-  function lockKeys(
-    queue: string,
-    jobs: ReadonlyArray<Pick<JobRow, 'deduplication_id'>>,
-  ): Effect.Effect<ReadonlyArray<string>, SqlError.SqlError> {
-    const ids = jobs.flatMap((job) => job.deduplication_id ?? []);
-    if (ids.length === 0) {
-      return Effect.succeed(ids);
-    }
-    return sql`SELECT 1 FROM ${keyTable} WHERE queue = ${queue} AND ${inIds(ids)} ORDER BY id FOR UPDATE`.pipe(
-      Effect.as(ids),
-    );
-  }
-
   /** What a dispatch comes to when another job holds its key, or undefined when it may take the key. */
   function absorb(
     queue: string,
@@ -984,132 +602,6 @@ function makePostgresBackend(
         ? { key: updated, result: { id: job.id, isDuplicate: false } }
         : yield* duplicateOf(kept.id, updated);
     });
-  }
-
-  function takeKey(
-    queue: string,
-    jobId: string,
-    { id, mode, ttlMs }: NewDeduplication,
-    at: number,
-  ): Effect.Effect<KeyRow, SqlError.SqlError> {
-    const expiresAt = mode === 'throttle' ? at + whole(ttlMs ?? 0) : null;
-    return sql`
-      INSERT INTO ${keyTable} (queue, id, job_id, mode, expires_at) VALUES (${queue}, ${id}, ${jobId}, ${mode}, ${expiresAt})
-      ON CONFLICT (queue, id) DO UPDATE SET job_id = ${jobId}, mode = ${mode}, expires_at = ${expiresAt}, next = NULL
-    `.pipe(Effect.as({ id, job_id: jobId, mode, expires_at: expiresAt, next: null }));
-  }
-
-  /** Deletes a key and adds the dispatch that `keep-last` set aside, if there is one. It takes the key over if `isKept`. */
-  function freeKey(queue: string, key: KeyRow, at: number, isKept: boolean): Effect.Effect<void, SqlError.SqlError> {
-    return Effect.gen(function* () {
-      yield* sql`DELETE FROM ${keyTable} WHERE queue = ${queue} AND id = ${key.id}`;
-      if (key.next === null) {
-        return;
-      }
-      const next = parseNext(key.next);
-      const [added] = yield* insertJobs(queue, [next]);
-      if (isKept && added?.isDuplicate === false) {
-        yield* takeKey(queue, next.id, { id: key.id, mode: 'keep-last' }, at);
-      }
-    });
-  }
-
-  /**
-   * Frees the key of a job that finished or was removed, if the job still holds it. A throttle key outlives a job that
-   * finished.
-   *
-   * It does not wait for a key that another job holds. The stalled sweep settles several jobs in one transaction, and
-   * a key that was free when it locked theirs may have a new holder, which would be locked out of order.
-   */
-  function settleKey(
-    queue: string,
-    job: Pick<JobRow, 'id' | 'deduplication_id'>,
-    at: number,
-    isRemoved = false,
-  ): Effect.Effect<void, SqlError.SqlError> {
-    if (job.deduplication_id === null) {
-      return Effect.void;
-    }
-    return sql<KeyRow>`
-      SELECT id, job_id, mode, expires_at, next FROM ${keyTable}
-      WHERE queue = ${queue} AND id = ${job.deduplication_id} AND job_id = ${job.id}
-      FOR UPDATE
-    `.pipe(
-      Effect.flatMap(([key]) =>
-        key === undefined || (key.mode === 'throttle' && !isRemoved) ? Effect.void : freeKey(queue, key, at, true),
-      ),
-    );
-  }
-
-  function insertJobs(
-    queue: string,
-    jobs: ReadonlyArray<NewJob>,
-  ): Effect.Effect<ReadonlyArray<AddResult>, SqlError.SqlError> {
-    if (jobs.length === 0) {
-      return Effect.succeed([]);
-    }
-    const input = JSON.stringify(
-      jobs.map((job, ord) => ({
-        ord,
-        id: job.id,
-        data: job.data,
-        options: JSON.stringify(job.options),
-        priority: Math.floor(job.priority),
-        delay_ms: whole(job.delayMs),
-        trace_context: job.traceContext ?? null,
-        deduplication_id: job.deduplication?.id ?? null,
-      })),
-    );
-    // One statement, so `add` is atomic on its own and joins the caller's transaction without a savepoint. It never
-    // locks the queue row, so a long caller transaction does not hold up claims. pg_notify is delivered on commit.
-    // The sequence follows the order of the jobs, but the rows go in by id: an insert waits for another one of the same
-    // id, so two dispatches that share ids in a different order would wait for each other.
-    return sql<{ readonly id: string }>`
-      WITH clock AS (SELECT ${now} AS now),
-      input AS (
-        SELECT ordered.*, nextval(${sequence}::regclass) AS sequence
-        FROM (
-          SELECT i.*, clock.now
-          FROM json_to_recordset(${input}::json)
-            AS i(ord integer, id text, data text, options text, priority integer, delay_ms bigint, trace_context text,
-              deduplication_id text)
-          CROSS JOIN clock
-          ORDER BY i.ord
-        ) AS ordered
-      ),
-      inserted AS (
-        INSERT INTO ${jobTable} (queue, id, state, data, options, priority, sequence, created_at, process_at, trace_context,
-          deduplication_id)
-        SELECT ${queue}, id, CASE WHEN delay_ms > 0 THEN 'delayed' ELSE 'waiting' END, data, options, priority,
-          sequence, now, CASE WHEN delay_ms > 0 THEN now + delay_ms END, trace_context, deduplication_id
-        FROM input
-        ORDER BY id, ord
-        ON CONFLICT (queue, id) DO NOTHING
-        RETURNING id, state, sequence, created_at, process_at
-      ),
-      events AS (
-        INSERT INTO ${eventTable} (queue, type, job_id, detail, at)
-        SELECT ${queue}, CASE WHEN state = 'delayed' THEN 'delayed' ELSE 'added' END, id,
-          CASE WHEN state = 'delayed' THEN (process_at - created_at)::text END, created_at
-        FROM (SELECT * FROM inserted ORDER BY sequence) AS ordered
-      ),
-      woken AS (
-        SELECT pg_notify(${channelOf(names.prefix, queue)}, '')
-        FROM (SELECT 1 FROM inserted LIMIT 1) AS any_inserted
-        WHERE NOT EXISTS (SELECT 1 FROM ${queueTable} WHERE name = ${queue} AND is_paused)
-      )
-      SELECT id, (SELECT count(*) FROM woken) AS woken FROM inserted
-    `.pipe(
-      Effect.map((rows) => {
-        const inserted = new Set(rows.map((row) => row.id));
-        const seen = new Set<string>();
-        return jobs.map((job) => {
-          const isNew = inserted.has(job.id) && !seen.has(job.id);
-          seen.add(job.id);
-          return { id: job.id, isDuplicate: !isNew };
-        });
-      }),
-    );
   }
 
   return {
@@ -1749,21 +1241,6 @@ function makePostgresBackend(
 }
 
 /**
- * An expression for the first statement of a transaction to select. It makes Postgres end the session, and so free its
- * locks, when the next statement does not come in time: this host may be frozen or gone. A timeout that the connection
- * already has stays. In a transaction of the caller's, where ours is a savepoint, it does nothing.
- */
-function limitIdle(sql: SqlClient.SqlClient, maxIdleMs = MAX_IDLE_MS): Effect.Effect<Statement.Fragment> {
-  const limit = Math.min(MAX_IDLE_MS, Math.max(MIN_IDLE_MS, whole(maxIdleMs)));
-  return Effect.map(Effect.serviceOption(sql.transactionService), (transaction) =>
-    Option.isSome(transaction) && transaction.value[1] === 0
-      ? sql`CASE WHEN current_setting('idle_in_transaction_session_timeout') = '0'
-          THEN set_config('idle_in_transaction_session_timeout', ${String(limit)}, true) END`
-      : sql`NULL`,
-  );
-}
-
-/**
  * Creates the tables, columns, sequence and indexes that are missing. It only takes locks when something is missing:
  * `CREATE INDEX IF NOT EXISTS` locks its table against writes even when the index exists, which would stall a
  * running queue behind any long transaction.
@@ -1974,92 +1451,12 @@ function listenOf(client: SqlClient.SqlClient): Listen | undefined {
     listen.call(client, channel) as Effect.Effect<Queue.Dequeue<unknown, unknown>, unknown, Scope.Scope>;
 }
 
-/**
- * The queue's notification channel. Channel names are capped at 63 bytes, so the queue name is hashed; a collision
- * only costs a spurious wake-up.
- */
-function channelOf(prefix: string, queue: string): string {
-  const safePrefix = prefix.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 32);
-  return `${safePrefix}wake_${fnv1a(queue, 0x811c9dc5)}${fnv1a(queue, 0x050c5d1f)}`;
-}
-
-/** 32-bit FNV-1a over UTF-16 code units, as 8 hex digits. */
-function fnv1a(text: string, seed: number): string {
-  let hash = seed;
-  for (let i = 0; i < text.length; i++) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(16).padStart(8, '0');
-}
-
-function quoteIdentifier(name: string): string {
-  return `"${name.replaceAll('"', '""')}"`;
-}
-
-/** One string for two, neither of which can hold a NUL character. */
-function pairKey(first: string, second: string): string {
-  return `${first}\u0000${second}`;
-}
-
-function run<A, E, R>(effect: Effect.Effect<A, E, R>, action: string): Effect.Effect<A, QueueBackendError, R> {
-  return Effect.mapError(
-    effect,
-    (cause) => new QueueBackendError({ message: `Postgres backend failed to ${action}`, cause }),
-  );
-}
-
-/** Durations become whole, non-negative milliseconds, rounded up so a delay never ends early. */
-function whole(value: number): number {
-  return Number.isFinite(value) ? Math.max(0, Math.ceil(value)) : 0;
-}
-
 function parseCursor(after: string): Effect.Effect<EventCursor, QueueBackendError> {
   const match = /^(\d+)-(\d+)$/.exec(after);
   if (match?.[1] === undefined || match[2] === undefined) {
     return Effect.fail(new QueueBackendError({ message: `Postgres backend: invalid event id ${after}` }));
   }
   return Effect.succeed({ xid: match[1], id: match[2] });
-}
-
-/**
- * Postgres text cannot hold a NUL character, and a failure reason comes from whatever a handler threw. Replacing it
- * keeps a job with such a reason from being impossible to settle.
- */
-function storable(text: string): string {
-  return text.includes('\u0000') ? text.replaceAll('\u0000', '\ufffd') : text;
-}
-
-function parseNext(next: string): NewJob {
-  return JSON.parse(next) as NewJob;
-}
-
-function optionalNumber(value: Int | null): number | undefined {
-  return value === null ? undefined : Number(value);
-}
-
-function toRecord(row: JobRow): JobRecord {
-  return {
-    id: row.id,
-    data: row.data,
-    state: row.state as JobState,
-    priority: Number(row.priority),
-    options: JSON.parse(row.options) as StoredJobOptions,
-    attemptsMade: Number(row.attempts_made),
-    attemptsStarted: Number(row.attempts_started),
-    stalledCount: Number(row.stalled_count),
-    createdAt: Number(row.created_at),
-    processAt: optionalNumber(row.process_at),
-    processedAt: optionalNumber(row.processed_at),
-    finishedAt: optionalNumber(row.finished_at),
-    result: row.result ?? undefined,
-    failedReason: row.failed_reason ?? undefined,
-    progress: row.progress ?? undefined,
-    traceContext: row.trace_context ?? undefined,
-    deduplicationId: row.deduplication_id ?? undefined,
-    parent:
-      row.parent_queue === null || row.parent_id === null ? undefined : { queue: row.parent_queue, id: row.parent_id },
-  };
 }
 
 function toChildRecord({ id, on_failure, queue, state, value }: ChildRow): ChildRecord {

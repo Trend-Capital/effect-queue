@@ -1011,6 +1011,8 @@ export function controlConformance({ describe, it, name }: Suite): void {
         Effect.gen(function* () {
           const backend = yield* QueueBackend;
           const events = yield* collectEvents(queue, 1);
+          // What it took to subscribe.
+          yield* backend.trimEvents(queue, 0);
           yield* backend.add(
             queue,
             range(20).map((i) => newJob(`j${i}`)),

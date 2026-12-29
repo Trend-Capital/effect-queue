@@ -289,7 +289,8 @@ export function makeLanes(internals: PostgresInternals) {
     const { at, queue } = open;
     const asked = lanes.filter((lane) => lane.jobs.length === 0);
     const quotaOf = (lane: Lane) =>
-      Math.min(Math.ceil(count / lanes.length), roomFor(limitsOf(open, lane), lane.rate, lane.active, at));
+      // A job that is claimed by its id can bring a lane over its limit.
+      Math.max(0, Math.min(Math.ceil(count / lanes.length), roomFor(limitsOf(open, lane), lane.rate, lane.active, at)));
     const placeOf = (lane: Lane | undefined) => ({ priority: lane?.last?.[2] ?? -1, sequence: lane?.last?.[3] ?? '0' });
     const input = asked.flatMap((lane, ord) =>
       lane.name === undefined

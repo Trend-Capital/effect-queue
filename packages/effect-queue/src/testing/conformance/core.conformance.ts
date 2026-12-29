@@ -1084,6 +1084,7 @@ export function coreConformance({ describe, it, name }: Suite): void {
             expect(yield* backend.remove(queue, id)).toBe('not-found');
             expect(yield* backend.remove(queue, id, { children: true })).toBe('not-found');
             expect(yield* backend.removeSchedule(queue, id)).toBe(false);
+            expect(yield* backend.getLane(queue, id)).toMatchObject({ waiting: 0, active: 0, isPaused: false });
             expect(yield* backend.removeMany(queue, [id, 'missing'])).toEqual(['not-found', 'not-found']);
           }
           expect((yield* backend.getCounts(queue)).waiting).toBe(2);

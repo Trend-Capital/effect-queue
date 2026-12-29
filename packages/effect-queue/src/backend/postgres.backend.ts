@@ -610,6 +610,9 @@ function makePostgresBackend(
   ): Effect.Effect<ReadonlyArray<AddResult>, SqlError.SqlError | HolderLockedError> {
     return Effect.gen(function* () {
       const at = yield* begin;
+      if (jobs.some((job) => job.options.lane !== undefined)) {
+        yield* useLanes([queue]);
+      }
       const ids = [...new Set(jobs.flatMap((job) => job.deduplication?.id ?? []))];
       const rows = yield* sql<KeyRow>`
         INSERT INTO ${keyTable} AS k (queue, id, job_id, mode)
@@ -682,9 +685,6 @@ function makePostgresBackend(
       const delay = delayFrom(dueCode(job), at);
       const { metadata = null, terms = null } = tagColumns(job);
       const { lane } = job.options;
-      if (lane !== undefined) {
-        yield* useLanes([queue]);
-      }
       const change =
         isExtended === true
           ? placeDue(at, delay)

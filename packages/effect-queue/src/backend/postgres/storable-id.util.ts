@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 import type { QueueBackendShape } from '../queue-backend.service.ts';
 import { storable } from './sql-text.util.ts';
 
@@ -52,6 +53,7 @@ export function withStorableIds(backend: QueueBackendShape): QueueBackendShape {
     ...byId,
     removeMany: (queue, ids) => backend.removeMany(queue, ids.map(storableId)),
     claimJobs: (queue, ids, options) => backend.claimJobs(queue, ids.map(storableId), options),
+    getLane: (queue, lane) => Effect.map(backend.getLane(queue, storableId(lane)), (found) => ({ ...found, lane })),
     getSchedules: (queue, ids, group) => backend.getSchedules(queue, ids.map(storableId), group),
   };
 }

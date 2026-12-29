@@ -433,7 +433,10 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     )`;
   }
 
-  /** Lets the claims of these queues serve lanes from now on. In the transaction that adds jobs with a lane. */
+  /**
+   * Lets the claims of these queues serve lanes from now on. In the transaction that adds jobs with a lane, before it locks
+   * any job or key.
+   */
   function useLanes(queues: ReadonlyArray<string>): Statement.Statement<unknown> {
     const input = JSON.stringify(
       [...new Set(queues)].sort().map((queue) => ({ queue, channel: channelOf(names.prefix, queue) })),
@@ -1291,6 +1294,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     // id, so two dispatches that share ids in a different order would wait for each other.
     return sql<{ readonly id: string }>`
       WITH clock AS (SELECT ${now} AS now),
+      ${isLaned ? sql`lanes AS (${useLanes([queue])} RETURNING 1),` : sql``}
       input AS (
         SELECT ordered.*, nextval(${sequence}::regclass) * direction AS sequence
         FROM (
@@ -1308,12 +1312,14 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
         SELECT ${queue}, id, CASE WHEN delay_ms > 0 THEN 'delayed' ELSE ${inLine} END, data, options, priority,
           sequence, now, CASE WHEN delay_ms > 0 THEN now + delay_ms END, trace_context, deduplication_id, metadata, terms,
           is_awaited, lane
-        FROM input
+        FROM input ${
+          // Read first, so that the row of the queue is locked before any job, as everywhere else.
+          isLaned ? sql`WHERE (SELECT count(*) FROM lanes) >= 0` : sql``
+        }
         ORDER BY id, ord
         ON CONFLICT (queue, id) DO NOTHING
         RETURNING id, state, sequence, created_at, process_at, terms
       ),
-      ${isLaned ? sql`lanes AS (${useLanes([queue])}),` : sql``}
       ${
         isIndexed
           ? sql`indexed AS (

@@ -11,9 +11,10 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 
 - Jobs in Redis and Postgres stay as they are and are read as before. A Postgres database gets its new tables and columns on
   the next start.
-- Upgrade every process of a queue before you use what its older ones do not know: `cancel`, `setLimits` and `rateLimit`, an
-  `index`, `at`, `order: 'lifo'` and, on Redis, attempts and job logs. The README says for each what goes wrong otherwise. Without them, what is stored
-  is what the older version reads and writes. Old and new processes side by side have not been tested.
+- Upgrade every process of a queue before you use what its older ones do not know: `cancel`, `setLimits` and `rateLimit`,
+  `awaitResult` and `execute`, an `index`, `at`, `order: 'lifo'` and, on Redis, attempts and job logs. The README says for
+  each what goes wrong otherwise. Without them, what is stored is what the older version reads and writes. Old and new
+  processes side by side have not been tested.
 
 ### Breaking
 
@@ -37,6 +38,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   `getJobs`.
 - **Typed errors**: an `error` schema on a queue or a job type stores what a handler failed with and gives it back decoded.
   `retryable` decides which of them are worth another attempt.
+- **Wait for a result**: `execute` dispatches and waits, `awaitResult` waits for a job by its id, from any process and also from
+  NestJS. No outcome is missed, and there is an error for each way a job can end without a result.
 - **`idempotencyKey`** on the definition: the same payload is the same job. **`maxPayloadBytes`** refuses payloads over a size.
 - **A handle on a running worker**: `JobWorker.make` returns one to `pause`, `resume`, `setConcurrency`, `cancel`, `awaitIdle`
   and see its jobs. `JobWorker.sharedConcurrency` is one limit for several workers of a process.

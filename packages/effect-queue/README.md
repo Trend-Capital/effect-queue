@@ -30,7 +30,7 @@ type declarations, for TypeScript 5.8 or later with `moduleResolution` `bundler`
 | `effect-queue`          | `JobQueue`, `JobType`, `JobFlow`, `JobWorker`, `JobScheduler`, `JobMetric`, `QueueStore`, `MemoryBackend`, `QueueBackend`, errors, types | `effect`, `effect/http/Headers`, `effect/http/HttpTraceContext` |
 | `effect-queue/redis`    | `RedisBackend`, `RedisRelay`                                                                                                             | `effect/persistence`                                            |
 | `effect-queue/postgres` | `PostgresBackend`, `PostgresRelay`, their options                                                                                        | `effect/sql`                                                    |
-| `effect-queue/sandbox`  | `Sandbox`, `SandboxError`                                                                                                                | `effect/rpc`, `effect/workers`                                  |
+| `effect-queue/sandbox`  | `Sandbox`, `SandboxError`                                                                                                                | `effect/workers`                                                |
 | `effect-queue/relay`    | `Relay`, `Topic`, `MemoryRelay`, `RelayStore`, errors, types                                                                             | nothing more                                                    |
 | `effect-queue/workflow` | `QueueWorkflowEngine`, `JobStep`, types                                                                                                  | `effect/workflow`                                               |
 
@@ -381,7 +381,7 @@ JobWorker.layer(EmailQueue, handler, {
 Return `undefined` to use the job's own `backoff`. That is also what happens, with an error logged, if the function
 throws or returns an invalid delay. It is only asked about attempts that will be retried, so not after the last one, nor
 for `UnrecoverableError`, `RetryLaterError`, `RateLimitedError` or `WaitForChildrenError`. With sandboxed handlers `error` is a `SandboxError`,
-unless it fits the queue's `error` schema: other errors stay in their thread.
+unless it fits the queue's `error` schema: other errors stay in their thread, and `error.thrown` describes them.
 
 ## Several job types in one queue
 
@@ -427,7 +427,7 @@ const Worker = JobWorker.layerGroup(
 - With `indexName: true` a group's jobs can be [searched](#metadata-and-search) by the name of their type. A `JobType` can
   have a `metadata` function like a queue's, and the group has the `index`.
 - The name is stored inside the job's payload, so a group and a plain queue cannot share a queue name.
-- Sandboxed handlers do not support groups yet.
+- To run the handlers in threads or processes, see [sandboxed groups](#a-group-in-a-sandbox).
 
 ## Flows: a job that waits for other jobs
 
@@ -590,18 +590,74 @@ const Worker = Sandbox.layer(EmailQueue, { size: 4, timeout: '1 minute' }).pipe(
 );
 ```
 
-The sandbox behaves like an inline handler:
+`size` is the most threads there are, each with one job at a time, and the worker's `concurrency` unless you set another. The
+options are those of the worker and:
 
-- progress, log lines, `RetryLaterError`, `RateLimitedError`, `UnrecoverableError`, `JobFlow.runChildren` and failures that
-  fit the `error` schema cross the boundary, and so do the tag, stack and causes of any error, for `getAttempts`. To capture `Effect.log`,
-  use `Sandbox.serve(queue, handler, { captureLogs: true })`;
+| Option               | Default  | Meaning                                                                                                     |
+| -------------------- | -------- | ----------------------------------------------------------------------------------------------------------- |
+| `minSize`            | 1        | threads to start with and to keep. The others start when jobs need them                                     |
+| `idleTimeout`        | 1 minute | how long a thread over `minSize` is kept without a job                                                      |
+| `killAfter`          | 5 s      | how long an interrupted handler may take to end before its thread is killed and replaced                    |
+| `startTimeout`       | 30 s     | how long an entry file may take until it calls `serve`                                                      |
+| `maxJobsPerThread`   | no limit | replaces a thread after so many jobs                                                                        |
+| `maxMemoryPerThread` | no limit | replaces a thread that uses more bytes than this after a job: the heap of a thread, all memory of a process |
+
+What a handler can do inline it can do in the sandbox:
+
+- progress, log lines, `captureLogs`, `RetryLaterError`, `RateLimitedError`, `UnrecoverableError`, `JobFlow.runChildren` and failures
+  that fit the `error` schema cross the boundary, and so do the tag, stack and causes of any error, for `getAttempts`.
+  `updateProgress` returns once the progress is stored, and fails if it is not. The trace goes on in the thread;
 - `runChildren` reads the results of the children from the store, so the thread needs a `QueueBackend` layer of its own. With
   `{ mode: 'discard' }` it needs none;
-- a handler that dies fails only its own job;
-- a thread that crashes or exits (`process.exit`) fails its job's attempt and is replaced, on Bun and Node alike;
-- an interrupted handler (worker `timeout`, `cancel`, lost lock, shutdown) runs its finalizers and keeps its thread. If it has not
-  ended after 5 seconds, because it never yields for example, the thread is killed and replaced. The job is settled only
-  once the handler has ended. Provide Effect's `Worker.CloseTimeout` to `Sandbox.layer` to change the 5 seconds.
+- what the `error` schema does not have fails as a `SandboxError`, whose `thrown` says what it was. `backoff` gets that too;
+- `cancel`, `timeout`, a lost lock and a shutdown interrupt the handler. It runs its finalizers and keeps its thread. If it has
+  not ended after `killAfter`, because it never yields for example, the thread is killed. The job is settled only once the
+  handler has ended. A timeout counts from when a thread takes the job.
+
+What goes wrong costs only the job that ran on the thread:
+
+- a crash (an uncaught exception, `process.exit`, running out of memory, a signal) fails the attempt with a `SandboxError` whose
+  `reason` is `crashed`, such as `sandbox thread failed: exited with code: 1: Error: …`, and the thread is replaced;
+- if the first thread does not start, because of a wrong path or an exception at import, the layer fails with what was wrong. If
+  a later one does not, it is tried again after a pause that grows from 0.1 to 30 seconds. Jobs run on the threads that are left.
+  If there are none, jobs are put back for a while, which does not count as an attempt;
+- a worker that is killed leaves no process behind: a sandbox process ends with it, within 3 seconds even if its handler never
+  yields. `SIGINT` and `SIGTERM`, which a terminal sends to the whole process group, are left to the worker, so that running
+  jobs can end.
+
+To stop a job that uses too much memory, set a limit where the thread is made. Bun has none for threads:
+
+```ts
+NodeWorker.layer(() => new WorkerThreads.Worker(url, { resourceLimits: { maxOldGenerationSizeMb: 256 } }));
+NodeWorker.layer(() => ChildProcess.fork(path, { execArgv: ['--max-old-space-size=256'] }));
+```
+
+A sandbox adds some 15 to 30 µs to a job, most of it the time that a thread takes to wake up. A thread costs less than a process, but only a process survives a crash in native code and
+can be ended in it.
+
+`Sandbox.make` returns the handle of the worker, like `JobWorker.make`. Both it and `Sandbox.handler`, the handler alone for
+`JobWorker.take` or a worker of your own, take their threads from `Sandbox.layerPool({ size })`, which several workers can share.
+Its service `Sandbox.SandboxPool` has a `state`: how many threads there are, how many are busy, and how many jobs wait.
+
+### A group in a sandbox
+
+`serveGroup` and `layerGroup` (or `makeGroup`) do the same for a [group](#several-job-types-in-one-queue):
+
+```ts
+// mail-sandbox.entry.ts
+Sandbox.serveGroup(MailQueue, { sendEmail: { handler: sendEmail }, sendDigest: { handler: sendDigest } });
+
+// main.ts
+Sandbox.layerGroup(MailQueue, { size: 4, backoff: { sendEmail: (job, error) => '1 minute' } });
+```
+
+`backoff` runs in the worker, so it is given there. To run only some of the types in the sandbox, mix its handlers with others,
+inside `Effect.gen`:
+
+```ts
+const sandboxed = yield* Sandbox.handlerGroup(MailQueue);
+yield* JobWorker.makeGroup(MailQueue, { ...sandboxed, sendEmail: { handler: sendEmail } });
+```
 
 ## Inspect and control
 
@@ -924,7 +980,7 @@ Everything goes through Effect's own tracer, metrics and error reporter, so inst
 tracer is installed. Each attempt runs in a `process <queue>` span (kind `consumer`) that links back to it, so you can
 jump from a request to the jobs it dispatched. Links rather than parenthood are the OpenTelemetry convention for
 messaging: a delayed or retried job may run hours later. Pass `trace: 'parent'` to the worker to continue the
-dispatcher's trace instead. Sandboxed handlers inherit the span over RPC.
+dispatcher's trace instead. A sandboxed handler runs in a span below it.
 
 The names and attributes follow OpenTelemetry's semantic conventions for messaging (1.45):
 
@@ -1438,7 +1494,8 @@ yield* sql.withTransaction(
 ## Known limitations
 
 - **No Redis Cluster.** Bun's Redis client has no support for it, and a flow's script touches the keys of several queues.
-- **Sandboxed handlers do not support groups.** A queue with several job types runs its handlers inline.
+- **A thread can only be killed in JavaScript.** One that is inside a long native call ends after it. Its job is settled anyway
+  a second after the kill. A process ends at once.
 - **Search is by exact values of fields that were indexed at dispatch.** There is no search by payload, prefix or range
   of a field, and none over several states at once.
 - **Workflow executions are listed, not searched.** There is no index by status, payload or time.

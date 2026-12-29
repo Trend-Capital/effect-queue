@@ -67,8 +67,9 @@ JobScheduler.upsert / sync / get / list / remove / trigger / pause / resume -- s
 JobScheduler.run(queue, { id, cron | every, payload }) -- scoped; dispatches each fire time as a delayed job
   └─ fire times from the store clock (QueueBackend.time); run id `<id>:<fire time>` dedupes across processes
 Sandbox                                                -- effect-queue/sandbox; run the handler in a thread or process pool
-  ├─ Sandbox.handler(queue)           -- parent side; a drop-in handler that forwards over Effect RPC
-  └─ Sandbox.serve(queue, handler)    -- worker side; layer for the worker entry file
+  ├─ Sandbox.layerPool({ size })      -- worker side; starts, recycles, kills and replaces threads (`pool.sandbox.ts`)
+  ├─ Sandbox.handler / make / layer   -- worker side; a handler that hands its job to a thread, and a worker with it
+  └─ Sandbox.serve / serveGroup       -- thread side; layer for the entry file
 QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow; Effect's WorkflowEngine on a QueueBackend
   ├─ one queue `<name>`: run jobs (`run/<generation>/<workflow>/<execution>`), timers (delayed `clock/...` jobs),
   │    `step/...` jobs that wait for a `JobStep`'s job on another queue, and retention (`expire/...`), processed by a
@@ -358,10 +359,44 @@ do cannot wait for each other.
   `obliterate` do (`answer(..., 'removed')`). Retention need not: it deletes only jobs that have ended, and those have
   answered.
 
+- **The sandbox speaks a protocol of its own, not Effect RPC** (`sandbox-message.type.ts`). RPC over `RpcClient` took 50 to 75 µs
+  a job, most of it for streams, request ids and schemas that a private protocol between two halves of one library has no use
+  for: 9 to 11 µs is what a message there and back costs. Now a job takes 13 to 25 µs, with the payload, the result and the
+  error still encoded by the queue's schemas. It also hid what the pool has to know: when a thread is gone, and why. The
+  thread is still made by Effect's `Worker.Spawner` and served by its `WorkerRunner`, so any platform with a worker layer works.
+- **A thread has one job at a time.** Then a message need not say which job it is about, a crash costs exactly one job, and
+  killing a thread for one job never harms another. More at once is what `size` is for.
+- **The pool is callbacks on plain state, not fibers.** Every job passes through it twice, on the thread that the sandbox is there
+  to relieve. The worker does not decode payloads for the same reason, unless its `backoff` looks at them, and stores the
+  result as the thread encoded it.
+- **A job is settled only once its thread has ended or answered.** After a kill the pool waits for the exit, or the next attempt
+  could run next to the last one. The exception is a thread in a native call, which no runtime can end: after a second its job
+  is settled anyway, with a warning, and the thread no longer counts. For a process, the last message can come after its exit,
+  so the pool waits for the channel to close as well, or it would take a finished job for a crash.
+- **An attempt starts when a thread takes the job**, so `timeout` does not count the time a job waits for one. With `concurrency` over
+  `size`, or while threads start, a job would otherwise time out without having run.
+- **The first thread has to start, or the layer fails.** A wrong path is a mistake in the program, and the time to say so is at its start:
+  BullMQ finds out with the first job, and spends the attempts of every job on it. If a thread does not start later on, the
+  pool pauses for longer each time. Jobs that have no thread at all go back with a `RetryLaterError`, since they have not run.
+- **`killAfter` is an option and not Effect's `Worker.CloseTimeout`.** That is about closing a worker; this is also about one that goes
+  on. BullMQ does not kill a handler that ignores its signal: the job stays active and the child stays busy.
+- **A sandbox process ignores `SIGINT` and `SIGTERM`.** A terminal or a supervisor sends them to the whole process group. The worker then
+  lets its jobs end, which it cannot if their processes are gone. The process ends when the worker closes its channel.
+- **A sandbox process watches its parent from a thread of its own.** A closed channel ends an idle process and one that waits, but
+  not one that never yields: it would run for ever after the worker was killed. The watcher compares `process.ppid` once a second.
+  It costs 5 to 9 ms and MB at the start, and nothing per job.
+- **What the thread threw is told by the thread.** `uncaughtExceptionMonitor` sends it before the thread ends, so that the history of the
+  job says `Error: …` with its stack and not only an exit code. For what a thread cannot tell (`SIGKILL`, out of memory) there
+  are the signal and the runtime's own error.
+- **Memory is looked at after a job, not during one.** A limit that stops a job has to come from the runtime (`resourceLimits`,
+  `--max-old-space-size`), as nothing else can stop a loop that allocates. What the pool can do is replace a thread that has
+  grown. It measures the heap of a thread, because the resident memory is that of the whole process.
+- **Progress from the sandbox is acknowledged**, so that `updateProgress` fails in the thread as it does inline: with
+  `LockLostError` if the job is no longer ours. BullMQ sends and forgets. Log lines wait in the thread until the last ones are
+  dealt with, so that a loop that logs fills neither the channel nor the memory.
 - **Optional parts are subpath exports.** The root `effect-queue` is the core (queue, worker, scheduler, metrics, the
   memory backend, the `QueueBackend` contract, errors and types) and never imports the rest. `effect-queue/redis`,
-  `effect-queue/postgres` and `effect-queue/sandbox` each pull in one area of `effect` (`persistence`, `sql`, `rpc` and
-  `workers`), so an app only loads and type checks what it uses. A type checker reads every declaration file it reaches; with
+  `effect-queue/postgres` and `effect-queue/sandbox` each pull in one area of `effect` (`persistence`, `sql` and `workers`), so an app only loads and type checks what it uses. A type checker reads every declaration file it reaches; with
   one entry, a memory-only app would check the Postgres backend's against its own `effect` and TypeScript. `packages/effect-queue/test/queue/public-api.spec.ts` walks the root's import graph to
   keep it that way.
 - **The repo runs the TypeScript source, and npm gets a build.** `exports` lead to `src` here and to `dist` in the tarball, whose

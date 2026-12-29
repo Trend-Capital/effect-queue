@@ -28,6 +28,9 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   boolean. `if (yield* queue.retryJob(id))` is now always true.
 - `retryJob` also takes completed and cancelled jobs, which it used to leave alone.
 - There is a new job state and event, `cancelled`. `getCounts` includes it, and a `switch` over all states needs a case for it.
+- Sandboxes: build the entry files together with the worker, because the two no longer speak Effect RPC. `Sandbox.serve` takes no
+  options: set `captureLogs` on the worker. `killAfter` replaces Effect's `Worker.CloseTimeout`. The layer fails if its
+  first thread does not start; `minSize: 0` starts none until there is a job. A `SandboxError` has a `reason`.
 - An implementation of `QueueBackend` of your own has more operations to provide.
 - The metrics `effect_queue_job_duration_ms` and `effect_queue_job_wait_ms` are now `effect_queue_job_duration_seconds` and
   `effect_queue_job_wait_seconds`, and in seconds.
@@ -77,12 +80,18 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   `streamChildren`, `detach` and `removeUnprocessedChildren`.
 - **A relay between processes**, `effect-queue/relay`: typed topics to publish and subscribe to, retained values, and leases with
   fencing tokens. On Redis (7 or later), on Postgres and in memory. A subscriber that missed something is told.
+- **Sandboxes for groups**: `Sandbox.layerGroup`, `makeGroup`, `handlerGroup` and `serveGroup`. `Sandbox.make` returns the worker's
+  handle.
+- **Limits for sandbox threads**: `killAfter`, `maxJobsPerThread` and `maxMemoryPerThread`. The pool starts threads as jobs need
+  them (`minSize`) and lets them go (`idleTimeout`). `SandboxPool` says what it is doing.
 - **Worker options** `name`, `startPaused`, `maxAttemptsStarted`, `removeOnComplete` and `removeOnFail`.
 - **NestJS**: `@InjectWorker` for the worker's handle, and `queue.take` for jobs by hand.
 - **Compiled packages**: ESM JavaScript with declarations and source maps, for Node 22.19 and later and for Bun.
 
 ### Changed
 
+- A sandbox takes a third of the time per job that it did.
+- The `timeout` of a sandboxed job counts from when a thread takes it, not from when the worker does.
 - Importing `effect-queue` no longer loads Effect's HTTP modules: 47 modules fewer to load at every start.
 - An idle worker no longer asks the store once a second about jobs that it does not have.
 - A worker that stops for good, for example because its options are invalid, says so once in the log.

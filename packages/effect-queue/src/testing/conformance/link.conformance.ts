@@ -97,6 +97,16 @@ export function linkConformance({ describe, it, name }: Suite): void {
           expect(expectClaimed(yield* claim(queue, 't')).attemptsStarted).toBe(2);
         }));
 
+      test('frees the key of a debounce, like any claim', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* backendOf;
+          const debounced = (id: string) =>
+            newJob(id, { deduplication: { id: 'k', mode: 'debounce', ttlMs: 60_000 }, delayMs: 60_000 });
+          yield* backend.add(queue, [debounced('a')]);
+          expect(yield* backend.claimJobs(queue, ['a'], { token: 't', lockMs: LOCK_MS })).toHaveLength(1);
+          expect(yield* backend.add(queue, [debounced('b')])).toEqual([{ id: 'b', isDuplicate: false }]);
+        }));
+
       test('claims nothing for no ids', (queue) =>
         Effect.gen(function* () {
           const backend = yield* backendOf;

@@ -1411,7 +1411,7 @@ function makePostgresBackend(
     ...limitOperations(internals),
     ...laneOperations(internals),
     ...copyOperations(internals, addJobs),
-    ...linkOperations(internals),
+    ...linkOperations(internals, start),
     ...countOperations(internals),
     ...workerOperations(internals),
     ...overviewOperations(internals),

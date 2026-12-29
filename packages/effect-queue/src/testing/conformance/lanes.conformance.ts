@@ -168,10 +168,10 @@ export function lanesConformance({ describe, it, name }: Suite): void {
       test('takes delayed, retried, stalled and copied jobs into their lane', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;
-          yield* backend.add(queue, [laned('a0', 'a', { delayMs: 20 }), laned('b0', 'b'), laned('b1', 'b')]);
+          yield* backend.add(queue, [laned('a0', 'a', { delayMs: 300 }), laned('b0', 'b'), laned('b1', 'b')]);
           expect((yield* backend.getLane(queue, 'a')).waiting).toBe(0);
           expect(idsOf(yield* claim(queue, 't'))).toEqual(['b0']);
-          yield* Effect.sleep('40 millis');
+          yield* Effect.sleep('320 millis');
           expect(idsOf(yield* claim(queue, 't'))).toEqual(['b1']);
           expect(yield* backend.getLane(queue, 'a')).toEqual({ ...NO_LANE, lane: 'a', waiting: 1 });
           yield* release(queue, 'b0', 't');
@@ -388,6 +388,21 @@ export function lanesConformance({ describe, it, name }: Suite): void {
           });
           expect(yield* timeWait(waiter, 5_000, suspend)).toBeLessThan(2_000);
           expect(yield* claimAll(queue)).toEqual(['a1']);
+        }));
+
+      test('counts a job that is claimed by its id, however long it had to wait', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.setLimits(queue, { perLane: { concurrency: 2 } });
+          yield* backend.add(queue, [laned('late', 'a', { delayMs: 60_000 })]);
+          const claimed = yield* backend.claimJobs(queue, ['late'], { token: 'own', lockMs: LOCK_MS });
+          expect(claimed.map(({ options }) => options.lane)).toEqual(['a']);
+          yield* backend.add(queue, jobsOf('a', 3));
+          yield* backend.claimJobs(queue, ['a1'], { token: 'own', lockMs: LOCK_MS });
+          expect(yield* backend.getLane(queue, 'a')).toMatchObject({ waiting: 2, active: 2 });
+          expect((yield* claim(queue, 't'))._tag).toBe('Empty');
+          yield* complete(queue, 'late', 'own');
+          expect(yield* claimAll(queue)).toEqual(['a0']);
         }));
 
       test('holds next to the concurrency of the queue and the limiter of a claim', (queue) =>

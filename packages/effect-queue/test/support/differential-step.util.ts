@@ -308,6 +308,26 @@ export function makeSteps(
     };
   };
 
+  /** Claims a job by its id, wherever it is in line. */
+  const claimOne = (): Step => {
+    const [queue, id, token] = [pick(queues), pick(IDS), `t${made++}`];
+    const step = call('claimJobs', queue, [id], { token, lockMs: pick([5, 1_000, 100_000]) });
+    return {
+      ...step,
+      run: (store) =>
+        Effect.flatMap(step.run(store), (result) => {
+          const [first] = result as ReadonlyArray<JobRecord>;
+          if (first === undefined) {
+            return Effect.succeed('none');
+          }
+          if (store === model) {
+            claims.push({ queue, id, token });
+          }
+          return withPresentParents(store, queue, { _tag: 'Claimed', jobs: [first] });
+        }),
+    };
+  };
+
   const held = () =>
     claims.length > 0 && chance(0.95) ? pick(claims.slice(-6)) : { queue: pick(queues), id: pick(IDS), token: 'none' };
 
@@ -558,6 +578,7 @@ export function makeSteps(
     [1, () => call('removePendingChildren', queue(), id())],
     [3, addAwaited],
     [14, () => claimStep(queue())],
+    [2, claimOne],
     [14, () => settlement(held())],
     [5, batch],
     [12, moveTime],

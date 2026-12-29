@@ -1,11 +1,18 @@
 import { Effect } from 'effect';
-import { QueueEventType } from '../../job/job.type.ts';
+import type { SqlError } from 'effect/sql';
+import type { JobRecord } from '../../job/job.type.ts';
 import type { LinkOperations } from '../contract/link.type.ts';
-import { run, toRecord, whole } from './internal.postgres.ts';
-import type { JobRow, PostgresInternals } from './internal.postgres.ts';
+import { run } from './internal.postgres.ts';
+import type { PostgresInternals } from './internal.postgres.ts';
 
-export function linkOperations(internals: PostgresInternals): LinkOperations {
-  const { begin, columns, emit, inIds, jobTable, sql } = internals;
+/** Makes jobs active that are locked, as a claim does, and returns them in the same order. */
+type Start = (
+  queue: string,
+  jobs: ReadonlyArray<{ readonly id: string; readonly row: string }>,
+  options: { readonly token: string; readonly lockMs: number; readonly at: number },
+) => Effect.Effect<ReadonlyArray<JobRecord>, SqlError.SqlError>;
+
+export function linkOperations({ begin, inIds, jobTable, sql }: PostgresInternals, start: Start): LinkOperations {
   return {
     claimJobs: (queue, ids, { lockMs, token }) =>
       ids.length === 0
@@ -14,25 +21,13 @@ export function linkOperations(internals: PostgresInternals): LinkOperations {
             sql.withTransaction(
               Effect.gen(function* () {
                 const at = yield* begin;
-                const rows = yield* sql<JobRow>`
-                  WITH found AS (
-                    SELECT id FROM ${jobTable}
-                    WHERE queue = ${queue} AND ${inIds(ids)} AND state IN ('waiting', 'laned', 'delayed')
-                    ORDER BY abs(sequence) DESC
-                    FOR UPDATE
-                  )
-                  UPDATE ${jobTable} AS j
-                  SET state = 'active', attempts_started = j.attempts_started + 1, processed_at = ${at},
-                    lock_token = ${token}, lock_expires_at = ${at + Math.max(1, whole(lockMs))}
-                  WHERE j.queue = ${queue} AND j.id = ANY(ARRAY(SELECT id FROM found))
-                  RETURNING ${columns('j')}
+                const found = yield* sql<{ readonly id: string; readonly row: string }>`
+                  SELECT id, ctid::text AS row FROM ${jobTable}
+                  WHERE queue = ${queue} AND ${inIds(ids)} AND state IN ('waiting', 'laned', 'delayed')
+                  ORDER BY abs(sequence) DESC
+                  FOR UPDATE
                 `;
-                yield* emit(
-                  queue,
-                  at,
-                  rows.map((row) => ({ type: QueueEventType.ACTIVE, jobId: row.id })),
-                );
-                return rows.map(toRecord);
+                return yield* start(queue, found, { token, lockMs, at });
               }),
             ),
             'claim jobs by their ids',

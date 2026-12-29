@@ -1600,8 +1600,9 @@ time against the real store, on queues with names of their own, and take a minut
 | `counts`   | no `keepMinuteCounts`                                                           |
 | `flow`     | no `runChildren`, `dispatchMany` of flows, `getChildrenPage` or `detach`        |
 | `history`  | no attempts and no job logs                                                     |
-| `lanes`    | no `lane` of a job, and no `perLane` limits. Needs `limits`                     |
+| `lanes`    | no `lane` of a job, and no `perLane` limits. Needs most others                  |
 | `limits`   | no `setLimits` and `rateLimit`, and none by `RateLimitedError`                  |
+| `link`     | no `StoreLink`, for flows over several stores                                   |
 | `overview` | no `QueueMonitor`, `getOverview` and `publishEvent`                             |
 | `results`  | no `execute` and `awaitResult`                                                  |
 | `schedule` | no stored schedules. A claim must leave out `nextScheduleInMs` then             |

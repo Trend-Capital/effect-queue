@@ -666,6 +666,7 @@ const day = new Date(job.schedule?.dueAt ?? Date.now()).toISOString().slice(0, 1
 - **How late:** a run is added a few milliseconds after it is due, by a worker that slept until then. Only a schedule
   that was just stored or changed can take longer, if every worker of the queue is busy with long jobs or over its rate
   limit: up to `blockTimeout` + 1 s (6 s by default).
+- **The queue needs a worker**, which may be paused. `JobWorker.take` alone runs no schedules.
 - **When the clocks change,** a daily time that is skipped runs an hour later by the clock (02:30 at 03:30), and one that
   comes twice runs the first time only. An expression for every hour of the day (`*/15 * * * *`) runs on through both.
 

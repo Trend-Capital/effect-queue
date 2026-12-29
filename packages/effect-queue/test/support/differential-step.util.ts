@@ -443,6 +443,7 @@ export function makeSteps(
     [3, () => call('remove', queue(), id())],
     [1.5, () => withChildren(call('remove', queue(), id(), { children: true }))],
     [5, () => call('retryJob', queue(), id())],
+    [1, () => call('copyJob', queue(), id(), id())],
     [1, () => call('promoteAll', queue())],
     [
       2,

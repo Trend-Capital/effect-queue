@@ -1,22 +1,21 @@
-import { describe, expect, it } from '@effect/vitest';
 import { Effect, Option } from 'effect';
 import type { Scope } from 'effect';
-import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import type { JobRecord, StoredJobOptions } from '../../src/job/job.type.ts';
-import { JobState } from '../../src/job/job.type.ts';
-import { finish, getJobOrFail, idsIn, newJob, OPTIONS, timeWait } from '../support/backend-test.util.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS } from '../support/job-test.util.ts';
+import { QueueBackend } from '../../backend/queue-backend.service.ts';
+import type { JobRecord, StoredJobOptions } from '../../job/job.type.ts';
+import { JobState } from '../../job/job.type.ts';
+import { finish, getJobOrFail, idsIn, newJob, OPTIONS, timeWait } from './step.util.ts';
+import { expect, uniqueQueueName } from './suite.util.ts';
+import type { Suite } from './suite.util.ts';
 
 /** What a copy takes from the job. */
 function essence({ data, metadata, options, priority }: JobRecord) {
   return { data, metadata, options, priority };
 }
 
-for (const [backendName, layer] of Object.entries(ALL_BACKENDS)) {
-  describe(`copying a job, on ${backendName}`, () => {
+export function copyConformance({ describe, it, name }: Suite): void {
+  describe(`copying a job on ${name}`, () => {
     function test(title: string, body: (queue: string) => Effect.Effect<void, unknown, QueueBackend | Scope.Scope>) {
-      it.live(title, () => runTest(layer, body(uniqueQueueName('copy'))), 15_000);
+      it(title, body(uniqueQueueName('copy')), 15_000);
     }
 
     test('adds a new job like a finished one, which stays as it is', (queue) =>

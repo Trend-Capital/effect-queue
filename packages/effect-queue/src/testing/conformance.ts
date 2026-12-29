@@ -3,6 +3,7 @@ import type { Layer } from 'effect';
 import type { QueueBackend } from '../backend/queue-backend.service.ts';
 import { cancelConformance } from './conformance/cancel.conformance.ts';
 import { controlConformance } from './conformance/control.conformance.ts';
+import { copyConformance } from './conformance/copy.conformance.ts';
 import { coreConformance } from './conformance/core.conformance.ts';
 import { countsConformance } from './conformance/counts.conformance.ts';
 import { flowConformance } from './conformance/flow.conformance.ts';
@@ -32,6 +33,7 @@ export type { TestRunner } from './conformance/suite.util.ts';
  * Its methods have to be there, as the type says, and best fail with a `QueueBackendError` that says so.
  *
  * - `control`: changing, promoting, retrying, removing, draining and cleaning jobs by hand.
+ * - `copy`: adding a job like one that is stored, which dashboards do.
  * - `counts`: how many jobs ended, by the minute.
  * - `flow`: `JobFlow.dispatchMany`, children that a running job adds, and reading and detaching children.
  * - `history`: the attempts and the log of a job. A worker writes to the log for handlers that do.
@@ -47,6 +49,7 @@ export type ConformancePart =
   | 'cancel'
   | 'wake'
   | 'control'
+  | 'copy'
   | 'counts'
   | 'flow'
   | 'history'
@@ -62,6 +65,7 @@ const SUITES: Record<ConformancePart, (suite: Suite) => void> = {
   cancel: cancelConformance,
   wake: wakeConformance,
   control: controlConformance,
+  copy: copyConformance,
   counts: countsConformance,
   flow: flowConformance,
   history: historyConformance,

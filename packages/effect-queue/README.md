@@ -1409,6 +1409,7 @@ time against the real store, on queues with names of their own, and take a minut
 | Part       | Without it                                                                      |
 | ---------- | ------------------------------------------------------------------------------- |
 | `control`  | no promoting, changing, retrying, removing, draining or cleaning of stored jobs |
+| `copy`     | no copies of stored jobs, as from a dashboard                                   |
 | `counts`   | no `keepMinuteCounts`                                                           |
 | `flow`     | no `runChildren`, `dispatchMany` of flows, `getChildrenPage` or `detach`        |
 | `history`  | no attempts and no job logs                                                     |

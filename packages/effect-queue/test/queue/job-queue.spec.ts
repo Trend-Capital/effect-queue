@@ -5,8 +5,9 @@ import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import { JobState } from '../../src/job/job.type.ts';
 import type { DispatchOptions, JobDefaults } from '../../src/job/job.type.ts';
+import { InvalidJobOptionsError } from '../../src/queue/invalid-job-options.error.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
-import { DEFAULT_JOB_OPTIONS, InvalidJobOptionsError, MAX_PRIORITY } from '../../src/queue/job-queue.definition.ts';
+import { DEFAULT_JOB_OPTIONS, MAX_PRIORITY } from '../../src/queue/job-queue.definition.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { NO_JOBS } from '../support/job-test.util.ts';
 
@@ -113,7 +114,7 @@ describe('JobQueue', () => {
     ['jitter below 0', { backoff: { type: 'fixed' as const, delay: 1, jitter: -0.5 } }],
     ['jitter above 1', { backoff: { type: 'fixed' as const, delay: 1, jitter: 1.5 } }],
     ['a negative removeOnComplete count', { removeOnComplete: { count: -1 } }],
-    ['a fractional removeOnComplete age', { removeOnComplete: { age: 10.5 } }],
+    ['an infinite removeOnComplete age', { removeOnComplete: { age: Infinity } }],
     ['a negative removeOnFail count', { removeOnFail: { count: -1 } }],
     ['a negative removeOnFail age', { removeOnFail: { age: -1 } }],
   ])('throws a RangeError naming the queue when it is defined with %s', (_, defaults) => {

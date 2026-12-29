@@ -4,6 +4,8 @@ import { Inject, Injectable, Logger, Module } from '@nestjs/common';
 import type { DynamicModule, OnModuleDestroy, OnModuleInit, Provider } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { Effect, Layer, Schema } from 'effect';
+import { InvalidLimitsError } from 'effect-queue';
+import { InvalidMinuteCountsError } from 'effect-queue';
 import {
   AttemptOutcome,
   JobFlow,
@@ -319,7 +321,7 @@ for (const [backendName, backend] of Object.entries(BACKENDS)) {
       expect(await queue.getLimits()).toEqual({});
       await queue.setLimits({ concurrency: 2, rate: { max: 5, duration: '1 second' } });
       expect(await queue.getLimits()).toEqual({ concurrency: 2, rate: { max: 5, duration: 1_000 } });
-      await expect(queue.setLimits({ concurrency: 0 })).rejects.toBeInstanceOf(JobQueue.InvalidLimitsError);
+      await expect(queue.setLimits({ concurrency: 0 })).rejects.toBeInstanceOf(InvalidLimitsError);
       await queue.setLimits({});
       expect(await queue.getLimits()).toEqual({});
 
@@ -337,7 +339,7 @@ for (const [backendName, backend] of Object.entries(BACKENDS)) {
       await queue.setLimits({ concurrency: 1 }, { lane: 'acme' });
       expect(await queue.getLimits()).toEqual({ perLane: { concurrency: 3 } });
       expect((await queue.getLane('acme')).limits).toEqual({ concurrency: 1 });
-      await expect(queue.pause({ lane: '' })).rejects.toBeInstanceOf(JobQueue.InvalidLimitsError);
+      await expect(queue.pause({ lane: '' })).rejects.toBeInstanceOf(InvalidLimitsError);
 
       await queue.pause({ lane: 'acme' });
       await queue.rateLimit('1 minute', { lane: 'globex' });
@@ -364,9 +366,7 @@ for (const [backendName, backend] of Object.entries(BACKENDS)) {
       const { app, queue, work } = await start({ name: 'leads', concurrency: 2 });
       const monitor = app.get(MonitorService, { strict: false });
       await queue.keepMinuteCounts('1 hour');
-      await expect(queue.getMinuteCounts({ last: '9999 days' })).rejects.toBeInstanceOf(
-        JobQueue.InvalidMinuteCountsError,
-      );
+      await expect(queue.getMinuteCounts({ last: '9999 days' })).rejects.toBeInstanceOf(InvalidMinuteCountsError);
       const { id } = await queue.dispatch(ClickCheck, { clickId: 'c' });
       await settled(queue, id);
 
@@ -767,7 +767,7 @@ describe('EffectQueueModule', () => {
     });
     const first = await queue.search({ metadata, order: 'asc', limit: 1 });
     expect(first.jobs.map((job) => job.id)).toEqual([lead.id]);
-    const second = await queue.search({ metadata, order: 'asc', limit: 1, cursor: first.next });
+    const second = await queue.search({ metadata, order: 'asc', limit: 1, after: first.next });
     expect(second.jobs.map((job) => job.id)).toEqual([click.id]);
     // @ts-expect-error -- not in the index
     await expect(queue.search({ metadata: { region: 'eu' } })).rejects.toMatchObject({ _tag: 'InvalidSearchError' });

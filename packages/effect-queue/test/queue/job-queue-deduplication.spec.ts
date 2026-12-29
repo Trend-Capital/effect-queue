@@ -4,6 +4,7 @@ import type { Scope } from 'effect';
 import { TestClock } from 'effect/testing';
 import { JobState, JobType, JobWorker, MemoryBackend, QueueBackend, QueueEventType } from '../../src/index.ts';
 import type { Deduplication, DispatchOptions } from '../../src/index.ts';
+import { InvalidJobOptionsError } from '../../src/queue/invalid-job-options.error.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { ALL_BACKENDS, awaitState, eventually, FAST } from '../support/job-test.util.ts';
@@ -607,7 +608,7 @@ describe('deduplication', () => {
       Effect.gen(function* () {
         const queue = makeQueue();
         const error = yield* Effect.flip(queue.dispatch('one', { deduplication }));
-        expect(error).toBeInstanceOf(JobQueue.InvalidJobOptionsError);
+        expect(error).toBeInstanceOf(InvalidJobOptionsError);
         expect((error as Error).message).toMatch(message);
         expect((yield* queue.getCounts()).waiting).toBe(0);
       }),

@@ -14,7 +14,7 @@ import { JobOutcome } from '../job/job.metric.ts';
 import { DEFAULT_JOB_OPTIONS, JobState } from '../job/job.type.ts';
 import type { JobRecord, JobReference, Retention } from '../job/job.type.ts';
 import { toNewChildren } from '../link/stand-in.util.ts';
-import { InvalidJobOptionsError } from '../queue/job-queue.definition.ts';
+import { InvalidJobOptionsError } from '../queue/invalid-job-options.error.ts';
 import type { JobQueue } from '../queue/job-queue.definition.ts';
 import { MAX_RATE_LIMIT_MS } from '../queue/limits.queue.ts';
 import type { InFlight, WorkerInternals } from './internal.worker.ts';

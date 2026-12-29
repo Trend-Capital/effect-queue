@@ -31,7 +31,6 @@ import { makeSlotPool } from './slot.worker.ts';
 import { sweepStalled } from './stalled.worker.ts';
 import { integerOption, resolveOptions, slotsFor, WorkerTuning } from './worker-options.util.ts';
 
-export { JobWorkerStatus } from './job-worker.type.ts';
 export type {
   ActiveJob,
   GroupHandler,
@@ -47,8 +46,6 @@ export type {
 } from './job-worker.type.ts';
 export { take, takeGroup } from './lease.worker.ts';
 export type { GroupJobLease, JobLease, LeaseRevocation, TakeOptions } from './lease.worker.ts';
-export { JobTimeoutError } from './process.worker.ts';
-export { JobStalledError } from './stalled.worker.ts';
 
 /** What `run` needs of a worker besides what everyone gets. */
 type RunningWorker = JobWorker & {

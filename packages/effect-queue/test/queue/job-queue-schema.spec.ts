@@ -4,6 +4,7 @@ import type { Scope } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import { JobState } from '../../src/job/job.type.ts';
+import { InvalidJobOptionsError } from '../../src/queue/invalid-job-options.error.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
@@ -247,7 +248,7 @@ describe('JobQueue schemas', () => {
             { payload: ORDER, options: { jobId: 'third', attempts: 0 } },
           ]),
         );
-        expect(error).toBeInstanceOf(JobQueue.InvalidJobOptionsError);
+        expect(error).toBeInstanceOf(InvalidJobOptionsError);
         expect(yield* queue.getJob('first')).toEqual(Option.none());
         expect(yield* queue.getCounts()).toEqual(NO_JOBS);
       }),

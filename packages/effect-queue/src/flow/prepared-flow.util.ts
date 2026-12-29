@@ -6,7 +6,7 @@ import { jobsDispatched } from '../job/job.metric.ts';
 import type { ChildFailurePolicy } from '../job/job.type.ts';
 import { invalidRemoteChild } from '../link/stand-in.util.ts';
 import { StoreLink } from '../link/store-link.service.ts';
-import { InvalidJobOptionsError } from '../queue/job-queue.definition.ts';
+import { InvalidJobOptionsError } from '../queue/invalid-job-options.error.ts';
 import type { PreparedJob } from '../queue/job-queue.definition.ts';
 import type { AnyJobFlow } from './job-flow.definition.ts';
 

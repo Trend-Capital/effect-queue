@@ -6,6 +6,7 @@ import * as JobType from '../../src/job/job-type.definition.ts';
 import { JobState } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobScheduler from '../../src/scheduler/job.scheduler.ts';
+import { InvalidScheduleError } from '../../src/scheduler/stored-schedule.scheduler.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import type { JobWorkerOptions } from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
@@ -310,9 +311,9 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
         ];
         for (const schedule of invalid) {
           const error = yield* Effect.flip(JobScheduler.upsert(queue, schedule));
-          expect(error).toBeInstanceOf(JobScheduler.InvalidScheduleError);
+          expect(error).toBeInstanceOf(InvalidScheduleError);
           expect(yield* Effect.flip(JobScheduler.sync(queue, 'g', [{ ...every, id: 'ok' }, schedule]))).toBeInstanceOf(
-            JobScheduler.InvalidScheduleError,
+            InvalidScheduleError,
           );
         }
         const badOptions = { ...every, id: 'a', options: { attempts: 0 } };
@@ -326,7 +327,7 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
           ]),
         ];
         for (const sync of badSyncs) {
-          expect(yield* Effect.flip(sync)).toBeInstanceOf(JobScheduler.InvalidScheduleError);
+          expect(yield* Effect.flip(sync)).toBeInstanceOf(InvalidScheduleError);
         }
         expect((yield* JobScheduler.list(queue)).schedules).toEqual([]);
       }),

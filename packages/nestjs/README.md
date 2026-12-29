@@ -508,7 +508,7 @@ To replace a queue alone: `overrideProvider(getQueueToken(Work)).useValue(stub)`
   `unreadable`, with their stored record and the error. `getJob` rejects for such a job.
 - What a processor throws is stored as the job's `error` if it fits the `error` schema of its type.
 - `search` finds jobs by state, creation time and what the group indexes: `index` for metadata fields, `indexName` for
-  the names of job types. Pass a page's `next` as the `cursor` of the next search. The library's README has the rules.
+  the names of job types. Pass a page's `next` as the `after` of the next search. The library's README has the rules.
 - The library's own logs go to Nest's `Logger`, under the context `EffectQueue`.
 - For what has no promise here, `QueueRuntime` is injectable: `runtime.run(effect)` runs any Effect of the library with the stores
   of the app.

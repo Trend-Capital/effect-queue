@@ -13,7 +13,27 @@ export enum JobState {
   CANCELLED = 'cancelled',
 }
 
-/** How long to wait before a failed attempt is retried. `delay` and `maxDelay` are milliseconds. */
+/**
+ * How long to wait before a failed attempt is retried: `delay` each time, or `delay` doubled with every attempt, up to
+ * `maxDelay`. A number is milliseconds.
+ */
+export type BackoffOptions = {
+  readonly type: 'fixed' | 'exponential';
+  readonly delay: Duration.Input;
+  readonly maxDelay?: Duration.Input | undefined;
+  /** Fraction of the delay, in `[0, 1]`, to randomise by. */
+  readonly jitter?: number | undefined;
+};
+
+/**
+ * What to keep once a job finishes: `true` removes it at once, `false` keeps it forever, `count` keeps the newest
+ * `count` jobs, `age` keeps jobs younger than that: a number is milliseconds.
+ */
+export type RetentionOptions =
+  | boolean
+  | { readonly count?: number | undefined; readonly age?: Duration.Input | undefined };
+
+/** `BackoffOptions` as they are stored: in milliseconds. */
 export type Backoff = {
   readonly type: 'fixed' | 'exponential';
   readonly delay: number;
@@ -22,10 +42,7 @@ export type Backoff = {
   readonly jitter?: number | undefined;
 };
 
-/**
- * What to keep once a job finishes: `true` removes it at once, `false` keeps it forever, `count` keeps the newest
- * `count` jobs, `age` (milliseconds) keeps jobs younger than that.
- */
+/** `RetentionOptions` as they are stored: `age` in milliseconds. */
 export type Retention = boolean | { readonly count?: number | undefined; readonly age?: number | undefined };
 
 /**
@@ -71,8 +88,13 @@ export const DEFAULT_JOB_OPTIONS: StoredJobOptions = {
 export type JobMetadata = Readonly<Record<string, string>>;
 
 export type JobDefaults = {
-  readonly [K in Exclude<keyof StoredJobOptions, 'timeoutMs' | 'schedule' | 'lane'>]?: StoredJobOptions[K] | undefined;
+  readonly [K in 'attempts' | 'recordAttempts' | 'keepLogs']?: StoredJobOptions[K] | undefined;
 } & {
+  readonly backoff?: BackoffOptions | undefined;
+  readonly removeOnComplete?: RetentionOptions | undefined;
+  readonly removeOnFail?: RetentionOptions | undefined;
+  /** `removeOnFail` applies to cancelled jobs as well when this is not set. */
+  readonly removeOnCancel?: RetentionOptions | undefined;
   /**
    * Longest a single attempt may run. One that overruns is interrupted and fails with `JobTimeoutError`, which is retried
    * like any other failure. If the worker has a `timeout` too, the shorter one applies.
@@ -252,8 +274,8 @@ export type QueueEvent = {
   readonly type: QueueEventType;
   readonly jobId: string | undefined;
   /**
-   * The reason for `failed`, `retrying` and `cancelled`, the progress JSON, the milliseconds of a
-   * `delayed` job's delay, or the key for `deduplicated`.
+   * The reason for `failed`, `retrying` and `cancelled`, the JSON of `progress`, the milliseconds of a `delayed` job's
+   * delay, the key for `deduplicated`, or what a `custom` event was published with.
    */
   readonly detail: string | undefined;
   readonly timestamp: number;

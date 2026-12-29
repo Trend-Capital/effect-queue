@@ -25,7 +25,7 @@ export type FlowChild<Result, E = never> = {
 
 export type FlowChildPage<Result, E = never> = {
   readonly children: ReadonlyArray<FlowChild<Result, E>>;
-  /** The `from` of the next page, or undefined after the last one. */
+  /** The `after` of the next page, or undefined after the last one. */
   readonly next: number | undefined;
   /** How many children the parent has, on any queue. */
   readonly counts: ChildCounts;
@@ -33,7 +33,7 @@ export type FlowChildPage<Result, E = never> = {
 
 export type FlowChildPageOptions = {
   /** The `next` of the page before. */
-  readonly from?: number | undefined;
+  readonly after?: number | undefined;
   /** How many children to look at: 1 to 500, 100 by default. Those on other queues count, but are left out. */
   readonly limit?: number | undefined;
 };
@@ -123,7 +123,7 @@ export function getChildrenPage<R extends Schema.Constraint, E extends Schema.Co
   return Effect.gen(function* () {
     const backend = yield* Effect.service(storeOf(parent));
     const page = yield* backend.getChildPage(parent.name, parentId, {
-      from: Math.max(0, Math.floor(options.from ?? 0)),
+      from: Math.max(0, Math.floor(options.after ?? 0)),
       limit: Math.min(MAX_PAGE, Math.max(1, Math.floor(options.limit ?? DEFAULT_PAGE))),
     });
     return {
@@ -151,8 +151,8 @@ export function streamChildren<R extends Schema.Constraint, E extends Schema.Con
   QueueBackendError | Schema.SchemaError,
   Store | R['DecodingServices'] | E['DecodingServices']
 > {
-  return Stream.paginate(0, (from) =>
-    Effect.map(getChildrenPage(parent, parentId, child, { from, limit: MAX_PAGE }), ({ children, next }) => [
+  return Stream.paginate(0, (after) =>
+    Effect.map(getChildrenPage(parent, parentId, child, { after, limit: MAX_PAGE }), ({ children, next }) => [
       children,
       Option.fromUndefinedOr(next),
     ]),

@@ -1,7 +1,7 @@
 import { Context, Duration, Effect, Formatter } from 'effect';
 import type { Limiter } from '../backend/queue-backend.service.ts';
-import { invalidRetention, toMillis } from '../job/job-options.util.ts';
-import type { Retention } from '../job/job.type.ts';
+import { invalidRetention, toMillis, toRetention } from '../job/job-options.util.ts';
+import type { Retention, RetentionOptions } from '../job/job.type.ts';
 import type { JobWorkerOptions, SharedConcurrency } from './job-worker.type.ts';
 import { makeSlotPool } from './slot.worker.ts';
 import type { SlotPool } from './slot.worker.ts';
@@ -99,7 +99,8 @@ export function integerOption(name: string, value: number, minimum: number): num
   return value;
 }
 
-function retentionOption(name: string, retention: Retention | undefined): Retention | undefined {
+function retentionOption(name: string, options: RetentionOptions | undefined): Retention | undefined {
+  const retention = toRetention(options);
   const invalid = retention === undefined ? undefined : invalidRetention(name, retention);
   if (invalid !== undefined) {
     throw new RangeError(`JobWorker: ${invalid}`);

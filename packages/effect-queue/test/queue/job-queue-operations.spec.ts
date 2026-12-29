@@ -5,6 +5,7 @@ import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import * as JobType from '../../src/job/job-type.definition.ts';
 import { JobState } from '../../src/job/job.type.ts';
 import type { DispatchOptions } from '../../src/job/job.type.ts';
+import { InvalidJobOptionsError } from '../../src/queue/invalid-job-options.error.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import { claimIds, finish } from '../support/backend-test.util.ts';
 import { uniqueQueueName } from '../support/effect-test.util.ts';
@@ -26,8 +27,8 @@ const PAYLOAD = { at: new Date(0) };
 /** The message that `effect` is refused with. */
 const refusal = <A, R>(effect: Effect.Effect<A, unknown, R>) =>
   Effect.map(Effect.flip(effect), (error) => {
-    expect(error).toBeInstanceOf(JobQueue.InvalidJobOptionsError);
-    return (error as JobQueue.InvalidJobOptionsError).message;
+    expect(error).toBeInstanceOf(InvalidJobOptionsError);
+    return (error as InvalidJobOptionsError).message;
   });
 
 function test(title: string, body: Effect.Effect<void, unknown, MemoryBackendServices>) {

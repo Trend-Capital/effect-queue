@@ -3,7 +3,7 @@ import type { CancelOptions, CancelResult } from '../backend/contract/cancel.typ
 import type { LockLostError, QueueBackend, QueueBackendError } from '../backend/queue-backend.service.ts';
 import type { QueueStore } from '../backend/queue-store.definition.ts';
 import type { Any as AnyJobType } from '../job/job-type.definition.ts';
-import type { JobRecord, JobScheduleReference, JobState, Retention } from '../job/job.type.ts';
+import type { JobRecord, JobScheduleReference, JobState, RetentionOptions } from '../job/job.type.ts';
 import type { SlotPool } from './slot.worker.ts';
 
 /** What a handler sees for the job it is processing. `Store` is where its queue is kept, see `QueueStore`. */
@@ -86,9 +86,9 @@ export type JobWorkerOptions<Payload = unknown> = {
    * What to keep of the jobs this worker completes, for those that neither the dispatch nor the queue definition gave a
    * `removeOnComplete`. One that asks for exactly the library's default counts as not asking.
    */
-  readonly removeOnComplete?: Retention | undefined;
+  readonly removeOnComplete?: RetentionOptions | undefined;
   /** The same for `removeOnFail`. The stalled sweep goes by the job's own. */
-  readonly removeOnFail?: Retention | undefined;
+  readonly removeOnFail?: RetentionOptions | undefined;
   /**
    * How long to wait before retrying a failed attempt, for delays the job's own `backoff` cannot express. `job.attempt`
    * is the attempt that failed, and `error` its failure or defect. Return undefined to use the job's `backoff`; that
@@ -213,9 +213,9 @@ export type GroupHandlers<T extends AnyJobType, Store = QueueBackend> = {
   readonly [Name in T['name']]: GroupHandler<Extract<T, { readonly name: Name }>, unknown, unknown, Store>;
 };
 
-/** Makes a handler for a name that is not in the group a type error. */
+/** Makes a handler for a name that is not in the group a type error, which reads as the text here. */
 export type NoOtherHandlers<T extends AnyJobType, Handlers> = {
-  readonly [Name in Exclude<keyof Handlers, T['name']>]: never;
+  readonly [Name in Exclude<keyof Handlers, T['name']>]: 'The group has no job type of this name';
 };
 
 export type HandlerServices<Handlers> = {

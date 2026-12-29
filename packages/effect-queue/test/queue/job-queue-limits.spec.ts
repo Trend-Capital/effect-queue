@@ -5,6 +5,7 @@ import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import * as JobType from '../../src/job/job-type.definition.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
+import { InvalidLimitsError } from '../../src/queue/limits.queue.ts';
 import type { LimitMethods, QueueLimits } from '../../src/queue/limits.queue.ts';
 import { claimMany, expectClaimedMany } from '../support/backend-test.util.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
@@ -92,7 +93,7 @@ describe('the limits a queue rejects', () => {
         const queue = makeQueue();
         yield* queue.setLimits({ concurrency: 7 });
         const error = yield* Effect.flip(queue.setLimits(limits));
-        expect(error).toBeInstanceOf(JobQueue.InvalidLimitsError);
+        expect(error).toBeInstanceOf(InvalidLimitsError);
         expect(error.message).toContain(name);
         expect(yield* queue.getLimits()).toEqual({ concurrency: 7 });
       }),
@@ -103,7 +104,7 @@ describe('the limits a queue rejects', () => {
     onMemory(
       Effect.gen(function* () {
         const queue = makeQueue();
-        expect(yield* Effect.flip(queue.rateLimit(duration))).toBeInstanceOf(JobQueue.InvalidLimitsError);
+        expect(yield* Effect.flip(queue.rateLimit(duration))).toBeInstanceOf(InvalidLimitsError);
         expect(yield* queue.getRateLimitDelay()).toBe(0);
       }),
     ),

@@ -100,7 +100,7 @@ export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>,
   readonly getJobs: (state: JobState, page?: JobPageOptions) => Promise<JobPage<GroupJob<T>>>;
   /**
    * Finds jobs by state, creation time, and what the group indexes: metadata fields and, with `indexName`, the name of the
-   * job type. Pass the `next` of a page as the `cursor` of the following one.
+   * job type. Pass the `next` of a page as the `after` of the following one.
    */
   readonly search: (options: SearchOf<Group>) => Promise<JobSearchPage<GroupJob<T>>>;
   readonly getCounts: () => Promise<JobCounts>;

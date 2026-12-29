@@ -13,6 +13,7 @@ import {
 } from '../../src/index.ts';
 import type { JobCounts } from '../../src/index.ts';
 import { JobStep } from '../../src/workflow.ts';
+import { JobStepError } from '../../src/workflow/job-step.error.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { ALL_BACKENDS, eventually, FAST, NO_JOBS } from '../support/job-test.util.ts';
 import { awaitResult, countsOf, engineLayer, startProcess, storeDown, withBackend } from './workflow-test.util.ts';
@@ -20,7 +21,7 @@ import { awaitResult, countsOf, engineLayer, startProcess, storeDown, withBacken
 const Order = Workflow.make('Order', {
   payload: { id: Schema.String },
   success: Schema.Array(Schema.String),
-  error: JobStep.JobStepError,
+  error: JobStepError,
   idempotencyKey: ({ id }) => id,
 });
 
@@ -72,7 +73,7 @@ function settled(engine: string, expected: JobCounts) {
 
 function reasonOf(exit: Exit.Exit<unknown, unknown>): string {
   const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined;
-  return error instanceof JobStep.JobStepError ? error.reason : `not a JobStepError: ${String(error)}`;
+  return error instanceof JobStepError ? error.reason : `not a JobStepError: ${String(error)}`;
 }
 
 for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
@@ -411,7 +412,7 @@ describe('job steps', () => {
             DurableDeferred.raceAll({
               name: 'first',
               success: Schema.mutable(Schema.Array(Schema.String)),
-              error: JobStep.JobStepError,
+              error: JobStepError,
               effects: [
                 Effect.map(step(queue, 'charge'), (result) => [result]),
                 Effect.as(
@@ -446,7 +447,7 @@ describe('job steps', () => {
               const inside = yield* Activity.make({
                 name: 'both',
                 success: Schema.String,
-                error: JobStep.JobStepError,
+                error: JobStepError,
                 execute: step(queue, 'ship'),
               });
               return [...outside, inside];
@@ -493,7 +494,7 @@ describe('job steps', () => {
       const Long = Workflow.make(`Long${'g'.repeat(130)}`, {
         payload: { id: Schema.String },
         success: Schema.String,
-        error: JobStep.JobStepError,
+        error: JobStepError,
         idempotencyKey: ({ id }) => id,
       });
       const name = 'n'.repeat(255);

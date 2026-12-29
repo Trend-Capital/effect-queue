@@ -5,6 +5,7 @@ import type { QueueBackendShape } from '../../src/backend/queue-backend.service.
 import { RetryLaterError } from '../../src/job/job.error.ts';
 import { JobState } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
+import { JobWorkerStatus } from '../../src/worker/job-worker.type.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
@@ -163,7 +164,7 @@ function scenario(seed: number, steps: number): Effect.Effect<void, unknown, Que
         yield* Scope.close(member.scope, Exit.void);
         const { status } = yield* member.worker.state;
         // A handler that closes its own worker is still at work when this returns.
-        if (status === JobWorker.JobWorkerStatus.RUNNING || status === JobWorker.JobWorkerStatus.PAUSED) {
+        if (status === JobWorkerStatus.RUNNING || status === JobWorkerStatus.PAUSED) {
           problems.push(`worker ${member.worker.id} is ${status} after its scope closed`);
         }
       });

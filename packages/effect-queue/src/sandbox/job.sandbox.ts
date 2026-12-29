@@ -28,7 +28,7 @@ import type { ErrorReader } from './sandbox-failure.util.ts';
 import { unpackFailure } from './sandbox-failure.util.ts';
 import type { ProgressFailure, SandboxJob } from './sandbox-message.type.ts';
 
-export { SandboxError, SandboxPool } from './pool.sandbox.ts';
+export { SandboxPool } from './pool.sandbox.ts';
 export type { SandboxPoolState } from './pool.sandbox.ts';
 export { serve, serveGroup } from './serve.sandbox.ts';
 export type { SandboxGroupHandlers } from './serve.sandbox.ts';
@@ -100,8 +100,8 @@ export function layerPool(options: SandboxOptions): Layer.Layer<SandboxPool, San
 }
 
 /**
- * A handler that runs each job in a sandbox thread instead of the worker's own thread, for CPU-heavy or untrusted
- * work: the thread runs whatever `serve` was given. `make` and `layer` use one. Call it yourself with a job that
+ * A handler that runs each job in a sandbox thread instead of the worker's own thread, for work that is
+ * heavy on the CPU or may crash its process: the thread runs whatever `serve` was given. `make` and `layer` use one. Call it yourself with a job that
  * `JobWorker.take` leased.
  *
  * It behaves like the handler in the thread. If its thread ends under it, it fails with a `SandboxError` whose `reason`

@@ -23,13 +23,3 @@ describe('JobType.define', () => {
     expect(define('tick', { backoff: { type: 'fixed', delay: -1 } })).toThrow(/backoff.delay/);
   });
 });
-
-describe('withDefaults', () => {
-  it('lets given options win, but not options that are present and undefined', () => {
-    expect(JobType.withDefaults({ attempts: 3, priority: 5 }, { attempts: undefined, priority: 0 })).toEqual({
-      attempts: 3,
-      priority: 0,
-    });
-    expect(JobType.withDefaults({ attempts: 3 }, undefined)).toEqual({ attempts: 3 });
-  });
-});

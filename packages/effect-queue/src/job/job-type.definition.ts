@@ -1,9 +1,7 @@
 import { Schema } from 'effect';
+import { invalidJobTypeDefaults } from './job-defaults.util.ts';
 import { invalidJobTraits } from './job-definition.util.ts';
 import type { JobTraits, MetadataOf } from './job-definition.util.ts';
-import { invalidJobOptions, toStoredOptions } from './job-options.util.ts';
-import { invalidPriority } from './job-priority.util.ts';
-import { DEFAULT_JOB_OPTIONS } from './job.type.ts';
 import type { JobDefaults } from './job.type.ts';
 
 /** Defaults of a named job type, or of every type in a group. A dispatch's own options win over them. */
@@ -85,18 +83,4 @@ export function define<
     metadata,
     lane,
   };
-}
-
-/** Why `defaults` cannot be a job's options, or undefined when they can. */
-export function invalidJobTypeDefaults(defaults: JobTypeDefaults): string | undefined {
-  return invalidJobOptions(toStoredOptions(DEFAULT_JOB_OPTIONS, defaults)) ?? invalidPriority(defaults.priority ?? 0);
-}
-
-/** `options` over `defaults`. An option that is present but undefined does not hide its default. */
-export function withDefaults<Defaults extends object, Options extends object>(
-  defaults: Defaults,
-  options: Options | undefined,
-): Defaults & Options {
-  const given = Object.entries(options ?? {}).filter(([, value]) => value !== undefined);
-  return { ...defaults, ...Object.fromEntries(given) } as Defaults & Options;
 }

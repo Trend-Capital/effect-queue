@@ -106,6 +106,7 @@ for (const [backendName, layer] of Object.entries(ALL_BACKENDS)) {
         expect(yield* finishOn({}, {}, {})).toEqual([2, 2]);
         expect(yield* finishOn({}, {}, removeAll)).toEqual([0, 0]);
         expect(yield* finishOn({}, {}, { removeOnComplete: { count: 1 } })).toEqual([1, 2]);
+        expect(yield* finishOn({}, {}, { removeOnComplete: { count: 1, age: '1 hour' } })).toEqual([1, 2]);
         // The job's own wish goes first, wherever it comes from.
         expect(yield* finishOn({ removeOnComplete: { count: 1 } }, {}, removeAll)).toEqual([1, 0]);
         expect(yield* finishOn({}, { removeOnFail: { count: 1 } }, removeAll)).toEqual([0, 1]);
@@ -147,6 +148,7 @@ describe('JobWorker options', () => {
       { maxAttemptsStarted: 1.5 },
       { removeOnComplete: { count: -1 } },
       { removeOnFail: { age: Number.NaN } },
+      { removeOnFail: { age: Infinity } },
     ]) {
       expect(() => JobWorker.make(queue, () => Effect.void, options)).toThrow(RangeError);
     }

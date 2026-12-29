@@ -523,7 +523,7 @@ for (const [backendName, layer] of Object.entries(ALL_BACKENDS)) {
           ['2', 'failed'],
         ]);
         expect(first).toMatchObject({ next: 3, counts: { pending: 1, completed: 3, failed: 1 } });
-        const rest = yield* JobFlow.getChildrenPage(orders, 'root', parts, { from: first.next });
+        const rest = yield* JobFlow.getChildrenPage(orders, 'root', parts, { after: first.next });
         expect(rest).toMatchObject({ children: [{ id: '3', result: EPOCH }, { id: '4' }], next: undefined });
         const streamed = yield* Stream.runCollect(JobFlow.streamChildren(orders, 'root', parts));
         expect(streamed.map(({ id }) => id)).toEqual(['1', '2', '3', '4']);

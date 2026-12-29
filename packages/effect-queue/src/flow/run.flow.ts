@@ -7,7 +7,7 @@ import { WaitForChildrenError } from '../job/job.error.ts';
 import type { ChildWait, JobReference } from '../job/job.type.ts';
 import { childOf } from '../link/stand-in.util.ts';
 import type { RemoteReference } from '../link/stand-in.util.ts';
-import { InvalidJobOptionsError } from '../queue/job-queue.definition.ts';
+import { InvalidJobOptionsError } from '../queue/invalid-job-options.error.ts';
 import type { JobContext } from '../worker/job-worker.type.ts';
 import { decodeChild, MAX_PAGE } from './child.flow.ts';
 import type { FlowChild, OutcomeDecoder } from './child.flow.ts';

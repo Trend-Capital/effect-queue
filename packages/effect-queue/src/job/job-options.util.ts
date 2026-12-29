@@ -3,10 +3,12 @@ import { ATTEMPT_RECORDINGS } from './job-history.type.ts';
 import { invalidJobId } from './job-id.util.ts';
 import type {
   Backoff,
+  BackoffOptions,
   Deduplication,
   DeduplicationMode,
   JobDefaults,
   Retention,
+  RetentionOptions,
   StoredJobOptions,
 } from './job.type.ts';
 
@@ -16,15 +18,35 @@ const DEDUPLICATION_MODES: ReadonlyArray<DeduplicationMode> = ['until-finished',
 export function toStoredOptions(defaults: StoredJobOptions, options: JobDefaults): StoredJobOptions {
   return {
     attempts: options.attempts ?? defaults.attempts,
-    backoff: options.backoff ?? defaults.backoff,
-    removeOnComplete: options.removeOnComplete ?? defaults.removeOnComplete,
-    removeOnFail: options.removeOnFail ?? defaults.removeOnFail,
-    removeOnCancel: options.removeOnCancel ?? defaults.removeOnCancel,
+    backoff: options.backoff === undefined ? defaults.backoff : toBackoff(options.backoff),
+    removeOnComplete: toRetention(options.removeOnComplete) ?? defaults.removeOnComplete,
+    removeOnFail: toRetention(options.removeOnFail) ?? defaults.removeOnFail,
+    removeOnCancel: toRetention(options.removeOnCancel) ?? defaults.removeOnCancel,
     recordAttempts: options.recordAttempts ?? defaults.recordAttempts,
     keepLogs: options.keepLogs ?? defaults.keepLogs,
-    // An invalid duration becomes a number that is refused.
-    timeoutMs: options.timeout === undefined ? defaults.timeoutMs : (toMillis(options.timeout) ?? Number.NaN),
+    timeoutMs: options.timeout === undefined ? defaults.timeoutMs : millisOrNaN(options.timeout),
   };
+}
+
+function toBackoff({ delay, maxDelay, ...backoff }: BackoffOptions): Backoff {
+  return {
+    ...backoff,
+    delay: millisOrNaN(delay),
+    ...(maxDelay === undefined ? {} : { maxDelay: millisOrNaN(maxDelay) }),
+  };
+}
+
+export function toRetention(retention: RetentionOptions): Retention;
+export function toRetention(retention: RetentionOptions | undefined): Retention | undefined;
+export function toRetention(retention: RetentionOptions | undefined): Retention | undefined {
+  return typeof retention !== 'object' || retention.age === undefined
+    ? (retention as Retention | undefined)
+    : { ...retention, age: millisOrNaN(retention.age) };
+}
+
+/** An invalid duration becomes a number that the checks below refuse. */
+function millisOrNaN(input: Duration.Input): number {
+  return toMillis(input) ?? Number.NaN;
 }
 
 /**
@@ -87,10 +109,10 @@ function invalidBackoff(backoff: Backoff): string | undefined {
     return `backoff.type must be 'fixed' or 'exponential', got ${String(backoff.type)}`;
   }
   if (!isMillis(backoff.delay)) {
-    return `backoff.delay must be a finite, non-negative number of milliseconds, got ${backoff.delay}`;
+    return 'backoff.delay must be a valid, finite duration';
   }
   if (backoff.maxDelay !== undefined && !isMillis(backoff.maxDelay)) {
-    return `backoff.maxDelay must be a finite, non-negative number of milliseconds, got ${backoff.maxDelay}`;
+    return 'backoff.maxDelay must be a valid, finite duration';
   }
   if (backoff.jitter !== undefined && !(backoff.jitter >= 0 && backoff.jitter <= 1)) {
     return `backoff.jitter must be in [0, 1], got ${backoff.jitter}`;
@@ -106,7 +128,7 @@ export function invalidRetention(name: string, retention: Retention): string | u
     return `${name}.count must be a non-negative integer, got ${retention.count}`;
   }
   if (retention.age !== undefined && !isCount(retention.age)) {
-    return `${name}.age must be a non-negative integer number of milliseconds, got ${retention.age}`;
+    return `${name}.age must be a valid, finite duration`;
   }
   return undefined;
 }

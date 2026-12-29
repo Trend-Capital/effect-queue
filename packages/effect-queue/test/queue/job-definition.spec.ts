@@ -6,6 +6,7 @@ import * as JobFlow from '../../src/flow/job-flow.definition.ts';
 import * as JobType from '../../src/job/job-type.definition.ts';
 import { UnrecoverableError } from '../../src/job/job.error.ts';
 import { JobState } from '../../src/job/job.type.ts';
+import { InvalidJobOptionsError } from '../../src/queue/invalid-job-options.error.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
@@ -198,7 +199,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         expect(job.name === 'charge' ? job.error : undefined).toEqual(declined);
 
         const long = { order: 'x'.repeat(100) };
-        expect(yield* Effect.flip(work.dispatch(Charge, long))).toBeInstanceOf(JobQueue.InvalidJobOptionsError);
+        expect(yield* Effect.flip(work.dispatch(Charge, long))).toBeInstanceOf(InvalidJobOptionsError);
         yield* work.dispatch(Refund, long);
       }),
     );

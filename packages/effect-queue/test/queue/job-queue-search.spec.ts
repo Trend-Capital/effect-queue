@@ -2,11 +2,12 @@ import { describe, expect, it } from '@effect/vitest';
 import { DateTime, Effect, Option, Schema } from 'effect';
 import type { Scope } from 'effect';
 import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import { InvalidSearchError } from '../../src/backend/search.util.ts';
 import * as JobFlow from '../../src/flow/job-flow.definition.ts';
 import * as JobType from '../../src/job/job-type.definition.ts';
 import { JobState } from '../../src/job/job.type.ts';
 import type { JobMetadata } from '../../src/job/job.type.ts';
-import { InvalidJobOptionsError, InvalidSearchError } from '../../src/queue/job-queue.definition.ts';
+import { InvalidJobOptionsError } from '../../src/queue/invalid-job-options.error.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
@@ -121,7 +122,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         const page = yield* queue.search({ metadata: { tenant: 'acme' }, limit: 2 });
         expect(idsOf(page)).toEqual([third, second]);
         expect(page.jobs[0]?.payload).toEqual({ tenantId: 'acme', region: 'eu' });
-        const rest = yield* queue.search({ metadata: { tenant: 'acme' }, limit: 2, cursor: page.next });
+        const rest = yield* queue.search({ metadata: { tenant: 'acme' }, limit: 2, after: page.next });
         expect(idsOf(rest)).toEqual([first]);
         expect(rest.next).toBeUndefined();
         expect(idsOf(yield* queue.search({ metadata: { tenant: 'acme', region: 'eu' } }))).toEqual([third]);
@@ -240,7 +241,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           yield* refused(queue.search({ ...by, limit }));
         }
         yield* refused(queue.search({ ...by, createdAfter: 'yesterday' }));
-        yield* refused(queue.search({ ...by, cursor: 'x' }));
+        yield* refused(queue.search({ ...by, after: 'x' }));
       }),
     );
 

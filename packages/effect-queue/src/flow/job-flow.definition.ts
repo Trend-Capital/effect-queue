@@ -12,14 +12,14 @@ import type { ChildFailurePolicy, DispatchOptions } from '../job/job.type.ts';
 import { sendAttributes, spanName } from '../job/messaging-span.util.ts';
 import { toNewFlow } from '../link/stand-in.util.ts';
 import type { StoreLink } from '../link/store-link.service.ts';
-import { InvalidJobOptionsError } from '../queue/job-queue.definition.ts';
+import { InvalidJobOptionsError } from '../queue/invalid-job-options.error.ts';
 import type { JobProducer } from '../queue/job-queue.definition.ts';
 import type { OutcomeDecoder } from './child.flow.ts';
 import { countDispatched, flowsIn, prepareChildren, repeatedId } from './prepared-flow.util.ts';
 import type { PreparedFlow } from './prepared-flow.util.ts';
 
 export { detach, getChildren, getChildrenPage, removeUnprocessedChildren, streamChildren } from './child.flow.ts';
-export { ChildResultMissingError, runChildren, waitForChildren } from './run.flow.ts';
+export { runChildren, waitForChildren } from './run.flow.ts';
 export { getFlow } from './tree.flow.ts';
 
 /** Options of a job in a flow. Its `delay` starts once its children have finished. */

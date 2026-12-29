@@ -1,6 +1,6 @@
 import { Duration, Effect, Schema } from 'effect';
 import { Activity, DurableClock, DurableDeferred, Workflow } from 'effect/workflow';
-import { JobStep } from '../../src/workflow.ts';
+import { JobStep, JobStepError } from '../../src/workflow.ts';
 import { EmailQueue } from '../email/email.queue.ts';
 
 export class PaymentDeclined extends Schema.TaggedError<PaymentDeclined, { readonly brand: unique symbol }>()(
@@ -14,7 +14,7 @@ export class PaymentDeclined extends Schema.TaggedError<PaymentDeclined, { reado
 export const OrderWorkflow = Workflow.make('Order', {
   payload: { orderId: Schema.String, email: Schema.String, amount: Schema.Finite },
   success: Schema.Struct({ trackingCode: Schema.String }),
-  error: Schema.Union([PaymentDeclined, JobStep.JobStepError]),
+  error: Schema.Union([PaymentDeclined, JobStepError]),
   // Executing the same order twice is one execution: the second call gets the first one's result.
   idempotencyKey: ({ orderId }) => orderId,
 });

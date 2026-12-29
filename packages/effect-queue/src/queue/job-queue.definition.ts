@@ -12,6 +12,7 @@ import type {
 import { storeOf } from '../backend/queue-store.definition.ts';
 import type { QueueStore } from '../backend/queue-store.definition.ts';
 import type { InvalidSearchError } from '../backend/search.util.ts';
+import { invalidJobTypeDefaults, withDefaults } from '../job/job-defaults.util.ts';
 import { bytesOver, idOfKey, invalidJobTraits, keyOfType } from '../job/job-definition.util.ts';
 import type { JobTraits, MetadataOf } from '../job/job-definition.util.ts';
 import { generateJobId, invalidJobId } from '../job/job-id.util.ts';
@@ -24,7 +25,6 @@ import {
   toStoredOptions,
 } from '../job/job-options.util.ts';
 import { invalidPriority } from '../job/job-priority.util.ts';
-import { invalidJobTypeDefaults, withDefaults } from '../job/job-type.definition.ts';
 import type { Any as AnyJobType, JobTypeDefaults } from '../job/job-type.definition.ts';
 import { jobsDispatched } from '../job/job.metric.ts';
 import { DEFAULT_JOB_OPTIONS } from '../job/job.type.ts';
@@ -65,12 +65,8 @@ import type { AwaitResultError, AwaitResultOptions, ExecuteOptions, ResultMethod
 import { searchMethods, searchRecords } from './search.queue.ts';
 import type { JobSearch, JobSearchPage, SearchMethods, UncheckedSearch } from './search.queue.ts';
 
-export { InvalidSearchError } from '../backend/search.util.ts';
-export { InvalidJobOptionsError } from './invalid-job-options.error.ts';
 export { MAX_PRIORITY } from '../job/job-priority.util.ts';
 export { DEFAULT_JOB_OPTIONS } from '../job/job.type.ts';
-export { InvalidMinuteCountsError } from './counts.queue.ts';
-export { InvalidLimitsError } from './limits.queue.ts';
 
 export type DispatchItem<Payload> = {
   readonly payload: Payload;
@@ -192,7 +188,7 @@ export type JobQueue<
   /**
    * Finds jobs by their state, creation time and the metadata fields in the definition's `index`, a page at a time. A job
    * that matches from the first page to the last is on exactly one of them, whatever is added, finishes or is removed
-   * meanwhile. Fails with `InvalidSearchError` for a field that is not indexed, or a `cursor` that is not one.
+   * meanwhile. Fails with `InvalidSearchError` for a field that is not indexed, or an `after` that is not the `next` of a page of the same search.
    */
   readonly search: (
     options: JobSearch<Field, Name>,

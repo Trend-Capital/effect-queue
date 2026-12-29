@@ -73,10 +73,16 @@ async function importGraph(entry: string): Promise<Map<string, ReadonlyArray<str
 }
 
 describe('public API', () => {
-  it('exports every module and error the README uses', () => {
+  it('exports every module and error of the documentation', () => {
     expect(Object.keys(Api).sort()).toEqual([
       'AttemptOutcome',
       'AwaitTimeoutError',
+      'ChildResultMissingError',
+      'InvalidJobOptionsError',
+      'InvalidLimitsError',
+      'InvalidMinuteCountsError',
+      'InvalidScheduleError',
+      'InvalidSearchError',
       'JobCancelledError',
       'JobFailedError',
       'JobFlow',
@@ -138,7 +144,7 @@ describe('public API', () => {
       'runGroup',
       'whileDown',
     ]);
-    expect(Object.keys(WorkflowApi)).toEqual(['QueueWorkflowEngine', 'JobStep']);
+    expect(Object.keys(WorkflowApi)).toEqual(['QueueWorkflowEngine', 'JobStep', 'JobStepError']);
   });
 
   it('keeps the Redis, Postgres, sandbox and workflow modules out of the root entry', async () => {
@@ -205,10 +211,6 @@ describe('public API', () => {
     expect(Layer.isLayer(MemoryBackend.layer)).toBe(true);
     expect(JobQueue.MAX_PRIORITY).toBe(2 ** 21 - 1);
     expect(JobQueue.DEFAULT_JOB_OPTIONS.attempts).toBe(3);
-    expect(typeof JobQueue.InvalidJobOptionsError).toBe('function');
-    expect(typeof JobQueue.InvalidLimitsError).toBe('function');
-    expect(typeof JobScheduler.InvalidScheduleError).toBe('function');
-    expect(typeof JobQueue.InvalidMinuteCountsError).toBe('function');
     expect(Object.keys(JobMetric).sort()).toEqual([
       'JobOutcome',
       'StalledOutcome',
@@ -222,6 +224,46 @@ describe('public API', () => {
       'oldestWaitingJobAge',
       'queuePaused',
       'storedJobs',
+    ]);
+  });
+
+  it('exports every error by its own name, and none from a namespace', () => {
+    const entries = [Api, RedisApi, PostgresApi, SandboxApi, RelayApi, TestingApi, WorkflowApi];
+    const isError = ([, value]: readonly [string, unknown]) =>
+      typeof value === 'function' && value.prototype instanceof Error;
+    const namesOf = (module: object) =>
+      Object.entries(module)
+        .filter(isError)
+        .map(([name]) => name);
+    const namespaces = entries.flatMap((entry) =>
+      Object.values<unknown>({ ...entry }).filter((value) => typeof value === 'object' && value !== null),
+    );
+    expect(namespaces.flatMap(namesOf)).toEqual([]);
+    expect(entries.flatMap(namesOf).sort()).toEqual([
+      'AwaitTimeoutError',
+      'ChildResultMissingError',
+      'InvalidJobOptionsError',
+      'InvalidLimitsError',
+      'InvalidMinuteCountsError',
+      'InvalidScheduleError',
+      'InvalidSearchError',
+      'JobCancelledError',
+      'JobFailedError',
+      'JobNotFoundError',
+      'JobRemovedError',
+      'JobStalledError',
+      'JobStepError',
+      'JobTimeoutError',
+      'LeaseHeldError',
+      'LeaseLostError',
+      'LockLostError',
+      'QueueBackendError',
+      'RateLimitedError',
+      'RelayError',
+      'RetryLaterError',
+      'SandboxError',
+      'UnrecoverableError',
+      'WaitForChildrenError',
     ]);
   });
 

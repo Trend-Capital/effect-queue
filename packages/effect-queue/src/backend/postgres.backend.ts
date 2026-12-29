@@ -144,8 +144,9 @@ type EventCursor = {
  * `add` runs on the `SqlClient` in context, so dispatching inside `sql.withTransaction` writes the job in that
  * transaction: workers never see it, and are never woken for it, unless the transaction commits.
  *
- * Waiters `LISTEN` when the client has a `listen` method (`PgClient` does), all on one pooled connection. Otherwise they poll every `pollInterval`. Event streams poll every `pollInterval`; an event becomes readable once
- * every transaction that began writing before it has ended, so a long transaction delays events but never loses one.
+ * Waiters `LISTEN` when the client has a `listen` method (`PgClient` does), all on one pooled connection. Otherwise
+ * they poll every `pollInterval`. Event streams always poll every `pollInterval`. An event becomes readable once every
+ * transaction that began writing before it has ended, so a long transaction delays events but never loses one.
  */
 export function layer(
   options: PostgresBackendOptions = {},

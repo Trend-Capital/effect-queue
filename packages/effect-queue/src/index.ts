@@ -1,7 +1,7 @@
-// The root entry: the core that every consumer needs. The Redis and Postgres backends, the sandbox and the workflow
-// engine are the subpaths `effect-queue/redis`, `/postgres`, `/sandbox` and `/workflow`, so a consumer only loads (and
-// type checks) `effect/persistence`, `effect/sql`, `effect/workers` or `effect/workflow` when it imports
-// one of them.
+// The root entry: the core that every consumer needs. What needs more of Effect is in the subpaths `effect-queue/redis`,
+// `/postgres`, `/sandbox`, `/workflow`, `/relay` and `/testing`, so a consumer only loads (and type checks)
+// `effect/persistence`, `effect/sql`, `effect/workers` or `effect/workflow` when it imports one of them.
+// Every error that the library fails with is exported by the entry itself, never from a namespace.
 export * as JobQueue from './queue/job-queue.definition.ts';
 export type {
   DispatchItem,
@@ -29,7 +29,7 @@ export type { MetadataOf } from './job/job-definition.util.ts';
 export * as JobType from './job/job-type.definition.ts';
 export type { JobTypeDefaults } from './job/job-type.definition.ts';
 export * as JobWorker from './worker/job.worker.ts';
-export { JobStalledError, JobTimeoutError, JobWorkerStatus } from './worker/job.worker.ts';
+export { JobWorkerStatus } from './worker/job-worker.type.ts';
 export type {
   ActiveJob,
   GroupHandler,
@@ -135,11 +135,20 @@ export {
   UnrecoverableError,
   WaitForChildrenError,
 } from './job/job.error.ts';
+export { ChildResultMissingError } from './flow/run.flow.ts';
+export { InvalidJobOptionsError } from './queue/invalid-job-options.error.ts';
+export { InvalidLimitsError } from './queue/limits.queue.ts';
+export { InvalidMinuteCountsError } from './queue/counts.queue.ts';
+export { InvalidScheduleError } from './scheduler/stored-schedule.scheduler.ts';
+export { InvalidSearchError } from './backend/search.util.ts';
+export { JobStalledError } from './worker/stalled.worker.ts';
+export { JobTimeoutError } from './worker/process.worker.ts';
 export { AttemptOutcome } from './job/job-history.type.ts';
 export type { AttemptRecording, JobAttempt, JobError, JobLogLine, JobLogPage } from './job/job-history.type.ts';
 export { JobState, QueueEventType } from './job/job.type.ts';
 export type {
   Backoff,
+  BackoffOptions,
   ChildFailurePolicy,
   ChildWait,
   Deduplication,
@@ -155,6 +164,7 @@ export type {
   JobScheduleReference,
   QueueEvent,
   Retention,
+  RetentionOptions,
   StoredJobOptions,
   UnreadableJob,
 } from './job/job.type.ts';

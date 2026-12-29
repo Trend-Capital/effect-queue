@@ -1,7 +1,7 @@
 import { describe, expect, it } from '@effect/vitest';
 import { Duration } from 'effect';
-import { invalidJobOptions, toMillis } from './job-options.util.ts';
-import type { StoredJobOptions } from './job.type.ts';
+import { invalidJobOptions, toMillis, toStoredOptions } from './job-options.util.ts';
+import type { JobDefaults, StoredJobOptions } from './job.type.ts';
 
 const VALID: StoredJobOptions = {
   attempts: 3,
@@ -9,6 +9,36 @@ const VALID: StoredJobOptions = {
   removeOnComplete: { count: 10, age: 60_000 },
   removeOnFail: true,
 };
+
+describe('toStoredOptions', () => {
+  it('stores every duration in milliseconds, however it was given', () => {
+    const options = toStoredOptions(VALID, {
+      backoff: { type: 'exponential', delay: '2 seconds', maxDelay: Duration.minutes(1), jitter: 0 },
+      removeOnComplete: { count: 5, age: '1 hour' },
+      removeOnFail: { age: Duration.days(7) },
+      removeOnCancel: { age: 1.5 },
+      timeout: '1 minute',
+    });
+    expect(options).toEqual({
+      attempts: 3,
+      backoff: { type: 'exponential', delay: 2_000, maxDelay: 60_000, jitter: 0 },
+      removeOnComplete: { count: 5, age: 3_600_000 },
+      removeOnFail: { age: 604_800_000 },
+      removeOnCancel: { age: 2 },
+      timeoutMs: 60_000,
+    });
+  });
+
+  it.each([
+    [{ backoff: { type: 'fixed', delay: 'soon' } }, 'backoff.delay'],
+    [{ backoff: { type: 'fixed', delay: 1, maxDelay: Duration.infinity } }, 'backoff.maxDelay'],
+    [{ removeOnComplete: { age: 'a week' } }, 'removeOnComplete.age'],
+    [{ removeOnFail: { age: -1 } }, 'removeOnFail.age'],
+    [{ timeout: Number.NaN }, 'timeout'],
+  ])('turns an invalid duration into options that are refused: %j', (options, field) => {
+    expect(invalidJobOptions(toStoredOptions(VALID, options as JobDefaults))).toMatch(field);
+  });
+});
 
 describe('invalidJobOptions', () => {
   it('accepts valid options', () => {

@@ -6,12 +6,11 @@ import * as JobType from '../../src/job/job-type.definition.ts';
 import { JobState } from '../../src/job/job.type.ts';
 import type { JobDefaults } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
+import { JobWorkerStatus } from '../../src/worker/job-worker.type.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { ALL_BACKENDS, awaitState, eventually, FAST, NO_JOBS } from '../support/job-test.util.ts';
 import { timed, wrapBackend } from '../support/worker-test.util.ts';
-
-const { JobWorkerStatus } = JobWorker;
 
 /** Idle waits so long that a worker which misses a wake-up, or swallows one, fails its test by time. */
 const PATIENT = { blockTimeout: '30 seconds' } as const;

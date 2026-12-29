@@ -17,14 +17,8 @@ import { count } from '../job/job-metric.util.ts';
 import type { Any as AnyJobType } from '../job/job-type.definition.ts';
 import { jobsDispatched } from '../job/job.metric.ts';
 import type { DispatchOptions, JobMetadata } from '../job/job.type.ts';
-import type {
-  GroupPayload,
-  InvalidJobOptionsError,
-  JobProducer,
-  JobQueue,
-  JobQueueGroup,
-  PreparedJob,
-} from '../queue/job-queue.definition.ts';
+import type { InvalidJobOptionsError } from '../queue/invalid-job-options.error.ts';
+import type { GroupPayload, JobProducer, JobQueue, JobQueueGroup, PreparedJob } from '../queue/job-queue.definition.ts';
 import { dueAfterPause, dueAfterPut, MAX_TIME, toTiming } from './schedule-timing.util.ts';
 import type { ScheduleTimes } from './schedule-timing.util.ts';
 

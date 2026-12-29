@@ -32,6 +32,11 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - An implementation of `QueueBackend` of your own has more operations to provide, and must obey the `checks` of `putState` and
   the check of `removeState`, which workflows rely on. `subscribe` is in the place of `events`: an Effect that ends once it
   listens, with the stream.
+- Errors have one name each, exported by the entry: `InvalidJobOptionsError`, not `JobQueue.InvalidJobOptionsError`, and so
+  `JobTimeoutError` and `JobStalledError` without `JobWorker`, `SandboxError` without `Sandbox`, `JobStepError` without `JobStep`.
+  `JobWorkerStatus` is without `JobWorker` too. `JobType.withDefaults` was internal and is no longer exported.
+- Names that only commits after `7e11945` had: the pages of `search` and `getChildrenPage` go on with `after`, as all others do, not
+  with `cursor` and `from`. `events` of a `QueueBackend` is `subscribe`.
 - The metrics `effect_queue_job_duration_ms` and `effect_queue_job_wait_ms` are now `effect_queue_job_duration_seconds` and
   `effect_queue_job_wait_seconds`, and in seconds.
 - Spans are named after OpenTelemetry's conventions: `send <queue>` and `process <queue>`, no longer `effect-queue.dispatch` and
@@ -91,6 +96,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   handle.
 - **Limits for sandbox threads**: `killAfter`, `maxJobsPerThread` and `maxMemoryPerThread`. The pool starts threads as jobs need
   them (`minSize`) and lets them go (`idleTimeout`). `SandboxPool` says what it is doing.
+- **Durations everywhere**: the `delay` and `maxDelay` of a `backoff` and the `age` of `removeOnComplete` and its like also take
+  `'5 seconds'` or a `Duration`. A number is still milliseconds.
 - **Worker options** `name`, `startPaused`, `maxAttemptsStarted`, `removeOnComplete` and `removeOnFail`.
 - **NestJS**: `@InjectWorker` for the worker's handle, and `queue.take` for jobs by hand.
 - **NestJS**, more of it: several stores in one app (`forRoot({ store })`), `useClass` and `useExisting` for `forRootAsync`, `workerAsync`,

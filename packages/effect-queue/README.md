@@ -78,7 +78,7 @@ const { id, isDuplicate } = yield* EmailQueue.dispatch(
     attempts: 3,
     backoff: { type: 'exponential', delay: 1_000, maxDelay: 60_000, jitter: 0.25 },
     removeOnComplete: { count: 1_000 },
-    removeOnFail: { age: 7 * 24 * 3_600_000 },
+    removeOnFail: { age: '7 days' },
     removeOnCancel: true, // without it, cancelled jobs are kept as removeOnFail says
     timeout: '1 minute', // of one attempt; if the worker has a `timeout` too, the shorter one applies
     metadata: { campaign: 'spring' }, // optional; stored with the job, see "Metadata and search"
@@ -516,7 +516,7 @@ const handleOrder = (job: JobContext<Order>) =>
   Give each call of a handler its own, and the same children in every run. `job.record.waits` lists the waits so far.
 - A wait does not count as an attempt, nor for the worker's `maxAttemptsStarted`.
 - The results are typed by position. If a child has none, because its failure was ignored or it was removed, the call fails
-  with `JobFlow.ChildResultMissingError`. `{ mode: 'outcomes' }` returns how each child ended instead.
+  with `ChildResultMissingError`. `{ mode: 'outcomes' }` returns how each child ended instead.
 - For thousands of children use `{ mode: 'discard' }`, which returns nothing, and `JobFlow.streamChildren` to read them.
 - `JobFlow.waitForChildren(job, key)` waits without adding any. A parent that runs because a child with
   `onFailure: 'continue'` failed can wait for the others with it.
@@ -916,7 +916,7 @@ yield* ReportQueue.dispatch({ tenantId: 'acme', reportId: 'r1' }, { metadata: { 
 const page = yield* ReportQueue.search({ metadata: { tenant: 'acme' }, state: JobState.FAILED, limit: 50 });
 page.jobs; // and page.unreadable, as for getJobs
 if (page.next !== undefined) {
-  yield* ReportQueue.search({ metadata: { tenant: 'acme' }, state: JobState.FAILED, limit: 50, cursor: page.next });
+  yield* ReportQueue.search({ metadata: { tenant: 'acme' }, state: JobState.FAILED, limit: 50, after: page.next });
 }
 
 const Work = JobQueue.group({ name: 'work', jobs: [LeadProcess, ClickCheck], index: ['tenant'], indexName: true });

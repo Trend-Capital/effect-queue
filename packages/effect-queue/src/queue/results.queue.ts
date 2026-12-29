@@ -12,7 +12,7 @@ import {
 } from '../job/job.error.ts';
 import type { DispatchOptions } from '../job/job.type.ts';
 import { cancelMethods } from './cancel.queue.ts';
-import type { InvalidJobOptionsError } from './job-queue.definition.ts';
+import type { InvalidJobOptionsError } from './invalid-job-options.error.ts';
 
 /** What waiting for a job can end in, next to its result and the typed errors of its definition. */
 export type AwaitResultError =

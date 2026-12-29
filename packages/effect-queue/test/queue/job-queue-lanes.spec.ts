@@ -6,7 +6,9 @@ import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import * as JobFlow from '../../src/flow/job-flow.definition.ts';
 import * as JobType from '../../src/job/job-type.definition.ts';
 import { JobState } from '../../src/job/job.type.ts';
+import { InvalidJobOptionsError } from '../../src/queue/invalid-job-options.error.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
+import { InvalidLimitsError } from '../../src/queue/limits.queue.ts';
 import * as JobScheduler from '../../src/scheduler/job.scheduler.ts';
 import { claimMany, expectClaimedMany } from '../support/backend-test.util.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
@@ -84,7 +86,7 @@ describe('the lane of a dispatch', () => {
           Effect.flip(queue.dispatch({ tenant: lane, n: 1 })),
         ]);
         for (const failure of failures) {
-          expect(failure).toBeInstanceOf(JobQueue.InvalidJobOptionsError);
+          expect(failure).toBeInstanceOf(InvalidJobOptionsError);
           expect(String(failure)).toContain('lane');
         }
         const scopes = yield* Effect.all([
@@ -95,7 +97,7 @@ describe('the lane of a dispatch', () => {
           Effect.flip(queue.clearRateLimit({ lane })),
         ]);
         for (const failure of scopes) {
-          expect(failure).toBeInstanceOf(JobQueue.InvalidLimitsError);
+          expect(failure).toBeInstanceOf(InvalidLimitsError);
         }
         expect((yield* queue.getCounts()).waiting).toBe(0);
       }),

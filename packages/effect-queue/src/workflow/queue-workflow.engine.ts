@@ -27,7 +27,8 @@ import { currentTraceContext } from '../job/trace-context.util.ts';
 import * as JobQueue from '../queue/job-queue.definition.ts';
 import * as JobWorker from '../worker/job.worker.ts';
 import type { JobContext, JobWorkerOptions } from '../worker/job.worker.ts';
-import { JobStepError, JobStepRunner } from './job-step.service.ts';
+import { JobStepError } from './job-step.error.ts';
+import { JobStepRunner } from './job-step.service.ts';
 import {
   activityKey,
   CHILD_STARTED,

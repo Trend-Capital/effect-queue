@@ -49,11 +49,11 @@ type SearchPageOptions = {
   /** The most jobs a page has: 1 to 1,000, 100 by default. */
   readonly limit?: number | undefined;
   /** The `next` of the page before. */
-  readonly cursor?: string | undefined;
+  readonly after?: string | undefined;
 };
 
 export type JobSearchPage<ReadableJob> = JobPage<ReadableJob> & {
-  /** The `cursor` of the next page, or undefined after the last one. A page can be short, or empty, and still have one. */
+  /** The `after` of the next page, or undefined after the last one. A page can be short, or empty, and still have one. */
   readonly next: string | undefined;
 };
 
@@ -94,7 +94,7 @@ export function searchRecords<Store>(
   Store
 > {
   return Effect.gen(function* () {
-    const { cursor, limit = DEFAULT_LIMIT, name, state } = options;
+    const { after, limit = DEFAULT_LIMIT, name, state } = options;
     const metadata = (options.metadata ?? {}) as JobMetadata;
     const invalid = (message: string) => new InvalidSearchError({ message: `searching ${queue}: ${message}` });
     const unindexed = Object.keys(metadata).find((field) => !index.includes(field));
@@ -132,7 +132,7 @@ export function searchRecords<Store>(
       createdBefore: yield* toMillis('createdBefore', options.createdBefore),
       order: options.order ?? (isByCreation || state === undefined ? 'desc' : defaultOrder(state)),
       limit,
-      cursor,
+      cursor: after,
     };
     const backend = yield* Effect.service(store);
     return yield* backend.search(queue, search);

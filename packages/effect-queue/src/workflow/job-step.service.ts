@@ -3,29 +3,13 @@ import type { Exit } from 'effect';
 import { Activity, DurableDeferred, Workflow } from 'effect/workflow';
 import type { WorkflowEngine } from 'effect/workflow';
 import type { DispatchOptions } from '../job/job.type.ts';
-import type { InvalidJobOptionsError, JobProducer, PreparedJob } from '../queue/job-queue.definition.ts';
+import type { InvalidJobOptionsError } from '../queue/invalid-job-options.error.ts';
+import type { JobProducer, PreparedJob } from '../queue/job-queue.definition.ts';
+import { JobStepError } from './job-step.error.ts';
 import { invalidName } from './workflow-state.util.ts';
 
 /** Leaves room in the job's id, which also holds the workflow's name and the execution's id. */
 const MAX_STEP_NAME_LENGTH = 255;
-
-/**
- * The job of a step failed for good, or was removed before it finished. It has a schema, so a workflow can have it in
- * its own `error`.
- */
-export class JobStepError extends Schema.TaggedError<JobStepError, { readonly brand: unique symbol }>()(
-  'JobStepError',
-  {
-    queue: Schema.String,
-    jobId: Schema.String,
-    /** The job's `failedReason`. */
-    reason: Schema.String,
-  },
-) {
-  public override get message(): string {
-    return `Job ${this.jobId} on ${this.queue} failed: ${this.reason}`;
-  }
-}
 
 /** Options of a step's job. Its id is the engine's to choose: it is how a replay finds the job again. */
 export type JobStepOptions = Omit<DispatchOptions, 'jobId' | 'deduplication'>;

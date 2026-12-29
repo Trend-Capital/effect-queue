@@ -1,9 +1,9 @@
 import { Logger as NestLogger } from '@nestjs/common';
 import type { OnApplicationShutdown } from '@nestjs/common';
-import { Cause, Effect, Exit, Fiber, Layer, Logger, ManagedRuntime, References, Stream } from 'effect';
+import { Cause, Effect, Exit, Fiber, Layer, Logger, ManagedRuntime, References, Scope, Stream } from 'effect';
 import type { Context } from 'effect';
 import { QueueBackendError } from 'effect-queue';
-import type { QueueBackend } from 'effect-queue';
+import type { JobWorker, QueueBackend } from 'effect-queue';
 
 /** The library's logs through Nest's logger, so they end up wherever the app's own do. */
 const nestLogger = Logger.make<unknown, void>(({ cause, fiber, logLevel, message }) => {
@@ -38,7 +38,10 @@ function closedError(): QueueBackendError {
 
 /** The queue's storage, connected once per app and shared by its queues and workers. */
 export class QueueRuntime implements OnApplicationShutdown {
-  private readonly workers: Array<Fiber.Fiber<never, unknown>> = [];
+  private readonly workers: Array<() => Promise<void>> = [];
+  /** What `open` has yet to finish, and the scopes that it left open. */
+  private readonly opening = new Set<Fiber.Fiber<unknown, unknown>>();
+  private readonly scopes = new Set<Scope.Closeable>();
   private readonly iterators = new Set<AsyncIterator<unknown>>();
   private stopping: Promise<void> | undefined;
   private isClosed = false;
@@ -89,9 +92,37 @@ export class QueueRuntime implements OnApplicationShutdown {
     };
   }
 
-  /** Runs a worker until `stopWorkers`. */
-  public startWorker(worker: Effect.Effect<never, never, QueueBackend>): void {
-    this.workers.push(this.runtime.runFork(worker));
+  /** Runs `effect` in a scope that stays open until `close` of the result, or of the app. */
+  public async open<A, E>(
+    effect: Effect.Effect<A, E, QueueBackend | Scope.Scope>,
+  ): Promise<{ readonly value: A; readonly close: () => Promise<void> }> {
+    if (this.isClosed) {
+      throw closedError();
+    }
+    const scope = Scope.makeUnsafe();
+    const close = async () => {
+      this.scopes.delete(scope);
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    };
+    const fiber = this.runtime.runFork(Scope.provide(effect, scope));
+    this.opening.add(fiber);
+    const exit = await Effect.runPromise(Fiber.await(fiber));
+    this.opening.delete(fiber);
+    if (Exit.isSuccess(exit)) {
+      this.scopes.add(scope);
+      return { value: exit.value, close };
+    }
+    await close();
+    throw Cause.hasInterruptsOnly(exit.cause) ? closedError() : Cause.squash(exit.cause);
+  }
+
+  /** Starts a worker, which runs until `stopWorkers`. */
+  public async startWorker(
+    worker: Effect.Effect<JobWorker.JobWorker, never, QueueBackend | Scope.Scope>,
+  ): Promise<JobWorker.JobWorker> {
+    const { close, value } = await this.open(worker);
+    this.workers.push(close);
+    return value;
   }
 
   /**
@@ -100,7 +131,7 @@ export class QueueRuntime implements OnApplicationShutdown {
    */
   public async stopWorkers(): Promise<void> {
     // Every worker's module calls this, and Nest 11 calls each again for a second `close()`.
-    this.stopping ??= Effect.runPromise(Fiber.interruptAll(this.workers));
+    this.stopping ??= Promise.all(this.workers.map(async (stop) => await stop())).then(() => undefined);
     await this.stopping;
   }
 
@@ -109,6 +140,9 @@ export class QueueRuntime implements OnApplicationShutdown {
     await this.stopWorkers();
     this.isClosed = true;
     await Promise.allSettled([...this.iterators].map(async (iterator) => await iterator.return?.()));
+    // Jobs that were taken by hand and not settled go back.
+    await Effect.runPromise(Fiber.interruptAll(this.opening));
+    await Promise.all([...this.scopes].map(async (scope) => await Effect.runPromise(Scope.close(scope, Exit.void))));
     await this.runtime.dispose();
   }
 

@@ -282,6 +282,10 @@ function start<P extends Schema.Constraint, Res extends Schema.Constraint, Err e
             );
           }
         });
+        if (isStopping) {
+          // It was made in a scope that had closed already.
+          forked.interruptUnsafe();
+        }
         return forked;
       });
 

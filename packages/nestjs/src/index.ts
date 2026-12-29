@@ -10,6 +10,9 @@ export type {
   WorkerOptions,
 } from './job-processor.type.ts';
 export { Processor } from './processor.decorator.ts';
+export type { PromiseLease } from './promise-lease.service.ts';
 export { getQueueToken, InjectQueue } from './promise-queue.service.ts';
 export type { PromiseQueue } from './promise-queue.service.ts';
+export { getWorkerToken, InjectWorker } from './promise-worker.service.ts';
+export type { PromiseWorker } from './promise-worker.service.ts';
 export type { QueueWorkerConfig } from './queue-worker.service.ts';

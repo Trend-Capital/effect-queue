@@ -1,6 +1,7 @@
 import type { OnApplicationBootstrap, OnModuleDestroy, OnModuleInit, Type } from '@nestjs/common';
 import type { ModuleRef } from '@nestjs/core';
 import { Effect } from 'effect';
+import type { Scope } from 'effect';
 import { JobWorker } from 'effect-queue';
 import type { GroupHandler, GroupHandlers, GroupJobContext, JobQueueGroup, QueueBackend } from 'effect-queue';
 import type {
@@ -12,6 +13,8 @@ import type {
   WorkerOptions,
 } from './job-processor.type.ts';
 import { processedType } from './processor.decorator.ts';
+import { makePromiseWorker } from './promise-worker.service.ts';
+import type { PromiseWorker } from './promise-worker.service.ts';
 import type { QueueRuntime } from './queue-runtime.service.ts';
 
 export type QueueWorkerConfig = WorkerOptions & {
@@ -23,14 +26,25 @@ export type QueueWorkerConfig = WorkerOptions & {
 
 /** A `JobWorker` that runs while the app does: from when every module is initialised until modules are destroyed. */
 export class QueueWorker<T extends AnyJobType> implements OnModuleInit, OnApplicationBootstrap, OnModuleDestroy {
-  private worker: Effect.Effect<never, never, QueueBackend> | undefined;
+  /** For whoever injects this worker. */
+  public readonly handle: PromiseWorker;
+  private worker: Effect.Effect<JobWorker.JobWorker, never, QueueBackend | Scope.Scope> | undefined;
+  private started: JobWorker.JobWorker | undefined;
 
   constructor(
     private readonly group: JobQueueGroup<T>,
     private readonly config: QueueWorkerConfig,
     private readonly moduleRef: ModuleRef,
     private readonly runtime: QueueRuntime,
-  ) {}
+  ) {
+    const started = () => {
+      if (this.started === undefined) {
+        throw new Error(`${this.describe()} only starts once the app has; use its option startPaused to hold it back`);
+      }
+      return this.started;
+    };
+    this.handle = makePromiseWorker({ name: config.name, queue: group.name }, started, runtime);
+  }
 
   /**
    * Rejects, which stops the app from starting, if the worker is misconfigured. That is before any worker starts, and
@@ -45,9 +59,9 @@ export class QueueWorker<T extends AnyJobType> implements OnModuleInit, OnApplic
     }
   }
 
-  public onApplicationBootstrap(): void {
+  public async onApplicationBootstrap(): Promise<void> {
     if (this.worker !== undefined) {
-      this.runtime.startWorker(this.worker);
+      this.started = await this.runtime.startWorker(this.worker);
     }
   }
 
@@ -57,7 +71,7 @@ export class QueueWorker<T extends AnyJobType> implements OnModuleInit, OnApplic
   }
 
   /** Throws if the processors do not cover the group's job types exactly, or an option is invalid. */
-  private make(): Effect.Effect<never, never, QueueBackend> {
+  private make(): Effect.Effect<JobWorker.JobWorker, never, QueueBackend | Scope.Scope> {
     const { around, processors, ...options } = this.config;
     const wrapper = around === undefined ? undefined : this.resolve(around);
     const handlers = new Map<string, GroupHandler<AnyJobType, unknown, never>>();
@@ -72,12 +86,12 @@ export class QueueWorker<T extends AnyJobType> implements OnModuleInit, OnApplic
       // The group hands each processor only the jobs of its own type.
       handlers.set(type.name, this.toHandler(this.resolve(target) as JobProcessor<AnyJobType>, wrapper));
     }
-    // `never`: that every job type has its handler is only known at runtime here, and `runGroup` checks it.
+    // `never`: that every job type has its handler is only known at runtime here, and `makeGroup` checks it.
     const byName = Object.fromEntries(handlers) as never;
-    const worker = JobWorker.runGroup<T, GroupHandlers<T>>(this.group, byName, options);
+    const worker = JobWorker.makeGroup<T, GroupHandlers<T>>(this.group, byName, options);
     // The handlers above need no services, and neither do an `AnyJobType`'s schemas.
     // oxlint-disable-next-line effecttsgo/unsafe-effect-type-assertion
-    return worker as Effect.Effect<never, never, QueueBackend>;
+    return worker as Effect.Effect<JobWorker.JobWorker, never, QueueBackend | Scope.Scope>;
   }
 
   private toHandler(

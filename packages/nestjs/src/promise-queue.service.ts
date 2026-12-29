@@ -25,8 +25,11 @@ import type {
   RemoveResult,
   RetryResult,
   StoredQueueLimits,
+  TakeOptions,
 } from 'effect-queue';
 import type { AnyJobType } from './job-processor.type.ts';
+import { takeJob } from './promise-lease.service.ts';
+import type { PromiseLease } from './promise-lease.service.ts';
 import type { QueueRuntime } from './queue-runtime.service.ts';
 
 /** The job types of a group. */
@@ -59,6 +62,11 @@ export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>,
   readonly getCounts: () => Promise<JobCounts>;
   /** How many jobs wait with each priority, the first to run first. */
   readonly getCountsByPriority: () => Promise<ReadonlyArray<PriorityCount>>;
+  /**
+   * Takes one job for a loop of your own, or resolves to undefined if there is none. With `waitFor` it waits for one. Use
+   * `await using`, so that the job is put back if the block ends without settling it.
+   */
+  readonly take: (options?: Omit<TakeOptions, 'backoff'>) => Promise<PromiseLease<T> | undefined>;
   readonly pause: () => Promise<void>;
   readonly resume: () => Promise<void>;
   readonly isPaused: () => Promise<boolean>;
@@ -139,6 +147,7 @@ export function makePromiseQueue<T extends AnyJobType, Field extends string, Nam
     search: async (options) => await run(group.search(options)),
     getCountsByPriority: async () => await run(group.getCountsByPriority()),
     getCounts: async () => await run(group.getCounts()),
+    take: async (options) => await takeJob(group, options, runtime),
     pause: async () => await run(group.pause()),
     resume: async () => await run(group.resume()),
     isPaused: async () => await run(group.isPaused()),

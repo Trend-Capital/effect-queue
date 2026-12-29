@@ -1,7 +1,7 @@
 import { NodeRedis } from '@effect/platform-node';
 import { afterEach, describe, expect, it, vi } from '@effect/vitest';
 import { Inject, Injectable, Logger, Module, Scope } from '@nestjs/common';
-import type { DynamicModule, OnModuleDestroy, Provider } from '@nestjs/common';
+import type { DynamicModule, OnModuleDestroy, OnModuleInit, Provider } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { Effect, Layer, Schema } from 'effect';
 import {
@@ -18,8 +18,8 @@ import {
 } from 'effect-queue';
 import type { JobQueueGroup } from 'effect-queue';
 import { RedisBackend } from 'effect-queue/redis';
-import { EffectQueueModule, FlowService, getQueueToken, InjectQueue, Processor } from '../src/index.ts';
-import type { AnyJobType, JobProcessor, JobWrapper, ProcessorJob, PromiseQueue } from '../src/index.ts';
+import { EffectQueueModule, FlowService, getQueueToken, InjectQueue, InjectWorker, Processor } from '../src/index.ts';
+import type { AnyJobType, JobProcessor, JobWrapper, ProcessorJob, PromiseQueue, PromiseWorker } from '../src/index.ts';
 
 class LeadRejectedError extends Schema.TaggedError<LeadRejectedError>()('LeadRejectedError', {
   buyer: Schema.String,
@@ -319,6 +319,87 @@ for (const [backendName, backend] of Object.entries(BACKENDS)) {
       await closing;
     });
 
+    it('gives a service the handle of a worker', async () => {
+      const work = makeWork();
+      let early: unknown;
+      @Injectable()
+      class Operator implements OnModuleInit {
+        constructor(
+          @InjectWorker(work) public readonly worker: PromiseWorker,
+          @InjectWorker(work, 'spare') public readonly spare: PromiseWorker,
+        ) {}
+        public async onModuleInit(): Promise<void> {
+          early = await this.worker.pause().catch((error: unknown) => error);
+        }
+      }
+      const { app, log, queueOf } = await startApp({
+        backend,
+        imports: [
+          EffectQueueModule.forFeature([work]),
+          workerOf(work, { startPaused: true }),
+          workerOf(work, { startPaused: true, name: 'spare' }),
+        ],
+        providers: [Operator],
+      });
+      expect(String(early)).toContain('only starts once the app has');
+      const { spare, worker } = app.get(Operator);
+      const queue = queueOf(work);
+      expect([worker.name, spare.name, spare.queue]).toEqual([undefined, 'spare', work.name]);
+      const seen: Array<string> = [];
+      const watching = (async () => {
+        for await (const { active, concurrency, status } of worker.changes()) {
+          seen.push(`${status} ${active}/${concurrency}`);
+        }
+      })();
+      const { id } = await queue.dispatch(LeadProcess, { leadId: 1, kind: 'stuck' });
+      await worker.setConcurrency(2);
+      await expect(worker.setConcurrency(0)).rejects.toBeInstanceOf(RangeError);
+      expect(await worker.state()).toEqual({ status: 'paused', concurrency: 2, active: 0 });
+      expect(log).toEqual([]);
+
+      await worker.resume();
+      await vi.waitFor(() => expect(log).toHaveLength(1), 5_000);
+      expect(await worker.activeJobs()).toMatchObject([{ id, name: 'lead-process', attempt: 1 }]);
+      expect(await spare.activeJobs()).toEqual([]);
+      await worker.pause();
+      expect(await worker.cancel(id)).toBe('requested');
+      await vi.waitFor(() => expect(log).toContain('aborted'), 700);
+      await worker.awaitIdle();
+      expect((await queue.getJob(id))?.state).toBe(JobState.CANCELLED);
+      await app.close();
+      await watching;
+      expect(seen.at(0)).toMatch(/^paused/);
+      expect(seen.at(-1)).toBe('stopped 0/2');
+    });
+
+    it('takes jobs by hand, and puts back what is not settled', async () => {
+      const work = makeWork();
+      const { queueOf } = await startApp({ backend, imports: [EffectQueueModule.forFeature([work])] });
+      const queue = queueOf(work);
+      expect(await queue.take()).toBeUndefined();
+      const { id } = await queue.dispatch(LeadProcess, { leadId: 1 });
+      {
+        await using lease = await queue.take();
+        expect(lease).toMatchObject({ id, name: 'lead-process', payload: { leadId: 1 }, queueName: work.name });
+        await lease?.updateProgress('halfway');
+      }
+      expect(await queue.getJob(id)).toMatchObject({ state: JobState.WAITING, attemptsMade: 0, progress: 'halfway' });
+      {
+        await using lease = await queue.take({ waitFor: '5 seconds' });
+        if (lease?.name !== 'lead-process') {
+          throw new Error('expected a lead');
+        }
+        expect(await lease.complete('sold by hand')).toBe(JobState.COMPLETED);
+        await expect(lease.fail(new Error('too late'))).rejects.toMatchObject({ _tag: 'LockLostError' });
+        expect(lease.signal.aborted).toBe(false);
+      }
+      expect(await queue.getJob(id)).toMatchObject({ state: JobState.COMPLETED, result: 'sold by hand' });
+
+      const rejected = await queue.dispatch(LeadProcess, { leadId: 2 }, { attempts: 1 });
+      expect(await (await queue.take())?.fail(new LeadRejectedError({ buyer: 'acme' }))).toBe(JobState.FAILED);
+      expect(await queue.getJob(rejected.id)).toMatchObject({ error: new LeadRejectedError({ buyer: 'acme' }) });
+    });
+
     it('aborts the signal of a job that outlives shutdownTimeout', async () => {
       const { app, log, queue } = await start({ shutdownTimeout: '100 millis' });
       await queue.dispatch(LeadProcess, { leadId: 1, kind: 'stuck' });
@@ -419,6 +500,22 @@ for (const [backendName, backend] of Object.entries(BACKENDS)) {
 }
 
 describe('EffectQueueModule', () => {
+  it('puts back a job that was taken by hand when the app closes, and ends the wait for one', async () => {
+    const work = makeWork();
+    const options = { backend: BACKENDS.NodeRedis, imports: [EffectQueueModule.forFeature([work])] };
+    const { app, queueOf } = await startApp(options);
+    const queue = queueOf(work);
+    const { id } = await queue.dispatch(LeadProcess, { leadId: 3 });
+    const lease = await queue.take();
+    expect(lease?.id).toBe(id);
+    const waiting = queue.take({ waitFor: '1 minute' }).catch((error: unknown) => error);
+    await app.close();
+    expect(lease?.signal.aborted).toBe(true);
+    expect(await waiting).toBeInstanceOf(QueueBackendError);
+    const later = await startApp(options);
+    expect(await later.queueOf(work).getJob(id)).toMatchObject({ state: JobState.WAITING, attemptsMade: 0 });
+  });
+
   it('injects a queue into a service, and rejects with the library error for a bad dispatch', async () => {
     const work = makeWork();
     @Injectable()

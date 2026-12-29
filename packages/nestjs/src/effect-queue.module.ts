@@ -6,6 +6,7 @@ import type { JobQueueGroup, QueueBackend } from 'effect-queue';
 import { FlowService } from './flow.service.ts';
 import type { AnyJobType } from './job-processor.type.ts';
 import { getQueueToken, makePromiseQueue } from './promise-queue.service.ts';
+import { getWorkerToken } from './promise-worker.service.ts';
 import { QueueRuntime } from './queue-runtime.service.ts';
 import { QueueWorker } from './queue-worker.service.ts';
 import type { QueueWorkerConfig } from './queue-worker.service.ts';
@@ -70,6 +71,8 @@ export class EffectQueueModule {
    * Runs a worker for `group` in this app. It starts once every module is initialised. When the app closes its workers
    * are the first thing to stop: they claim no more and wait up to `shutdownTimeout` (30 s) for the jobs in progress.
    * For that to happen on a signal, call `app.enableShutdownHooks()`.
+   *
+   * `@InjectWorker(group)` gives its `PromiseWorker`, to control it, in the importing module.
    */
   public static worker<T extends AnyJobType>(group: JobQueueGroup<T>, config: QueueWorkerConfig): DynamicModule {
     const token = Symbol(`EffectQueueWorker:${group.name}`);
@@ -81,7 +84,12 @@ export class EffectQueueModule {
         return new QueueWorker(group, config, moduleRef, runtime);
       },
     };
-    return { module: EffectQueueModule, providers: [worker] };
+    const handle: Provider = {
+      provide: getWorkerToken(group, config.name),
+      inject: [token],
+      useFactory: (queueWorker: QueueWorker<T>) => queueWorker.handle,
+    };
+    return { module: EffectQueueModule, providers: [worker, handle], exports: [handle.provide] };
   }
 }
 

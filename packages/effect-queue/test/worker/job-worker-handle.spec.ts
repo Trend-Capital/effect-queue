@@ -468,6 +468,20 @@ describe('JobWorker.make', () => {
   );
 
   test(
+    'claims nothing in a scope that has closed already',
+    Effect.gen(function* () {
+      const queue = makeQueue();
+      yield* queue.dispatch('a');
+      const scope = yield* Scope.make();
+      yield* Scope.close(scope, Exit.void);
+      const worker = yield* Scope.provide(JobWorker.make(queue, echo, PATIENT), scope);
+      yield* Effect.sleep('50 millis');
+      expect((yield* worker.state).status).toBe(JobWorkerStatus.STOPPED);
+      expect((yield* queue.getCounts()).waiting).toBe(1);
+    }),
+  );
+
+  test(
     'rejects a concurrency that is no whole number above zero',
     Effect.gen(function* () {
       const queue = makeQueue();

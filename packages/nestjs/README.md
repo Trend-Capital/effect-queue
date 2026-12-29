@@ -107,7 +107,40 @@ export class WorkerModule {}
   }
   ```
 
-- The other worker options (`lockDuration`, `limiter`, `timeout`, ...) are those of `JobWorker`.
+- The other worker options (`name`, `lockDuration`, `limiter`, `timeout`, ...) are those of `JobWorker`.
+
+### Control a running worker
+
+The module that imports a worker can inject it, to pause it, change its concurrency or see what it does:
+
+```ts
+constructor(@InjectWorker(Work) private readonly worker: PromiseWorker) {}
+
+await this.worker.pause(); // this worker only; `queue.pause()` stops all of them
+await this.worker.setConcurrency(20);
+await this.worker.activeJobs(); // [{ id, name, attempt, startedAt }]
+await this.worker.cancel(id); // aborts the job's signal at once if it runs here
+await this.worker.awaitIdle();
+for await (const { status, active, concurrency } of this.worker.changes()) { ... } // until it has stopped
+```
+
+It starts once the app has, and calls before that are rejected: `startPaused: true` makes it wait for `resume()`. Of two
+workers for one group, give one a `name`, and inject it with `@InjectWorker(Work, 'name')`.
+
+## Take jobs by hand
+
+For a loop of your own, `take` gives one job, held until it is settled:
+
+```ts
+await using lease = await this.queue.take({ waitFor: '10 seconds' }); // undefined if none came
+if (lease?.name === 'lead-process') {
+  await this.leads.process(lease.payload.leadId, { signal: lease.signal });
+  await lease.complete(); // or lease.fail(error), or lease.release({ delay: '1 minute' })
+}
+```
+
+A job that is not settled by the end of the block, or when the app closes, is put back without counting the attempt.
+Without `await using`, call `lease[Symbol.asyncDispose]()` for that. If the work throws, call `fail` for it to count.
 
 ## Flows
 

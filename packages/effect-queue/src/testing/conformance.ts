@@ -9,6 +9,7 @@ import { countsConformance } from './conformance/counts.conformance.ts';
 import { flowConformance } from './conformance/flow.conformance.ts';
 import { historyConformance } from './conformance/history.conformance.ts';
 import { limitsConformance } from './conformance/limits.conformance.ts';
+import { linkConformance } from './conformance/link.conformance.ts';
 import { overviewConformance } from './conformance/overview.conformance.ts';
 import { resultsConformance } from './conformance/results.conformance.ts';
 import { scheduleConformance } from './conformance/schedule.conformance.ts';
@@ -38,6 +39,7 @@ export type { TestRunner } from './conformance/suite.util.ts';
  * - `flow`: `JobFlow.dispatchMany`, children that a running job adds, and reading and detaching children.
  * - `history`: the attempts and the log of a job. A worker writes to the log for handlers that do.
  * - `limits`: limits for a whole queue, and `RateLimitedError`.
+ * - `link`: `StoreLink`, for flows whose jobs are in several stores.
  * - `overview`: the list of queues, their overviews, and events of the application's own.
  * - `results`: `execute` and `awaitResult`.
  * - `schedule`: stored schedules. A claim must not answer with `nextScheduleInMs` without them.
@@ -54,6 +56,7 @@ export type ConformancePart =
   | 'flow'
   | 'history'
   | 'limits'
+  | 'link'
   | 'overview'
   | 'results'
   | 'schedule'
@@ -70,6 +73,7 @@ const SUITES: Record<ConformancePart, (suite: Suite) => void> = {
   flow: flowConformance,
   history: historyConformance,
   limits: limitsConformance,
+  link: linkConformance,
   overview: overviewConformance,
   results: resultsConformance,
   schedule: scheduleConformance,

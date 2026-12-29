@@ -1,10 +1,9 @@
-import { describe, expect, it } from '@effect/vitest';
 import { Effect, Option } from 'effect';
 import type { Scope } from 'effect';
-import { packCancel, reporterQueue, standInQueue } from '../../src/backend/link.util.ts';
-import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import type { NewFlow, NewFlowChild } from '../../src/backend/queue-backend.service.ts';
-import { JobState } from '../../src/job/job.type.ts';
+import { packCancel, reporterQueue, standInQueue } from '../../backend/link.util.ts';
+import { QueueBackend } from '../../backend/queue-backend.service.ts';
+import type { NewFlow, NewFlowChild } from '../../backend/queue-backend.service.ts';
+import { JobState } from '../../job/job.type.ts';
 import {
   claim,
   complete,
@@ -14,10 +13,11 @@ import {
   getJobOrFail,
   LOCK_MS,
   newJob,
+  NO_JOBS,
   timeWait,
-} from '../support/backend-test.util.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, NO_JOBS } from '../support/job-test.util.ts';
+} from './step.util.ts';
+import { expect, uniqueQueueName } from './suite.util.ts';
+import type { Suite } from './suite.util.ts';
 
 const backendOf = Effect.service(QueueBackend);
 
@@ -40,20 +40,14 @@ function carryOver(queue: string, id: string) {
   });
 }
 
-for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
+export function linkConformance({ describe, it, name }: Suite): void {
   describe(`what links to another store need of ${name}`, () => {
     function test(
       title: string,
       body: (queue: string, standIns: string) => Effect.Effect<void, unknown, QueueBackend | Scope.Scope>,
     ) {
-      it.live(
-        title,
-        () => {
-          const queue = uniqueQueueName('link');
-          return runTest(layer, body(queue, standInQueue(queue)));
-        },
-        20_000,
-      );
+      const queue = uniqueQueueName('link');
+      it(title, body(queue, standInQueue(queue)), 20_000);
     }
 
     describe('claimJobs', () => {

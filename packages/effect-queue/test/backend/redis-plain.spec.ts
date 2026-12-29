@@ -5,7 +5,7 @@ import { packStoredTags, retentionArgs } from '../../src/backend/redis/internal.
 import { packJobOptions } from '../../src/job/job-options-codec.util.ts';
 import { DEFAULT_JOB_OPTIONS } from '../../src/job/job.type.ts';
 import type { Retention } from '../../src/job/job.type.ts';
-import { hasOneRedis, REDIS_URL } from '../support/redis.util.ts';
+import { hasOneRedis, hasSlots, REDIS_URL } from '../support/redis.util.ts';
 
 /** Two logical databases that nothing else uses: the two versions of a script each work in one. */
 const DATABASES = [11, 12];
@@ -262,8 +262,8 @@ async function compare(seed: number): Promise<{ readonly claims: number }> {
   }
 }
 
-// It compares two numbered databases.
-describe.skipIf(!hasOneRedis)('redis scripts for plain jobs', () => {
+// It compares two numbered databases, and the scripts read a clock outside the keys of the queue.
+describe.skipIf(!hasOneRedis || hasSlots)('redis scripts for plain jobs', () => {
   it('leaves the same behind as the whole scripts', { timeout: 30_000 + SEEDS * 200 }, async () => {
     let claims = 0;
     for (let seed = FIRST_SEED; seed < FIRST_SEED + SEEDS; seed++) {

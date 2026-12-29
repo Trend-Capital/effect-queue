@@ -308,11 +308,14 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
       Effect.gen(function* () {
         const backend = yield* QueueBackend;
         const ids = (name: string, count: number) => Array.from({ length: count }, (_, i) => `${name}-${i}`);
+        // On a cluster, the first jobs of a queue wait until its name is in the list of queues.
+        yield* backend.add(queue, [newJob('there-before')]);
+        probe.scripts = 0;
         const calls = [...ids('single', 250).map((id) => [id]), ids('big', 300), ['last']];
         yield* Effect.forEach(calls, (call) => backend.add(queue, call.map(newJob)), { concurrency: 'unbounded' });
         expect(probe.scripts).toBe(5);
         const waiting = yield* backend.getJobs(queue, JobState.WAITING, { offset: 0, limit: 1_000 });
-        expect(waiting.map((job) => job.id)).toEqual(calls.flat());
+        expect(waiting.map((job) => job.id)).toEqual(['there-before', ...calls.flat()]);
       }));
 
     test('fails every call whose script fails, and adds what comes after', (queue, probe) =>

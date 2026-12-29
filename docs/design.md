@@ -1238,6 +1238,53 @@ turns, on a busy machine, so only the comparison counts:
 
 The CPU to add a job falls to 5 µs once the process is warm, after some 20,000 jobs.
 
+## Speed on Redis (2026-12-29)
+
+One process and Redis 7 in containers on one machine that was busy with other work, so only the comparison counts. Jobs have
+200 bytes of payload and a handler that does nothing, and the newest 1,000 are kept. Medians of three runs that took turns.
+
+| Jobs run per second | Ours, Node | BullMQ 6.9.3, Node | Ours, Bun | BullMQ, Bun |
+| ------------------- | ---------- | ------------------ | --------- | ----------- |
+| `concurrency` 1     | 8,307      | 9,704              | 8,953     | 8,948       |
+| 2                   | 11,744     | 11,054             | 13,022    | 12,602      |
+| 6                   | 17,325     | 13,113             | 21,367    | 13,405      |
+| 20                  | 26,926     | 11,705             | 27,251    | 16,465      |
+| 100                 | 33,201     | 18,029             | 33,594    | 22,023      |
+
+| At a `concurrency` of 20                    | Ours, Node | BullMQ, Node | Ours, Bun | BullMQ, Bun |
+| ------------------------------------------- | ---------- | ------------ | --------- | ----------- |
+| CPU of the process per job, µs              | 20         | 38           | 22        | 24          |
+| CPU of Redis per job, µs (at 1: 48 and 51)  | 19         | 54           | 19        | 41          |
+| Added per second, many a call               | 86,165     | 36,427       | 97,759    | 43,244      |
+| Dispatches per second, 50 at once           | 38,904     | 24,739       | 65,233    | 34,374      |
+| Dispatches per second, one after another    | 9,607      | 14,096       | 16,057    | 15,789      |
+| 99 of 100 start within, at 8,000 jobs/s, ms | 6.9        | 9.7          | 5.4       | 8.3         |
+
+What a job takes in Redis, in bytes, as `MEMORY USAGE` counts all keys but the stream of events:
+
+| Payload                   | Ours: waiting, active, finished | BullMQ: waiting, active, finished |
+| ------------------------- | ------------------------------- | --------------------------------- |
+| 20 bytes                  | 305, 404, 418                   | 252, 356, 410                     |
+| 200 bytes                 | 626, 884, 946                   | 748, 884, 1,178                   |
+| 200 bytes and two of tags | 666, 924, 985                   | 844, 980, 1,274                   |
+
+- **BullMQ is faster where a Node process does one thing at a time**: up to 15% with one slot, and 30 to 45% for dispatches that
+  wait for each other. There is nothing to put in a batch then, and a round trip with node-redis takes 10 µs more than with BullMQ's
+  ioredis. On Bun, whose own client is quicker, both are level. Redis itself has less to do with ours in every case.
+- **A small waiting job takes 50 bytes more.** Ours wait in a sorted set, which has priorities, `lifo` and pages in order, at 114
+  bytes each. BullMQ's wait in a list, at 4, and move to a sorted set with a priority.
+- **Over 64 bytes in one field, Redis stores a job as a hash table**, which takes about 150 bytes more. A payload of that size
+  does it, and so do tags. That is `hash-max-listpack-value`, for whoever has many jobs of a little more than that.
+- **The process does not grow.** Over a million jobs its heap stayed at 45 MB on Node and 13 on Bun, against 12 and 8 for BullMQ.
+  That is the code of Effect: 30 MB are there after the imports. Garbage collection takes 2 µs per job for both, and our longest pause was 10 ms.
+- **A sandbox** with 8 threads or processes runs 80 to 110% of BullMQ's jobs per second, where it was 70 to 90%. The main thread is level. What is
+  left is the thread's own 20 µs for schemas, a span and a fiber.
+
+Tried and left out: trimming finished jobs in groups of a twentieth (no gain, and `removeOnComplete` would be approximate),
+claiming ahead of a free slot (a job would be taken by a worker that cannot run it), a second and an eighth claim under way
+in place of four, one fiber less per script, fewer Effects per dispatch, and leaving out the stored finish score, which keeps the order when the
+clock is set back.
+
 ## Redis on several servers
 
 - **Every script declares one key: the prefix of its queue.** The keys that it uses depend on what it finds, so it cannot declare

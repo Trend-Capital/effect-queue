@@ -1652,6 +1652,14 @@ For those of a worker see [Worker options](#worker-options).
 - With `BunRedis`, set `maxRetries` as in the example above. By default Bun's client gives up after 20 attempts to
   reconnect, about 30 seconds, and from then on every command fails until the process restarts, even with Redis back.
   2^32 - 1 is the most it takes. `NodeRedis` keeps trying by default.
+- On Node, `import * as NodeRedis from '@effect/platform-node/NodeRedis'` takes almost 40 MB less memory than importing it from
+  `@effect/platform-node`, which brings the HTTP server along.
+- node-redis starts a timer for each command, so that one that could not be sent for 5 seconds fails.
+  `NodeRedis.layer({ commandOptions: { timeout: 0 } })` saves that, some microseconds per command. Without it, a dispatch waits for as long as Redis is
+  away.
+- Plain jobs take a shorter way through the scripts, which saves Redis about a third of the time at a `concurrency` of 1. Jobs with a
+  deduplication key, in a flow or with a result that somebody awaits take the longer one, and so do all jobs of a queue with
+  an `index` or limits. A delay, metadata and `lifo` only make the dispatch longer.
 - Keys live under `eq:{<queue>}:`; change the root with `RedisBackend.layer({ prefix })`. Every transition is a single
   Lua script. A state group is one hash, `eq:{<queue>}:state:<group>`.
 - A claim from a queue with [lanes](#lanes-fair-shares-for-tenants) took Redis 1.2 to 1.3 ms, with 10 lanes as with 100,000, and 0.2 ms from one

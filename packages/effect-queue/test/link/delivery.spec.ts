@@ -280,7 +280,7 @@ for (const pair of PAIRS) {
         yield* awaitJob(world.parts, 'bad', JobState.WAITING);
       }));
 
-    test('adds the first of two children with one id that come at once, and refuses the other', (setup) =>
+    test('adds one of two children with one id that come at once, and refuses the other', (setup) =>
       Effect.gen(function* () {
         const { link, world } = setup;
         const { orders, parts } = world;
@@ -292,10 +292,13 @@ for (const pair of PAIRS) {
         yield* dispatch('second');
         yield* link();
         yield* work(world);
-        yield* awaitJob(orders, 'first', JobState.COMPLETED);
-        const refused = yield* awaitJob(orders, 'second', JobState.FAILED);
-        expect(refused.failedReason).toContain(`a job with the id same on ${parts.name} exists already`);
-        expect(world.runs).toEqual({ same: 1, first: 1 });
+        yield* eventually(orders.getCounts(), (counts) => counts.completed + counts.failed === 2, '10 seconds');
+        const [added] = (yield* orders.getJobs(JobState.COMPLETED)).jobs;
+        const [refused] = (yield* orders.getJobs(JobState.FAILED)).jobs;
+        // It is the first, unless its delivery had to be tried again.
+        expect([added?.id, refused?.id].toSorted()).toEqual(['first', 'second']);
+        expect(refused?.failedReason).toContain(`a job with the id same on ${parts.name} exists already`);
+        expect(world.runs).toEqual({ same: 1, [added?.id ?? '']: 1 });
       }));
 
     test('delivers each child and each outcome once with several links at it', (setup) =>

@@ -240,8 +240,9 @@ for (const [backendName, layer] of Object.entries(ALL_BACKENDS)) {
         expect(yield* queue.getAttempts(cancelled.id)).toMatchObject([
           { number: 1, outcome: AttemptOutcome.CANCELLED },
         ]);
+        // It can be the second run: the claim for the slot of the cancelled job may be under way, take it and put it back.
         expect(yield* queue.getAttempts(released.id)).toMatchObject([
-          { number: 1, outcome: AttemptOutcome.RELEASED, error: undefined },
+          { outcome: AttemptOutcome.RELEASED, error: undefined },
         ]);
         expect(yield* textsOf(queue, cancelled.id)).toEqual(['cancelled is here']);
         expect(yield* textsOf(queue, released.id)).toEqual(['released is here']);

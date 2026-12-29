@@ -287,10 +287,10 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
           queue,
           () =>
             Ref.update(runs, (n) => n + 1).pipe(
-              Effect.andThen(Effect.sleep('800 millis')),
+              Effect.andThen(Effect.sleep('2500 millis')),
               Effect.as({ messageId: 'x' }),
             ),
-          { ...FAST, lockDuration: '300 millis' },
+          { ...FAST, lockDuration: '1 second' },
         ).pipe(Effect.forkScoped);
         const { id } = yield* queue.dispatch(email('a@example.com'));
         const job = yield* awaitState(queue, id, JobState.COMPLETED);

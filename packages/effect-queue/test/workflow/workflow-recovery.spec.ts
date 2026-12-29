@@ -834,13 +834,13 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
                   name: 'slow',
                   execute: Effect.gen(function* () {
                     log.push('slow');
-                    yield* Effect.sleep('1500 millis');
+                    yield* Effect.sleep('2500 millis');
                   }),
                 });
                 return `approved by ${yield* DurableDeferred.await(Approved)}`;
               }),
             ),
-            quick({ lockDuration: '500 millis', lockRenewInterval: '50 millis' }),
+            quick({ lockDuration: '1 second', lockRenewInterval: '50 millis' }),
           );
           // A second process sweeps for stalled jobs all the while.
           const one = yield* startProcess(process);

@@ -6,7 +6,7 @@ import { Activity, DurableClock, DurableDeferred, Workflow, WorkflowEngine } fro
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import { JobState } from '../../src/job/job.type.ts';
-import type { JobRecord } from '../../src/job/job.type.ts';
+import type { JobCounts, JobRecord } from '../../src/job/job.type.ts';
 import { activityKey, deferredKey } from '../../src/workflow/workflow-state.util.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { ALL_BACKENDS, eventually, NO_JOBS } from '../support/job-test.util.ts';
@@ -85,6 +85,14 @@ function timerOf(engine: string, workflow: Workflow.Any, executionId: string, sl
     );
     return Option.getOrThrow(job);
   });
+}
+
+/**
+ * Whether nothing runs or is about to. A run that reads that a sleep has not ended, just before its timer fires, adds the
+ * timer once more. That one finds nobody waiting, so it may still be there when the execution has ended.
+ */
+function isDrained({ active, delayed }: JobCounts): boolean {
+  return active === 0 && delayed === 0;
 }
 
 /** How long after it was registered a timer is due, by the store's clock. */
@@ -463,7 +471,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(runs).toBe(6);
           expect(mostTimers).toBe(1);
           expect(log).toEqual(['after-0', 'after-1', 'after-2', 'after-3', 'after-4']);
-          expect(yield* eventually(countsOf(engine), (counts) => counts.active === 0)).toEqual(NO_JOBS);
+          expect(yield* eventually(countsOf(engine), isDrained)).toEqual(NO_JOBS);
         }));
 
       test('runs sleeps in parallel: each wakes the execution when its own timer fires', (engine) =>
@@ -499,7 +507,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(yield* app.run(Order.execute({ id: 'a' }))).toBe('done');
           expect(log).toEqual(['after short', 'after long']);
           expect(runs).toBe(3);
-          expect(yield* eventually(countsOf(engine), (counts) => counts.active === 0)).toEqual(NO_JOBS);
+          expect(yield* eventually(countsOf(engine), isDrained)).toEqual(NO_JOBS);
         }));
 
       test('registers the timer of a sleep beside an await of a deferred, which suspends the run first', (engine) =>
@@ -555,7 +563,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           for (let i = 0; i < 20; i++) {
             expect(yield* storedValue(engine, Order, executionId, firedKey(`pause-${i}`))).toBeDefined();
           }
-          expect(yield* eventually(countsOf(engine), (counts) => counts.active === 0)).toEqual(NO_JOBS);
+          expect(yield* eventually(countsOf(engine), isDrained)).toEqual(NO_JOBS);
         }));
 
       test('holds no worker slot while asleep: five executions sleep at once on a worker of one', (engine) =>
@@ -598,7 +606,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(result).toBe('done');
           expect(runs).toBe(2);
           expect(waited).toBeLessThan(3_000);
-          expect(yield* eventually(countsOf(engine), (counts) => counts.active === 0)).toEqual(NO_JOBS);
+          expect(yield* eventually(countsOf(engine), isDrained)).toEqual(NO_JOBS);
         }));
 
       test('registers timers under sleep names with unusual characters', (engine) =>
@@ -638,7 +646,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             expect(yield* storedValue(engine, Order, executionId, firedKey(name))).toBeDefined();
           }
           expect(runs).toBeGreaterThan(1);
-          expect(yield* eventually(countsOf(engine), (counts) => counts.active === 0)).toEqual(NO_JOBS);
+          expect(yield* eventually(countsOf(engine), isDrained)).toEqual(NO_JOBS);
         }));
 
       test('takes the longest sleep name on the longest execution id, and rejects a longer one as a defect', (engine) =>
@@ -781,7 +789,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(yield* app.run(Order.execute({ id: 'a' }))).toBe('slow/slept');
           // The timer's wake replays the run at once; only a finished activity is remembered.
           expect(log).toEqual(['slow started', 'slow started', 'slow finished']);
-          expect(yield* eventually(countsOf(engine), (counts) => counts.active === 0)).toEqual(NO_JOBS);
+          expect(yield* eventually(countsOf(engine), isDrained)).toEqual(NO_JOBS);
         }));
 
       test('cuts short an activity in flight when another process ends its sibling sleep, and reruns it', (engine) =>
@@ -947,7 +955,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(['long', 'short']).toContain(winner);
           expect(yield* two.run(Order.execute({ id: 'a' }))).toBe(winner);
           expect(yield* storedValue(engine, Order, executionId, deferredKey('raceAll/nap'))).toContain(winner);
-          expect(yield* eventually(countsOf(engine), (counts) => counts.active === 0)).toEqual(NO_JOBS);
+          expect(yield* eventually(countsOf(engine), isDrained)).toEqual(NO_JOBS);
         }));
 
       test('reports a timeout at once from a wait with a zero timeout', (engine) =>

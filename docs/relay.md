@@ -45,6 +45,7 @@ const program = Effect.gen(function* () {
     dropped, and `dropped` says how many.
   - `interrupted`: the process had no contact with the store for longer than `resumeWindow` (30 s), more than
     `maxBacklog` (10,000) messages came in the meantime, or the store lost its data. A shorter interruption loses nothing.
+    It comes once messages arrive again, so what you read from elsewhere after it misses nothing.
 - **After a gap, the retained values that were missed follow.** So whoever listens to retained topics always ends with
   their current values, and has nothing to do about a gap.
 - `publish` ends when the store has the message, not when somebody has read it. If it fails, the message may have gone

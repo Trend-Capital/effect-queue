@@ -31,12 +31,15 @@ it.live('does not go back to a retained value that a message has replaced, which
     tell({ _tag: 'Message', record: message(2) });
     // 1 was dropped, so the store is asked for the values again, and reads 2.
     expect(yield* take).toMatchObject([{ _tag: 'Gap' }, { _tag: 'Item', item: { id: 2 } }]);
+    yield* Effect.repeat(Effect.yieldNow, { until: () => asked.length === 2 });
     tell({ _tag: 'Lost' });
-    expect(yield* take).toMatchObject([{ _tag: 'Gap', reason: 'interrupted' }]);
     // It reads 3, and 4 is here before its answer.
     tell({ _tag: 'Message', record: message(4) });
-    expect(yield* take).toMatchObject([{ item: { id: 4 }, isRetained: false }]);
-    yield* answer(asked.length, { asOf: 3, retained: [message(3)], replaced: new Map([['a', 4]]) });
+    yield* answer(2, { asOf: 3, retained: [message(3)], replaced: new Map([['a', 4]]) });
+    expect(yield* take).toMatchObject([
+      { _tag: 'Gap', reason: 'interrupted' },
+      { item: { id: 4 }, isRetained: false },
+    ]);
     tell({ _tag: 'Message', record: message(5) });
     expect(yield* take).toMatchObject([{ item: { id: 5 }, isRetained: false }]);
   }).pipe(Effect.scoped),

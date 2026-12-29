@@ -63,12 +63,25 @@ describe('makeRelayBuffer', () => {
   it('says so again when it is interrupted twice with nothing in between', () => {
     const buffer = live(10);
     buffer.lost();
-    expect(take(buffer)).toEqual(['interrupted']);
     buffer.subscribed(5, [message(5)]);
-    expect(take(buffer)).toEqual(['r5']);
+    expect(take(buffer)).toEqual(['interrupted', 'r5']);
     buffer.lost();
     buffer.subscribed(9, [message(8)]);
     expect(take(buffer)).toEqual(['interrupted', 'r8']);
+  });
+
+  it('tells of an interruption once the store has answered, as what is published until then does not come', () => {
+    const buffer = live(2);
+    buffer.offer(message(1));
+    buffer.lost();
+    expect(take(buffer)).toEqual(['1']);
+    expect(take(buffer)).toEqual([]);
+    for (const id of [4, 5, 6]) {
+      buffer.offer(message(id));
+    }
+    expect(take(buffer)).toEqual([]);
+    buffer.subscribed(3, []);
+    expect(take(buffer)).toEqual(['interrupted', '5', '6']);
   });
 
   it('puts a retained value that was missed behind its gap', () => {
@@ -132,7 +145,8 @@ function simulate(seed: number): string | undefined {
   let start = 0;
   let id = 0;
   let isConnected = true;
-  let isCovered = true;
+  /** The last message there was when the subscriber heard of a gap: it knows that it may lack those up to here. */
+  let announced = 0;
   let last = 0;
   const seen = new Map<string, number>();
   const given = new Set<number>();
@@ -180,7 +194,7 @@ function simulate(seed: number): string | undefined {
   function consume(): string | undefined {
     for (const taken of buffer.take()) {
       if (taken._tag === 'Gap') {
-        isCovered = false;
+        announced = id;
         continue;
       }
       const { id: next, topic } = taken.item;
@@ -191,12 +205,10 @@ function simulate(seed: number): string | undefined {
         return `${next} came after ${seen.get(topic)}`;
       }
       if (!taken.isRetained) {
-        const isMissing = published.some((other) => other.id > Math.max(last, start) && other.id < next);
-        if (isMissing && isCovered) {
+        if (published.some((other) => other.id > Math.max(last, start, announced) && other.id < next)) {
           return `messages between ${last} and ${next} are missing without a gap`;
         }
         last = next;
-        isCovered = true;
       }
       given.add(next);
       seen.set(topic, next);
@@ -230,10 +242,17 @@ function simulate(seed: number): string | undefined {
           while (wire.length > 0) {
             deliver();
           }
-          isConnected = true;
           buffer.lost();
+          // Nothing comes yet of what is published before the store has been asked.
+          const broken = random(2) === 0 ? consume() : undefined;
+          if (random(2) === 0) {
+            publish();
+          }
+          isConnected = true;
           ask();
+          return broken;
         }
+        return undefined;
       },
     ][random(7)]?.();
     if (typeof broken === 'string') {

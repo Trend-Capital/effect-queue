@@ -35,7 +35,7 @@ export type RelayBuffer<T> = {
   readonly offer: (item: T) => void;
   /** The store answered a subscription: everything after `asOf` comes as a live message. */
   readonly subscribed: (asOf: number, retained: ReadonlyArray<T>) => void;
-  /** Messages may be missing from here on, until the next one. */
+  /** Messages may be missing from here on, until the store has answered again. The subscriber hears of it then. */
   readonly lost: () => void;
   readonly take: () => ReadonlyArray<Taken<T>>;
   /** Whether the store has to be asked for the retained values again. */
@@ -59,6 +59,11 @@ export function makeRelayBuffer<T extends Item>(capacity: number): RelayBuffer<T
   let late: Array<T> = [];
   /** The gap that no message has come after. */
   let openGap: Gap<T> | undefined;
+  /**
+   * The gap of an interruption that the store has not answered since. A subscriber that was told already, and looked up what
+   * it missed, would never hear of what is published until then.
+   */
+  let unanswered: Gap<T> | undefined;
 
   function makeGap(from: number, reason: GapReason): Gap<T> {
     return { from, to: Infinity, reason, dropped: 0, lastDropped: 0, needsRetained: false, restored: new Map() };
@@ -99,6 +104,9 @@ export function makeRelayBuffer<T extends Item>(capacity: number): RelayBuffer<T
       if (openGap === next) {
         openGap = gap;
       }
+      if (unanswered === next) {
+        unanswered = gap;
+      }
     }
     const after = queue[head] as T | undefined;
     gap.to = after === undefined ? Infinity : after.id;
@@ -124,6 +132,7 @@ export function makeRelayBuffer<T extends Item>(capacity: number): RelayBuffer<T
     },
 
     subscribed: (asOf, retained) => {
+      unanswered = undefined;
       if (!isLive) {
         isLive = true;
         initial = retained;
@@ -180,6 +189,7 @@ export function makeRelayBuffer<T extends Item>(capacity: number): RelayBuffer<T
       openGap.needsRetained = true;
       // Nothing is known of how far it goes, only that a later answer covers it.
       openGap.lastDropped = Math.max(openGap.lastDropped, openGap.from);
+      unanswered = openGap;
     },
 
     take: () => {
@@ -189,9 +199,14 @@ export function makeRelayBuffer<T extends Item>(capacity: number): RelayBuffer<T
       const taken: Array<Taken<T>> = [...initial, ...late].map((item) => ({ _tag: 'Item', item, isRetained: true }));
       initial = [];
       late = [];
-      for (let i = head; i < queue.length; i++) {
-        const entry = queue[i] as T | Gap<T>;
+      for (; head < queue.length; head++) {
+        const entry = queue[head] as T | Gap<T>;
+        if (entry === unanswered) {
+          takenId = Math.max(takenId, entry.from);
+          return taken;
+        }
         if (!isGap(entry)) {
+          count--;
           taken.push({ _tag: 'Item', item: entry, isRetained: false });
           continue;
         }

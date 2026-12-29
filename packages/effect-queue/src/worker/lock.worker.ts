@@ -41,11 +41,12 @@ function renewLocks({
 }
 
 /** The store is not needed to know that a lock has lapsed, and may be out of reach when it does. */
-function watchLapses({ config, inFlight, loseLock, monotonicMillis }: WorkerInternals): Effect.Effect<never> {
+function watchLapses({ awaitJob, config, inFlight, loseLock, monotonicMillis }: WorkerInternals): Effect.Effect<never> {
   return Effect.gen(function* () {
     const checkMs = Math.max(1, config.lockMs / 10);
     let notBefore = 0;
     for (;;) {
+      yield* awaitJob;
       const now = monotonicMillis();
       let wakeAt = now + checkMs;
       for (const job of [...inFlight.values()].filter((held) => !held.isLockLost)) {

@@ -149,7 +149,9 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
       yield* abandonable(interruptCancelled(backend, queue.name, inFlight)).pipe(
         Effect.timeoutOption(STORE_GRACE_MS),
         logBackendError('read the cancel requests'),
-        Effect.repeat(Schedule.spaced(CANCEL_CHECK_INTERVAL)),
+        Effect.delay(CANCEL_CHECK_INTERVAL),
+        (check) => Effect.andThen(internals.awaitJob, check),
+        Effect.forever,
         Effect.forkScoped,
       );
 

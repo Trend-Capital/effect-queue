@@ -56,6 +56,31 @@ export function makeWorkerInternals(
   /** The claim under way, by its token, and the settlements under way, by their job. */
   const storeCalls = new Map<string | InFlight, StoreCall>();
   const monotonicMillis = () => Number(clock.monotonicTimeNanosUnsafe()) / 1e6;
+  const watchers = new Set<() => void>();
+
+  /** Tells whoever waits with `until` that something changed. Next to nothing if nobody does. */
+  function notify(): void {
+    if (watchers.size > 0) {
+      for (const look of [...watchers]) {
+        look();
+      }
+    }
+  }
+
+  /** Waits until `isDone` holds, by looking whenever something changes, not by polling. */
+  function until(isDone: () => boolean): Effect.Effect<void> {
+    return Effect.callback((resume) => {
+      const look = () => {
+        if (isDone()) {
+          watchers.delete(look);
+          resume(Effect.void);
+        }
+      };
+      watchers.add(look);
+      look();
+      return Effect.sync(() => watchers.delete(look));
+    });
+  }
 
   /**
    * Runs a call that must not be interrupted, in a fiber of its own so that the wait for it can be given up, which
@@ -133,6 +158,9 @@ export function makeWorkerInternals(
     inFlight,
     currentTimeMillis: () => clock.currentTimeMillisUnsafe(),
     monotonicMillis,
+    notify,
+    /** Waits for a job, so that an idle worker need not look after any. */
+    awaitJob: until(() => inFlight.size > 0),
     callStore,
     giveUpOverdueCalls,
     loseLock,

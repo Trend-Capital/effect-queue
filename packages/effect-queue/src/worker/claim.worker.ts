@@ -16,7 +16,7 @@ export function makeClaimLoop(
   slots: Slots,
   forkJob: (record: JobRecord, job: InFlight) => Fiber.Fiber<unknown>,
 ): Effect.Effect<Effect.Effect<never>, never, Scope.Scope> {
-  const { backend, callStore, config, inFlight, loseLock, monotonicMillis, queue, workerId } = internals;
+  const { backend, callStore, config, inFlight, loseLock, monotonicMillis, notify, queue, workerId } = internals;
   let claims = 0;
 
   const startJob = (record: JobRecord, token: string, lapsesAt: number) => {
@@ -32,6 +32,7 @@ export function makeClaimLoop(
       fiber: undefined,
     };
     inFlight.set(record.id, job);
+    notify();
     job.fiber = forkJob(record, job);
     job.fiber.addObserver(() => {
       // Only its own entry: this worker may have claimed the job again since, after this claim's lock lapsed.

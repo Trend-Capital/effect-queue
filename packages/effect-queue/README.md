@@ -1673,6 +1673,8 @@ For those of a worker see [Worker options](#worker-options).
   `+sentinel|get-master-addr-by-name`.
 - TLS is up to the client: `BunRedis.layer({ url: 'rediss://…', tls: { ca } })`, or `NodeRedis.layer({ url: 'rediss://…',
   socket: { tls: true, ca } })`.
+- A `dispatchMany` is one script, however many jobs it has, and Redis does nothing else meanwhile: about 60 ms for 10,000 jobs
+  and 800 ms for 100,000. Send a large import in calls of a thousand or so unless it has to be all or nothing.
 - The event stream is capped at about 10,000 entries per queue. It is a live feed, not an audit log.
 
 - **The relay needs Redis 7.** Its keys are under `eq:relay:{<namespace>}:`, and go when nobody uses them. A process with

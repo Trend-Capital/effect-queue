@@ -1007,9 +1007,14 @@ end
 
 local function addJobs(first, last, results, hasNew)
   results = results or {}
+  local args = ARGV
+  if last == first + 1 then
+    args = cjson.decode(ARGV[last])
+    first, last = 1, #args
+  end
   for i = first, last, 10 do
-    local standsFor, isDuplicate, isNew = addJob(ARGV[i], ARGV[i + 1], ARGV[i + 2], tonumber(ARGV[i + 3]),
-      tonumber(ARGV[i + 4]), ARGV[i + 5], ARGV[i + 6], ARGV[i + 7], tonumber(ARGV[i + 8]), ARGV[i + 9] == '1')
+    local standsFor, isDuplicate, isNew = addJob(args[i], args[i + 1], args[i + 2], tonumber(args[i + 3]),
+      tonumber(args[i + 4]), args[i + 5], args[i + 6], args[i + 7], tonumber(args[i + 8]), args[i + 9] == '1')
     hasNew = hasNew or isNew
     table.insert(results, standsFor)
     table.insert(results, isDuplicate)

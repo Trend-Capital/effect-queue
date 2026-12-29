@@ -724,6 +724,30 @@ export function coreConformance({ describe, it, name }: Suite): void {
           expect(yield* backend.getCounts(queue)).toEqual(NO_JOBS);
         }));
 
+      test(
+        'adds very many jobs in one step',
+        (queue) =>
+          Effect.gen(function* () {
+            const backend = yield* QueueBackend;
+            const count = 60_000;
+            const odd = newJob('odd "id" \\ \n é 😀', {
+              data: JSON.stringify('nul \u0000 "quoted" \\ 😀'),
+              priority: 7,
+            });
+            const added = yield* backend.add(queue, [
+              ...Array.from({ length: count - 1 }, (_, i) => newJob(`j${i}`)),
+              odd,
+            ]);
+            expect(added.length).toBe(count);
+            expect(added.at(-1)).toEqual({ id: odd.id, isDuplicate: false });
+            expect((yield* backend.getCounts(queue)).waiting).toBe(count);
+            expect(yield* getJobOrFail(queue, odd.id)).toMatchObject({ data: odd.data, priority: 7 });
+            expect(yield* claimIds(queue, 2)).toEqual(['j0', 'j1']);
+            yield* backend.obliterate(queue);
+          }),
+        30_000,
+      );
+
       test('reports the second of two equal ids in one batch as a duplicate', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;

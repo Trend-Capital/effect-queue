@@ -106,9 +106,15 @@ export function priorityCode({ isLifo, priority }: Pick<NewJob, 'priority' | 'is
   return isLifo === true ? -1 - Math.floor(priority) : Math.floor(priority);
 }
 
-/** Ten script arguments per job, in the order the `addJobs` Lua function reads them. */
+/** The most jobs that a script gets as arguments. JavaScript cannot call the client with many more, nor Redis take them. */
+const MAX_JOBS_AS_ARGS = 5_000;
+
+/**
+ * Ten script arguments per job, in the order the `addJobs` Lua function reads them. Those of very many jobs are one argument:
+ * a JSON array with all of them as text, after an empty one.
+ */
 export function jobArgs(jobs: ReadonlyArray<NewJob>): ReadonlyArray<string | number> {
-  return jobs.flatMap((job) => [
+  const args = jobs.flatMap((job) => [
     job.id,
     job.data,
     packStored(job),
@@ -120,6 +126,7 @@ export function jobArgs(jobs: ReadonlyArray<NewJob>): ReadonlyArray<string | num
     whole(job.deduplication?.ttlMs ?? 0),
     job.deduplication?.isExtended === true ? 1 : 0,
   ]);
+  return jobs.length <= MAX_JOBS_AS_ARGS ? args : ['', JSON.stringify(args.map(String))];
 }
 
 export function retentionArgs(retention: Retention): RetentionArgs {

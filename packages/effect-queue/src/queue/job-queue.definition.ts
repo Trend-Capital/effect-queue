@@ -27,7 +27,7 @@ import type {
   QueueEvent,
   StoredJobOptions,
 } from '../job/job.type.ts';
-import { toTraceContext } from '../job/trace-context.util.ts';
+import { currentTraceContext } from '../job/trace-context.util.ts';
 import { invalidQueueName } from './queue-name.util.ts';
 
 export { MAX_PRIORITY } from '../job/job-priority.util.ts';
@@ -201,11 +201,6 @@ function make<P extends Schema.Constraint, R extends Schema.Constraint = typeof 
       const data = yield* encodePayload(item.payload);
       return { ...resolved, id: options.jobId ?? generateJobId(now), data, traceContext } satisfies NewJob;
     });
-
-  // The span itself, so workers can link each job back to the code that dispatched it.
-  const currentTraceContext = Effect.map(Effect.option(Effect.currentSpan), (span) =>
-    Option.isSome(span) ? toTraceContext(span.value) : undefined,
-  );
 
   const dispatchMany = (items: ReadonlyArray<DispatchItem<P['Type']>>) => {
     const jobNames = items.map((item) => jobNameOf(item.payload));

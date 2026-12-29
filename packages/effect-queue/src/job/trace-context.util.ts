@@ -1,5 +1,4 @@
-import { Option } from 'effect';
-import type { Tracer } from 'effect';
+import { Effect, Option, Tracer } from 'effect';
 import { Headers, HttpTraceContext } from 'effect/http';
 
 /** Encodes a span as a W3C `traceparent`, the form a job stores its dispatching span in. */
@@ -14,3 +13,15 @@ export function fromTraceContext(traceContext: string | undefined): Option.Optio
   }
   return HttpTraceContext.w3c(Headers.fromInput({ traceparent: traceContext }));
 }
+
+/**
+ * The current span as jobs store it, or undefined outside a span. Also undefined without a tracer: there is no trace to
+ * continue then, and storing one would only cost memory.
+ */
+export const currentTraceContext: Effect.Effect<string | undefined> = Effect.flatMap(Effect.tracer, (tracer) =>
+  tracer === Tracer.nativeTracer
+    ? Effect.undefined
+    : Effect.map(Effect.option(Effect.currentSpan), (span) =>
+        Option.isSome(span) ? toTraceContext(span.value) : undefined,
+      ),
+);

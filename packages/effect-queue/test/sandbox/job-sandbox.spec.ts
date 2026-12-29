@@ -9,7 +9,7 @@ import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as Sandbox from '../../src/sandbox/job.sandbox.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { TaskResult } from '../fixture/sandbox.fixture.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
+import { runTest, tracerLayer, uniqueQueueName } from '../support/effect-test.util.ts';
 import { awaitState, makeQueue, PLATFORMS, sandboxLayer } from './sandbox-platform.util.ts';
 import type { TaskQueue } from './sandbox-platform.util.ts';
 
@@ -35,7 +35,7 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
       () => {
         const queue = makeQueue();
         return runTest(
-          sandboxLayer(queue, platform, { size: 1, trace: 'parent' }),
+          Layer.merge(sandboxLayer(queue, platform, { size: 1, trace: 'parent' }), tracerLayer),
           Effect.gen(function* () {
             const { id } = yield* queue.dispatch({ kind: 'trace' });
             const job = yield* awaitState(queue, id, JobState.COMPLETED);

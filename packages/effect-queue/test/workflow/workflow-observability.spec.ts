@@ -1,12 +1,12 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Duration, Effect, Exit, Metric, Option, References, Schema } from 'effect';
-import type { Layer, Scope, Tracer } from 'effect';
+import { Duration, Effect, Exit, Layer, Metric, Option, References, Schema } from 'effect';
+import type { Scope, Tracer } from 'effect';
 import { Activity, DurableClock, DurableDeferred, Workflow } from 'effect/workflow';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import { JobState } from '../../src/job/job.type.ts';
 import { fromTraceContext } from '../../src/job/trace-context.util.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
+import { runTest, tracerLayer, uniqueQueueName } from '../support/effect-test.util.ts';
 import { eventually, NO_JOBS } from '../support/job-test.util.ts';
 import { POSTGRES_BACKENDS } from '../support/postgres.util.ts';
 import { REDIS_BACKENDS } from '../support/redis.util.ts';
@@ -70,7 +70,7 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
       body: (engine: string) => Effect.Effect<void, unknown, QueueBackend | Scope.Scope>,
       timeout = 20_000,
     ) {
-      it.live(title, () => runTest(backendLayer, body(uniqueQueueName('workflow'))), timeout);
+      it.live(title, () => runTest(Layer.merge(backendLayer, tracerLayer), body(uniqueQueueName('workflow'))), timeout);
     }
 
     test('annotates the logs of a run and of its activities with the workflow, the execution and the job', (engine) =>

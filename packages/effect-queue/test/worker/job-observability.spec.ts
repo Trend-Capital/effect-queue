@@ -1,6 +1,6 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Effect, ErrorReporter, Exit, Logger, Metric, Option, References, Schedule, Schema } from 'effect';
-import type { Duration, Layer, Scope, Tracer } from 'effect';
+import { Effect, ErrorReporter, Exit, Layer, Logger, Metric, Option, References, Schedule, Schema } from 'effect';
+import type { Duration, Scope, Tracer } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
 import * as JobFlow from '../../src/flow/job-flow.definition.ts';
@@ -10,7 +10,7 @@ import { fromTraceContext, toTraceContext } from '../../src/job/trace-context.ut
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import type { JobWorkerOptions } from '../../src/worker/job.worker.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
+import { runTest, tracerLayer, uniqueQueueName } from '../support/effect-test.util.ts';
 import { eventually, NO_JOBS } from '../support/job-test.util.ts';
 import { POSTGRES_BACKENDS } from '../support/postgres.util.ts';
 import { REDIS_BACKENDS } from '../support/redis.util.ts';
@@ -93,7 +93,7 @@ function histogramSum(snapshots: ReadonlyArray<Metric.Metric.Snapshot>, id: stri
 for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
   describe(`JobWorker observability on ${backendName}`, () => {
     function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | Scope.Scope>, timeout = 15_000) {
-      it.live(title, () => runTest(backendLayer, body), timeout);
+      it.live(title, () => runTest(Layer.merge(backendLayer, tracerLayer), body), timeout);
     }
 
     function processSpanOf(options: JobWorkerOptions) {
@@ -159,6 +159,17 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
         expect(spans.map((span) => Option.isNone(span.parent))).toEqual([true, true]);
         expect(new Set([app.traceId, ...spans.map((span) => span.traceId)]).size).toBe(3);
       }),
+    );
+
+    it.live('stores no trace context on a job when no tracer is installed', () =>
+      runTest(
+        backendLayer,
+        Effect.gen(function* () {
+          const queue = makeQueue();
+          const { id } = yield* queue.dispatch({ kind: 'ok' }).pipe(Effect.withSpan('http.request'));
+          expect(Option.getOrThrow(yield* queue.getJob(id)).traceContext).toBeUndefined();
+        }),
+      ),
     );
 
     test(

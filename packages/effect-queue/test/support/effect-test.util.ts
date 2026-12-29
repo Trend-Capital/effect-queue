@@ -1,5 +1,5 @@
-import { Effect } from 'effect';
-import type { Scope, Layer } from 'effect';
+import { Effect, Layer, Tracer } from 'effect';
+import type { Scope } from 'effect';
 
 /**
  * An Effect test body with `layer` built fresh for that test and torn down after it, for `it.live` or `it.effect`.
@@ -15,3 +15,9 @@ export function runTest<R, E>(
 export function uniqueQueueName(prefix = 'test'): string {
   return `${prefix}-${crypto.randomUUID()}`;
 }
+
+/** What an app that exports its traces has installed. It makes the same spans as Effect does without one. */
+export const tracerLayer = Layer.succeed(
+  Tracer.Tracer,
+  Tracer.make({ span: (options) => Tracer.nativeTracer.span(options) }),
+);

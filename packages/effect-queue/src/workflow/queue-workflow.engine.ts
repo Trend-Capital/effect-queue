@@ -23,7 +23,7 @@ import { toMillis } from '../job/job-options.util.ts';
 import { RetryLaterError } from '../job/job.error.ts';
 import { jobsDispatched } from '../job/job.metric.ts';
 import { QueueEventType } from '../job/job.type.ts';
-import { toTraceContext } from '../job/trace-context.util.ts';
+import { currentTraceContext } from '../job/trace-context.util.ts';
 import * as JobQueue from '../queue/job-queue.definition.ts';
 import * as JobWorker from '../worker/job.worker.ts';
 import type { JobContext, JobWorkerOptions } from '../worker/job.worker.ts';
@@ -406,9 +406,6 @@ function make(
     }
 
     /** The current span as a job stores it, so a run's span links back to whoever started or woke the execution. */
-    const traceContext = Effect.map(Effect.option(Effect.currentSpan), (span) =>
-      Option.isSome(span) ? toTraceContext(span.value) : undefined,
-    );
 
     /**
      * Reads the execution (and `keys` of its group), lets `decide` choose a change, and applies it in one atomic
@@ -426,7 +423,7 @@ function make(
     ): Effect.Effect<A, QueueBackendError> {
       let unanswered: { readonly value: string; readonly result: A } | undefined;
       return Effect.gen(function* () {
-        const trace = yield* traceContext;
+        const trace = yield* currentTraceContext;
         for (;;) {
           const [entry, ...others] = yield* backend.getState(queue.name, group, [EXECUTION_KEY, ...keys]);
           if (unanswered !== undefined && entry?.value === unanswered.value) {
@@ -1366,7 +1363,7 @@ function make(
             },
             Math.max(1, Math.ceil(delayMs)),
           );
-          yield* durably(backend.add(queue.name, [{ ...job, traceContext: yield* traceContext }])).pipe(
+          yield* durably(backend.add(queue.name, [{ ...job, traceContext: yield* currentTraceContext }])).pipe(
             unlessAbandoned(instance),
           );
           // Not to be cut short: a sibling that suspends the run interrupts this one, and a sleep whose timer was
@@ -1398,7 +1395,7 @@ function make(
           const added = yield* durably(
             backend.addFlow({
               queue: queue.name,
-              job: { ...parent, traceContext: yield* traceContext },
+              job: { ...parent, traceContext: yield* currentTraceContext },
               children: [{ queue: child.queue, job: child.job, onFailure: 'ignore', children: [] }],
             }),
           );

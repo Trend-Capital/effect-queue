@@ -465,6 +465,15 @@ do cannot wait for each other.
 - **A worker's `removeOnComplete` is only a default.** The dispatch and the definition know the job better. Stored
   options do not tell a retention that was chosen from the library's own default, and to store the difference would cost every
   job bytes; so a job that asks for exactly the default counts as not asking.
+- **Postgres adds jobs in batches as well, but only those that can hold nobody up.** A dispatch waits for its commit, so with
+  one statement each the disk sets the pace. Calls that find two statements of their queue under way gather behind them. After
+  20 ms they go anyway, as one of the two may be stuck. An insert waits for another transaction only over the same id,
+  so a job takes part if its id was made up for it (`hasOwnId`) and it has no deduplication key. What the server refuses together is
+  sent again one by one, so no dispatch fails because of another. One that got no answer is not, because it may have gone
+  through. A lone dispatch runs on its caller's fiber and costs what it did.
+- **A claim waits for its commit to reach the disk, though it would be faster without.** `synchronous_commit = off` for claims that
+  settle nothing took 1.2 ms off the 5 ms from a dispatch to the start of its job. But a crash of the server could then forget
+  the claim of a job that runs, and another worker would start it at once instead of after its lock has expired.
 - **Redis settles in batches, together with the next claim.** Settlements that arrive at about the same time go out in
   one script, and a claim sent meanwhile rides along at its end. So a worker with one slot runs one script per job, and
   one with twenty slots about one per twenty jobs. It is a detail of that backend: a settlement is still its own call

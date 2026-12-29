@@ -10,6 +10,7 @@ import type { AttemptNote } from './contract/history.type.ts';
 import type { ResultOperations } from './contract/results.type.ts';
 import { MINUTE_MS, NO_ENDED } from './counts.util.ts';
 import { packNote } from './history.util.ts';
+import { gatherAdds } from './postgres/add.postgres.ts';
 import { batchOperations } from './postgres/batch.postgres.ts';
 import { cancelOperations } from './postgres/cancel.postgres.ts';
 import { controlOperations } from './postgres/control.postgres.ts';
@@ -159,7 +160,12 @@ export function layer(
       const listen = yield* makeListen(client);
       const internals = makePostgresInternals(sql, names);
       const { addJobs, ...backend } = makePostgresBackend(internals, names, listen, pollMs);
-      return { ...backend, ...(yield* resultOperations(internals, addJobs, listen, pollMs)) };
+      const addTogether = gatherAdds(internals, addJobs);
+      return {
+        ...backend,
+        add: (queue, jobs) => run(addTogether(queue, jobs), 'add jobs'),
+        ...(yield* resultOperations(internals, addTogether, listen, pollMs)),
+      };
     }),
   );
 }
@@ -181,7 +187,7 @@ function makePostgresBackend(
   names: Names,
   listen: Listen,
   pollMs: number,
-): Omit<QueueBackendShape, keyof ResultOperations> & { readonly addJobs: AddJobs } {
+): Omit<QueueBackendShape, 'add' | keyof ResultOperations> & { readonly addJobs: AddJobs } {
   const {
     sql,
     jobTable,
@@ -690,12 +696,10 @@ function makePostgresBackend(
     });
   }
 
-  const core: Omit<QueueBackendShape, keyof ResultOperations> & { readonly addJobs: AddJobs } = {
+  const core: Omit<QueueBackendShape, 'add' | keyof ResultOperations> & { readonly addJobs: AddJobs } = {
     addJobs,
 
     time: () => run(readNow, 'read the clock'),
-
-    add: (queue, jobs) => run(addJobs(queue, jobs), 'add jobs'),
 
     claim: (queue, { count = 1, limiter, lockMs, token }) =>
       run(

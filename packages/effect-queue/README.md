@@ -1656,8 +1656,13 @@ yield* sql.withTransaction(
   for example by a shutdown, can leave its pooled connection unusable for good
   ([Effect #12160](https://github.com/Effect-TS/effect/pull/12160)).
 - Use the same `SqlClient` the backend was built from.
-- Jobs that somebody waits for commit one after the other when they end, because Postgres takes a lock for `NOTIFY`. The
-  time of a commit on your disk sets the pace of those: 5,000 took 4 s where as many that nobody waited for took 1.5 s.
+- Dispatches that a process makes at about the same time go to the server in one statement, so they share a commit. Nothing
+  waits for others to come: a dispatch is only held back while two statements for its queue are under way, and never for more
+  than 20 ms. With a commit of 1 ms, ten fibers that dispatched one job after another stored 4,000 to 6,700 jobs/s, where each
+  job in a statement of its own gave 1,100. Dispatches in your transaction, and those with a `jobId`, an `idempotencyKey` or a
+  deduplication key, take a statement each. `dispatchMany` is still the cheapest way to add many jobs.
+- Waiting for jobs costs little more than running them: 5,000 calls of `execute` at once took 0.8 s, and as many that
+  nobody waited for 0.5 s.
 - `awaitResult` and `execute` fail inside a transaction: nobody else sees the job before the commit, so its result could
   not come. Dispatch in the transaction and wait after it.
 - A failing `dispatch` aborts your transaction, as any failing statement does in Postgres. Wrap it in a nested
@@ -1689,8 +1694,8 @@ yield* sql.withTransaction(
   PgBouncer has `max_prepared_statements = 0`, also set `prepare: false` on `PgClient`.
 - Postgres 13 or later. It was tried on 13 to 18.
 - The claims of a queue with limits take turns: each locks the queue's row until it commits, and counts the active jobs. So
-  the disk sets the pace. With a `concurrency` of 10, jobs of 5 ms and four processes, a queue ran about 650 jobs/s where a
-  commit took 1 ms, and 140 where it took 10 to 20 ms; Redis ran 1,500. Other queues are not affected. `setLimits` and
+  the disk sets the pace. With a `concurrency` of 10, jobs of 5 ms and four processes, a queue ran 650 to 1,100 jobs/s where
+  a commit took 1 ms; Redis ran 1,500. Other queues are not affected. `setLimits` and
   `rateLimit` inside your own transaction hold those claims up until it ends.
 - `events()` polls every `pollInterval`. To never skip an event that commits late, a stream only reads events from
   transactions older than every running one. A transaction on the server that has written something and stays

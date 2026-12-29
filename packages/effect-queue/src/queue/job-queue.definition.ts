@@ -359,15 +359,19 @@ function make<
     hasErrors ? Effect.catchCause(Effect.asSome(decodeFitting(data)), () => Effect.succeedNone) : Effect.succeedNone;
 
   /** The id that a payload's idempotency key gives its job, or a new one. */
-  const makeId = (payload: P['Type'], now: number): Effect.Effect<string, InvalidJobOptionsError> => {
+  const makeId = (
+    payload: P['Type'],
+    now: number,
+  ): Effect.Effect<Pick<NewJob, 'id' | 'hasOwnId'>, InvalidJobOptionsError> => {
     const key = keyOf(payload);
     return key === undefined
-      ? Effect.succeed(generateJobId(now))
+      ? Effect.succeed({ id: generateJobId(now), hasOwnId: true })
       : idOfKey(key[0]).pipe(
           Effect.filterOrFail(
             (id) => id !== undefined,
             () => new InvalidJobOptionsError({ message: 'idempotencyKey must return a non-empty string' }),
           ),
+          Effect.map((id) => ({ id })),
         );
   };
 
@@ -392,7 +396,7 @@ function make<
       const data = yield* toData(item.payload);
       const job = {
         ...resolved,
-        id: options.jobId ?? (yield* makeId(item.payload, now)),
+        ...(options.jobId === undefined ? yield* makeId(item.payload, now) : { id: options.jobId }),
         data,
         traceContext,
       } satisfies NewJob;

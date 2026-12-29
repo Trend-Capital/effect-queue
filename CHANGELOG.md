@@ -14,8 +14,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - Upgrade every process of a queue before you use what its older ones do not know: `cancel`, `setLimits` and `rateLimit`,
   `awaitResult` and `execute`, an `index`, `at`, `order: 'lifo'`, `runChildren`, `detach`, `onFailure: 'continue'` or
   `'remove'`, `keepMinuteCounts` and, on Redis, attempts and job logs. The README says for each what goes wrong otherwise.
-  Without them, what is stored is what the older version reads and writes. Old and new processes side by side have not been
-  tested.
+  Without them, what is stored is what the older version reads and writes. Old and new processes side by side have
+  been tried on Postgres with plain jobs, and not on Redis.
 
 ### Breaking
 
@@ -104,6 +104,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 
 - Postgres runs jobs twice as fast: those that finish together are completed in one statement, which also claims the next. It writes
   less than half as much to the log of the server, for tables made by this version.
+- Jobs that a process dispatches to Postgres one by one at about the same time share a statement and a commit: four times as
+  many per second with ten fibers, and fifty times with a thousand. The same goes for `execute`.
 - The events in Postgres are in an `UNLOGGED` table: a crash of the server empties the history of events. Jobs are not affected.
 - A sandbox takes a third of the time per job that it did.
 - The `timeout` of a sandboxed job counts from when a thread takes it, not from when the worker does.
@@ -117,6 +119,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - On Postgres, idle workers held one pooled connection each. As many of them as the pool has connections, ten by default, and
   everything in the program hung. They now share one.
 - Behind PgBouncer in transaction mode workers heard of no job for seconds. They notice, log a warning and poll.
+- The first calls of `execute` or `awaitResult` of a process each cleaned up after other processes on Postgres. 5,000 at once
+  kept the pool busy for five seconds before the first job started.
 - A transaction that stayed open anywhere on a Postgres server slowed its queues down more and more, to a fifth after 30 seconds.
 - Adding many jobs to a Postgres queue that had been small made each claim read all of them, until the next autovacuum.
 - **Workflows**, each of which needed a crash, a delay or an interrupt at a bad moment:

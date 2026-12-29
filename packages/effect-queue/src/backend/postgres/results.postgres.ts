@@ -1,4 +1,4 @@
-import { Clock, Effect, Option } from 'effect';
+import { Clock, Effect, Option, Semaphore } from 'effect';
 import type { Scope } from 'effect';
 import type { SqlError } from 'effect/sql';
 import { JobState } from '../../job/job.type.ts';
@@ -7,9 +7,11 @@ import { QueueBackendError } from '../queue-backend.service.ts';
 import type { AddResult, NewJob } from '../queue-backend.service.ts';
 import { MAILBOX_TTL_MS, makeResultOperations, RESULT_BATCH } from '../results-hub.util.ts';
 import type { Mailbox, RegisteredWait, Registration } from '../results-hub.util.ts';
+import { makeGather } from './gather.util.ts';
 import { endOf, mailboxChannel, parseNext, run, toEnd } from './internal.postgres.ts';
 import type { EndRow, Int, KeyRow, NewRow, PostgresInternals } from './internal.postgres.ts';
 import type { Listen } from './listen.postgres.ts';
+import { isRefused } from './refusal.util.ts';
 
 /** How often a process says that its mailbox is still in use. */
 const RENEW_INTERVAL_MS = 60_000;
@@ -44,12 +46,21 @@ export function resultOperations(
     /** The rows that can go: their answers are here, or nobody waits for them any more. */
     let done: ReadonlyArray<number> = [];
 
-    /** Keeps the mailbox from being cleaned up, and cleans up after processes that are gone. */
-    const renew = Effect.gen(function* () {
+    const isRenewed = Effect.map(Clock.currentTimeMillis, (at) => Math.abs(at - renewedAt) < RENEW_INTERVAL_MS);
+    const renewal = Semaphore.makeUnsafe(1);
+
+    /**
+     * Keeps the mailbox from being cleaned up, and cleans up after processes that are gone. Once for all that come at the
+     * same time: thousands of dispatches may be the first to wait.
+     */
+    const renew = Effect.flatMap(isRenewed, (isDone) =>
+      isDone
+        ? Effect.void
+        : renewal.withPermit(Effect.flatMap(isRenewed, (isDoneNow) => (isDoneNow ? Effect.void : renewNow))),
+    );
+
+    const renewNow = Effect.gen(function* () {
       const at = yield* Clock.currentTimeMillis;
-      if (Math.abs(at - renewedAt) < RENEW_INTERVAL_MS) {
-        return;
-      }
       yield* sql`
         INSERT INTO ${mailboxTable} (id, expires_at) VALUES (${mailbox}, ${now} + ${MAILBOX_TTL_MS})
         ON CONFLICT (id) DO UPDATE SET expires_at = EXCLUDED.expires_at
@@ -82,6 +93,13 @@ export function resultOperations(
             ON CONFLICT (mailbox, nonce) DO UPDATE SET job_id = EXCLUDED.job_id
             WHERE w.state IS NULL AND w.job_id <> EXCLUDED.job_id
           `;
+
+    /** For the dispatches that wait for their job. Its nonce is new, so no other statement holds it up. */
+    const insertWait = makeGather<RegisteredWait, true, SqlError.SqlError>({
+      send: (queue, waits) => Effect.map(insertWaits(queue, waits), () => waits.map(() => true as const)),
+      isRefused,
+      sizeOf: (wait) => wait.id.length,
+    });
 
     /**
      * Registers waits in one transaction, which returns nothing for those without a job. It locks the jobs first: whatever
@@ -199,7 +217,7 @@ export function resultOperations(
           Effect.gen(function* () {
             yield* renew;
             // Stored first, and the job says that there may be one. So its end finds it, however soon that is.
-            yield* insertWaits(queue, [{ id: job.id, nonce }]);
+            yield* insertWait(queue, { id: job.id, nonce });
             for (let left = MAX_DISPATCHES; ; left--) {
               const [added = { id: job.id, isDuplicate: true }] = yield* addJobs(queue, [{ ...job, isAwaited: true }]);
               if (!added.isDuplicate) {

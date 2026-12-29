@@ -1,5 +1,5 @@
-import { Cause, Clock, Effect, Option } from 'effect';
-import type { Fiber } from 'effect';
+import { Clock, Effect, Option } from 'effect';
+import type { Cause, Fiber } from 'effect';
 import type { SqlError } from 'effect/sql';
 import type { JobMetadata, JobRecord, StoredJobOptions } from '../../job/job.type.ts';
 import { JobState } from '../../job/job.type.ts';
@@ -8,6 +8,7 @@ import { batchStatement, SETTLED_SETTING } from './batch-statement.util.ts';
 import type { BatchParameters, BatchRow, RareColumns } from './batch-statement.util.ts';
 import { channelOf, MAX_EVENTS, optionalNumber, pairKey, parseWaits, run, whole } from './internal.postgres.ts';
 import type { Int, PostgresInternals } from './internal.postgres.ts';
+import { isRefused } from './refusal.util.ts';
 import { makeStarts } from './scan-start.util.ts';
 
 /** Jobs settled by one statement: a few milliseconds of the server's time. */
@@ -420,12 +421,6 @@ export function batchOperations(internals: PostgresInternals, single: SingleOper
   }
 
   return { claim, complete };
-}
-
-/** Whether the server answered, and so has undone the statement. Without an answer it may have gone through. */
-function isRefused(cause: Cause.Cause<SqlError.SqlError>): boolean {
-  const error = Option.getOrUndefined(Cause.findErrorOption(cause));
-  return error !== undefined && error.reason._tag !== 'ConnectionError' && error.reason._tag !== 'UnknownError';
 }
 
 function msUntil(difference: Int | null): number | undefined {

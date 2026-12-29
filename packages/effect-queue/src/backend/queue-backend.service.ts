@@ -45,6 +45,8 @@ export class LockLostError extends Schema.TaggedError<LockLostError, { readonly 
 /** What it takes to add a job. Of its `JobTags`, `metadata` is stored and returned, the others only decide its indexes. */
 export type NewJob = JobTags & {
   readonly id: string;
+  /** The id was made up for this job, so no other one has it. */
+  readonly hasOwnId?: boolean | undefined;
   readonly data: string;
   readonly options: StoredJobOptions;
   readonly priority: number;

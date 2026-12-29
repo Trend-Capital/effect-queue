@@ -1,7 +1,7 @@
 import { Cause, Duration, Effect, Exit, Fiber, Option } from 'effect';
 import type { ClaimResult, QueueBackendError } from '../backend/queue-backend.service.ts';
 import type { JobRecord } from '../job/job.type.ts';
-import { BACKEND_RETRY_DELAY, toInFlight } from './internal.worker.ts';
+import { BACKEND_RETRY_DELAY, toInFlight, WITHIN_PROGRAM } from './internal.worker.ts';
 import type { InFlight, WorkerInternals } from './internal.worker.ts';
 import { awaitRateLimit } from './limits.worker.ts';
 import type { SlotPool } from './slot.worker.ts';
@@ -124,7 +124,7 @@ export function makeClaimer(
       slots.line.delete(look);
       slots.callNext();
     });
-  });
+  }, WITHIN_PROGRAM);
 
   const startJob = (record: JobRecord, token: string, lapsesAt: number) => {
     const job = toInFlight(record, token, lapsesAt);
@@ -226,7 +226,7 @@ export function makeClaimer(
           });
           notify();
           return Fiber.interrupt(wait);
-        }),
+        }, WITHIN_PROGRAM),
       );
 
     const loop = Effect.gen(function* () {

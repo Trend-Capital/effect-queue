@@ -4,7 +4,7 @@ import { QueueBackendError } from '../backend/queue-backend.service.ts';
 import { count } from '../job/job-metric.util.ts';
 import { jobsDispatched } from '../job/job.metric.ts';
 import { toFiring } from '../scheduler/schedule-timing.util.ts';
-import { abandonable, BACKEND_RETRY_DELAY, STORE_GRACE_MS } from './internal.worker.ts';
+import { abandonable, BACKEND_RETRY_DELAY, STORE_GRACE_MS, WITHIN_PROGRAM } from './internal.worker.ts';
 import type { WorkerInternals } from './internal.worker.ts';
 
 /** Schedules fired by one call to the store: about a millisecond or two of its time. */
@@ -60,7 +60,7 @@ export function makeScheduleRunner({ backend, config, monotonicMillis, queue }: 
         Effect.sleep(Math.ceil(leftMs)),
         Effect.callback<void>((resume) => {
           sleep = { until, end: () => resume(Effect.void) };
-        }),
+        }, WITHIN_PROGRAM),
       );
       sleep = undefined;
     }

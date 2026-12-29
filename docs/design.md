@@ -19,7 +19,7 @@ Research behind these decisions: [`research/README.md`](../research/README.md).
   | Worker entrypoint | `WorkerRunner.WorkerRunnerPlatform`                   | `BunWorkerRunner.layer` | `NodeWorkerRunner.layer`               | n/a                   |
 
   New backends (Postgres, for example) implement the `QueueBackend` service and pass the conformance suite, which the package exports as
-  `effect-queue/testing/conformance`.
+  `effect-queue/testing/conformance`. For tests of applications there is `effect-queue/testing`.
 
 - **Production-grade correctness core:**
   - at-least-once delivery;
@@ -930,11 +930,25 @@ do cannot wait for each other.
   store has (key layout, transactional dispatch, dropped connections, schema upgrades) has a spec of its own in
   `test/backend`.
   - It takes `describe`, `it` and `expect` from the caller. An optional peer on Vitest would have been less work, but Bun's,
-    Jest's and Node's users would have had to install it. All of their `expect`s have the 15 matchers that it uses.
+    Jest's and Node's users would have had to install it. It uses only matchers that all of their `expect`s have.
   - Three parts are required, because every worker calls them. The rest can be left out by name, which a reader of the test
     file sees.
   - The suite waits in real time, because a store has a clock of its own. effect-mq's asks a store to take its time from
     Effect's `Clock`, which no database does.
+- **`TestQueue` is the memory backend with a clock that knows when to move.** A test of an application should not say by how much
+  to move it, since that repeats what the options say. So the layer has a `Supervisor`, by which it knows of every fiber
+  whether it can run and what it waits for. Once none can, the clock goes to the first time that somebody waits for: the end
+  of a sleep in a handler, a delayed job or the end of a rate limit that a worker will see to, a lock that will lapse. If there
+  is none, the queue is idle. effect-mq's `TestJobStore` lists what was enqueued, and leaves the rest to the test.
+  - Effect marks `Supervisor` as experimental. Only this entry loads it, so a change of it would not reach an application.
+  - A fiber that waits for a promise looks like one that waits for ever. It gets a second of real time. A wait inside the worker
+    is none of these, so each `Effect.callback` there says so with `WITHIN_PROGRAM`; one that does not costs a test a second.
+  - A worker does its housekeeping once an hour in a test, and looks for cancellations only when there are some (`WorkerTuning`).
+    Otherwise a day of test time is 30,000 polls, which took most of a second.
+  - It sees what happens in the store from outside, through `MemoryQueueObserver` and a wrapper around the operations, so the
+    memory backend does nothing for it otherwise. Failures come from the wrapper too.
+  - An endless test is worse than a wrong one: 10,000 jobs started without an end, or a handler that nothing can wake, die with
+    the reason.
 - **Random operations are compared between the stores.** `differential.spec.ts` runs the same random steps on memory and on
   Redis or Postgres, at the same times, and compares every answer, all that can be read, and the events. A failure gives the
   fewest steps it found that show it. The stores' clocks are set by the test: a Lua prelude answers `TIME` and keeps expiries

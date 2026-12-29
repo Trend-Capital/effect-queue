@@ -1,4 +1,4 @@
-import { Clock, Effect, Queue } from 'effect';
+import { Clock, Context, Effect, Queue } from 'effect';
 import { AttemptOutcome, MAX_ATTEMPTS_KEPT } from '../../job/job-history.type.ts';
 import type { JobAttempt, JobLogLine } from '../../job/job-history.type.ts';
 import { indexedValues } from '../../job/job-metadata.util.ts';
@@ -141,10 +141,16 @@ export type MemoryQueue = {
   version: string | undefined;
 };
 
+/** Is given every queue of a backend when it is made, for `TestQueue` to see what goes on. Read as the backend is built. */
+export const MemoryQueueObserver = Context.Reference<((queue: MemoryQueue) => void) | undefined>(
+  'effect-queue/MemoryBackend/MemoryQueueObserver',
+  { defaultValue: () => undefined },
+);
+
 export type MemoryInternals = ReturnType<typeof makeMemoryInternals>;
 
 /** What the backend and its slices build their transitions from. The steps they share are the functions below. */
-export function makeMemoryInternals() {
+export function makeMemoryInternals(observe?: (queue: MemoryQueue) => void) {
   const queues = new Map<string, MemoryQueue>();
 
   function queueState(name: string): Effect.Effect<MemoryQueue> {
@@ -190,7 +196,10 @@ export function makeMemoryInternals() {
         workers: new Map(),
         version: undefined,
       };
-      queues.set(name, state);
+      if (!queues.has(name)) {
+        queues.set(name, state);
+        observe?.(state);
+      }
       return state;
     });
   }

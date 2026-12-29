@@ -16,6 +16,9 @@ export const BACKEND_RETRY_DELAY = Duration.seconds(1);
  */
 export const STORE_GRACE_MS = 5_000;
 
+/** For the waits that another fiber of the program ends, which a `Supervisor` could not tell from those for I/O otherwise. */
+export const WITHIN_PROGRAM = { blockedOn: { waitsFor: 'effect-queue/JobWorker' } } as const;
+
 /** A job that this worker claimed, until its fiber ends. */
 export type InFlight = {
   readonly id: string;
@@ -125,7 +128,7 @@ export function makeWorkerInternals(
       watchers.add(look);
       look();
       return Effect.sync(() => watchers.delete(look));
-    });
+    }, WITHIN_PROGRAM);
   }
 
   /**
@@ -154,7 +157,7 @@ export function makeWorkerInternals(
           resume(Exit.map(exit, Option.some));
         });
         onSent?.();
-      }),
+      }, WITHIN_PROGRAM),
     );
   }
 
@@ -247,7 +250,7 @@ export function abandonable<A, E, R>(call: Effect.Effect<A, E, R>): Effect.Effec
         Effect.callback<A, E>((resume) => {
           fiber.addObserver(resume);
           return Effect.sync(() => fiber.interruptUnsafe());
-        }),
+        }, WITHIN_PROGRAM),
       ),
     ),
   );

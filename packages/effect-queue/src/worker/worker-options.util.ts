@@ -1,10 +1,13 @@
-import { Duration, Formatter } from 'effect';
+import { Context, Duration, Effect, Formatter } from 'effect';
 import type { Limiter } from '../backend/queue-backend.service.ts';
 import { invalidRetention, toMillis } from '../job/job-options.util.ts';
 import type { Retention } from '../job/job.type.ts';
 import type { JobWorkerOptions, SharedConcurrency } from './job-worker.type.ts';
 import { makeSlotPool } from './slot.worker.ts';
 import type { SlotPool } from './slot.worker.ts';
+
+/** How often a busy worker asks which of its jobs are to be cancelled. An idle one does not ask. */
+const CANCEL_CHECK = Effect.sleep('1 second');
 
 export type ResolvedOptions = {
   readonly name: string | undefined;
@@ -13,6 +16,8 @@ export type ResolvedOptions = {
   readonly stalledInterval: Duration.Duration;
   /** Undefined: the worker is not listed. */
   readonly heartbeatInterval: Duration.Duration | undefined;
+  /** Comes before every look at which of its jobs are to be cancelled, while the worker has any. */
+  readonly awaitCancelCheck: Effect.Effect<void>;
   readonly maxStalledCount: number;
   readonly maxAttemptsStarted: number;
   readonly limiter: Limiter | undefined;
@@ -24,6 +29,11 @@ export type ResolvedOptions = {
   readonly trace: 'link' | 'parent';
   readonly captureLogs: boolean;
 };
+
+/** Changes the options of every worker that is started where it is provided, given what each was started with. */
+export const WorkerTuning = Context.Reference<
+  (resolved: ResolvedOptions, options: JobWorkerOptions<never>) => ResolvedOptions
+>('effect-queue/JobWorker/WorkerTuning', { defaultValue: () => (resolved) => resolved });
 
 /** Validates worker options. Throws a RangeError for a misconfigured worker, before it starts. */
 export function resolveOptions<Payload>(options: JobWorkerOptions<Payload>): ResolvedOptions {
@@ -41,6 +51,7 @@ export function resolveOptions<Payload>(options: JobWorkerOptions<Payload>): Res
       options.heartbeatInterval === false
         ? undefined
         : Duration.millis(millisOption('heartbeatInterval', options.heartbeatInterval, 10_000)),
+    awaitCancelCheck: CANCEL_CHECK,
     maxStalledCount: integerOption('maxStalledCount', options.maxStalledCount ?? 1, 0),
     maxAttemptsStarted:
       options.maxAttemptsStarted === undefined

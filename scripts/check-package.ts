@@ -176,6 +176,13 @@ async function runConformance(project: string, runtime: 'node' | 'bun') {
   say(`  ${runtime}: the conformance suite, ${passed} tests on the memory backend`);
 }
 
+/** Runs a test of an application, on the store and the clock that the package has for it. */
+async function runTests(project: string, runtime: 'node' | 'bun') {
+  const file = 'build/testing.test.js';
+  await run(project, runtime === 'node' ? ['node', '--test', file] : ['bun', 'test', file]);
+  say(`  ${runtime}: a test of an application`);
+}
+
 /** Checks what an app gets that uses only a part of the library, unbundled and bundled. */
 async function checkParts(project: string) {
   const loaded = async (name: string) =>
@@ -294,6 +301,7 @@ async function check(project: string, runtime: 'node' | 'bun') {
   await Promise.all([
     ...stores.map(async (store) => await runPrograms(project, runtime, store)),
     runConformance(project, runtime),
+    runTests(project, runtime),
   ]);
   if (runtime === 'node') {
     await checkParts(project);

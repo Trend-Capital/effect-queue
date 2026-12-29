@@ -3,12 +3,12 @@
 A job queue for [Effect](https://effect.website) 4, and a durable workflow engine on top of it. Jobs are typed end
 to end with `Schema`, and every platform-specific part is a layer you can swap:
 
-| Part               | Bun                               | Node                                          | Tests                 |
-| ------------------ | --------------------------------- | --------------------------------------------- | --------------------- |
-| Storage            | `RedisBackend` + `BunRedis.layer` | `RedisBackend` + `NodeRedis.layer`            | `MemoryBackend.layer` |
-| Storage (Postgres) | `PostgresBackend` + `PgClient`    | `PostgresBackend` + `PgClient`                | `MemoryBackend.layer` |
-| Sandboxed handlers | `BunWorker.layer` (threads)       | `NodeWorker.layer` (worker_threads or `fork`) | run inline            |
-| Sandbox entry      | `BunWorkerRunner.layer`           | `NodeWorkerRunner.layer`                      | n/a                   |
+| Part               | Bun                               | Node                                          | Tests             |
+| ------------------ | --------------------------------- | --------------------------------------------- | ----------------- |
+| Storage            | `RedisBackend` + `BunRedis.layer` | `RedisBackend` + `NodeRedis.layer`            | `TestQueue.layer` |
+| Storage (Postgres) | `PostgresBackend` + `PgClient`    | `PostgresBackend` + `PgClient`                | `TestQueue.layer` |
+| Sandboxed handlers | `BunWorker.layer` (threads)       | `NodeWorker.layer` (worker_threads or `fork`) | run inline        |
+| Sandbox entry      | `BunWorkerRunner.layer`           | `NodeWorkerRunner.layer`                      | n/a               |
 
 The library itself only imports `effect`. You pick the platform packages (`@effect/platform-bun`,
 `@effect/platform-node`).
@@ -32,6 +32,7 @@ type declarations, for TypeScript 5.8 or later with `moduleResolution` `bundler`
 | `effect-queue/postgres`            | `PostgresBackend`, `PostgresRelay`, their options                                                                                        | `effect/sql`                                                    |
 | `effect-queue/sandbox`             | `Sandbox`, `SandboxError`                                                                                                                | `effect/workers`                                                |
 | `effect-queue/relay`               | `Relay`, `Topic`, `MemoryRelay`, `RelayStore`, errors, types                                                                             | nothing more                                                    |
+| `effect-queue/testing`             | `TestQueue`, types                                                                                                                       | `effect/testing`                                                |
 | `effect-queue/testing/conformance` | `testQueueBackend`, `CONFORMANCE_PARTS`, types                                                                                           | nothing more                                                    |
 | `effect-queue/workflow`            | `QueueWorkflowEngine`, `JobStep`, types                                                                                                  | `effect/workflow`                                               |
 
@@ -1388,6 +1389,78 @@ process that is frozen cannot stop itself in time**, so what must never have two
 higher for every new holder, and the resource refuses one lower than the highest it has seen.
 
 ## Testing
+
+`TestQueue` takes the place of the store in the tests of a program that uses queues. It is the memory backend, with a clock
+that moves only when a test says so. A test sees what was dispatched, and runs it through the real handler:
+
+```ts
+import { TestQueue } from 'effect-queue/testing';
+
+const program = Effect.gen(function* () {
+  yield* signUp('ada@example.com');
+
+  const [welcome] = yield* TestQueue.dispatched(EmailQueue);
+  expect(welcome).toMatchObject({ payload: { to: 'ada@example.com' }, delayMs: 3_600_000 });
+
+  const [email] = yield* TestQueue.run(EmailQueue, sendEmail); // the hour passes at once
+  expect(email).toMatchObject({ state: 'completed', attemptsMade: 1, finishedAt: 3_600_000 });
+});
+
+await Effect.runPromise(program.pipe(Effect.provide(TestQueue.layer)));
+```
+
+It needs no test runner of its own. Every time the layer is built its store is empty and its clock is at 0. Under `it.effect` of
+`@effect/vitest`, or wherever else there is a `TestClock`, it uses that one.
+
+| Function                              | What it does                                                                                     |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `dispatched(queue)`                   | the dispatches to a queue or a group, in order, with their payloads and options                  |
+| `dispatched(group, type)`             | those of one job type. `dispatched()` has those of every queue, with payloads as stored          |
+| `run(queue, handler, options?)`       | runs a worker until there is nothing left to run, and returns the jobs that ended meanwhile      |
+| `runGroup(group, handlers, options?)` | the same for a group                                                                             |
+| `awaitIdle`                           | the same for the workers that the program runs itself                                            |
+| `ended(queue)`                        | the jobs that completed, failed for good or were cancelled, in that order, also if deleted since |
+| `advance(duration)`                   | moves the clock on, and stops at every time at which something is due                            |
+| `fastForward(effect)`                 | runs an effect that waits for jobs, such as `queue.execute` or a workflow's `execute`            |
+| `failNext(operation, options?)`       | makes the next calls of one operation of the store fail                                          |
+| `whileDown(effect)`                   | runs an effect while every call to the store fails                                               |
+
+**Dispatches** are listed as the program made them, whatever has become of their jobs. One that a job id or a deduplication key
+held back is there too, with `isDuplicate: true`. The jobs of a flow have their `parent`. Jobs that a stored schedule adds are
+not listed, as nobody dispatched them; `ended` has them.
+
+**Time.** The clock moves on once everything in the program waits for it, to the next time at which something is due. So delays,
+backoffs, rate limits, timeouts and sleeps in handlers take no time, happen in their order, and at the same times in every
+run: a test can compare `finishedAt`. Only the jitter of a backoff, which the default one has, is random; `Random.withSeed`
+around the program settles that too. For a promise it waits up to a second of real time first. A test that would wait for
+ever dies and says for which job, and so does one whose jobs do not come to an end within 10,000 runs.
+
+A schedule never ends, so `run` and `awaitIdle` do not wait for its next time. `advance` does:
+
+```ts
+const App = JobWorker.layer(ReportQueue, sendReport).pipe(Layer.provideMerge(TestQueue.layer));
+
+it.effect('sends a report every morning', () =>
+  Effect.gen(function* () {
+    yield* JobScheduler.upsert(ReportQueue, { id: 'daily', cron: '0 9 * * *', timeZone: 'UTC', payload: {} });
+    yield* TestQueue.advance('3 days');
+    expect(yield* TestQueue.ended(ReportQueue)).toHaveLength(3);
+  }).pipe(Effect.provide(App)),
+);
+```
+
+**Failures.** `failNext('add', { times: 2 })` fails the next two dispatches with a `QueueBackendError`. Operations have the names
+they have in `QueueBackend`: `add`, `addFlow`, `claim`, `complete`, `retry`, `extendLocks` and so on. With
+`isAnswerLost: true` the store does what it was asked for and the caller hears nothing of it, which is how jobs come to be
+dispatched twice.
+
+**Workflows** run on it as on any store: provide `QueueWorkflowEngine.layer()` with `TestQueue.layer`. `awaitIdle` lets the
+days of a `DurableClock.sleep` pass, up to where the execution waits for something from outside.
+
+**Several stores.** `TestQueue.layerFor(ReportStore, …)` has a store for each of these besides the default one.
+
+Two things differ from a worker in production. Unless its options say otherwise, a worker renews locks, sweeps and polls once
+an hour, so that months pass in a moment. And it does not wait for its jobs when it stops.
 
 ### Test a backend of your own
 

@@ -30,6 +30,8 @@ import { RedisBackend } from '../../src/redis.ts';
 import * as RelayApi from '../../src/relay.ts';
 import * as SandboxApi from '../../src/sandbox.ts';
 import { Sandbox, SandboxError } from '../../src/sandbox.ts';
+import * as TestingApi from '../../src/testing.ts';
+import * as ConformanceApi from '../../src/testing/conformance.ts';
 import * as WorkflowApi from '../../src/workflow.ts';
 import { QueueWorkflowEngine } from '../../src/workflow.ts';
 import { uniqueQueueName } from '../support/effect-test.util.ts';
@@ -37,7 +39,14 @@ import { NO_JOBS } from '../support/job-test.util.ts';
 
 const SRC = path.resolve(import.meta.dirname, '../../src');
 /** The modules that only the subpath entries may load: a core consumer should never pay for them. */
-const SUBPATH_ONLY = ['effect/persistence', 'effect/sql', 'effect/rpc', 'effect/workers', 'effect/workflow'];
+const SUBPATH_ONLY = [
+  'effect/persistence',
+  'effect/rpc',
+  'effect/sql',
+  'effect/testing',
+  'effect/workers',
+  'effect/workflow',
+];
 /** Static, re-export and type-only import specifiers: a type checker follows all three. */
 const IMPORT_SPECIFIER = /(?:\bimport|\bexport)\s[^'";]*?\bfrom\s+'([^']+)'|\bimport\s+'([^']+)'/g;
 
@@ -49,7 +58,8 @@ async function importGraph(entry: string): Promise<Map<string, ReadonlyArray<str
     if (graph.has(file)) {
       continue;
     }
-    const source = await fs.readFile(file, 'utf8');
+    // Without the examples in the comments.
+    const source = (await fs.readFile(file, 'utf8')).replaceAll(/^ \*.*$/gm, '');
     const specifiers = [...source.matchAll(IMPORT_SPECIFIER)].map((match) => match[1] ?? match[2] ?? '');
     graph.set(
       file,
@@ -105,6 +115,22 @@ describe('public API', () => {
       'Topic',
     ]);
     expect(Object.keys(SandboxApi).sort()).toEqual(['Sandbox', 'SandboxError']);
+    expect(Object.keys(ConformanceApi).sort()).toEqual(['CONFORMANCE_PARTS', 'testQueueBackend']);
+    expect(Object.keys(TestingApi)).toEqual(['TestQueue']);
+    expect(Object.keys(TestingApi.TestQueue).sort()).toEqual([
+      'TestQueue',
+      'advance',
+      'awaitIdle',
+      'dispatched',
+      'ended',
+      'failNext',
+      'fastForward',
+      'layer',
+      'layerFor',
+      'run',
+      'runGroup',
+      'whileDown',
+    ]);
     expect(Object.keys(WorkflowApi)).toEqual(['QueueWorkflowEngine', 'JobStep']);
   });
 
@@ -128,6 +154,16 @@ describe('public API', () => {
     const workflowPackages = new Set([...workflow.values()].flat());
     expect(workflowPackages.has('effect/workflow')).toBe(true);
     expect(['effect/persistence', 'effect/sql'].filter((module) => workflowPackages.has(module))).toEqual([]);
+  });
+
+  it('needs no test runner for the testing entries', async () => {
+    for (const entry of ['testing.ts', 'testing/conformance.ts']) {
+      const packages = [...(await importGraph(path.join(SRC, entry))).values()].flat();
+      expect(packages.filter((name) => name !== 'effect' && !name.startsWith('effect/'))).toEqual([]);
+      expect(SUBPATH_ONLY.filter((name) => packages.includes(name))).toEqual(
+        entry === 'testing.ts' ? ['effect/testing'] : [],
+      );
+    }
   });
 
   it('exposes the functions of each module', () => {

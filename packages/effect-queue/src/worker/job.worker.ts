@@ -28,7 +28,7 @@ import { makeScheduleRunner } from './schedule.worker.ts';
 import { makeSettlement } from './settle.worker.ts';
 import { makeSlotPool } from './slot.worker.ts';
 import { sweepStalled } from './stalled.worker.ts';
-import { integerOption, resolveOptions, slotsFor } from './worker-options.util.ts';
+import { integerOption, resolveOptions, slotsFor, WorkerTuning } from './worker-options.util.ts';
 
 export { JobWorkerStatus } from './job-worker.type.ts';
 export type {
@@ -204,8 +204,9 @@ function start<P extends Schema.Constraint, Res extends Schema.Constraint, Err e
   never,
   Scope.Scope | Store | R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
 > {
-  const config = resolveOptions(options);
+  const resolved = resolveOptions(options);
   return Effect.gen(function* () {
+    const config = (yield* WorkerTuning)(resolved, options);
     const internals = makeWorkerInternals(
       yield* Effect.service(queue.store),
       queue.name,
@@ -224,7 +225,7 @@ function start<P extends Schema.Constraint, Res extends Schema.Constraint, Err e
 
   function setUp(internals: WorkerInternals) {
     return Effect.gen(function* () {
-      const { backend, inFlight } = internals;
+      const { backend, config, inFlight } = internals;
       const scope = yield* Effect.scope;
 
       yield* holdLocks(internals);

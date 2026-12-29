@@ -12,15 +12,10 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - Jobs in Redis and Postgres stay as they are and are read as before. A Postgres database gets its new tables and columns on
   the next start.
 - Upgrade every process of a queue before you use what its older ones do not know: `cancel`, `setLimits` and `rateLimit`,
-  `awaitResult` and `execute`, an `index`, `at`, `order: 'lifo'`, `runChildren`, `detach`, `onFailure: 'continue'` or `'remove'` and, on Redis, attempts and job logs. The README says for
-  each what goes wrong otherwise. Without them, what is stored is what the older version reads and writes. Old and new
-  processes side by side have not been tested.
-- Upgrade every process of a queue before you use what its older ones do not know: `cancel`, `awaitResult`, `setLimits` and `rateLimit`, an
-  `index`, `at`, `order: 'lifo'` and, on Redis, attempts and job logs. The README says for each what goes wrong otherwise. Without them, what is stored
-  is what the older version reads and writes. Old and new processes side by side have not been tested.
-  `awaitResult` and `execute`, an `index`, `at`, `order: 'lifo'`, `keepMinuteCounts` and, on Redis, attempts and job logs. The
-  README says for each what goes wrong otherwise. Without them, what is stored is what the older version reads and writes. Old
-  and new processes side by side have not been tested.
+  `awaitResult` and `execute`, an `index`, `at`, `order: 'lifo'`, `runChildren`, `detach`, `onFailure: 'continue'` or
+  `'remove'`, `keepMinuteCounts` and, on Redis, attempts and job logs. The README says for each what goes wrong otherwise.
+  Without them, what is stored is what the older version reads and writes. Old and new processes side by side have not been
+  tested.
 
 ### Breaking
 
@@ -31,7 +26,6 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - Sandboxes: build the entry files together with the worker, because the two no longer speak Effect RPC. `Sandbox.serve` takes no
   options: set `captureLogs` on the worker. `killAfter` replaces Effect's `Worker.CloseTimeout`. The layer fails if its
   first thread does not start; `minSize: 0` starts none until there is a job. A `SandboxError` has a `reason`.
-- An implementation of `QueueBackend` of your own has more operations to provide.
 - An implementation of `QueueBackend` of your own has more operations to provide, and must obey the `checks` of `putState` and
   the check of `removeState`, which workflows rely on.
 - The metrics `effect_queue_job_duration_ms` and `effect_queue_job_wait_ms` are now `effect_queue_job_duration_seconds` and
@@ -69,8 +63,6 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   the error with its stack and causes. `recordAttempts` makes it all runs, or none.
 - **Job logs**: `log` in a handler, `getLogs` and `clearLogs`. `keepLogs` says how many lines are kept. The worker option
   `captureLogs` adds what the handler logs with `Effect.log`.
-- **Wait for a result**: `awaitResult(id)` from any process, and `execute`, which dispatches and waits. Both give the decoded
-  result or a typed error, also if the job is deleted as it ends.
 - **Stored schedules**, which the queue's workers run: `JobScheduler.upsert`, `sync` for those declared in code, `get`, `list`,
   `trigger`, `pause`, `resume` and `remove`, also from NestJS. A due time gives one job, whatever crashes when.
   `JobScheduler.run` and `layer`, which store nothing, stay.
@@ -90,6 +82,9 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   them (`minSize`) and lets them go (`idleTimeout`). `SandboxPool` says what it is doing.
 - **Worker options** `name`, `startPaused`, `maxAttemptsStarted`, `removeOnComplete` and `removeOnFail`.
 - **NestJS**: `@InjectWorker` for the worker's handle, and `queue.take` for jobs by hand.
+- **Tests of your own code**, `effect-queue/testing`: `TestQueue` is a store with a clock that the test moves. It lists what was
+  dispatched, runs the jobs through the real handler until none is left, with every delay and retry passing at once, and makes
+  the store fail. For any test runner, and with workflows and NestJS too.
 - **A conformance suite for backends of your own**, `effect-queue/testing/conformance`: the one that ours pass, for Vitest, Bun,
   Jest and Node.
 - **Your own migrations on Postgres**: `PostgresBackend.schemaSql()` is the schema as SQL for any migration tool, `schemaVersion` its

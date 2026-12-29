@@ -56,7 +56,7 @@ export function layer<Id, E, R>(
 }
 
 /** The name of a store: `default`, or what it was given. */
-export function nameOf(store: QueueStore<unknown>): string {
+export function nameOf(store: Pick<QueueStore<unknown>, 'key'>): string {
   return store.key.startsWith(KEY_PREFIX) ? store.key.slice(KEY_PREFIX.length) : DEFAULT_NAME;
 }
 

@@ -272,7 +272,23 @@ later calls to a queue are rejected.
 
 ## Test
 
-Use the memory backend, or replace a queue: `overrideProvider(getQueueToken(Work)).useValue(stub)`.
+`TestQueue` is a store for tests whose clock moves only when the test says so. The library's README has all it does. Give the
+app the store of a test, and run its functions on the same:
+
+```ts
+import { TestQueue } from 'effect-queue/testing';
+
+const context = await Effect.runPromise(Effect.scoped(Layer.build(TestQueue.layer)));
+const run = Effect.runPromiseWith(context);
+// in the module under test: EffectQueueModule.forRoot({ backend: Layer.succeedContext(context) })
+
+await service.signUp('ada');
+expect(await run(TestQueue.dispatched(Work, Remind))).toMatchObject([{ payload: { user: 'ada' }, delayMs: 604_800_000 }]);
+await run(TestQueue.awaitIdle); // a week passes at once, and the app's own processors run
+expect(await run(TestQueue.ended(Work))).toMatchObject([{ state: 'completed' }]);
+```
+
+To replace a queue alone: `overrideProvider(getQueueToken(Work)).useValue(stub)`.
 
 ## Good to know
 

@@ -5,9 +5,6 @@ import type { QueueBackendError, QueueBackendShape } from '../backend/queue-back
 import { abandonable, logBackendError, STORE_GRACE_MS } from './internal.worker.ts';
 import type { WorkerInternals } from './internal.worker.ts';
 
-/** How often a busy worker asks which of its jobs are to be cancelled. An idle one does not ask. */
-const CANCEL_CHECK_INTERVAL = '1 second';
-
 /** A job that the worker runs. */
 type RunningJob = {
   readonly id: string;
@@ -49,12 +46,17 @@ export function interruptCancelled(
 }
 
 /** Does so again and again, for as long as the worker has jobs. */
-export function watchCancelRequests({ awaitJob, backend, inFlight, queue }: WorkerInternals): Effect.Effect<never> {
+export function watchCancelRequests({
+  awaitJob,
+  backend,
+  config,
+  inFlight,
+  queue,
+}: WorkerInternals): Effect.Effect<never> {
   return abandonable(interruptCancelled(backend, queue, inFlight)).pipe(
     Effect.timeoutOption(STORE_GRACE_MS),
     logBackendError('read the cancel requests'),
-    Effect.delay(CANCEL_CHECK_INTERVAL),
-    (check) => Effect.andThen(awaitJob, check),
+    (check) => Effect.andThen(Effect.andThen(awaitJob, config.awaitCancelCheck), check),
     Effect.forever,
   );
 }

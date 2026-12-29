@@ -29,6 +29,7 @@ import {
   limiterRoom,
   liveKey,
   makeMemoryInternals,
+  MemoryQueueObserver,
   promoteDue,
   recordAttempt,
   release,
@@ -39,7 +40,7 @@ import {
   wakeFreed,
   wakeIfReady,
 } from './memory/internal.memory.ts';
-import type { EventListener } from './memory/internal.memory.ts';
+import type { EventListener, MemoryQueue } from './memory/internal.memory.ts';
 import { limitOperations } from './memory/limits.memory.ts';
 import { overviewOperations } from './memory/overview.memory.ts';
 import { resultOperations } from './memory/results.memory.ts';
@@ -55,10 +56,13 @@ import { defaultOrder } from './search.util.ts';
  * Process-local `QueueBackend`. State lives in the layer, and timestamps come from `Clock`. Use it for tests and
  * single-process apps; nothing survives a restart.
  */
-export const layer: Layer.Layer<QueueBackend> = Layer.effect(QueueBackend, Effect.sync(makeMemoryBackend));
+export const layer: Layer.Layer<QueueBackend> = Layer.effect(
+  QueueBackend,
+  Effect.map(Effect.service(MemoryQueueObserver), makeMemoryBackend),
+);
 
-function makeMemoryBackend(): QueueBackendShape {
-  const internals = makeMemoryInternals();
+function makeMemoryBackend(observe: ((queue: MemoryQueue) => void) | undefined): QueueBackendShape {
+  const internals = makeMemoryInternals(observe);
   const { queueState, queues, settle, withLock, withQueue } = internals;
 
   const backend: QueueBackendShape = {

@@ -19,7 +19,7 @@ import { logUnsettled, makeSettlement } from './settle.worker.ts';
 import type { Settlement } from './settle.worker.ts';
 import { sweepStalled } from './stalled.worker.ts';
 import { awaitWork, passWakeOn } from './waiter.worker.ts';
-import { millisOption, resolveOptions } from './worker-options.util.ts';
+import { millisOption, resolveOptions, WorkerTuning } from './worker-options.util.ts';
 
 export type TakeOptions<Payload = unknown> = Pick<
   JobWorkerOptions<Payload>,
@@ -153,13 +153,13 @@ function takeJob<P extends Schema.Constraint, Res extends Schema.Constraint, Err
   options: TakeOptions<P['Type']>,
   naming: JobNaming<P['Type']> | undefined,
 ) {
-  const config = resolveOptions(options);
+  const resolved = resolveOptions(options);
   const waitMs = millisOption('waitFor', options.waitFor, 0, 0);
   return Effect.gen(function* () {
     const internals = makeWorkerInternals(
       yield* Effect.service(queue.store),
       queue.name,
-      config,
+      (yield* WorkerTuning)(resolved, options),
       yield* Clock.Clock,
       yield* Effect.context(),
     );
@@ -168,7 +168,7 @@ function takeJob<P extends Schema.Constraint, Res extends Schema.Constraint, Err
     const annotations = {
       queue: queue.name,
       workerId: internals.workerId,
-      ...(config.name === undefined ? {} : { workerName: config.name }),
+      ...(resolved.name === undefined ? {} : { workerName: resolved.name }),
     };
     const parent = yield* Effect.scope;
     return yield* Effect.uninterruptibleMask((restore) =>

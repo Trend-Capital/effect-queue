@@ -1690,7 +1690,7 @@ with both clients, about 2,700 tests. On those with several servers, primaries a
 
 | System                                     | Version        | Works                                      | Does not                                                              |
 | ------------------------------------------ | -------------- | ------------------------------------------ | --------------------------------------------------------------------- |
-| Redis                                      | 7.4.11, 8.12.2 | everything                                 |                                                                       |
+| Redis                                      | 7.4.12, 8.12.2 | everything                                 |                                                                       |
 | Redis                                      | 6.2.24         | everything but the relay                   | the relay, which needs Redis 7                                        |
 | Redis, a restricted user, without `CONFIG` | 7.4.11         | everything                                 |                                                                       |
 | Redis Cluster, 3 primaries, 3 replicas     | 7.4.11, 8.12.2 | everything, with failovers and moved slots | flows over queues without a common tag, in one store                  |

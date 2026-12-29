@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Effect, Exit, Fiber, Layer, Scope, Stream } from 'effect';
+import { Deferred, Effect, Exit, Fiber, Layer, Scope, Stream } from 'effect';
 import type { Context } from 'effect';
 import { LeaseLostError } from '../../src/relay/lease.relay.ts';
 import type { RelayStore } from '../../src/relay/relay-store.service.ts';
@@ -224,17 +224,19 @@ for (const [store, remote] of Object.entries(REMOTE_RELAY_STORES)) {
               const proxy = yield* cutProxy(url);
               // One is the publisher of the pair in name only: it waits for the lease on a connection that works.
               const { publisher: other, subscriber: holder } = yield* pair(proxy.url, { resumeWindow: '20 seconds' });
+              // The store has the lease before the holder has its answer, which must not be lost.
+              const isHeld = yield* Deferred.make<void>();
               let stoppedAt = Infinity;
               const work = yield* Effect.forkScoped(
                 holder.withLease('one', { ttl: '2 seconds' }, () =>
-                  Effect.onInterrupt(Effect.never, () =>
+                  Effect.onInterrupt(Effect.andThen(Deferred.succeed(isHeld, undefined), Effect.never), () =>
                     Effect.sync(() => {
                       stoppedAt = performance.now();
                     }),
                   ),
                 ),
               );
-              yield* eventually(other.leases, (leases) => leases.length === 1);
+              yield* Deferred.await(isHeld);
               const takeover = yield* Effect.forkScoped(
                 Effect.map(other.lease('one', { wait: '15 seconds' }), () => performance.now()),
               );

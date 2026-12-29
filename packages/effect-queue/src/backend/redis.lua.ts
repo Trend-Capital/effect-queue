@@ -2,8 +2,9 @@ import { Redis } from 'effect/persistence';
 import { MAX_ATTEMPTS_KEPT } from '../job/job-history.type.ts';
 import { REMOVED_REASON } from './backend.util.ts';
 import type { StateCheck } from './queue-backend.service.ts';
-import { DROP_COUNTS } from './redis/counts.lua.ts';
+import { COUNT_INTO, DROP_COUNTS } from './redis/counts.lua.ts';
 import { LIMITS } from './redis/limits.lua.ts';
+import { addPlainFirst, settlePlainFirst } from './redis/plain.lua.ts';
 import { MAILBOX_TTL_MS } from './results-hub.util.ts';
 
 /** What a job's `meta` field starts with: priority, sequence, creation time, and the options up to removeOnFail. */
@@ -342,15 +343,9 @@ end
 -- counts nothing pays no command for it. While a batch is settled, counted has what to add at its end.
 local keepCounts, counted = {}, nil
 
+${COUNT_INTO}
 local function addCounts(outcomes)
-  local minute = math.floor(now / 60000)
-  local hour = key('counts:' .. int(math.floor(minute / 60)))
-  for outcome, amount in pairs(outcomes) do
-    redis.call('HINCRBY', key('counts'), outcome, amount)
-    if redis.call('HINCRBY', hour, minute % 60 .. outcome, amount) == amount then
-      redis.call('PEXPIREAT', hour, int(math.floor(minute / 60 + 1) * 3600000 + tonumber(keepCounts[prefix])))
-    end
-  end
+  countInto(prefix, now, keepCounts[prefix], outcomes)
 end
 
 -- For a job that just ended as 'c' (completed), 'f' (failed) or 'x' (cancelled), once keepCounts is known.
@@ -952,9 +947,8 @@ local function addJob(id, data, options, priority, due, trace, dedup, mode, ttl,
   return id, 0, true
 end
 
-local function addJobs(first, last)
-  local results = {}
-  local hasNew = false
+local function addJobs(first, last, results, hasNew)
+  results = results or {}
   for i = first, last, 10 do
     local standsFor, isDuplicate, isNew = addJob(ARGV[i], ARGV[i + 1], ARGV[i + 2], tonumber(ARGV[i + 3]),
       tonumber(ARGV[i + 4]), ARGV[i + 5], ARGV[i + 6], ARGV[i + 7], tonumber(ARGV[i + 8]), ARGV[i + 9] == '1')
@@ -969,12 +963,18 @@ local function addJobs(first, last)
 end
 `;
 
-/** ARGV: prefix, then the jobs, as `addJobs` takes them. Returns what it returns. */
+/** All of the script `add`, for any jobs. */
+export const ADD = `${PRELUDE}${ADD_JOBS}
+return addJobs(at, #ARGV, results, hasNew)
+`;
+
+/**
+ * ARGV: prefix, then the jobs, as `addJobs` takes them. Returns what it returns, or nothing if each job was added as
+ * itself.
+ */
 export const add = Redis.script((prefix: string, args: ReadonlyArray<string | number>) => [prefix, prefix, ...args], {
   numberOfKeys: 1,
-  lua: `${PRELUDE}${ADD_JOBS}
-return addJobs(2, #ARGV)
-`,
+  lua: addPlainFirst(ADD),
 }).withReturnType<ReadonlyArray<string | number>>();
 
 /** Whether a key of the state group at `stateKey` holds a value, or is not there if `isThere` is '0'. */
@@ -1183,27 +1183,8 @@ export type ClaimArgs = readonly [
   count: number,
 ];
 
-/**
- * Settles jobs in turn, then claims others if asked to: what a worker with a free slot has to say, in one round trip.
- *
- * A batch comes to the same as settling its jobs one by one. An error partway would keep what was written before it, so
- * nothing here may fail on its input: the backend makes every number a whole one.
- *
- * ARGV: prefix, the number of settlements, the settlements as `SettlementArgs`, then `ClaimArgs` or nothing. Returns 1
- * per settlement, 0 when its lock is not held, or the state the job ended in when that is not what was asked for. Then
- * what `claimJobs` returns.
- */
-export const settleAndClaim = Redis.script(
-  (prefix: string, settlements: ReadonlyArray<SettlementArgs>, claim: ClaimArgs | undefined) => [
-    prefix,
-    prefix,
-    settlements.length,
-    ...settlements.flat(),
-    ...(claim ?? []),
-  ],
-  {
-    numberOfKeys: 1,
-    lua: `${PRELUDE}${CLAIM_JOBS}
+/** All of the script `settleAndClaim`, for `settlements` jobs from ARGV[at] on. It adds to `result`, and returns that. */
+export const SETTLE_AND_CLAIM = `${PRELUDE}${CLAIM_JOBS}
 finishScores, trims, counted = {}, {}, {}
 
 local function completeJob(id, result, mode, count, age, note)
@@ -1247,8 +1228,6 @@ local function retryJob(id, reason, delay, isAttempt, note)
   wake()
 end
 
-local result = {}
-local settlements = tonumber(ARGV[2])
 local canBeCancelled = false
 local limits
 if settlements > 0 then
@@ -1258,7 +1237,7 @@ if settlements > 0 then
   hasIndex[prefix], histories[prefix] = meta[3] == '1', meta[4] == '1'
   limits, keepCounts[prefix] = meta[5], meta[6]
 end
-local i = 3
+local i = at
 for _ = 1, settlements do
   local note
   if ARGV[i] == 'note' then
@@ -1306,7 +1285,29 @@ elseif limits then
   wakeFreed()
 end
 return result
-`,
+`;
+
+/**
+ * Settles jobs in turn, then claims others if asked to: what a worker with a free slot has to say, in one round trip.
+ *
+ * A batch comes to the same as settling its jobs one by one. An error partway would keep what was written before it, so
+ * nothing here may fail on its input: the backend makes every number a whole one.
+ *
+ * ARGV: prefix, the number of settlements, the settlements as `SettlementArgs`, then `ClaimArgs` or nothing. Returns 1
+ * per settlement, 0 when its lock is not held, or the state the job ended in when that is not what was asked for. Then
+ * what `claimJobs` returns.
+ */
+export const settleAndClaim = Redis.script(
+  (prefix: string, settlements: ReadonlyArray<SettlementArgs>, claim: ClaimArgs | undefined) => [
+    prefix,
+    prefix,
+    settlements.length,
+    ...settlements.flat(),
+    ...(claim ?? []),
+  ],
+  {
+    numberOfKeys: 1,
+    lua: settlePlainFirst(SETTLE_AND_CLAIM),
   },
 ).withReturnType<ReadonlyArray<number | ReadonlyArray<string | number | ReadonlyArray<string | number>>>>();
 

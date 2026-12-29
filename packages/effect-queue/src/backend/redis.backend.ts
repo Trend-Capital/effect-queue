@@ -221,7 +221,11 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
       }
       return run(addScript(prefixOf(queue), jobArgs(jobs)), 'add jobs').pipe(
         Effect.map((reply) =>
-          jobs.map((_, i) => ({ id: String(reply[i * 2]), isDuplicate: Number(reply[i * 2 + 1]) === 1 })),
+          jobs.map((job, i) =>
+            reply.length === 0
+              ? { id: job.id, isDuplicate: false }
+              : { id: String(reply[i * 2]), isDuplicate: Number(reply[i * 2 + 1]) === 1 },
+          ),
         ),
       );
     },

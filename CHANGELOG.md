@@ -106,7 +106,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 
 - **Workflows**, each of which needed a crash, a delay or an interrupt at a bad moment:
   - An interrupted workflow whose compensation waits could go on, and even succeed, when what it had waited for arrived in
-    between. With a child workflow it ended as failed and not as interrupted.
+    between. With a child workflow it ended as failed and not as interrupted. A workflow that had failed could do the same
+    after an `Effect.race` between a step and a signal.
   - A deferred completed while its execution was being started or resumed could leave the workflow waiting for ever, and so
     could two deferreds completed at once if the store refused one of the writes.
   - A parent was never woken if the process stopped as a child completed and the child's `retention` passed first.
@@ -118,6 +119,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - On Postgres, delayed jobs that came due stayed `delayed` while their queue was full or rate limited. `clearRateLimit` did not
   start a new window. A child that failed its parent on the same queue could be deleted at once although `removeOnFail` kept it.
 - `retryJobs` left out a parent whose failed child it retried after it, on Redis and in memory.
+  - A `JobStep` whose job was detached, or whose job on the engine's queue was removed, never ended. It fails with a
+    `JobStepError`.
 - Postgres could not store a failure whose text was cut in the middle of an emoji, so the job was never settled.
 - The `failedReason` of an error without a message no longer shows the fields of an error inside it, which can be a request with
   its credentials. Describing an error that refers to the same objects many times over no longer blocks the worker.

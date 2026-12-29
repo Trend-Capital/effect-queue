@@ -523,6 +523,63 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         }));
     });
 
+    describe('an outcome whose compensation or finalizer waits', () => {
+      /** A step that ends first, and a signal. The race is not a durable one: nothing records who won. */
+      const raceWithSignal = <E>(log: Array<string>, end: Effect.Effect<string, E>) =>
+        Effect.raceFirst(
+          Effect.andThen(DurableDeferred.await(Approved), step(log, 'ship')),
+          Effect.andThen(step(log, 'check'), end),
+        );
+
+      /** Two steps with a wait between them. */
+      const inTwoParts = (log: Array<string>) =>
+        Effect.gen(function* () {
+          yield* step(log, 'notify');
+          yield* durableSleep('before release', '400 millis');
+          yield* step(log, 'release');
+        });
+
+      /** Runs the order, and gives the signal as soon as the first part of its end is done. */
+      const signalMeanwhile = (
+        engine: string,
+        log: Array<string>,
+        workflow: Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>,
+      ) =>
+        Effect.gen(function* () {
+          const app = yield* startProcess(engineLayer(engine, workflow));
+          const executionId = yield* app.run(Order.execute({ id: 'a' }, { discard: true }));
+          yield* until(() => log.includes('notify'));
+          yield* app.run(approve(Order, executionId));
+          return endOf(yield* awaitResult(app.run(Order.poll(executionId)), 'Complete'));
+        });
+
+      test('stays a failure when what lost against it comes meanwhile', (engine) =>
+        Effect.gen(function* () {
+          const log: Array<string> = [];
+          const order = Order.toLayer(() =>
+            Effect.gen(function* () {
+              yield* step(log, 'reserve').pipe(Workflow.withCompensation(() => inTwoParts(log)));
+              return yield* raceWithSignal(log, Effect.fail('refused'));
+            }),
+          );
+          expect(yield* signalMeanwhile(engine, log, order)).toEqual(Cause.fail('refused'));
+          expect(log).toEqual(['reserve', 'check', 'notify', 'release']);
+        }));
+
+      test('stays the same success when what lost against it comes meanwhile', (engine) =>
+        Effect.gen(function* () {
+          const log: Array<string> = [];
+          const order = Order.toLayer(() =>
+            Effect.andThen(
+              Workflow.addFinalizer(() => inTwoParts(log)),
+              raceWithSignal(log, Effect.succeed('checked')),
+            ),
+          );
+          expect(yield* signalMeanwhile(engine, log, order)).toBe('checked');
+          expect(log).toEqual(['check', 'notify', 'release']);
+        }));
+    });
+
     describe("the engine's own jobs", () => {
       test('are put back by a resume when they were drained or cancelled', (engine) =>
         Effect.gen(function* () {
@@ -609,32 +666,40 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         }));
     });
 
-    test('a step whose job is detached from the workflow fails, and does not wait for ever', (engine) =>
-      Effect.gen(function* () {
-        const backend = yield* QueueBackend;
-        const queue = JobQueue.define({
-          name: uniqueQueueName('late-step'),
-          payload: Schema.Struct({ id: Schema.String }),
-          result: Schema.String,
-        });
-        const app = yield* startProcess(
-          engineLayer(
-            engine,
-            Order.toLayer(({ id }) =>
-              JobStep.run(queue, { name: 'work', payload: { id } }).pipe(
-                Effect.catchTag('JobStepError', (error) => Effect.succeed(`${error.queue}: ${error.reason}`)),
+    for (const how of ['is detached from the workflow', 'has lost the job of the engine that waits for it'] as const) {
+      test(`a step whose job ${how} fails, and does not wait for ever`, (engine) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const queue = JobQueue.define({
+            name: uniqueQueueName('late-step'),
+            payload: Schema.Struct({ id: Schema.String }),
+            result: Schema.String,
+          });
+          const app = yield* startProcess(
+            engineLayer(
+              engine,
+              Order.toLayer(({ id }) =>
+                JobStep.run(queue, { name: 'work', payload: { id } }).pipe(
+                  Effect.catchTag('JobStepError', (error) => Effect.succeed(`${error.queue}: ${error.reason}`)),
+                ),
               ),
             ),
-          ),
-        );
-        const executionId = yield* app.run(Order.execute({ id: 'a' }, { discard: true }));
-        yield* awaitResult(app.run(Order.poll(executionId)), 'Suspended');
-        const [job] = (yield* queue.getJobs(JobState.WAITING)).jobs;
-        expect(yield* backend.detachChild(queue.name, job?.id ?? '')).toBe('detached');
-        expect(yield* awaitResult(app.run(Order.poll(executionId)), 'Complete')).toEqual(
-          succeeded(`${queue.name}: the job was detached from the workflow`),
-        );
-        yield* queue.obliterate();
-      }));
+          );
+          const executionId = yield* app.run(Order.execute({ id: 'a' }, { discard: true }));
+          yield* awaitResult(app.run(Order.poll(executionId)), 'Suspended');
+          const [job] = (yield* queue.getJobs(JobState.WAITING)).jobs;
+          if (how === 'is detached from the workflow') {
+            expect(yield* backend.detachChild(queue.name, job?.id ?? '')).toBe('detached');
+          } else {
+            // Both have one id.
+            expect(yield* backend.remove(engine, job?.id ?? '')).toBe('removed');
+            yield* app.run(Order.resume(executionId));
+          }
+          expect(yield* awaitResult(app.run(Order.poll(executionId)), 'Complete')).toEqual(
+            succeeded(`${queue.name}: the job was detached from the workflow`),
+          );
+          yield* queue.obliterate();
+        }));
+    }
   });
 }

@@ -727,11 +727,13 @@ do cannot wait for each other.
   reads the result. The job that forgets a completed execution wakes the parents too before it deletes anything, because
   with a short `retention` it can come before the retry. It deletes only the record that it read, so a late one leaves an
   execution alone that was started again in between.
-- **An interrupt fixes what the workflow gets to see.** Once a run has been interrupted and its compensations begin, a
-  compensation may wait, and then the workflow is replayed. If the signal, the timer or the child that it was waiting for
-  has come meanwhile, a replay would go on past the wait and could even succeed, with half of its steps compensated.
-  So before the first compensation the engine stores in the record the names of the results that this run did not
-  find (`withheld`), and a replay is not told of them. It ends where the interrupted run ended.
+- **Once the body of a workflow is over, what it has not seen stays unseen.** Compensations and finalizers cannot be taken
+  back, and one of them may wait, and then the workflow is replayed. If the signal, the timer or the child that an
+  interrupted workflow was waiting for has come meanwhile, the replay would go on past the wait and could even succeed,
+  with half of its steps compensated. The same goes for the loser of an `Effect.race` that was not recorded. So before the
+  first of them runs, the engine stores in the record the names of the results that the body had looked for in vain
+  (`withheld`), and a replay is not told of them. It ends where the first run ended. This costs a write only when there is
+  something to compensate or finalize, and something was missing.
 - **A caller that waits does not start an execution again.** `execute` looks at the store until the execution is
   complete. If it is gone, it completed and its `retention` passed between two looks. Starting it anew, as a first
   `execute` would, runs the whole workflow a second time (with a very short retention again and again), so the caller gets
@@ -754,8 +756,9 @@ do cannot wait for each other.
   - Both jobs have an id made of the execution record's id, the step's name and the attempt. A replay adds the flow
     again, which does nothing while either exists, and the outcome is stored before the parent is removed. No note of
     "dispatched" is kept: it would save a write on replay, and strand the workflow if the job was ever lost.
-  - If someone detaches the user's job from its parent, the parent runs without an outcome. The step then fails with a
-    `JobStepError`, as nothing will tell the workflow how that job ends.
+  - If someone detaches the user's job from its parent, or removes the parent, nothing will tell the workflow how that job
+    ends. The step then fails with a `JobStepError`: at once if the parent is still there, and otherwise when a replay
+    finds the job without it.
   - `run` needs a `JobStepRunner`, which only this engine's layer provides, so using it with another engine does not
     compile. The engine's contract has no place for it.
   - Dispatching counts as a running activity (`Workflow.wrapActivityResult`), so a sibling that suspends the run waits

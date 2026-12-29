@@ -1,0 +1,40 @@
+{
+  "groups": {
+    "Order/f81b31516f26e3f2fb7ec9b13558d004": {
+      "execution": "{\"id\":\"my8c6zfggvhh\",\"workflowName\":\"Order\",\"parents\":[],\"generation\":1,\"result\":{\"_tag\":\"Suspended\",\"cause\":null}}",
+      "payload": "{\"id\":\"waits\"}",
+      "activity/reserve/1": "{\"_tag\":\"Success\",\"value\":\"reserve by 7e11945\"}",
+      "child/Shipment/a753e352015fd45e0b7e2896c8c0be78": ""
+    },
+    "Order/5221e5fb865703669ab43fa128b39d9b": {
+      "execution": "{\"id\":\"my8c6zfhd5p0\",\"workflowName\":\"Order\",\"parents\":[],\"generation\":3,\"result\":{\"_tag\":\"Suspended\"},\"interrupt\":\"safe\"}",
+      "payload": "{\"id\":\"interrupted\"}",
+      "activity/reserve/1": "{\"_tag\":\"Success\",\"value\":\"reserve by 7e11945\"}",
+      "child/Shipment/ce11f3ee021819f859b7cca6907fcf34": "{\"_tag\":\"Complete\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Interrupt\",\"fiberId\":88}]}}"
+    },
+    "Shipment/a753e352015fd45e0b7e2896c8c0be78": {
+      "execution": "{\"id\":\"my8c6zfpmst2\",\"workflowName\":\"Shipment\",\"parents\":[{\"workflowName\":\"Order\",\"executionId\":\"f81b31516f26e3f2fb7ec9b13558d004\"}],\"generation\":1,\"result\":{\"_tag\":\"Suspended\",\"cause\":null}}",
+      "payload": "{\"id\":\"waits\"}",
+      "activity/label/1": "{\"_tag\":\"Success\",\"value\":\"label by 7e11945\"}"
+    },
+    "Shipment/ce11f3ee021819f859b7cca6907fcf34": {
+      "execution": "{\"id\":\"my8c6zfqxkh1\",\"workflowName\":\"Shipment\",\"parents\":[{\"workflowName\":\"Order\",\"executionId\":\"5221e5fb865703669ab43fa128b39d9b\"}],\"generation\":1,\"result\":{\"_tag\":\"Complete\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Interrupt\",\"fiberId\":88}]}},\"interrupt\":\"safe\"}",
+      "payload": "{\"id\":\"interrupted\"}",
+      "activity/label/1": "{\"_tag\":\"Success\",\"value\":\"label by 7e11945\"}"
+    }
+  },
+  "timers": [
+    {
+      "id": "clock/Order/f81b31516f26e3f2fb7ec9b13558d004/pause/my8c6zfggvhh",
+      "data": "{\"_tag\":\"Clock\",\"workflowName\":\"Order\",\"executionId\":\"f81b31516f26e3f2fb7ec9b13558d004\",\"deferredName\":\"DurableClock/pause\",\"incarnation\":\"my8c6zfggvhh\"}"
+    },
+    {
+      "id": "clock/Order/5221e5fb865703669ab43fa128b39d9b/pause/my8c6zfhd5p0",
+      "data": "{\"_tag\":\"Clock\",\"workflowName\":\"Order\",\"executionId\":\"5221e5fb865703669ab43fa128b39d9b\",\"deferredName\":\"DurableClock/pause\",\"incarnation\":\"my8c6zfhd5p0\"}"
+    },
+    {
+      "id": "clock/Order/5221e5fb865703669ab43fa128b39d9b/before release/my8c6zfhd5p0",
+      "data": "{\"_tag\":\"Clock\",\"workflowName\":\"Order\",\"executionId\":\"5221e5fb865703669ab43fa128b39d9b\",\"deferredName\":\"DurableClock/before release\",\"incarnation\":\"my8c6zfhd5p0\"}"
+    }
+  ]
+}

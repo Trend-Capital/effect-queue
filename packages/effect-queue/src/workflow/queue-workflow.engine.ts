@@ -123,6 +123,8 @@ const ActivityExitJson = Schema.fromJsonString(
 const DeferredExitJson = Schema.fromJsonString(Schema.toCodecJson(Schema.Exit(Schema.Any, Schema.Any, Schema.Any)));
 /** The same for the deferred of a job step, whose types are known. */
 const StepExitJson = Schema.fromJsonString(Schema.toCodecJson(Schema.Exit(Schema.String, JobStepError, Schema.Any)));
+/** Why a step fails whose job is no longer tied to the workflow. */
+const DETACHED_REASON = 'the job was detached from the workflow';
 type ExitCodec = typeof ActivityExitJson | typeof DeferredExitJson;
 /** For a result the workflow's own schemas cannot produce: a run that died for good. */
 const DefectResult = Schema.toCodecJson(Workflow.Result({ success: AnyOrVoid, error: AnyOrVoid }));
@@ -784,15 +786,22 @@ function make(
     }
 
     /**
+     * Settles what the run comes to, once the workflow's body is over and before its finalizers run.
+     *
      * Turns a pending interrupt into the run's outcome. A safe one only when the run would suspend (so a run that
      * can still finish does); an unsafe one whatever the run did. The run interrupts itself with `interrupted` set,
      * which `Workflow.intoResult` reports as a completed, interrupted workflow, after running its compensations.
      *
-     * What the workflow was waiting for is stored first. From here on compensations run, and those that ran cannot be
-     * taken back. If they wait, or the process stops, another run rebuilds them, and must come to the same end, though
-     * what the workflow waited for has come by then: a signal, a timer, or the children, which are interrupted too.
+     * What the workflow had not found is stored first, if it has finalizers or compensations, which cannot be taken back
+     * once they ran. If they wait, or the process stops, another run rebuilds them, and must come to the same end, though
+     * what was missing has come by then: a signal, a timer, or the children, which are interrupted too.
      */
-    function applyInterrupt(group: string, run: LocalRun, exit: Exit.Exit<unknown, unknown>): Effect.Effect<void> {
+    function settleOutcome(
+      group: string,
+      run: LocalRun,
+      exit: Exit.Exit<unknown, unknown>,
+      hasFinalizers: boolean,
+    ): Effect.Effect<void> {
       const { instance, missing, runScope, token } = run;
       if (instance.abandoned) {
         return Effect.void;
@@ -805,20 +814,19 @@ function make(
         if (record?.run !== token) {
           return { result: 'superseded' };
         }
-        const hasFailedIntoSuspension =
-          Exit.isFailure(exit) && Context.get(instance.workflow.annotations, Workflow.SuspendOnFailure);
-        const isDue =
-          record.interrupt === InterruptMode.UNSAFE ||
-          record.withheld !== undefined ||
-          instance.suspended ||
-          hasFailedIntoSuspension;
-        if (record.interrupt === undefined || !isDue) {
-          return { result: 'none' };
-        }
+        const isSuspending =
+          Exit.isFailure(exit) &&
+          (Cause.hasInterruptsOnly(exit.cause) ||
+            Context.get(instance.workflow.annotations, Workflow.SuspendOnFailure));
+        const isInterrupted =
+          record.interrupt === InterruptMode.UNSAFE || (record.interrupt !== undefined && isSuspending);
+        const isOver = isInterrupted || !isSuspending;
         return {
-          result: 'interrupted',
+          result: isInterrupted ? 'interrupted' : 'none',
           record:
-            record.withheld !== undefined || missing.size === 0 ? undefined : { ...record, withheld: [...missing] },
+            isOver && hasFinalizers && missing.size > 0 && record.withheld === undefined
+              ? { ...record, withheld: [...missing] }
+              : undefined,
         };
       }).pipe(
         Effect.tapError((error) => Effect.logWarning('Workflow state is unreachable; retrying', error)),
@@ -896,8 +904,7 @@ function make(
               runScope.isAbandoned = true;
               return Effect.void;
             }
-            closeUpToWait(run);
-            return applyInterrupt(group, run, exit);
+            return settleOutcome(group, run, exit, closeUpToWait(run));
           }),
           // A deferred completed in this process interrupts only the workflow's body, so the run still reports that
           // it suspended.
@@ -1111,11 +1118,7 @@ function make(
             : Exit.fail(
                 child === undefined
                   ? // The two have one id.
-                    new JobStepError({
-                      queue: step.jobQueue ?? '',
-                      jobId,
-                      reason: 'the job was detached from the workflow',
-                    })
+                    new JobStepError({ queue: step.jobQueue ?? '', jobId, reason: DETACHED_REASON })
                   : new JobStepError({ queue: child.queue, jobId: child.id, reason: child.failedReason ?? '' }),
               );
         const text = yield* Effect.orDie(Schema.encodeEffect(StepExitJson)(exit));
@@ -1218,15 +1221,17 @@ function make(
           if (isWithheld(callerRun, childKey)) {
             return (options.discard ? undefined : new Workflow.Suspended({})) as never;
           }
+          // Until its result is seen, and before looking, because whoever looks may be cut short.
+          callerRun?.missing.add(childKey);
           const [noted, callerExecution] =
             callerGroup === undefined ? [] : yield* readStep(callerRun, callerGroup, childKey, EXECUTION_KEY);
           if (noted !== undefined && (noted.value !== CHILD_STARTED || options.discard)) {
             const known: unknown = noted.value === CHILD_STARTED ? undefined : JSON.parse(noted.value);
+            callerRun?.missing.delete(childKey);
             return (options.discard ? undefined : yield* decodeResult(workflow, known)) as never;
           }
           if (noted === undefined && caller !== undefined && isHeld(callerRun, caller, callerExecution)) {
             // It may be there all the same: its parent can die between starting it and noting it. It is interrupted then.
-            callerRun?.missing.add(childKey);
             return (options.discard ? undefined : new Workflow.Suspended({})) as never;
           }
           const payload = yield* encodePayload(workflow, options.payload);
@@ -1325,7 +1330,6 @@ function make(
           const result = latest === undefined ? new Workflow.Suspended({}) : yield* decodeResult(workflow, latest);
           if (result._tag === 'Suspended') {
             noteWait(callerRun);
-            callerRun?.missing.add(childKey);
           } else {
             callerRun?.missing.delete(childKey);
           }
@@ -1437,11 +1441,12 @@ function make(
           if (isWithheld(run, key)) {
             return Option.none();
           }
+          // Before looking, because whoever looks may be cut short.
+          run?.missing.add(key);
           const [stored] = yield* readStep(run, group, key);
           if (stored === undefined) {
             noteWait(run);
             run?.pending.add(deferred.name);
-            run?.missing.add(key);
             return Option.none();
           }
           run?.pending.delete(deferred.name);
@@ -1562,7 +1567,15 @@ function make(
               jobName === undefined ? { queue: childQueue } : { queue: childQueue, job: jobName },
             );
           }
-          return Option.none();
+          if (added._tag !== 'Conflict') {
+            return Option.none();
+          }
+          // The step's job is there without the one that waits for it. That one is done, and has stored the outcome since
+          // this looked, or someone removed it, and then nothing would ever tell how the step's job ends.
+          const lost = new JobStepError({ queue: child.queue, jobId: id, reason: DETACHED_REASON });
+          const text = yield* Effect.orDie(Schema.encodeEffect(StepExitJson)(Exit.fail(lost)));
+          const first = yield* durably(storeStep(run, group, { key, value: text, ifVersion: 0 }, execution));
+          return Option.some(yield* Effect.orDie(Schema.decodeEffect(StepExitJson)(first)));
         }),
     };
 
@@ -1685,11 +1698,12 @@ function stopRun(run: LocalRun, fiber: Fiber.Fiber<unknown, unknown>): Effect.Ef
 /**
  * Lets the run's finalizers and compensations go no further than the first one that waits durably. The ones after it are
  * left to the run that finishes it: running them now would run them in each run until then, and before their turn.
+ * Returns whether there are any.
  */
-function closeUpToWait(run: LocalRun): void {
+function closeUpToWait(run: LocalRun): boolean {
   const { scope } = run.runScope;
   if (scope.state._tag !== 'Open') {
-    return;
+    return false;
   }
   const { finalizer, finalizerKey = {}, finalizers } = scope.state;
   const all = finalizers ?? (finalizer === undefined ? [] : [[finalizerKey, finalizer] as const]);
@@ -1708,6 +1722,7 @@ function closeUpToWait(run: LocalRun): void {
     );
   }
   scope.state = { _tag: 'Open', finalizerKey: undefined, finalizer: undefined, finalizers: wrapped };
+  return wrapped.size > 0;
 }
 
 /**

@@ -1,30 +1,15 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Context, Deferred, Effect, Exit, Layer, Option, Queue, Schema, Scope } from 'effect';
+import { Deferred, Effect, Exit, Option, Queue } from 'effect';
 import { standInQueue } from '../../src/backend/link.util.ts';
 import { QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
 import type { QueueBackendShape } from '../../src/backend/queue-backend.service.ts';
-import { JobFlow, JobQueue, JobState, JobWorker, QueueStore, StoreLink } from '../../src/index.ts';
-import type { AnyJobFlow } from '../../src/index.ts';
+import { JobFlow, JobState } from '../../src/index.ts';
 import { deliverFlows } from '../../src/link/delivery.link.ts';
-import { LINK_TIMING } from '../../src/link/internal.link.ts';
-import { uniqueQueueName } from '../support/effect-test.util.ts';
-import { eventually, FAST } from '../support/job-test.util.ts';
-import { awaitJob, ownStore } from '../support/link-test.util.ts';
+import { eventually } from '../support/job-test.util.ts';
+import { awaitJob } from '../support/link-test.util.ts';
 import type { StoreKind } from '../support/link-test.util.ts';
-
-/** Every number is short, so that what waits for one of them does not take the test long. */
-const TIMING = {
-  ...LINK_TIMING,
-  lockMs: 150,
-  sweepMs: 40,
-  blockMs: 400,
-  answerMs: 2_000,
-  sendMs: 300,
-  recheckMs: 100,
-  maxRecheckMs: 200,
-  pauseMs: 5,
-  maxPauseMs: 40,
-};
+import { buildStores, dispatchOrder, idOf, inWorld, makeWorld, TIMING, work } from '../support/link-world.util.ts';
+import type { Services, World } from '../support/link-world.util.ts';
 
 /**
  * What goes wrong with one call that the link makes to a store:
@@ -101,63 +86,12 @@ function faulty(stores: ReadonlyMap<string, QueueBackendShape>, fault: Fault | u
   });
 }
 
-const DEFAULTS = { attempts: 1, removeOnComplete: false, removeOnFail: false } as const;
-
-function makeWorld(parents: QueueBackendShape, children: QueueBackendShape) {
-  const store = QueueStore.named(`c${crypto.randomUUID()}`);
-  const name = QueueStore.nameOf(store);
-  const base = { payload: Schema.String, result: Schema.String, defaults: DEFAULTS };
-  const orders = JobQueue.define({ ...base, name: uniqueQueueName('order') });
-  const parts = JobQueue.define({ ...base, name: uniqueQueueName('part'), store });
-  /** How often the handler of each job was called. */
-  const runs: Record<string, number> = {};
-  const services = Context.make(QueueBackend, parents).pipe(Context.add(store, children));
-  return {
-    stores: new Map([
-      ['default', parents],
-      [name, children],
-    ]),
-    store,
-    name,
-    orders,
-    parts,
-    runs,
-    services,
-  };
-}
-
-type World = ReturnType<typeof makeWorld>;
-type Services = QueueBackend | StoreLink | World['store']['Identifier'] | Scope.Scope;
-
 type Scenario = {
   /** Does what the test is about, and returns once the parent has ended. */
   readonly play: (world: World) => Effect.Effect<void, unknown, Services>;
   /** Whether what is left is right. It is looked at again after a frozen link went on. */
   readonly check: (world: World) => Effect.Effect<void, unknown, Services>;
 };
-
-const idOf = (id: string) => ({ options: { jobId: id } });
-
-/** Runs the jobs of both queues, and counts how often. What `fail` returns is what a job fails with. */
-function work({ orders, parts, runs }: World, fail: (id: string) => string | undefined = () => undefined) {
-  const handler = (job: { readonly id: string }) =>
-    Effect.suspend(() => {
-      runs[job.id] = (runs[job.id] ?? 0) + 1;
-      const failure = fail(job.id);
-      return failure === undefined ? Effect.succeed(`did ${job.id}`) : Effect.fail(new Error(failure));
-    });
-  return Effect.all([
-    Effect.forkScoped(JobWorker.run(orders, handler, FAST)),
-    Effect.forkScoped(JobWorker.run(parts, handler, FAST)),
-  ]);
-}
-
-const dispatchOrder = ({ orders }: World, children: ReadonlyArray<AnyJobFlow>) =>
-  JobFlow.dispatch(JobFlow.job(orders, 'order', { ...idOf('o'), children })) as Effect.Effect<
-    unknown,
-    unknown,
-    Services
-  >;
 
 const knownOf = ({ orders, parts }: World) =>
   Effect.map(JobFlow.getChildren(orders, 'o', parts), (children) =>
@@ -270,9 +204,10 @@ function playWith(
     const link = yield* faulty(world.stores, fault, at);
     yield* deliverFlows(link.stores, TIMING);
     yield* Effect.forkScoped(
-      Effect.andThen(link.struck, fault === 'paused' || fault === 'frozen' ? deliverFlows(world.stores, TIMING) : Effect.void).pipe(
-        Effect.andThen(Effect.never),
-      ),
+      Effect.andThen(
+        link.struck,
+        fault === 'paused' || fault === 'frozen' ? deliverFlows(world.stores, TIMING) : Effect.void,
+      ).pipe(Effect.andThen(Effect.never)),
     );
     const played = Effect.gen(function* () {
       yield* scenario.play(world);
@@ -299,11 +234,7 @@ function playWith(
       }
       return isStruck;
     });
-    const linkNames = Layer.succeed(StoreLink, { stores: new Set(world.stores.keys()), backends: world.stores });
-    return yield* played.pipe(
-      Effect.provide(linkNames),
-      Effect.provideContext(world.services as Context.Context<QueueBackend>),
-    ) as Effect.Effect<boolean, unknown, Scope.Scope>;
+    return yield* inWorld(world, played);
   }).pipe(Effect.scoped);
 }
 
@@ -336,12 +267,7 @@ for (const [parentKind, childKind] of PAIRS) {
             const lanes = yield* Queue.unbounded<readonly [QueueBackendShape, QueueBackendShape]>();
             yield* Effect.forEach(
               Array.from({ length: LANES }),
-              () =>
-                Effect.gen(function* () {
-                  const parents = Context.get(yield* Layer.build(ownStore(parentKind)), QueueBackend);
-                  const children = Context.get(yield* Layer.build(ownStore(childKind)), QueueBackend);
-                  yield* Queue.offer(lanes, [parents, children] as const);
-                }),
+              () => Effect.flatMap(buildStores([parentKind, childKind]), (stores) => Queue.offer(lanes, stores)),
               { concurrency: 4 },
             );
             const failures: Array<string> = [];
@@ -368,7 +294,10 @@ for (const [parentKind, childKind] of PAIRS) {
                 }
               }
             }
-            require('node:fs').appendFileSync('/tmp/eqx/ms-hits.txt', JSON.stringify([parentKind, childKind, title, hits]) + '\n');
+            require('node:fs').appendFileSync(
+              '/tmp/eqx/ms-hits.txt',
+              JSON.stringify([parentKind, childKind, title, hits]) + '\n',
+            );
             expect(failures).toEqual([]);
             for (const fault of FAULTS) {
               expect(hits[fault]).toBeGreaterThan(20);

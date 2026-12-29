@@ -1,4 +1,4 @@
-import { Clock, Effect, Formatter, Option, Schema, Stream } from 'effect';
+import { Clock, Effect, Formatter, Metric, Option, Schema, Stream } from 'effect';
 import type { EditResult } from '../backend/contract/control.type.ts';
 import type {
   AddResult,
@@ -15,7 +15,6 @@ import { bytesOver, idOfKey, invalidJobTraits, keyOfType } from '../job/job-defi
 import type { JobTraits, MetadataOf } from '../job/job-definition.util.ts';
 import { generateJobId, invalidJobId } from '../job/job-id.util.ts';
 import { invalidFields, invalidMetadata, invalidMetadataValue, mergeMetadata } from '../job/job-metadata.util.ts';
-import { count } from '../job/job-metric.util.ts';
 import {
   invalidDeduplication,
   invalidJobOptions,
@@ -414,6 +413,19 @@ function make<
       : Effect.fail(new InvalidJobOptionsError({ message: invalid }));
   };
 
+  // Kept, because a metric looks up its series again for every new set of attributes.
+  const dispatched = new Map<string | undefined, Metric.Metric<number, unknown>>();
+  const dispatchedOf = (jobName: string | undefined) => {
+    const known = dispatched.get(jobName);
+    if (known !== undefined) {
+      return known;
+    }
+    const attributes = jobName === undefined ? { queue: name } : { queue: name, job: jobName };
+    const metric = Metric.withAttributes(jobsDispatched, attributes);
+    dispatched.set(jobName, metric);
+    return metric;
+  };
+
   /** Checks and encodes jobs, and has `add` store them. The span of a batch has its size, and any other its job's id. */
   const dispatchWith = <A extends AddResult, Services>(
     items: ReadonlyArray<DispatchItem<P['Type']>>,
@@ -439,12 +451,14 @@ function make<
       const added = jobNames.filter((_, i) => results[i]?.isDuplicate === false);
       for (const jobName of new Set(added)) {
         const amount = added.filter((other) => other === jobName).length;
-        yield* count(jobsDispatched, jobName === undefined ? { queue: name } : { queue: name, job: jobName }, amount);
+        yield* Metric.update(dispatchedOf(jobName), amount);
       }
       return results;
     }).pipe(
       Effect.withSpan(spanName('send', name), {
         kind: 'producer',
+        // It would only show this file.
+        captureStackTrace: false,
         attributes: sendAttributes({
           queue: name,
           count: isBatch ? items.length : undefined,

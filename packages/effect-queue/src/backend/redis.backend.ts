@@ -12,6 +12,7 @@ import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.
 import type { ClaimResult, QueueBackendShape, StateGroupPage } from './queue-backend.service.ts';
 import * as Lua from './redis.lua.ts';
 import type { ClaimArgs, SettlementArgs } from './redis.lua.ts';
+import { makeAdd } from './redis/add.redis.ts';
 import { cancelOperations } from './redis/cancel.redis.ts';
 import { controlOperations } from './redis/control.redis.ts';
 import { copyOperations } from './redis/copy.redis.ts';
@@ -192,7 +193,6 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
     );
   }
 
-  const addScript = redis.eval(Lua.add);
   const settleAndClaimScript = redis.eval(Lua.settleAndClaim);
   const extendLocksScript = redis.eval(Lua.extendLocks);
   const updateProgressScript = redis.eval(Lua.updateProgress);
@@ -215,20 +215,7 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
         Effect.map(([seconds, micros]) => Number(seconds) * 1000 + Math.floor(Number(micros) / 1000)),
       ),
 
-    add: (queue, jobs) => {
-      if (jobs.length === 0) {
-        return Effect.succeed([]);
-      }
-      return run(addScript(prefixOf(queue), jobArgs(jobs)), 'add jobs').pipe(
-        Effect.map((reply) =>
-          jobs.map((job, i) =>
-            reply.length === 0
-              ? { id: job.id, isDuplicate: false }
-              : { id: String(reply[i * 2]), isDuplicate: Number(reply[i * 2 + 1]) === 1 },
-          ),
-        ),
-      );
-    },
+    add: makeAdd(internals),
 
     claim: (queue, { count = 1, limiter, lockMs, token }) =>
       Effect.suspend(() => {

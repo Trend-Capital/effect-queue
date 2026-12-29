@@ -289,6 +289,61 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         expect(Option.getOrThrow(yield* backend.getJob(queue, id)).state).toBe(JobState.COMPLETED);
       }));
 
+    test('adds the jobs of calls made at the same moment in one script, in the order of the calls', (queue, probe) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        yield* backend.add(queue, [newJob('there-before')]);
+        probe.scripts = 0;
+        const calls = [['a'], ['b', 'c'], ['there-before'], [], ['d']];
+        const results = yield* Effect.forEach(calls, (ids) => backend.add(queue, ids.map(newJob)), {
+          concurrency: 'unbounded',
+        });
+        expect(probe.scripts).toBe(1);
+        expect(results).toEqual(calls.map((ids) => ids.map((id) => ({ id, isDuplicate: id === 'there-before' }))));
+        const waiting = yield* backend.getJobs(queue, JobState.WAITING, { offset: 0, limit: 10 });
+        expect(waiting.map((job) => job.id)).toEqual(['there-before', 'a', 'b', 'c', 'd']);
+      }));
+
+    test('adds many jobs of single calls in several scripts, and a big call by itself after those before it', (queue, probe) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const ids = (name: string, count: number) => Array.from({ length: count }, (_, i) => `${name}-${i}`);
+        const calls = [...ids('single', 250).map((id) => [id]), ids('big', 300), ['last']];
+        yield* Effect.forEach(calls, (call) => backend.add(queue, call.map(newJob)), { concurrency: 'unbounded' });
+        expect(probe.scripts).toBe(5);
+        const waiting = yield* backend.getJobs(queue, JobState.WAITING, { offset: 0, limit: 1_000 });
+        expect(waiting.map((job) => job.id)).toEqual(calls.flat());
+      }));
+
+    test('fails every call whose script fails, and adds what comes after', (queue, probe) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const addAll = Effect.forEach(['a', 'b'], (id) => Effect.exit(backend.add(queue, [newJob(id)])), {
+          concurrency: 'unbounded',
+        }).pipe(Effect.timeout('2 seconds'));
+        probe.before = Effect.fail(new Redis.RedisError({ cause: new Error('connection lost') }));
+        expect((yield* addAll).map((exit) => String(Exit.isFailure(exit) && Cause.squash(exit.cause)))).toEqual(
+          Array.from({ length: 2 }, () => 'QueueBackendError: Redis backend failed to add jobs'),
+        );
+        probe.before = Effect.die(new Error('a bug in the client'));
+        expect((yield* addAll).map((exit) => Exit.isFailure(exit) && Cause.hasDies(exit.cause))).toEqual([true, true]);
+        probe.before = Effect.void;
+        expect((yield* addAll).map(Exit.isSuccess)).toEqual([true, true]);
+      }));
+
+    test('does not add for a call that is interrupted before it was sent', (queue, probe) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const [first, second] = yield* Effect.forEach(['a', 'b'], (id) =>
+          backend.add(queue, [newJob(id)]).pipe(Effect.forkScoped({ startImmediately: true })),
+        );
+        first?.interruptUnsafe();
+        yield* second === undefined ? Effect.void : Fiber.join(second);
+        expect(probe.scripts).toBe(1);
+        const waiting = yield* backend.getJobs(queue, JobState.WAITING, { offset: 0, limit: 10 });
+        expect(waiting.map((job) => job.id)).toEqual(['b']);
+      }));
+
     test('runs one script per job for a worker with one slot', (name, probe) =>
       Effect.gen(function* () {
         const backend = yield* QueueBackend;

@@ -807,7 +807,8 @@ do cannot wait for each other.
   it has a result, and whether the execution is still its own and not interrupted. The write that began the run or stored
   the result before has just answered both, as it checks the record. So nothing is asked if that was less than 50 ms ago:
   an interrupt that came in this time is seen one step later, as if it had come in the middle of the activity. A row of
-  activities that take no time went from 0.38 to 0.21 ms each on a local Redis: one round trip and not two.
+  activities is one round trip each and not two: with 1 ms of network delay, 1,000 that take no time went from 4.7 to 2.3 s
+  (`bench:workflow --scenario replay --netem 1`). Where the store is on the same host, it makes no difference.
 - **A parent does not hold its job while a child runs.** `execute` from inside a workflow registers the parent on the
   child and reports `Suspended`; the child's completion wakes it. So the run worker needs only
   ordinary concurrency.

@@ -363,7 +363,8 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             engine,
             Order.toLayer(() => Effect.map(step(queue, 'charge'), (result) => [result])),
             {
-              retention: '50 millis',
+              // Long enough for the caller below to see the result.
+              retention: '500 millis',
             },
           ),
         );

@@ -2,7 +2,7 @@ import { Clock, Effect, Queue } from 'effect';
 import { indexedValues } from '../../job/job-metadata.util.ts';
 import type { DeduplicationMode, JobMetadata, JobRecord, QueueEvent, Retention } from '../../job/job.type.ts';
 import { JobState, QueueEventType } from '../../job/job.type.ts';
-import { cancelledReason, childFailedReason, REMOVED_REASON } from '../backend.util.ts';
+import { cancelledReason, childFailedReason, delayFrom, dueCode, REMOVED_REASON } from '../backend.util.ts';
 import type { FlowEntry } from '../backend.util.ts';
 import type { StoredLimits } from '../contract/limits.type.ts';
 import type { RateState } from '../limits.util.ts';
@@ -33,9 +33,9 @@ export type StoredJob = Mutable<JobRecord> & {
   cancelReason: string | undefined;
   /** For a job in a flow: its place among its siblings. */
   childPosition: number;
-  /** For a parent: the delay that starts once its children have finished. */
-  releaseDelayMs: number;
-  /** Its place among the jobs that were added. */
+  /** For a parent: the delay that starts once its children have finished, as a `dueCode`. */
+  releaseDue: number;
+  /** Its place among the jobs that were added, from 1 on. Below zero for a last-in, first-out job. */
   readonly sequence: number;
   /** What `search` finds it by. */
   indexed: JobMetadata;
@@ -215,11 +215,12 @@ export function addJobs(state: MemoryQueue, newJobs: ReadonlyArray<NewJob>, now:
 export function storeJob(state: MemoryQueue, newJob: NewJob, now: number): void {
   const job = createJob(state, newJob, now);
   state.jobs.set(job.id, job);
-  enqueue(state, job, newJob.delayMs, now);
+  enqueue(state, job, dueCode(newJob), now);
 }
 
-/** Puts a job that is new, or done waiting for its children, in line. */
-export function enqueue(state: MemoryQueue, job: StoredJob, delayMs: number, now: number): void {
+/** Puts a job that is new, or done waiting for its children, in line. `due` is a `dueCode`. */
+export function enqueue(state: MemoryQueue, job: StoredJob, due: number, now: number): void {
+  const delayMs = delayFrom(due, now);
   if (delayMs > 0) {
     job.state = JobState.DELAYED;
     job.processAt = now + delayMs;
@@ -265,10 +266,10 @@ export function addFlow(
       });
     }
     if (childCount > 0) {
-      job.releaseDelayMs = newJob.delayMs;
+      job.releaseDue = dueCode(newJob);
       waitForChildren(state, job, now);
     } else {
-      enqueue(state, job, newJob.delayMs, now);
+      enqueue(state, job, dueCode(newJob), now);
       wakeIfReady(state);
     }
   }
@@ -327,38 +328,25 @@ export function settleParent(state: MemoryQueue, job: StoredJob, outcome: ChildO
   } else if (!parent.children.some(isPending)) {
     detach(parentState, parent);
     // Set without a delay as well: it is due from now, not from when it was dispatched.
-    parent.processAt = now + parent.releaseDelayMs;
-    enqueue(parentState, parent, parent.releaseDelayMs, now);
+    parent.processAt = now + delayFrom(parent.releaseDue, now);
+    enqueue(parentState, parent, parent.releaseDue, now);
     wakeIfReady(parentState);
   }
 }
 
-/** Takes a job out of the failed ones, as if it had never run. */
-export function reopen(state: MemoryQueue, job: StoredJob): void {
-  detach(state, job);
-  job.attemptsMade = 0;
-  job.stalledCount = 0;
-  job.finishedAt = undefined;
-  job.error = undefined;
-  job.cancelReason = undefined;
-}
-
-/** Makes the parent of a failed job that is retried wait for it again. */
-export function reopenWithParent(state: MemoryQueue, job: StoredJob, now: number): void {
-  const found = findParent(state, job);
-  if (found?.child.state !== 'failed') {
-    return;
-  }
-  const { child, parent, parentState } = found;
-  const isCause = isFailure(child);
-  child.state = 'pending';
-  child.failedReason = undefined;
-  child.error = undefined;
-  if (isCause && parent.state === JobState.FAILED && !parent.children.some(isFailure)) {
-    reopen(parentState, parent);
-    waitForChildren(parentState, parent, now);
-    reopenWithParent(parentState, parent, now);
-  }
+/** The jobs below one in its flow, each after its parent. */
+export function descendantsOf(
+  state: MemoryQueue,
+  job: StoredJob,
+): ReadonlyArray<{ readonly state: MemoryQueue; readonly job: StoredJob }> {
+  return job.children.flatMap(({ id, queue }) => {
+    const childState = state.queues.get(queue);
+    const child = childState?.jobs.get(id);
+    // The child may be gone, and its id in use again.
+    return childState === undefined || child?.parent?.id !== job.id || child.parent.queue !== state.name
+      ? []
+      : [{ state: childState, job: child }, ...descendantsOf(childState, child)];
+  });
 }
 
 export function waitForChildren(state: MemoryQueue, job: StoredJob, now: number): void {
@@ -429,7 +417,11 @@ export function absorb(
   const named = state.jobs.get(key.jobId);
   const holder = named?.deduplicationId === id && named.finishedAt === undefined ? named : undefined;
   if (holder?.attemptsStarted === 0) {
-    replaceJob(state, holder, newJob, now);
+    if (isExtended !== true) {
+      replaceJob(holder, newJob);
+    }
+    detach(state, holder);
+    placeDue(state, holder, dueCode(newJob), now);
     return duplicateOf(holder.id);
   }
   const kept = key.next;
@@ -439,30 +431,44 @@ export function absorb(
   }
   key.mode = 'keep-last';
   key.expiresAt = Infinity;
-  key.next = { ...newJob, id: kept?.id ?? newJob.id };
+  key.next =
+    kept !== undefined && isExtended === true
+      ? { ...kept, delayMs: newJob.delayMs, atMs: newJob.atMs }
+      : { ...newJob, id: kept?.id ?? newJob.id };
   return kept === undefined ? { id: newJob.id, isDuplicate: false } : duplicateOf(kept.id);
 }
 
-/** Puts a dispatch in the place of a job that has not started. Its id, age and place in line stay. */
-export function replaceJob(state: MemoryQueue, job: StoredJob, newJob: NewJob, now: number): void {
-  detach(state, job);
+/** Puts a dispatch in the place of a job that has not started, but for when it is due. Its id, age and place stay. */
+function replaceJob(job: StoredJob, newJob: NewJob): void {
   job.data = newJob.data;
   job.options = newJob.options;
-  job.score = newJob.priority * PRIORITY_SHIFT + (job.score % PRIORITY_SHIFT);
-  job.priority = newJob.priority;
+  setPriority(job, newJob.priority);
+  job.processAt = undefined;
   job.traceContext = newJob.traceContext;
   job.metadata = newJob.metadata;
   job.indexed = indexedValues(newJob);
-  if (newJob.delayMs > 0) {
+}
+
+export function setPriority(job: StoredJob, priority: number): void {
+  job.priority = priority;
+  job.score = priority * PRIORITY_SHIFT + job.sequence;
+}
+
+/** Puts a job that is in no list any more in line for when it is due, a `dueCode`. Returns the delay that comes to. */
+export function placeDue(state: MemoryQueue, job: StoredJob, due: number, now: number): number {
+  const delayMs = delayFrom(due, now);
+  if (delayMs > 0) {
     job.state = JobState.DELAYED;
-    job.processAt = now + newJob.delayMs;
+    job.processAt = now + delayMs;
     insertDelayed(state, job);
   } else {
+    // One that never had a delay is due since it was dispatched.
+    job.processAt = job.processAt === undefined ? undefined : now;
     job.state = JobState.WAITING;
-    job.processAt = undefined;
     insertReady(state, job);
   }
   wake(state);
+  return delayMs;
 }
 
 /**
@@ -502,7 +508,8 @@ export function jobsIn(state: MemoryQueue, jobState: JobState): ReadonlyArray<St
 }
 
 export function createJob(state: MemoryQueue, newJob: NewJob, now: number): StoredJob {
-  const sequence = state.sequence++;
+  const place = ++state.sequence;
+  const sequence = newJob.isLifo === true ? -place : place;
   return {
     id: newJob.id,
     data: newJob.data,
@@ -530,7 +537,7 @@ export function createJob(state: MemoryQueue, newJob: NewJob, now: number): Stor
     lockExpiresAt: 0,
     cancelReason: undefined,
     childPosition: 0,
-    releaseDelayMs: 0,
+    releaseDue: 0,
     indexed: indexedValues(newJob),
     finishSequence: 0,
     children: [],
@@ -546,7 +553,7 @@ export function toRecord(job: StoredJob): JobRecord {
     indexed: _indexed,
     lockExpiresAt: _lockExpiresAt,
     lockToken: _lockToken,
-    releaseDelayMs: _releaseDelayMs,
+    releaseDue: _releaseDue,
     score: _score,
     sequence: _sequence,
     ...record
@@ -700,13 +707,20 @@ export function wake(state: MemoryQueue): void {
 
 /** Removes a job from whichever collection holds it. */
 export function detach(state: MemoryQueue, job: StoredJob): void {
-  state.ready = state.ready.filter((stored) => stored !== job);
-  state.delayed = state.delayed.filter((stored) => stored !== job);
-  state.waitingChildren = state.waitingChildren.filter((stored) => stored !== job);
-  state.active.delete(job.id);
-  state.completed = state.completed.filter((id) => id !== job.id);
-  state.failed = state.failed.filter((id) => id !== job.id);
-  state.cancelled = state.cancelled.filter((id) => id !== job.id);
+  detachAll(state, new Set([job.id]));
+}
+
+/** Removes jobs from whichever collections hold them, for the price of one. */
+export function detachAll(state: MemoryQueue, ids: ReadonlySet<string>): void {
+  const isOtherJob = (stored: StoredJob) => !ids.has(stored.id);
+  const isOther = (id: string) => !ids.has(id);
+  state.ready = state.ready.filter(isOtherJob);
+  state.delayed = state.delayed.filter(isOtherJob);
+  state.waitingChildren = state.waitingChildren.filter(isOtherJob);
+  ids.forEach((id) => state.active.delete(id));
+  state.completed = state.completed.filter(isOther);
+  state.failed = state.failed.filter(isOther);
+  state.cancelled = state.cancelled.filter(isOther);
 }
 
 export function applyRetention(

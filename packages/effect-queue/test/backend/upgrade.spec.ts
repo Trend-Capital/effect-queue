@@ -129,7 +129,7 @@ function checkJobs(queue: string) {
       { id: 'optional', error: undefined },
     ]);
     expect((yield* getJobOrFail(queue, 'parent')).failedReason).toBe(`child job child on ${queue} failed: boom`);
-    expect(yield* backend.retryJob(queue, 'failed')).toBe(true);
+    expect(yield* backend.retryJob(queue, 'failed')).toBe('retried');
 
     // Its jobs have no metadata, and are searched by their state. New ones can be indexed.
     const search = (options: Partial<RecordSearch>) =>
@@ -163,6 +163,28 @@ function checkLimits(queue: string) {
   });
 }
 
+/** The operations of `control`, on those jobs. */
+function controlJobs(queue: string) {
+  return Effect.gen(function* () {
+    const backend = yield* QueueBackend;
+    expect(yield* backend.changePriority(queue, 'rich', 0)).toBe('changed');
+    expect(yield* backend.updatePayload(queue, 'plain', '"new"')).toBe('changed');
+    expect((yield* getJobOrFail(queue, 'rich')).options.removeOnFail).toEqual({ age: 60_000 });
+    expect(yield* backend.promoteAll(queue)).toBe(1);
+    expect(yield* backend.retryJobs(queue, { state: JobState.COMPLETED })).toBe(1);
+    expect(yield* backend.retryJobs(queue, { state: JobState.FAILED })).toBe(1);
+    const waiting = yield* idsIn(queue, JobState.WAITING);
+    expect(waiting).toHaveLength(8);
+    expect(waiting).toEqual(expect.arrayContaining(['rich', 'delayed', 'completed', 'failed']));
+    expect(yield* backend.changeDelay(queue, 'delayed', 60_000)).toBe('changed');
+    expect(yield* backend.removeMany(queue, ['held', 'plain'])).toEqual(['active', 'removed']);
+    expect(yield* backend.clean(queue, { state: JobState.DELAYED, olderThanMs: 0 })).toBe(1);
+    expect(yield* backend.remove(queue, 'parent', { children: true })).toBe('removed');
+    expect(yield* backend.drain(queue, {})).toBe(4);
+    expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, active: 2 });
+  });
+}
+
 for (const [client, makeClient] of Object.entries(REDIS_CLIENTS)) {
   describe(`a Redis store of 7e11945 over ${client}`, () => {
     const layer = RedisBackend.layer().pipe(Layer.provideMerge(makeClient()));
@@ -171,6 +193,7 @@ for (const [client, makeClient] of Object.entries(REDIS_CLIENTS)) {
     }
 
     test('goes on with its jobs', (queue) => Effect.andThen(restoreRedis(queue), checkJobs(queue)));
+    test('changes and removes its jobs', (queue) => Effect.andThen(restoreRedis(queue), controlJobs(queue)));
 
     test('takes limits', (queue) => Effect.andThen(restoreRedis(queue), checkLimits(queue)));
 
@@ -209,6 +232,15 @@ describe('a Postgres store of 7e11945', () => {
       const prefix = `eq_upgrade_${crypto.randomUUID().slice(0, 8)}_`;
       yield* restorePostgres(prefix);
       yield* checkLimits('legacy').pipe(Effect.provide(PostgresBackend.layer({ prefix })));
+    }),
+  );
+
+  test(
+    'has its jobs changed and removed',
+    Effect.gen(function* () {
+      const prefix = `eq_upgrade_${crypto.randomUUID().slice(0, 8)}_`;
+      yield* restorePostgres(prefix);
+      yield* controlJobs('legacy').pipe(Effect.provide(PostgresBackend.layer({ prefix })));
     }),
   );
 });

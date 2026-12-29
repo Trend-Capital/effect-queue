@@ -1,7 +1,7 @@
 import { BunRedis } from '@effect/platform-bun';
 import { NodeRedis } from '@effect/platform-node';
 import { Effect, Layer } from 'effect';
-import type { Redis } from 'effect/persistence';
+import { Redis } from 'effect/persistence';
 import { connect, createServer } from 'node:net';
 import type { AddressInfo, Socket } from 'node:net';
 import * as RedisBackend from '../../src/backend/redis.backend.ts';
@@ -19,6 +19,30 @@ export const REDIS_CLIENTS: Record<string, (url?: string) => Layer.Layer<Redis.R
   BunRedis: (url = REDIS_URL) => BunRedis.layer({ url }),
   NodeRedis: (url = REDIS_URL) => NodeRedis.layer({ url }),
 };
+
+/** Counts the scripts a backend runs, and can hold one up or fail it. */
+export type Probe = {
+  scripts: number;
+  before: Effect.Effect<void, Redis.RedisError>;
+};
+
+export function probedBackend(client: Layer.Layer<Redis.Redis, unknown>, probe: Probe) {
+  const probed = Layer.effect(
+    Redis.Redis,
+    Effect.map(Effect.service(Redis.Redis), (redis) => ({
+      ...redis,
+      eval: ((script: Parameters<typeof redis.eval>[0]) => {
+        const run = redis.eval(script);
+        return (...args: Parameters<typeof run>) =>
+          Effect.suspend(() => {
+            probe.scripts++;
+            return Effect.andThen(probe.before, run(...args));
+          });
+      }) as typeof redis.eval,
+    })),
+  );
+  return RedisBackend.layer().pipe(Layer.provide(probed), Layer.provide(client));
+}
 
 /**
  * A logical database nothing else uses. Tests that kill connections connect here, so `killRedisConnections` only

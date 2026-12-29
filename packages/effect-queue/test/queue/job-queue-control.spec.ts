@@ -372,7 +372,7 @@ describe('JobQueue controls', () => {
   );
 
   it.live(
-    'retries only a failed job, back to waiting with its attempts reset',
+    'retries a finished job, back to waiting with its attempts reset, and no other',
     onMemory(
       Effect.gen(function* () {
         const queue = makeQueue();
@@ -389,8 +389,9 @@ describe('JobQueue controls', () => {
         yield* failNext(queue, 'boom');
         yield* claimNext(queue, 'held');
 
-        for (const id of ['missing', 'completed', 'cancelled', 'active', 'waiting', 'delayed']) {
-          expect(yield* queue.retryJob(id)).toBe(false);
+        expect(yield* queue.retryJob('missing')).toBe('not-found');
+        for (const id of ['active', 'waiting', 'delayed']) {
+          expect(yield* queue.retryJob(id)).toBe('unfinished');
         }
         expect(yield* queue.getCounts()).toEqual({
           ...NO_JOBS,
@@ -402,12 +403,12 @@ describe('JobQueue controls', () => {
           cancelled: 1,
         });
 
-        expect(yield* queue.retryJob('failed')).toBe(true);
+        expect(yield* queue.retryJob('failed')).toBe('retried');
         const retried = Option.getOrThrow(yield* queue.getJob('failed'));
         expect(retried.state).toBe(JobState.WAITING);
         expect(retried.attemptsMade).toBe(0);
         expect(retried.payload).toEqual({ n: 2 });
-        expect(yield* queue.retryJob('failed')).toBe(false);
+        expect(yield* queue.retryJob('failed')).toBe('unfinished');
         expect(yield* queue.getCounts()).toEqual({
           ...NO_JOBS,
           cancelled: 1,

@@ -4,6 +4,7 @@ import { packTags, unpackMetadata } from '../../job/job-metadata.util.ts';
 import { packJobOptions, unpackJobOptions } from '../../job/job-options-codec.util.ts';
 import type { JobRecord, Retention, StoredJobOptions } from '../../job/job.type.ts';
 import { JobState } from '../../job/job.type.ts';
+import { dueCode } from '../backend.util.ts';
 import { QueueBackendError } from '../queue-backend.service.ts';
 import type { NewJob } from '../queue-backend.service.ts';
 import type { RetentionArgs } from '../redis.lua.ts';
@@ -47,14 +48,19 @@ export function packStored(job: NewJob): string {
   return job.metadata === undefined && job.name === undefined ? options : `${options}${TAGS}${packTags(job)}`;
 }
 
+/** A job's priority and whether it is last-in, first-out as one number, which is below zero for one that is. */
+export function priorityCode({ isLifo, priority }: Pick<NewJob, 'priority' | 'isLifo'>): number {
+  return isLifo === true ? -1 - Math.floor(priority) : Math.floor(priority);
+}
+
 /** Ten script arguments per job, in the order the `addJobs` Lua function reads them. */
 export function jobArgs(jobs: ReadonlyArray<NewJob>): ReadonlyArray<string | number> {
   return jobs.flatMap((job) => [
     job.id,
     job.data,
     packStored(job),
-    Math.floor(job.priority),
-    whole(job.delayMs),
+    priorityCode(job),
+    dueCode(job),
     job.traceContext ?? '',
     job.deduplication?.id ?? '',
     job.deduplication?.mode ?? '',
@@ -98,7 +104,7 @@ export function parseJob(fields: ReadonlyArray<unknown>): JobRecord {
   const text = (field: string) => map.get(field);
   const number = (field: string) => Number(map.get(field) ?? 0);
   const optionalNumber = (field: string) => (map.has(field) ? Number(map.get(field)) : undefined);
-  const [, priority, , createdAt, stored = ''] = /^(\d+);(\d+);(\d+);(.*)$/s.exec(text('meta') ?? '') ?? [];
+  const [, priority, , createdAt, stored = ''] = /^(\d+);(-?\d+);(\d+);(.*)$/s.exec(text('meta') ?? '') ?? [];
   const tagsAt = stored.indexOf(TAGS);
   return {
     id: text('id') ?? '',

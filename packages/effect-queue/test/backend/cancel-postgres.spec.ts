@@ -1,8 +1,7 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Context, Data, Deferred, Effect, Fiber, Layer } from 'effect';
+import { Effect } from 'effect';
 import type { Scope } from 'effect';
-import { SqlClient } from 'effect/sql';
-import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
+import type { SqlClient } from 'effect/sql';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import { JobState } from '../../src/job/job.type.ts';
 import {
@@ -18,80 +17,8 @@ import {
   release,
 } from '../support/backend-test.util.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { eventually, NO_JOBS } from '../support/job-test.util.ts';
-import { POSTGRES_CLIENT } from '../support/postgres.util.ts';
-
-const TRANSACTIONAL = PostgresBackend.layer().pipe(Layer.provideMerge(POSTGRES_CLIENT));
-
-class RollbackError extends Data.TaggedError('RollbackError') {}
-
-/** Runs `first` in a transaction that is only ended once `second` waits for one of its locks. Returns both results. */
-function overlap<A, B, E1, E2>(
-  first: Effect.Effect<A, E1, QueueBackend>,
-  second: Effect.Effect<B, E2, QueueBackend>,
-  end: 'commit' | 'rollback' = 'commit',
-) {
-  return Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    const isDone = yield* Deferred.make<{ readonly pid: number; readonly result: A }>();
-    const mayEnd = yield* Deferred.make<void>();
-    const holder = yield* sql
-      .withTransaction(
-        Effect.gen(function* () {
-          const result = yield* first;
-          const [session] = yield* sql<{ readonly pid: number }>`SELECT pg_backend_pid() AS pid`;
-          yield* Deferred.succeed(isDone, { pid: session?.pid ?? 0, result });
-          yield* Deferred.await(mayEnd);
-          return end === 'commit' ? undefined : yield* new RollbackError();
-        }),
-      )
-      .pipe(
-        Effect.catchTag('RollbackError', () => Effect.void),
-        Effect.tapCause((cause) => Deferred.failCause(isDone, cause as never)),
-        Effect.forkScoped,
-      );
-    const { pid, result } = yield* Deferred.await(isDone);
-    const waiting = yield* Effect.forkScoped(second);
-    yield* eventually(
-      sql`SELECT pid FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid))`,
-      (blocked) => blocked.length > 0,
-    );
-    yield* Deferred.succeed(mayEnd, undefined);
-    yield* Fiber.join(holder);
-    return [result, yield* Fiber.join(waiting)] as const;
-  });
-}
-
-/** The jobs that `operation` has locked by the time it gets to `id`, which another transaction holds. */
-function lockedBefore<A, E>(queue: string, id: string, operation: Effect.Effect<A, E, QueueBackend>) {
-  return Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    const outside = Effect.updateContext(operation, (context: Context.Context<QueueBackend>) =>
-      Context.omit(sql.transactionService)(context),
-    );
-    const { locked, running } = yield* sql.withTransaction(
-      Effect.gen(function* () {
-        const [session] = yield* sql<{ readonly pid: number }>`
-          SELECT pg_backend_pid() AS pid FROM eq_job WHERE queue = ${queue} AND id = ${id} FOR UPDATE
-        `;
-        const fiber = yield* Effect.forkScoped(outside);
-        yield* eventually(
-          // Not pg_stat_activity, which a transaction reads only once.
-          sql`SELECT pid FROM pg_locks WHERE NOT granted AND ${session?.pid ?? 0} = ANY(pg_blocking_pids(pid))`,
-          (blocked) => blocked.length > 0,
-        );
-        const jobs = yield* sql<{ readonly id: string }>`SELECT id FROM eq_job WHERE queue = ${queue}`;
-        const free = yield* sql<{ readonly id: string }>`
-          SELECT id FROM eq_job WHERE queue = ${queue} FOR UPDATE SKIP LOCKED
-        `;
-        const isFree = new Set(free.map((job) => job.id));
-        return { running: fiber, locked: jobs.map((job) => job.id).filter((other) => !isFree.has(other)) };
-      }),
-    );
-    yield* Fiber.join(running);
-    return locked;
-  });
-}
+import { NO_JOBS } from '../support/job-test.util.ts';
+import { lockedBefore, overlap, TRANSACTIONAL } from '../support/postgres-lock.util.ts';
 
 const cancel = (queue: string, id: string, children = false) =>
   Effect.flatMap(Effect.service(QueueBackend), (backend) => backend.cancel(queue, id, { children }));

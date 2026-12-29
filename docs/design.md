@@ -47,7 +47,8 @@ Research behind these decisions: [`research/README.md`](../research/README.md).
 
 ```
 JobQueue.define({ name, payload, result, defaults })  -- typed definition, no runtime state
-  ├─ dispatch / dispatchMany / getJob / search / getCounts / pause / resume / setLimits / remove / cancel / retryJob / events
+  ├─ dispatch / dispatchMany / getJob / search / getCounts / pause / resume / setLimits / cancel / events
+  ├─ promote / changeDelay / changePriority / updatePayload / retryJob / remove, and promoteAll / retryJobs / drain / clean
   │    encode or decode with Schema, then call QueueBackend
 JobWorker.make(queue, handler, options)               -- scoped; returns a handle; run and layer are made of it
   ├─ claim loop (one claim fills every free concurrency slot; blocking wait for work)
@@ -104,23 +105,33 @@ workers' jobs. What they share is in `internal.worker.ts`; options are in `job-w
 Every row is one atomic step of the store. A job is held by the token of its claim. Whatever settles it checks that
 token first, and is refused with `LockLostError` if the lock has lapsed or belongs to another claim.
 
-| From                                     | By                                     | To                                                    |
-| ---------------------------------------- | -------------------------------------- | ----------------------------------------------------- |
-| (none)                                   | dispatch                               | `waiting`, `delayed`, `waiting-children`              |
-| `delayed`                                | its due time, seen by a claim          | `waiting`                                             |
-| `waiting`                                | claim                                  | `active`                                              |
-| `waiting-children`                       | the last pending child ends            | `waiting`, or `delayed` if it has a delay             |
-| `waiting-children`                       | a child with `onFailure: 'fail'` fails | `failed`                                              |
-| `active`, held, no cancel request        | complete / fail                        | `completed` / `failed`                                |
-| `active`, held, no cancel request        | retry, release                         | `waiting`, or `delayed` if it has a delay             |
-| `active`, held, with a cancel request    | complete, fail, retry, release         | `cancelled`                                           |
-| `active`, lock lapsed, no request        | stalled sweep                          | `waiting`, or `failed` over `maxStalledCount`         |
-| `active`, lock lapsed, with a request    | stalled sweep                          | `cancelled`                                           |
-| `waiting`, `delayed`, `waiting-children` | cancel                                 | `cancelled`                                           |
-| `active`, held or not                    | cancel                                 | `active`, with a cancel request                       |
-| `completed`, `failed`, `cancelled`       | cancel                                 | unchanged                                             |
-| `failed`                                 | `retryJob`                             | `waiting`; a parent it had failed: `waiting-children` |
-| any but `active`                         | remove, retention                      | (none)                                                |
+| From                                     | By                                     | To                                                     |
+| ---------------------------------------- | -------------------------------------- | ------------------------------------------------------ |
+| (none)                                   | dispatch                               | `waiting`, `delayed`, `waiting-children`               |
+| `delayed`                                | its due time, seen by a claim          | `waiting`                                              |
+| `waiting`                                | claim                                  | `active`                                               |
+| `waiting-children`                       | the last pending child ends            | `waiting`, or `delayed` if it has a delay              |
+| `waiting-children`                       | a child with `onFailure: 'fail'` fails | `failed`                                               |
+| `active`, held, no cancel request        | complete / fail                        | `completed` / `failed`                                 |
+| `active`, held, no cancel request        | retry, release                         | `waiting`, or `delayed` if it has a delay              |
+| `active`, held, with a cancel request    | complete, fail, retry, release         | `cancelled`                                            |
+| `active`, lock lapsed, no request        | stalled sweep                          | `waiting`, or `failed` over `maxStalledCount`          |
+| `active`, lock lapsed, with a request    | stalled sweep                          | `cancelled`                                            |
+| `waiting`, `delayed`, `waiting-children` | cancel                                 | `cancelled`                                            |
+| `active`, held or not                    | cancel                                 | `active`, with a cancel request                        |
+| `completed`, `failed`, `cancelled`       | cancel                                 | unchanged                                              |
+| `delayed`                                | `promote`, `promoteAll`                | `waiting`                                              |
+| `waiting`, `delayed`                     | `changeDelay`                          | `delayed`, or `waiting` without a delay                |
+| `waiting-children`                       | `changeDelay`                          | unchanged; the delay is for when its children end      |
+| `waiting`, `delayed`, `waiting-children` | `changePriority`, `updatePayload`      | unchanged, with another place in line or payload       |
+| `completed`, `failed`, `cancelled`       | `updatePayload`                        | unchanged, with another payload                        |
+| `completed`, `failed`, `cancelled`       | `retryJob`, `retryJobs`                | `waiting`, or `waiting-children` if a child is pending |
+| `failed`, by a child                     | `retryJob`, `retryJobs`                | unchanged                                              |
+| `failed`, by one child only              | that child is retried                  | `waiting-children`                                     |
+| `waiting`; with `delayed` also `delayed` | `drain`                                | (none)                                                 |
+| any but `active`                         | `remove`, `removeMany`, `clean`        | (none)                                                 |
+| `completed`, `failed`, `cancelled`       | retention                              | (none)                                                 |
+| `active`                                 | any of these operations                | unchanged, and the answer says so                      |
 
 A release can also stop the queue's claims for a time (`RateLimitedError`). That is part of the same step, also when the job
 is to be cancelled.
@@ -147,9 +158,10 @@ A transaction takes its row locks in this order, and one kind only after the kin
 do cannot wait for each other.
 
 1. **The queue's row**, for a claim of a queue with limits, and for a release that stops the queue.
-2. **Jobs.** Several jobs of one flow by `sequence`, from the highest to the lowest. A child is always added after its
-   parent, so that is from child to parent, which is also the order in which ending a child reaches its parents. What
-   locks several jobs at once and is not a claim (which skips locked rows) says `ORDER BY sequence DESC FOR UPDATE`.
+2. **Jobs.** Several jobs of one flow by `abs(sequence)`, from the highest to the lowest. A child is always added after its
+   parent, so that is from child to parent, which is also the order in which ending a child reaches its parents. The
+   sequence of a LIFO job is negative, hence `abs`. What locks several jobs at once and is not a claim (which skips locked
+   rows) says `ORDER BY abs(sequence) DESC FOR UPDATE`.
 3. **Deduplication keys**, sorted. A job of a flow has none, so no step has to go from a key to a parent.
 4. **Records of children**, only with the parent locked.
 5. **Index rows**, only with their job locked or added in the same transaction. No two jobs share one.
@@ -160,6 +172,10 @@ do cannot wait for each other.
   transaction, or all of them are locked first, as `cancel` with `children: true` does.
 - A dispatch has its keys before it knows the job that holds one, so it goes the other way round. It takes that job with
   `SKIP LOCKED`, and rolls back and waits without its keys if it is locked.
+- Retention is the last step of a settlement: it deletes jobs in no order, and skips those that are locked, so nothing may
+  be waited for after it.
+- A job locks its parent only if the parent still has a record of it. Another job can have the parent's id by now, and
+  that one is not above this job in any order.
 - What was read before a lock is taken may be old once it is. So the statement that takes the lock has the condition in
   it (Postgres checks it again after the wait), or the transaction reads again.
 
@@ -180,6 +196,37 @@ do cannot wait for each other.
 - **A cancelled child counts as a failed one**, with the reason `cancelled`, or `cancelled: <reason>`. A parent's policy
   is about not getting a result, and it does not get one. The parent of a cancelled job is failed, not cancelled:
   nobody asked for that.
+- **Every operation on a stored job answers with what it did**, and none fails for an ordinary race: the caller cannot know
+  the state a job is in by the time the store sees the call. So `retryJob` answers a word where it used to answer a
+  boolean, which could not tell a job that is gone from one that runs.
+- **A running job is never edited.** Its handler has the payload it was claimed with, and a retry must run the same one, or
+  one job would have done half of each. A change and a claim are both one step of the store, so one comes first. On
+  Postgres a claim skips a row that is locked by a change, and may go back to sleep: the change wakes a worker as it
+  commits, also when it leaves the job in line or changes nothing.
+- **A LIFO job has a negative sequence number**, from a counter of its own that goes down (on Postgres the one sequence,
+  negated). The score stays `priority * 2^32 + sequence`, so it is in front of its priority and behind every lower one,
+  the last dispatched first. The claim has nothing to know of it, and a FIFO job is stored in the same bytes. So the
+  jobs of a priority have scores from `priority * 2^32` minus the LIFO jobs there have been, up to `priority * 2^32` plus
+  the others. A batch behaves like dispatches one by one, so its last LIFO job runs first. The place belongs to the job:
+  a delay, a retry or a new priority does not make it newer.
+- **An operation on many jobs is a walk in short steps**, each an atomic script or transaction: 250 jobs on Redis (1,000 for
+  `clean` of finished jobs, which has less to do for each), 500 on Postgres. One script for a whole queue would stop
+  every queue of the server: at 100,000 jobs, for more than a second. The state of the walk is with the caller, so
+  one that dies leaves nothing behind, and the next call does the rest.
+- **A walk deals with the jobs that were there as it began**, or it might never end. It takes its bearings in its first
+  step: the counters of the sequence numbers, so that a job dispatched later is left alone, and for `retryJobs` the
+  last job to have ended, so that one that fails again is not retried again. It goes on from the last job that it left
+  where it was, by its place in the order and not by an offset, so jobs that come and go do not make it miss any. On
+  Redis it also reads only where such jobs can be: up to the last due time there was, and in each priority the scores
+  between its two counters. Otherwise a queue that is dispatched to faster than a walk reads would keep it going.
+- **`drain` repeats its walk until it finds nothing.** Removing a child can put its parent in line behind the walk, and a
+  drained queue must not start a job that was there before. For the same reason it drops what `keep-last` had put aside
+  for a job it removes, where `remove` adds it: `remove` is about that one job, and `drain` about the queue.
+- **`clean` treats a finished job as retention does, and any other as `remove` does.** Nobody waits for a finished job, so
+  its deletion is no event. 100,000 of them would only push the others out of the stream.
+- **A parent that has been given its children's results keeps them.** When a completed child is retried, a parent that
+  still waits has to wait for it again. One that is in line or runs may be reading the result, so its record stays as
+  it is, whatever the new run comes to. A parent that has finished gets the new outcome, for when it is retried itself.
 - **Job options that only some jobs have are stored by name.** The packed form on Redis has six places that never
   change, and then `name=value` for each option that is set. Nothing depends on how many there are, a version that does
   not know one leaves it out, and a job without any takes the same bytes as before.
@@ -283,7 +330,7 @@ do cannot wait for each other.
 - **A worker puts back a job type it does not know**, instead of failing it like any payload it cannot decode. In a
   rolling deploy, new producers and old workers run side by side.
 - **Single ready set ordered by `priority * 2^32 + sequence`.** Lower priority values run first; equal priorities are
-  FIFO. Priority is an integer in `[0, 2^21 - 1]`, default `0`. That is the most a double can hold exactly next to
+  FIFO, unless a job is dispatched as LIFO. Priority is an integer in `[0, 2^21 - 1]`, default `0`. That is the most a double can hold exactly next to
   2^32 sequence numbers, and it is BullMQ's limit too.
 - **Deduplication keys are records of their own, not job ids.** A key names the job that holds it and how it is let go
   (`until-finished`, `throttle`, `debounce`, `keep-last`), so it can be freed before the job is gone and can outlive it.
@@ -307,7 +354,7 @@ do cannot wait for each other.
 - **A child is what gets retried, not its parent.** A parent waits only while a child is pending, and every pending child
   exists. If a failed parent could be put back to waiting for a child that had failed, and that child was then removed
   by its retention, it would wait for ever. So `retryJob` on the child reopens the parents above it, and on a parent
-  that a child failed it does nothing.
+  that a child failed it does nothing and answers `failed-by-child`.
 - **On Postgres a flow's rows are locked from child to parent** (see the lock order above). The stalled sweep used to fail all its jobs in one transaction; failing jobs of one flow that way deadlocked with failures of
   other jobs in it, 4 times out of 4 in a test. Jobs that have a parent now get a transaction each.
 - **Blocking wake-ups, not polling.** Producers push a token onto a marker list. Idle workers block on it with `BLPOP`

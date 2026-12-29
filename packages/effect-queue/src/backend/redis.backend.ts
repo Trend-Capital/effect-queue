@@ -3,7 +3,7 @@ import type { Fiber } from 'effect';
 import { Redis } from 'effect/persistence';
 import type { QueueEvent, QueueEventType } from '../job/job.type.ts';
 import { JobState } from '../job/job.type.ts';
-import { flattenFlow, stalledReason } from './backend.util.ts';
+import { dueCode, flattenFlow, stalledReason } from './backend.util.ts';
 import type { FlowEntry } from './backend.util.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
 import type {
@@ -11,17 +11,18 @@ import type {
   ChildRecord,
   ClaimResult,
   QueueBackendShape,
-  RemoveResult,
   StateGroupPage,
 } from './queue-backend.service.ts';
 import * as Lua from './redis.lua.ts';
 import type { ClaimArgs, SettlementArgs } from './redis.lua.ts';
 import { cancelOperations } from './redis/cancel.redis.ts';
+import { controlOperations } from './redis/control.redis.ts';
 import {
   jobArgs,
   makeRedisInternals,
   packStored,
   parseJob,
+  priorityCode,
   retentionArgs,
   toFieldMap,
   whole,
@@ -183,8 +184,6 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
   const getJobsScript = redis.eval(Lua.getJobs);
   const getCountsScript = redis.eval(Lua.getCounts);
   const setPausedScript = redis.eval(Lua.setPaused);
-  const removeScript = redis.eval(Lua.remove);
-  const retryJobScript = redis.eval(Lua.retryJob);
   const obliterateScript = redis.eval(Lua.obliterate);
   const getStateGroupScript = redis.eval(Lua.getStateGroup);
   const putStateScript = redis.eval(Lua.putState);
@@ -370,12 +369,6 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
         Effect.map((released) => released === 1),
       ),
 
-    remove: (queue, id) =>
-      run(removeScript(prefixOf(queue), id), 'remove a job').pipe(Effect.map((result) => result as RemoveResult)),
-
-    retryJob: (queue, id) =>
-      run(retryJobScript(prefixOf(queue), id), 'retry a failed job').pipe(Effect.map((moved) => moved === 1)),
-
     events: (queue, options) => {
       const streamKey = `${prefixOf(queue)}events`;
       return Stream.unwrap(
@@ -500,6 +493,7 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
     ...cancelOperations(internals),
     ...limitOperations(internals),
     ...searchOperations(internals),
+    ...controlOperations(internals),
     ...wakeOperations(internals),
 
     // In batches, so that a big queue never holds up the server's other clients for long.
@@ -579,8 +573,8 @@ function flowArgs({ childCount, job, parent, queue }: FlowEntry): ReadonlyArray<
     job.id,
     job.data,
     packStored(job),
-    Math.floor(job.priority),
-    whole(job.delayMs),
+    priorityCode(job),
+    dueCode(job),
     job.traceContext ?? '',
     childCount,
     parent?.queue ?? '',

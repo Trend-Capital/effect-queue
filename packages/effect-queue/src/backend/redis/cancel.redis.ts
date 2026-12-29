@@ -1,7 +1,7 @@
 import { Effect } from 'effect';
 import { Redis } from 'effect/persistence';
 import type { CancelOperations, CancelResult } from '../contract/cancel.type.ts';
-import { PRELUDE } from '../redis.lua.ts';
+import { PRELUDE, TREE } from '../redis.lua.ts';
 import type { RedisInternals } from './internal.redis.ts';
 
 /**
@@ -18,7 +18,7 @@ const cancelScript = Redis.script(
   ],
   {
     numberOfKeys: 0,
-    lua: `${PRELUDE}
+    lua: `${PRELUDE}${TREE}
 local id, reason = ARGV[2], ARGV[4]
 if ARGV[3] == '1' then
   id = holderOf(ARGV[2])
@@ -44,30 +44,8 @@ local function cancel(id)
   return 'cancelled'
 end
 
--- The jobs below it, found before anything changes: cancelling a job may delete it, and what it knows of its children.
 local _, own = splitPrefix()
-local jobs = { { own, id } }
-local at = 1
-while ARGV[5] == '1' and jobs[at] do
-  local queue, parentId = jobs[at][1], jobs[at][2]
-  local children = {}
-  within(queue, function()
-    local record = childrenKey(parentId)
-    for place = 0, tonumber(redis.call('HGET', record, 'count') or '0') - 1 do
-      children[#children + 1] = redis.call('HMGET', record, 'q:' .. place, 'j:' .. place)
-    end
-  end)
-  for _, child in ipairs(children) do
-    within(child[1], function()
-      -- The child may be gone, and its id in use again.
-      local link = parentOf(child[2])
-      if link[1] == queue and link[2] == parentId then
-        jobs[#jobs + 1] = child
-      end
-    end)
-  end
-  at = at + 1
-end
+local jobs = ARGV[5] == '1' and treeOf(id) or { { own, id } }
 
 -- From the top, so that a parent is not failed by the children that are cancelled with it.
 local result

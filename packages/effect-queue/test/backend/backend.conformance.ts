@@ -410,11 +410,11 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expect(failed.failedReason).toBe('boom');
           expect(failed.attemptsMade).toBe(1);
 
-          expect(yield* backend.retryJob(queue, 'a')).toBe(true);
+          expect(yield* backend.retryJob(queue, 'a')).toBe('retried');
           const requeued = yield* getJobOrFail(queue, 'a');
           expect(requeued.state).toBe(JobState.WAITING);
           expect(requeued.attemptsMade).toBe(0);
-          expect(yield* backend.retryJob(queue, 'a')).toBe(false);
+          expect(yield* backend.retryJob(queue, 'a')).toBe('unfinished');
         }));
 
       test('updates progress for the lock holder only', (queue) =>
@@ -847,7 +847,7 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
             expect(job.progress).toBe(String(index));
             expect(job.state).toBe(index % 2 === 0 ? JobState.COMPLETED : JobState.FAILED);
           }
-          expect(yield* backend.retryJob(queue, 'a:b:c')).toBe(true);
+          expect(yield* backend.retryJob(queue, 'a:b:c')).toBe('retried');
           expect((yield* getJobOrFail(queue, 'a:b:c')).state).toBe(JobState.WAITING);
           for (const id of ids) {
             expect(yield* backend.remove(queue, id)).toBe('removed');
@@ -943,7 +943,7 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           const backend = yield* QueueBackend;
           yield* backend.add(queue, [newJob('a'), newJob('b'), newJob('c')]);
           yield* finish(queue, 'a', { isFailure: true });
-          expect(yield* backend.retryJob(queue, 'a')).toBe(true);
+          expect(yield* backend.retryJob(queue, 'a')).toBe('retried');
           expect(yield* claimIds(queue, 3)).toEqual(['a', 'b', 'c']);
         }));
 
@@ -971,7 +971,7 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
             expect(yield* backend.getJobs(queue, state, { offset: 0, limit: 10 })).toEqual([]);
           }
           expect(yield* backend.remove(queue, 'missing')).toBe('not-found');
-          expect(yield* backend.retryJob(queue, 'missing')).toBe(false);
+          expect(yield* backend.retryJob(queue, 'missing')).toBe('not-found');
           expect(yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 })).toEqual({
             requeued: [],
             failed: [],
@@ -1497,21 +1497,15 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
     });
 
     describe('retrying a failed job on request', () => {
-      test('moves only failed jobs', (queue) =>
+      test('leaves a job that has not finished alone', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;
-          yield* backend.add(queue, [
-            newJob('completed'),
-            newJob('active'),
-            newJob('waiting'),
-            newJob('delayed', { delayMs: 60_000 }),
-          ]);
-          yield* finish(queue, 'completed', {});
+          yield* backend.add(queue, [newJob('active'), newJob('waiting'), newJob('delayed', { delayMs: 60_000 })]);
           expectClaimed(yield* claim(queue, 't-active'));
-          const ids = ['completed', 'active', 'waiting', 'delayed'];
+          const ids = ['active', 'waiting', 'delayed'];
           const before = yield* Effect.forEach(ids, (id) => getJobOrFail(queue, id));
-          for (const id of [...ids, 'missing']) {
-            expect(yield* backend.retryJob(queue, id)).toBe(false);
+          for (const id of ids) {
+            expect(yield* backend.retryJob(queue, id)).toBe('unfinished');
           }
           expect(yield* Effect.forEach(ids, (id) => getJobOrFail(queue, id))).toEqual(before);
           // The active job's holder still holds it.
@@ -1531,7 +1525,7 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expect(failed.stalledCount).toBe(1);
           expect(failed.finishedAt).toBeGreaterThan(0);
 
-          expect(yield* backend.retryJob(queue, 'a')).toBe(true);
+          expect(yield* backend.retryJob(queue, 'a')).toBe('retried');
           expect(yield* getJobOrFail(queue, 'a')).toEqual({
             ...failed,
             state: JobState.WAITING,
@@ -1819,7 +1813,7 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, waiting: 1, completed: 1, failed: 1 });
           // The retried job waits for the queue to resume.
           expect(yield* claim(queue, 't2')).toEqual({ _tag: 'Paused' });
-          expect(yield* backend.retryJob(queue, 'b')).toBe(true);
+          expect(yield* backend.retryJob(queue, 'b')).toBe('retried');
           yield* backend.resume(queue);
           expect(yield* claimIds(queue, 2)).toEqual(['b', 'c']);
         }));
@@ -2434,7 +2428,7 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           yield* backend.add(queue, [newJob('a')]);
           yield* backend.add(queue, [newJob('a')]);
           expect(yield* backend.remove(queue, 'missing')).toBe('not-found');
-          expect(yield* backend.retryJob(queue, 'a')).toBe(false);
+          expect(yield* backend.retryJob(queue, 'a')).toBe('unfinished');
           expectClaimed(yield* claim(queue, 't1'));
           expect(yield* backend.remove(queue, 'a')).toBe('active');
           yield* expectLockLost(complete(queue, 'a', 'wrong'));

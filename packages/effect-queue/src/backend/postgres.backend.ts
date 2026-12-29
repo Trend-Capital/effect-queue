@@ -5,9 +5,10 @@ import type { SqlError } from 'effect/sql';
 import { toMillis } from '../job/job-options.util.ts';
 import type { QueueEvent, Retention } from '../job/job.type.ts';
 import { JobState, QueueEventType } from '../job/job.type.ts';
-import { flattenFlow, REMOVED_REASON, stalledReason } from './backend.util.ts';
+import { delayFrom, dueCode, flattenFlow, stalledReason } from './backend.util.ts';
 import type { FlowEntry } from './backend.util.ts';
 import { cancelOperations } from './postgres/cancel.postgres.ts';
+import { controlOperations } from './postgres/control.postgres.ts';
 import {
   BATCH,
   channelOf,
@@ -46,7 +47,6 @@ import type {
   NewDeduplication,
   NewJob,
   QueueBackendShape,
-  RemoveResult,
   StalledResult,
   Waiter,
 } from './queue-backend.service.ts';
@@ -181,13 +181,13 @@ function makePostgresBackend(
     stopClaims,
     hasReadyOrDelayed,
     applyRetention,
-    deleteJobs,
     indexJobs,
     unindexJobs,
     settleParent,
     settleEnded,
+    placeDue,
     cancelIfAsked,
-    reopen,
+    removeJob,
     inIds,
     lockKeys,
     takeKey,
@@ -204,22 +204,24 @@ function makePostgresBackend(
   function addFlow(entries: ReadonlyArray<FlowEntry>): Effect.Effect<void, SqlError.SqlError | FlowConflictError> {
     return Effect.gen(function* () {
       const at = yield* begin;
+      const delayOf = (job: NewJob) => delayFrom(dueCode(job), at);
       const jobs = JSON.stringify(
         entries.map(({ childCount, job, parent, queue }, ord) => ({
           ord,
           queue,
           id: job.id,
-          state: childCount > 0 ? 'waiting-children' : whole(job.delayMs) > 0 ? 'delayed' : 'waiting',
+          state: childCount > 0 ? 'waiting-children' : delayOf(job) > 0 ? 'delayed' : 'waiting',
           data: job.data,
           options: JSON.stringify(job.options),
           priority: Math.floor(job.priority),
-          process_at: childCount === 0 && whole(job.delayMs) > 0 ? at + whole(job.delayMs) : null,
+          direction: job.isLifo === true ? -1 : 1,
+          process_at: childCount === 0 && delayOf(job) > 0 ? at + delayOf(job) : null,
           trace_context: job.traceContext ?? null,
           parent_queue: parent?.queue ?? null,
           parent_id: parent?.id ?? null,
           child_position: parent?.position ?? null,
           child_count: childCount,
-          release_delay: childCount > 0 ? whole(job.delayMs) : 0,
+          release_delay: childCount > 0 ? dueCode(job) : 0,
           ...tagColumns(job),
         })),
       );
@@ -230,10 +232,10 @@ function makePostgresBackend(
         SELECT queue, id, state, data, options, priority, sequence, ${at}, process_at,
           trace_context, parent_queue, parent_id, child_position, child_count, child_count, release_delay, metadata, terms
         FROM (
-          SELECT *, nextval(${sequence}::regclass) AS sequence FROM (
+          SELECT *, nextval(${sequence}::regclass) * direction AS sequence FROM (
             SELECT * FROM json_to_recordset(${jobs}::json) AS j(ord integer, queue text, id text, state text, data text,
-              options text, priority integer, process_at bigint, trace_context text, parent_queue text, parent_id text,
-              child_position integer, child_count integer, release_delay bigint, metadata text, terms text)
+              options text, priority integer, direction integer, process_at bigint, trace_context text, parent_queue text,
+              parent_id text, child_position integer, child_count integer, release_delay bigint, metadata text, terms text)
             ORDER BY ord
           ) AS ordered
         ) AS input
@@ -285,7 +287,7 @@ function makePostgresBackend(
             if (childCount > 0) {
               return { type: QueueEventType.WAITING_CHILDREN, jobId: job.id };
             }
-            const delay = whole(job.delayMs);
+            const delay = delayOf(job);
             return delay > 0
               ? { type: QueueEventType.DELAYED, jobId: job.id, detail: String(delay) }
               : { type: QueueEventType.ADDED, jobId: job.id };
@@ -295,28 +297,6 @@ function makePostgresBackend(
           yield* wake(queue);
         }
       }
-    });
-  }
-
-  /** Removes a job, or with `isForced` also one that is active. */
-  function removeJob(queue: string, id: string, isForced = false): Effect.Effect<RemoveResult, SqlError.SqlError> {
-    return Effect.gen(function* (): Effect.fn.Return<RemoveResult, SqlError.SqlError> {
-      const at = yield* begin;
-      const [job] = yield* sql<FailableRow & Pick<JobRow, 'state'>>`
-        SELECT id, state, options, deduplication_id, parent_queue, parent_id, child_position
-        FROM ${jobTable} WHERE queue = ${queue} AND id = ${id} FOR UPDATE
-      `;
-      if (job === undefined) {
-        return 'not-found';
-      }
-      if (job.state === JobState.ACTIVE && !isForced) {
-        return 'active';
-      }
-      yield* settleKey(queue, job, at, true);
-      yield* deleteJobs(queue, sql`queue = ${queue} AND id = ${id}`);
-      yield* emit(queue, at, [{ type: QueueEventType.REMOVED, jobId: id }]);
-      yield* settleParent(queue, job, { state: 'failed', value: REMOVED_REASON }, at);
-      return 'removed';
     });
   }
 
@@ -432,13 +412,14 @@ function makePostgresBackend(
       const at = Number(job.now);
       yield* trimEventsAfter(queue, [{ id: job.event_id }]);
       yield* settleKey(queue, job, at);
-      yield* applyRetention(queue, state, id, retention, at);
       yield* settleParent(
         queue,
         job,
         isCompleted ? { state: 'completed', value: result ?? 'null' } : { state: 'failed', value: reason ?? '', error },
         at,
       );
+      // Last, because it locks jobs in no order.
+      yield* applyRetention(queue, state, id, retention, at);
       return state;
     });
   }
@@ -548,7 +529,7 @@ function makePostgresBackend(
       (idleLimit) => sql`
         SELECT ${idleLimit} AS idle_limit FROM ${jobTable}
         WHERE queue = ${queue} AND attempts_started = 0 AND finished_at IS NULL AND ${inIds(ids)}
-        ORDER BY id FOR UPDATE
+        ORDER BY abs(sequence) DESC FOR UPDATE
       `,
     ).pipe(
       // A worker that claims meanwhile passes over them, and may go to sleep.
@@ -637,14 +618,17 @@ function makePostgresBackend(
         }
         return yield* duplicateOf(key.job_id);
       }
-      const delay = whole(job.delayMs);
-      // A throttle key outlives its job, whose id may belong to another job by now: hence `deduplication_id`.
+      const delay = delayFrom(dueCode(job), at);
       const { metadata = null, terms = null } = tagColumns(job);
+      const change =
+        isExtended === true
+          ? placeDue(at, delay)
+          : sql`data = ${job.data}, options = ${JSON.stringify(job.options)}, priority = ${Math.floor(job.priority)},
+              trace_context = ${job.traceContext ?? null}, state = ${delay > 0 ? 'delayed' : 'waiting'},
+              process_at = ${delay > 0 ? at + delay : null}, metadata = ${metadata}, terms = ${terms}`;
+      // A throttle key outlives its job, whose id may belong to another job by now: hence `deduplication_id`.
       const [replaced] = yield* sql<IndexedRow & { readonly old_terms: string | null }>`
-        UPDATE ${jobTable} AS j
-        SET data = ${job.data}, options = ${JSON.stringify(job.options)}, priority = ${Math.floor(job.priority)},
-          trace_context = ${job.traceContext ?? null}, state = ${delay > 0 ? 'delayed' : 'waiting'},
-          process_at = ${delay > 0 ? at + delay : null}, metadata = ${metadata}, terms = ${terms}
+        UPDATE ${jobTable} AS j SET ${change}
         FROM (
           SELECT id, terms FROM ${jobTable}
           WHERE queue = ${queue} AND id = ${key.job_id} AND deduplication_id = ${id} AND attempts_started = 0
@@ -676,7 +660,12 @@ function makePostgresBackend(
         return undefined;
       }
       const kept = key.next === null ? undefined : parseNext(key.next);
-      const next = JSON.stringify({ ...job, id: kept?.id ?? job.id } satisfies NewJob);
+      const isReplaced = kept === undefined || isExtended !== true;
+      const next = JSON.stringify(
+        (isReplaced
+          ? { ...job, id: kept?.id ?? job.id }
+          : { ...kept, delayMs: job.delayMs, atMs: job.atMs }) satisfies NewJob,
+      );
       yield* sql`
         UPDATE ${keyTable} SET mode = 'keep-last', expires_at = NULL, next = ${next} WHERE queue = ${queue} AND id = ${id}
       `;
@@ -943,7 +932,7 @@ function makePostgresBackend(
             JOIN json_to_recordset(${input}::json) AS l(id text, token text) ON j.id = l.id AND j.lock_token = l.token
             CROSS JOIN clock
             WHERE j.queue = ${queue} AND j.state = 'active' AND j.lock_expires_at > clock.now
-            ORDER BY j.sequence DESC
+            ORDER BY abs(j.sequence) DESC
             FOR UPDATE OF j
           )
           UPDATE ${jobTable} AS j SET lock_expires_at = clock.now + ${Math.max(1, whole(lockMs))}
@@ -1179,28 +1168,6 @@ function makePostgresBackend(
         'release a deduplication key',
       ),
 
-    remove: (queue, id) => run(sql.withTransaction(removeJob(queue, id)), 'remove a job'),
-
-    retryJob: (queue, id) =>
-      run(
-        sql.withTransaction(
-          Effect.gen(function* () {
-            const at = yield* begin;
-            const [job] = yield* sql<LinkedRow & { readonly pending_children: Int }>`
-              SELECT id, parent_queue, parent_id, child_position, pending_children FROM ${jobTable}
-              WHERE queue = ${queue} AND id = ${id} AND state = 'failed' AND failed_children = 0
-              FOR UPDATE
-            `;
-            if (job === undefined) {
-              return false;
-            }
-            yield* reopen(queue, job, Number(job.pending_children), at);
-            return true;
-          }),
-        ),
-        'retry a failed job',
-      ),
-
     events: (queue, options) =>
       Stream.unwrap(
         Effect.gen(function* () {
@@ -1340,6 +1307,7 @@ function makePostgresBackend(
     ...cancelOperations(internals),
     ...searchOperations(internals),
     ...limitOperations(internals),
+    ...controlOperations(internals),
     ...wakeOperations(),
 
     obliterate: (queue) =>
@@ -1349,7 +1317,7 @@ function makePostgresBackend(
           const children = yield* sql<{ readonly id: string }>`
             SELECT id FROM ${jobTable} WHERE queue = ${queue} AND parent_queue <> ${queue} AND finished_at IS NULL
           `;
-          yield* Effect.forEach(children, ({ id }) => sql.withTransaction(removeJob(queue, id, true)), {
+          yield* Effect.forEach(children, ({ id }) => removeJob(queue, id, true), {
             discard: true,
           });
           yield* sql.withTransaction(
@@ -1360,7 +1328,7 @@ function makePostgresBackend(
               yield* sql`
                 SELECT count(*) AS locked FROM (
                   SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND (parent_id IS NOT NULL OR child_count > 0)
-                  ORDER BY sequence DESC
+                  ORDER BY abs(sequence) DESC
                   FOR UPDATE
                 ) AS flow
               `;

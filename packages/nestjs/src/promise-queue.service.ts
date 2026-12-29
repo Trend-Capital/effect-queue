@@ -5,7 +5,10 @@ import type {
   AddResult,
   CancelOptions,
   CancelResult,
+  CleanableState,
   DispatchOptions,
+  EditResult,
+  FinishedState,
   GroupDispatchItem,
   GroupJob,
   JobCounts,
@@ -15,10 +18,12 @@ import type {
   JobSearchPage,
   JobState,
   PriorityCount,
+  PromoteResult,
   QueueBackend,
   QueueEvent,
   QueueLimits,
   RemoveResult,
+  RetryResult,
   StoredQueueLimits,
 } from 'effect-queue';
 import type { AnyJobType } from './job-processor.type.ts';
@@ -57,8 +62,37 @@ export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>,
   readonly pause: () => Promise<void>;
   readonly resume: () => Promise<void>;
   readonly isPaused: () => Promise<boolean>;
-  readonly remove: (id: string) => Promise<RemoveResult>;
-  readonly retryJob: (id: string) => Promise<boolean>;
+  /** Removes a job that is not active, and with `children` the jobs below it in its flow, if none of them is active. */
+  readonly remove: (id: string, options?: { readonly children?: boolean }) => Promise<RemoveResult>;
+  /** `remove` for several jobs. Returns what came of each, in order. */
+  readonly removeMany: (ids: ReadonlyArray<string>) => Promise<ReadonlyArray<RemoveResult>>;
+  /** Moves a finished job back to waiting, as if it had never run. */
+  readonly retryJob: (id: string) => Promise<RetryResult>;
+  /** `retryJob` for the jobs in a state, or the first `limit` of them to have ended. Returns how many. */
+  readonly retryJobs: (options: { readonly state: FinishedState; readonly limit?: number }) => Promise<number>;
+  /** Puts a delayed job in line at once. */
+  readonly promote: (id: string) => Promise<PromoteResult>;
+  /** Promotes every delayed job. Returns how many. */
+  readonly promoteAll: () => Promise<number>;
+  /** Makes a job that has not started due after `delay` from now. */
+  readonly changeDelay: (id: string, delay: Duration.Input) => Promise<EditResult>;
+  readonly changePriority: (id: string, priority: number) => Promise<EditResult>;
+  /** Replaces the payload of a job that is not running. The job is one of `type` from then on. */
+  readonly updatePayload: <U extends T>(
+    type: U,
+    id: string,
+    payload: U['payload']['Type'],
+  ) => Promise<Exclude<EditResult, 'finished'>>;
+  /** Removes every waiting job, and with `delayed` every delayed one. Returns how many. */
+  readonly drain: (options?: { readonly delayed?: boolean }) => Promise<number>;
+  /** Removes the jobs in a state that ended, or for one that is not final were dispatched, at least `olderThan` ago. */
+  readonly clean: (options: {
+    readonly state: CleanableState;
+    readonly olderThan: Duration.Input;
+    readonly limit?: number;
+  }) => Promise<number>;
+  /** Deletes the queue's events but the last `count`. Returns how many. */
+  readonly trimEvents: (count: number) => Promise<number>;
   /** The id of the job that holds a deduplication key. */
   readonly getDeduplicationJob: (id: string) => Promise<string | undefined>;
   /** Frees a deduplication key before its time. Returns whether a job held it. */
@@ -108,8 +142,18 @@ export function makePromiseQueue<T extends AnyJobType, Field extends string, Nam
     pause: async () => await run(group.pause()),
     resume: async () => await run(group.resume()),
     isPaused: async () => await run(group.isPaused()),
-    remove: async (id) => await run(group.remove(id)),
+    remove: async (id, options) => await run(group.remove(id, options)),
+    removeMany: async (ids) => await run(group.removeMany(ids)),
     retryJob: async (id) => await run(group.retryJob(id)),
+    retryJobs: async (options) => await run(group.retryJobs(options)),
+    promote: async (id) => await run(group.promote(id)),
+    promoteAll: async () => await run(group.promoteAll()),
+    changeDelay: async (id, delay) => await run(group.changeDelay(id, delay)),
+    changePriority: async (id, priority) => await run(group.changePriority(id, priority)),
+    updatePayload: async (type, id, payload) => await run(group.updatePayload(type, id, payload)),
+    drain: async (options) => await run(group.drain(options)),
+    clean: async (options) => await run(group.clean(options)),
+    trimEvents: async (count) => await run(group.trimEvents(count)),
     getDeduplicationJob: async (id) => await run(Effect.map(group.getDeduplicationJob(id), Option.getOrUndefined)),
     releaseDeduplication: async (id) => await run(group.releaseDeduplication(id)),
     cancel: async (id, options) => await run(group.cancel(id, options)),

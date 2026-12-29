@@ -31,7 +31,7 @@ export type SearchOperations = {
   /**
    * A page of the jobs that match. With a `name` or `metadata` they are in the order they were created in; with only a
    * `state`, in the order of `getJobs` for it, but jobs due, or claimed, in the same millisecond are in an order of the
-   * store's own. A search with none of the three is refused with `InvalidSearchError`.
+   * store's own, and so are a LIFO job and another one that were created in the same millisecond. A search with none of the three is refused with `InvalidSearchError`.
    *
    * A cursor is a place in that order, not a number of jobs. So whatever comes and goes between two pages, a job that
    * matches all along, and keeps its place, is on exactly one of them. Creation order never changes. One that is not

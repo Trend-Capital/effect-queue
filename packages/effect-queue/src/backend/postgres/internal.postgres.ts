@@ -3,7 +3,8 @@ import type { SqlClient, SqlError, Statement } from 'effect/sql';
 import { indexedValues } from '../../job/job-metadata.util.ts';
 import type { JobMetadata, JobRecord, Retention, StoredJobOptions } from '../../job/job.type.ts';
 import { JobState, QueueEventType } from '../../job/job.type.ts';
-import { cancelledReason, childFailedReason } from '../backend.util.ts';
+import { cancelledReason, childFailedReason, delayFrom, dueCode, REMOVED_REASON } from '../backend.util.ts';
+import type { FinishedState, RemoveResult } from '../contract/control.type.ts';
 import { QueueBackendError } from '../queue-backend.service.ts';
 import type { AddResult, NewDeduplication, NewJob } from '../queue-backend.service.ts';
 
@@ -94,8 +95,15 @@ export type ParentRow = FailableRow &
   Pick<JobRow, 'state'> & {
     readonly pending_children: Int;
     readonly failed_children: Int;
+    /** A `dueCode`. */
     readonly release_delay: Int;
   };
+
+/** A job in a flow. `sequence` tells it from another job that got its id since. */
+export type TreeJob = { readonly queue: string; readonly id: string; readonly sequence: Int };
+
+/** A job that is locked. */
+export type LockedJob = ParentRow & Pick<JobRow, 'finished_at'> & { readonly queue: string };
 
 export type ChildRow = {
   readonly queue: string;
@@ -106,7 +114,8 @@ export type ChildRow = {
   readonly error: string | null;
 };
 
-type FinishedState = JobState.COMPLETED | JobState.FAILED | JobState.CANCELLED;
+/** Where a parent is once it has the results of its children. */
+const UNDER_WAY: ReadonlySet<string> = new Set([JobState.WAITING, JobState.DELAYED, JobState.ACTIVE]);
 
 export type ChildOutcome = {
   readonly state: 'completed' | 'failed';
@@ -207,24 +216,41 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     `.pipe(Effect.flatMap((rows) => trimEventsAfter(queue, rows)));
   }
 
+  /** What to set on a job that waits or is delayed to make it due after `delay`, which may be none. */
+  function placeDue(at: number, delay: number): Statement.Fragment {
+    return delay > 0
+      ? sql`state = 'delayed', process_at = ${at + delay}`
+      : // One that never had a delay is due since it was dispatched.
+        sql`state = 'waiting', process_at = CASE WHEN process_at IS NOT NULL THEN ${at}::bigint END`;
+  }
+
   /** Trims a queue's events if one of those just recorded is due to. */
   function trimEventsAfter(
     queue: string,
     recorded: ReadonlyArray<{ readonly id: Int }>,
   ): Effect.Effect<void, SqlError.SqlError> {
-    return recorded.some((event) => Number(event.id) % TRIM_EVERY === 0) ? trimEvents(queue) : Effect.void;
+    return recorded.some((event) => Number(event.id) % TRIM_EVERY === 0)
+      ? Effect.asVoid(trimEvents(queue, MAX_EVENTS))
+      : Effect.void;
   }
 
-  /** Leaves out events that another transaction is trimming: it may trim the events of a second queue, as a flow does. */
-  function trimEvents(queue: string): Effect.Effect<void, SqlError.SqlError> {
-    return Effect.asVoid(sql`
+  /**
+   * Deletes a queue's events but the last `count`, and returns how many. Leaves out events that another transaction is
+   * trimming: it may trim the events of a second queue, as a flow does.
+   */
+  function trimEvents(queue: string, count: number): Effect.Effect<number, SqlError.SqlError> {
+    return Effect.map(
+      sql`
       DELETE FROM ${eventTable} WHERE ctid = ANY(ARRAY(
         SELECT ctid FROM ${eventTable}
         WHERE queue = ${queue}
-        AND id <= (SELECT id FROM ${eventTable} WHERE queue = ${queue} ORDER BY id DESC OFFSET ${MAX_EVENTS} LIMIT 1)
+        AND id <= (SELECT id FROM ${eventTable} WHERE queue = ${queue} ORDER BY id DESC OFFSET ${count} LIMIT 1)
         FOR UPDATE SKIP LOCKED
       ))
-    `);
+      RETURNING id
+    `,
+      (rows) => rows.length,
+    );
   }
 
   /** Notifies the queue's waiters, on commit, unless the queue is paused. */
@@ -420,8 +446,9 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
   }
 
   /**
-   * Locks a job's parent, and moves what it recorded of the job from one state to another. Undefined if the job has no
-   * parent, the parent is gone, or its record is not in the state `from`.
+   * Locks a job's parent, and changes what it recorded of the job: from pending to how it ended, or back. Undefined if the
+   * job has no parent, or the parent has no such record. Then nothing is locked either: the parent's id may belong to
+   * another job by now, which was dispatched after this one and is locked before it by others.
    *
    * A flow's rows are always locked from child to parent. Every job has one parent, so transactions that each start
    * from one job cannot wait for each other in a circle.
@@ -429,7 +456,6 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
   function changeRecord(
     queue: string,
     job: LinkedRow,
-    from: ChildRow['state'],
     outcome: ChildOutcome | { readonly state: 'pending'; readonly value?: undefined; readonly error?: undefined },
   ) {
     return Effect.gen(function* () {
@@ -438,18 +464,36 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
       if (parentQueue === null || parentId === null) {
         return undefined;
       }
+      const isRecord = sql`
+        parent_queue = ${parentQueue} AND parent_id = ${parentId} AND position = ${Number(job.child_position)}
+        AND queue = ${queue} AND id = ${job.id} AND state ${sql.literal(to === 'pending' ? '<>' : '=')} 'pending'
+      `;
       const [parent] = yield* sql<ParentRow>`
         SELECT id, state, options, deduplication_id, parent_queue, parent_id, child_position, pending_children,
           failed_children, release_delay
-        FROM ${jobTable} WHERE queue = ${parentQueue} AND id = ${parentId} FOR UPDATE
+        FROM ${jobTable} WHERE queue = ${parentQueue} AND id = ${parentId}
+        AND EXISTS (SELECT 1 FROM ${childTable} WHERE ${isRecord})
+        FOR UPDATE
       `;
-      const [record] = yield* sql<{ readonly on_failure: string }>`
+      if (parent === undefined) {
+        return undefined;
+      }
+      // Read once the parent is locked: before, it may have been changed by whoever had it.
+      let from: string | undefined = 'pending';
+      if (to === 'pending') {
+        const [ended] = yield* sql<Pick<ChildRow, 'state'>>`SELECT state FROM ${childTable} WHERE ${isRecord}`;
+        from = ended?.state;
+        if (from === 'completed' && UNDER_WAY.has(parent.state)) {
+          // The parent was given the result, and may be reading it.
+          return undefined;
+        }
+      }
+      const [record] = yield* sql<Pick<ChildRow, 'on_failure'>>`
         UPDATE ${childTable} SET state = ${to}, value = ${outcome.value ?? null}, error = ${outcome.error ?? null}
-        WHERE parent_queue = ${parentQueue} AND parent_id = ${parentId} AND position = ${Number(job.child_position)}
-        AND queue = ${queue} AND id = ${job.id} AND state = ${from}
+        WHERE ${isRecord}
         RETURNING on_failure
       `;
-      if (parent === undefined || record === undefined) {
+      if (record === undefined) {
         return undefined;
       }
       const pending = Number(parent.pending_children) + (to === 'pending' ? 1 : -1);
@@ -471,7 +515,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     at: number,
   ): Effect.Effect<void, SqlError.SqlError> {
     return Effect.gen(function* () {
-      const change = yield* changeRecord(queue, job, 'pending', outcome);
+      const change = yield* changeRecord(queue, job, outcome);
       if (change?.parent.state !== JobState.WAITING_CHILDREN) {
         return;
       }
@@ -486,7 +530,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
         yield* emit(parentQueue, at, [{ type: QueueEventType.FAILED, jobId: parent.id, detail: reason }]);
         yield* settleEnded(parentQueue, parent, JobState.FAILED, reason, at);
       } else if (pending === 0) {
-        const delay = Number(parent.release_delay);
+        const delay = delayFrom(Number(parent.release_delay), at);
         // Set without a delay as well: it is due from now, not from when it was dispatched.
         yield* sql`
           UPDATE ${jobTable} SET state = ${delay > 0 ? 'delayed' : 'waiting'}, process_at = ${at + delay}
@@ -502,7 +546,10 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     });
   }
 
-  /** What follows once a job has failed for good or was cancelled: its key, its retention and its parent. */
+  /**
+   * What follows once a job has failed for good or was cancelled: its key, its parent and its retention. The retention comes
+   * last, because it locks jobs in no order. It waits for none, and nothing may be waited for once it has them.
+   */
   function settleEnded(
     queue: string,
     job: FailableRow,
@@ -515,8 +562,8 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     const retention = isFailed ? removeOnFail : (removeOnCancel ?? removeOnFail);
     const value = isFailed ? (reason ?? '') : cancelledReason(reason);
     return settleKey(queue, job, at).pipe(
-      Effect.andThen(applyRetention(queue, state, job.id, retention, at)),
       Effect.andThen(settleParent(queue, job, { state: 'failed', value }, at)),
+      Effect.andThen(applyRetention(queue, state, job.id, retention, at)),
     );
   }
 
@@ -550,27 +597,75 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     });
   }
 
-  /** Takes a failed job that is locked back to waiting, for its turn or for its children, as if it had never run. */
-  function reopen(queue: string, job: LinkedRow, pending: number, at: number): Effect.Effect<void, SqlError.SqlError> {
+  /**
+   * A job and the ones below it in its flow, from the top. Nothing is locked yet. The subqueries keep Postgres from
+   * reading the whole table for a few jobs, which it does for a join when it has no statistics of a new queue.
+   */
+  function treeOf(queue: string, id: string): Effect.Effect<ReadonlyArray<TreeJob>, SqlError.SqlError> {
+    return sql<TreeJob>`
+      WITH RECURSIVE tree AS (
+        SELECT queue, id, sequence FROM ${jobTable} WHERE queue = ${queue} AND id = ${id}
+        UNION ALL
+        SELECT child.* FROM tree
+        CROSS JOIN LATERAL (
+          SELECT queue, id FROM ${childTable} WHERE parent_queue = tree.queue AND parent_id = tree.id OFFSET 0
+        ) AS record
+        CROSS JOIN LATERAL (
+          SELECT queue, id, sequence FROM ${jobTable}
+          WHERE queue = record.queue AND id = record.id
+          -- The child may be gone, and its id in use again.
+          AND parent_queue = tree.queue AND parent_id = tree.id OFFSET 0
+        ) AS child
+      )
+      SELECT queue, id, sequence FROM tree ORDER BY abs(sequence)
+    `;
+  }
+
+  /** Locks a job. Undefined if it is gone, or its id now belongs to another job than the one with `sequence`. */
+  function lockJob({
+    id,
+    queue,
+    sequence: known,
+  }: Pick<TreeJob, 'queue' | 'id'> & Partial<TreeJob>): Effect.Effect<LockedJob | undefined, SqlError.SqlError> {
+    return Effect.map(
+      sql<LockedJob>`
+        SELECT queue, id, state, options, deduplication_id, parent_queue, parent_id, child_position, pending_children,
+          failed_children, release_delay, finished_at
+        FROM ${jobTable}
+        WHERE queue = ${queue} AND id = ${id} ${known === undefined ? sql`` : sql`AND sequence = ${known}`}
+        FOR UPDATE
+      `,
+      ([row]) => row,
+    );
+  }
+
+  /** Removes a job that is locked. */
+  function removeLocked(job: LockedJob, at: number): Effect.Effect<void, SqlError.SqlError> {
+    const { id, queue } = job;
     return Effect.gen(function* () {
-      const isParent = pending > 0;
-      yield* sql`
-        UPDATE ${jobTable}
-        SET state = ${isParent ? 'waiting-children' : 'waiting'}, attempts_made = 0, stalled_count = 0,
-          finished_at = NULL, finish_sequence = NULL, cancel_reason = NULL, error = NULL
-        WHERE queue = ${queue} AND id = ${job.id}
-      `;
-      yield* emit(queue, at, [
-        { type: isParent ? QueueEventType.WAITING_CHILDREN : QueueEventType.ADDED, jobId: job.id },
-      ]);
-      if (!isParent) {
-        yield* wake(queue);
-      }
-      const change = yield* changeRecord(queue, job, 'failed', { state: 'pending' });
-      if (change?.isFailure === true && change.parent.state === JobState.FAILED && change.failed === 0) {
-        yield* reopen(change.parentQueue, change.parent, change.pending, at);
-      }
+      yield* settleKey(queue, job, at, true);
+      yield* deleteJobs(queue, sql`queue = ${queue} AND id = ${id}`);
+      yield* emit(queue, at, [{ type: QueueEventType.REMOVED, jobId: id }]);
+      yield* settleParent(queue, job, { state: 'failed', value: REMOVED_REASON }, at);
     });
+  }
+
+  /** Removes a job, or with `isForced` also one that is active. A transaction of its own. */
+  function removeJob(queue: string, id: string, isForced = false): Effect.Effect<RemoveResult, SqlError.SqlError> {
+    return sql.withTransaction(
+      Effect.gen(function* (): Effect.fn.Return<RemoveResult, SqlError.SqlError> {
+        const at = yield* begin;
+        const job = yield* lockJob({ queue, id });
+        if (job === undefined) {
+          return 'not-found';
+        }
+        if (job.state === JobState.ACTIVE && !isForced) {
+          return 'active';
+        }
+        yield* removeLocked(job, at);
+        return 'removed';
+      }),
+    );
   }
 
   function inIds(ids: ReadonlyArray<string>): Statement.Fragment {
@@ -660,7 +755,8 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
         data: job.data,
         options: JSON.stringify(job.options),
         priority: Math.floor(job.priority),
-        delay_ms: whole(job.delayMs),
+        direction: job.isLifo === true ? -1 : 1,
+        due: dueCode(job),
         trace_context: job.traceContext ?? null,
         deduplication_id: job.deduplication?.id ?? null,
         ...tagColumns(job),
@@ -674,12 +770,12 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     return sql<{ readonly id: string }>`
       WITH clock AS (SELECT ${now} AS now),
       input AS (
-        SELECT ordered.*, nextval(${sequence}::regclass) AS sequence
+        SELECT ordered.*, nextval(${sequence}::regclass) * direction AS sequence
         FROM (
-          SELECT i.*, clock.now
+          SELECT i.*, clock.now, CASE WHEN i.due < 0 THEN greatest(0, -i.due - clock.now) ELSE i.due END AS delay_ms
           FROM json_to_recordset(${input}::json)
-            AS i(ord integer, id text, data text, options text, priority integer, delay_ms bigint, trace_context text,
-              deduplication_id text, metadata text, terms text)
+            AS i(ord integer, id text, data text, options text, priority integer, direction integer, due bigint,
+              trace_context text, deduplication_id text, metadata text, terms text)
           CROSS JOIN clock
           ORDER BY i.ord
         ) AS ordered
@@ -707,7 +803,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
         INSERT INTO ${eventTable} (queue, type, job_id, detail, at)
         SELECT ${queue}, CASE WHEN state = 'delayed' THEN 'delayed' ELSE 'added' END, id,
           CASE WHEN state = 'delayed' THEN (process_at - created_at)::text END, created_at
-        FROM (SELECT * FROM inserted ORDER BY sequence) AS ordered
+        FROM (SELECT * FROM inserted ORDER BY abs(sequence)) AS ordered
       ),
       woken AS (
         SELECT pg_notify(${channelOf(names.prefix, queue)}, '')
@@ -746,6 +842,8 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     held,
     emit,
     trimEventsAfter,
+    trimEvents,
+    placeDue,
     wake,
     hasFreedWork,
     wakeFreed,
@@ -759,7 +857,10 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     settleParent,
     settleEnded,
     cancelIfAsked,
-    reopen,
+    treeOf,
+    lockJob,
+    removeLocked,
+    removeJob,
     inIds,
     lockKeys,
     takeKey,

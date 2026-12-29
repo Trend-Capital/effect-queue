@@ -3,69 +3,19 @@ import type { SqlError } from 'effect/sql';
 import { JobState } from '../../job/job.type.ts';
 import type { CancelOperations, CancelResult } from '../contract/cancel.type.ts';
 import { run, storable } from './internal.postgres.ts';
-import type { JobRow, PostgresInternals } from './internal.postgres.ts';
-
-/** `sequence` tells it from another job with its id. */
-type LockTarget = Pick<TreeJob, 'queue' | 'id'> & { readonly sequence?: TreeJob['sequence'] };
-
-type TreeJob = { readonly queue: string; readonly id: string; readonly sequence: string | number };
-
-type LockedJob = {
-  readonly queue: string;
-  readonly id: string;
-  readonly state: JobRow['state'];
-  readonly isFinished: boolean;
-};
+import type { PostgresInternals } from './internal.postgres.ts';
 
 export function cancelOperations(internals: PostgresInternals): CancelOperations {
-  const { begin, cancelIfAsked, childTable, jobTable, keyTable, sql } = internals;
-
-  /**
-   * A job and the ones below it in its flow, from the top. Nothing is locked yet. The subqueries keep Postgres from
-   * reading the whole table for a few jobs, which it does for a join when it has no statistics of a new queue.
-   */
-  function treeOf(queue: string, id: string): Effect.Effect<ReadonlyArray<TreeJob>, SqlError.SqlError> {
-    return sql<TreeJob>`
-      WITH RECURSIVE tree AS (
-        SELECT queue, id, sequence FROM ${jobTable} WHERE queue = ${queue} AND id = ${id}
-        UNION ALL
-        SELECT child.* FROM tree
-        CROSS JOIN LATERAL (
-          SELECT queue, id FROM ${childTable} WHERE parent_queue = tree.queue AND parent_id = tree.id OFFSET 0
-        ) AS record
-        CROSS JOIN LATERAL (
-          SELECT queue, id, sequence FROM ${jobTable}
-          WHERE queue = record.queue AND id = record.id
-          -- The child may be gone, and its id in use again.
-          AND parent_queue = tree.queue AND parent_id = tree.id OFFSET 0
-        ) AS child
-      )
-      SELECT queue, id, sequence FROM tree ORDER BY sequence
-    `;
-  }
-
-  /** Locks a job. Undefined if it is gone, or its id now belongs to another job than the one with `sequence`. */
-  function lock({ id, queue, sequence }: LockTarget): Effect.Effect<LockedJob | undefined, SqlError.SqlError> {
-    return Effect.map(
-      sql<Pick<JobRow, 'state' | 'finished_at'>>`
-        SELECT state, finished_at FROM ${jobTable}
-        WHERE queue = ${queue} AND id = ${id}
-        ${sequence === undefined ? sql`` : sql`AND sequence = ${sequence}`}
-        FOR UPDATE
-      `,
-      ([row]) =>
-        row === undefined ? undefined : { queue, id, state: row.state, isFinished: row.finished_at !== null },
-    );
-  }
+  const { begin, cancelIfAsked, jobTable, keyTable, lockJob, sql, treeOf } = internals;
 
   /** Cancels jobs that are given from the top of their flow, in one transaction. Returns what came of the first. */
   function cancelAll(
-    jobs: ReadonlyArray<LockTarget>,
+    jobs: ReadonlyArray<Parameters<typeof lockJob>[0]>,
     reason: string,
     at: number,
   ): Effect.Effect<CancelResult, SqlError.SqlError> {
     return Effect.gen(function* () {
-      const locked = yield* Effect.forEach(jobs.toReversed(), lock);
+      const locked = yield* Effect.forEach(jobs.toReversed(), lockJob);
       // From the top, so that a parent is not failed by the children that are cancelled with it.
       const results = yield* Effect.forEach(
         locked.toReversed(),
@@ -73,7 +23,7 @@ export function cancelOperations(internals: PostgresInternals): CancelOperations
           if (job === undefined) {
             return Effect.succeed('not-found');
           }
-          if (job.isFinished) {
+          if (job.finished_at !== null) {
             return Effect.succeed('finished');
           }
           const request = sql`

@@ -13,6 +13,7 @@ import type {
   StoredJobOptions,
 } from '../job/job.type.ts';
 import type { CancelOperations } from './contract/cancel.type.ts';
+import type { ControlOperations } from './contract/control.type.ts';
 import type { LimitOperations } from './contract/limits.type.ts';
 import type { SearchOperations } from './contract/search.type.ts';
 import type { WakeOperations } from './contract/wake.type.ts';
@@ -40,16 +41,22 @@ export type NewJob = JobTags & {
   readonly options: StoredJobOptions;
   readonly priority: number;
   readonly delayMs: number;
+  /** When the job is due, in epoch milliseconds of the store's clock. `delayMs` is not used then. */
+  readonly atMs?: number | undefined;
+  /** Goes in front of the jobs of its priority that wait, in place of behind them. */
+  readonly isLifo?: boolean | undefined;
   /** W3C `traceparent` of the span that dispatched the job. Opaque to the backend: stored and returned as is. */
   readonly traceContext?: string | undefined;
   readonly deduplication?: NewDeduplication | undefined;
 };
 
-/** `Deduplication`, resolved. `ttlMs` and `isExtended` are only for `throttle`. */
+/** `Deduplication`, resolved. */
 export type NewDeduplication = {
   readonly id: string;
   readonly mode: DeduplicationMode;
+  /** Only for `throttle`. */
   readonly ttlMs?: number | undefined;
+  /** A dispatch that finds the key held only starts its time again: the `ttl` of `throttle`, the delay of `debounce`. */
   readonly isExtended?: boolean | undefined;
 };
 
@@ -125,8 +132,6 @@ export type Lock = {
   readonly token: string;
 };
 
-export type RemoveResult = 'removed' | 'not-found' | 'active';
-
 export type StalledResult = {
   /** Jobs moved back to waiting. */
   readonly requeued: ReadonlyArray<string>;
@@ -180,7 +185,12 @@ export type Waiter = {
  *
  * A group of operations that belong together has a type of its own in `contract/`, and a file per backend.
  */
-export type QueueBackendShape = CoreOperations & CancelOperations & LimitOperations & SearchOperations & WakeOperations;
+export type QueueBackendShape = CoreOperations &
+  CancelOperations &
+  ControlOperations &
+  LimitOperations &
+  SearchOperations &
+  WakeOperations;
 
 type CoreOperations = {
   /** The store's clock, in epoch milliseconds: the clock that delays and due times are measured against. */
@@ -188,7 +198,8 @@ type CoreOperations = {
 
   /**
    * Adds jobs in order, in one atomic step. A job with a `deduplication` whose key is held is absorbed as
-   * `Deduplication` describes. The key is checked, taken and freed in the same step as the job it belongs to changes.
+   * `Deduplication` describes. Several `isLifo` jobs are added one by one like any others, so the last one is in front.
+   * The key is checked, taken and freed in the same step as the job it belongs to changes.
    */
   readonly add: (
     queue: string,
@@ -311,17 +322,6 @@ type CoreOperations = {
    * for the running job is added at once. Returns false if no job held the key.
    */
   readonly releaseDeduplication: (queue: string, id: string) => Effect.Effect<boolean, QueueBackendError>;
-
-  /** Removes a job that is not active, and frees its deduplication key, in every mode. */
-  readonly remove: (queue: string, id: string) => Effect.Effect<RemoveResult, QueueBackendError>;
-
-  /**
-   * Moves a failed job back to waiting with its attempts reset. Returns false if the job is not failed.
-   *
-   * A parent waits for a child that is retried: it goes back to `WAITING_CHILDREN` if the failure of that child, and
-   * of no other, failed it. So the child is what to retry, and a parent with a child that failed it returns false.
-   */
-  readonly retryJob: (queue: string, id: string) => Effect.Effect<boolean, QueueBackendError>;
 
   /** Events from now on, or from just after the event id `after`. Bounded: old events are trimmed. */
   readonly events: (

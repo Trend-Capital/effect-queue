@@ -232,7 +232,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           yield* start(queue, 'one');
           yield* fail(queue, id);
           const second = yield* queue.dispatch('two', { deduplication });
-          expect(yield* queue.retryJob(id)).toBe(true);
+          expect(yield* queue.retryJob(id)).toBe('retried');
           expect(yield* queue.getDeduplicationJob('key')).toEqual(Option.some(second.id));
           // The first job finishing again must not free the key of the second.
           yield* start(queue, 'one');

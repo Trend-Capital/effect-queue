@@ -16,14 +16,16 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *
  * Keys under the prefix:
  *   job:<id>   hash    the job record. Every field costs about 60 bytes, so a new job has only two: `data`, and `meta`
- *                      with what never changes: priority, sequence and creation time, then the options as
- *                      `packJobOptions` writes them, all separated by semicolons. The rest is added when there is
+ *                      with what seldom changes: priority, sequence and creation time, then the options as
+ *                      `packJobOptions` writes them, all separated by semicolons. The sequence of a last-in, first-out
+ *                      job is below zero. The rest is added when there is
  *                      something to say: no `state` means waiting, and no `made`, `started` (attempts) or `stalls`
  *                      means none. `cancel` is there once a running job is to be cancelled, and holds the reason.
  *                      `error` is the failure of a failed job as JSON, if it is typed.
  *                      The options can end in `tags`: the job's metadata and name as `packTags` writes them.
  *   lock:<id>  string  the lock token, with a PX expiry
- *   ready      zset    waiting jobs, scored priority * 2^32 + sequence
+ *   ready      zset    waiting jobs, scored priority * 2^32 + sequence. So those of a priority are between
+ *                      priority * 2^32 plus the lowest and the highest sequence given out, `lifo` and `sequence` in meta
  *   delayed    zset    delayed jobs, scored by due time (ms)
  *   waiting-children zset  jobs that wait for their children, scored like ready
  *   active     set     claimed jobs
@@ -33,9 +35,10 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *   cancels    set     active jobs that are to be cancelled
  *   index:<field>:<value> zset  the jobs with that value in a field that is indexed, scored by creation time (ms). A member
  *                      is the job's sequence plus 2^32 in ten digits, then its id. An empty field holds the job's name
- *   meta       hash    paused flag, sequence counter, score of the last job to finish, the due time that the last
- *                      worker with nothing to claim was told to wait for, `hasCancels` while `cancels` has any,
- *                      `hasIndex` once a job was indexed, and the queue's own limits as in `LIMITS`
+ *   meta       hash    paused flag, sequence counter, `lifo`, which counts down for last-in, first-out jobs, score of the
+ *                      last job to finish, the due time that the last worker with nothing to claim was told to wait for,
+ *                      `hasCancels` while `cancels` has any, `hasIndex` once a job was indexed, and the queue's own
+ *                      limits as in `LIMITS`
  *   marker     list    at most one wake-up token for idle workers
  *   limiter    string  claims in the current window of the workers' `limiter`
  *   stalled-check string  throttles the stalled sweep across workers
@@ -267,8 +270,17 @@ local function finishScore()
   return int(score)
 end
 
+-- The delay from now on that a dueCode stands for: a delay, or below zero the point in time when the job is due.
+local function delayFrom(due)
+  if due < 0 then
+    return math.max(0, -due - now)
+  end
+  return due
+end
+
 -- Puts a job that is new, or done waiting for its children, in line. The caller wakes the workers.
-local function enqueue(id, delay)
+local function enqueue(id, due)
+  local delay = delayFrom(due)
   if delay > 0 then
     local processAt = int(now + delay)
     redis.call('HSET', jobKey(id), 'state', 'delayed', 'processAt', processAt)
@@ -280,9 +292,16 @@ local function enqueue(id, delay)
   end
 end
 
--- Stores a new job in no list yet, and returns its place in line. The caller has checked that the id is free.
+-- Stores a new job in no list yet, and returns its place in line. The caller has checked that the id is free. A
+-- priority below zero is that of a last-in, first-out job, as priorityCode writes it.
 local function createJob(id, data, options, priority, trace, dedup)
-  local sequence = redis.call('HINCRBY', key('meta'), 'sequence', 1)
+  local sequence
+  if priority < 0 then
+    priority = -1 - priority
+    sequence = redis.call('HINCRBY', key('meta'), 'lifo', -1)
+  else
+    sequence = redis.call('HINCRBY', key('meta'), 'sequence', 1)
+  end
   local meta = int(priority) .. ';' .. int(sequence) .. ';' .. int(now) .. ';' .. options
   local fields = { 'data', data, 'meta', meta }
   if trace ~= '' then
@@ -300,10 +319,10 @@ local function createJob(id, data, options, priority, trace, dedup)
 end
 
 -- Stores a new job and puts it in line. The caller has checked that the id is free, and wakes the workers.
-local function storeJob(id, data, options, priority, delay, trace, dedup)
+local function storeJob(id, data, options, priority, due, trace, dedup)
   local score = createJob(id, data, options, priority, trace, dedup)
-  if delay > 0 then
-    enqueue(id, delay)
+  if due ~= 0 then
+    enqueue(id, due)
   else
     redis.call('ZADD', key('ready'), score, id)
     emit('added', id, nil)
@@ -385,17 +404,17 @@ local function waitForChildren(id)
   emit('waiting-children', id, nil)
 end
 
--- Calls f(parentId, place) with the keys of the job's parent, if the parent is there and has the job in the given
--- state. The caller may have deleted the job since it read link: parentQueue, parentId and childPosition.
-local function withParent(id, link, state, f)
+-- Calls f(parentId, place, queue, state) with the keys of the job's parent, if the parent is there and has recorded the
+-- job as pending, or as ended. The caller may have deleted the job since it read link: parentQueue, parentId and childPosition.
+local function withParent(id, link, isPending, f)
   if not link[1] then
     return
   end
   local _, queue = splitPrefix()
   within(link[1], function()
     local entry = redis.call('HMGET', childrenKey(link[2]), 'q:' .. link[3], 'j:' .. link[3], 's:' .. link[3])
-    if entry[1] == queue and entry[2] == id and entry[3] == state then
-      f(link[2], link[3], queue)
+    if entry[1] == queue and entry[2] == id and (entry[3] == 'pending') == isPending then
+      f(link[2], link[3], queue, entry[3])
     end
   end)
 end
@@ -423,7 +442,7 @@ local endJob
 
 -- Records how a child ended with its parent, and fails the parent or puts it in line if that decides it.
 local function settleParent(id, link, state, value, err)
-  withParent(id, link, 'pending', function(parentId, place, queue)
+  withParent(id, link, true, function(parentId, place, queue)
     local children = childrenKey(parentId)
     redis.call('HSET', children, 's:' .. place, state, 'v:' .. place, value)
     if err then
@@ -445,32 +464,9 @@ local function settleParent(id, link, state, value, err)
     elseif pending == 0 then
       redis.call('ZREM', key('waiting-children'), parentId)
       -- Set without a delay as well: it is due from now, not from when it was dispatched.
-      redis.call('HSET', jobKey(parentId), 'processAt', int(now + tonumber(parent[2])))
+      redis.call('HSET', jobKey(parentId), 'processAt', int(now + delayFrom(tonumber(parent[2]))))
       enqueue(parentId, tonumber(parent[2]))
       wake()
-    end
-  end)
-end
-
--- Takes a job out of the failed ones, as if it had never run.
-local function reopen(id)
-  redis.call('ZREM', key('failed'), id)
-  redis.call('HDEL', jobKey(id), 'made', 'stalls', 'finishedAt', 'cancel', 'error')
-end
-
--- Makes the parent of a failed job that is retried wait for it again.
-local function reopenWithParent(id)
-  withParent(id, parentOf(id), 'failed', function(parentId, place)
-    local children = childrenKey(parentId)
-    redis.call('HSET', children, 's:' .. place, 'pending')
-    redis.call('HDEL', children, 'v:' .. place, 'e:' .. place)
-    redis.call('HINCRBY', children, 'pending', 1)
-    if redis.call('HGET', children, 'p:' .. place) == 'fail'
-      and redis.call('HINCRBY', children, 'failed', -1) == 0
-      and redis.call('HGET', jobKey(parentId), 'state') == 'failed' then
-      reopen(parentId)
-      waitForChildren(parentId)
-      reopenWithParent(parentId)
     end
   end)
 end
@@ -536,24 +532,10 @@ local function cancelIfAsked(id)
 end
 `;
 
-/**
- * `addJobs(first, last)` adds the jobs in ARGV[first..last], ten values each: id, data, options, priority, delayMs,
- * traceContext (or empty), then the deduplication: key (or empty), mode, ttlMs, whether to extend (1 or 0). It returns
- * two values per job: the id of the job that stands for it, and 1 if that is no job of its own, or 0. It wakes idle
- * workers for a new or changed job: a delayed one too, because they may be blocked past its due time.
- */
-const ADD_JOBS = `
--- Puts a dispatch in the place of a job that has not started. Its id, age and place in line stay.
-local function replaceJob(id, data, options, priority, delay, trace)
-  local old = redis.call('HGET', jobKey(id), 'meta')
-  local meta = int(priority) .. string.match(old, '^%d+(;%d+;%d+;)') .. options
-  unindexJob(id, old)
-  indexJob(id, meta)
-  redis.call('HSET', jobKey(id), 'data', data, 'meta', meta)
-  redis.call('HDEL', jobKey(id), 'trace', 'processAt')
-  if trace ~= '' then
-    redis.call('HSET', jobKey(id), 'trace', trace)
-  end
+/** `placeDue(id, due)` puts a waiting or delayed job in line for when it is due, and returns the delay that comes to. */
+export const PLACE_DUE = `
+local function placeDue(id, due)
+  local delay = delayFrom(due)
   redis.call('ZREM', key('ready'), id)
   redis.call('ZREM', key('delayed'), id)
   if delay > 0 then
@@ -561,8 +543,72 @@ local function replaceJob(id, data, options, priority, delay, trace)
     redis.call('HSET', jobKey(id), 'state', 'delayed', 'processAt', processAt)
     redis.call('ZADD', key('delayed'), processAt, id)
   else
+    -- One that never had a delay is due since it was dispatched.
+    if redis.call('HEXISTS', jobKey(id), 'processAt') == 1 then
+      redis.call('HSET', jobKey(id), 'processAt', int(now))
+    end
     toReady(id)
   end
+  return delay
+end
+`;
+
+/**
+ * `treeOf(id)` returns a job and the ones below it in its flow as { queue, id } pairs, each after its parent. Read it before
+ * anything changes: ending a job may delete it, and what it knows of its children.
+ */
+export const TREE = `
+local function treeOf(id)
+  local _, own = splitPrefix()
+  local jobs = { { own, id } }
+  local at = 1
+  while jobs[at] do
+    local queue, parentId = jobs[at][1], jobs[at][2]
+    local children = {}
+    within(queue, function()
+      local record = childrenKey(parentId)
+      for place = 0, tonumber(redis.call('HGET', record, 'count') or '0') - 1 do
+        children[#children + 1] = redis.call('HMGET', record, 'q:' .. place, 'j:' .. place)
+      end
+    end)
+    for _, child in ipairs(children) do
+      within(child[1], function()
+        -- The child may be gone, and its id in use again.
+        local link = parentOf(child[2])
+        if link[1] == queue and link[2] == parentId then
+          jobs[#jobs + 1] = child
+        end
+      end)
+    end
+    at = at + 1
+  end
+  return jobs
+end
+`;
+
+/**
+ * `addJobs(first, last)` adds the jobs in ARGV[first..last], ten values each: id, data, options, `priorityCode`,
+ * `dueCode`, traceContext (or empty), then the deduplication: key (or empty), mode, ttlMs, whether to extend (1 or 0). It returns
+ * two values per job: the id of the job that stands for it, and 1 if that is no job of its own, or 0. It wakes idle
+ * workers for a new or changed job: a delayed one too, because they may be blocked past its due time.
+ */
+const ADD_JOBS = `${PLACE_DUE}
+-- Puts a dispatch in the place of a job that has not started, but for when it is due. Its id, age and place in line stay.
+local function replaceJob(id, data, options, priority, trace)
+  if priority < 0 then
+    priority = -1 - priority
+  end
+  local old = redis.call('HGET', jobKey(id), 'meta')
+  local meta = int(priority) .. string.match(old, '^%d+(;%-?%d+;%d+;)') .. options
+  unindexJob(id, old)
+  indexJob(id, meta)
+  redis.call('HSET', jobKey(id), 'data', data, 'meta', meta)
+  if trace ~= '' then
+    redis.call('HSET', jobKey(id), 'trace', trace)
+  else
+    redis.call('HDEL', jobKey(id), 'trace')
+  end
+  redis.call('HDEL', jobKey(id), 'processAt')
 end
 
 -- What a dispatch comes to while holder has its key: the id that stands for it and whether that is a duplicate, or
@@ -580,7 +626,10 @@ local function absorb(holder, id, data, options, priority, delay, trace, dedup, 
     return nil
   end
   if not job[2] then
-    replaceJob(holder, data, options, priority, delay, trace)
+    if not isExtended then
+      replaceJob(holder, data, options, priority, trace)
+    end
+    placeDue(holder, delay)
     wake()
     return holder, 1
   end
@@ -588,6 +637,10 @@ local function absorb(holder, id, data, options, priority, delay, trace, dedup, 
   local nextId = redis.call('HGET', dedupKey(dedup), 'nextId')
   if mode == 'debounce' and not nextId then
     return nil
+  end
+  if nextId and isExtended then
+    redis.call('HSET', dedupKey(dedup), 'nextDelay', int(delay))
+    return nextId, 1
   end
   redis.call('HSET', dedupKey(dedup), 'mode', 'keep-last', 'nextId', nextId or id, 'nextData', data, 'nextOptions', options,
     'nextPriority', int(priority), 'nextDelay', int(delay), 'nextTrace', trace)
@@ -646,8 +699,8 @@ return addJobs(2, #ARGV)
 }).withReturnType<ReadonlyArray<string | number>>();
 
 /**
- * ARGV: prefix, then twelve values per job, parents before their children: queue, id, data, options, priority,
- * delayMs, traceContext (or empty), the number of children, then the parent's queue and id, the job's place among its
+ * ARGV: prefix, then twelve values per job, parents before their children: queue, id, data, options, `priorityCode`,
+ * `dueCode`, traceContext (or empty), the number of children, then the parent's queue and id, the job's place among its
  * siblings and its failure policy, all empty for the root. Returns 0, or the number (from 1) of the first job whose id
  * exists, in which case nothing is added.
  */
@@ -1206,32 +1259,6 @@ end
 `,
 });
 
-/** ARGV: prefix, id. Returns 'removed', 'not-found' or 'active'. */
-export const remove = Redis.script((prefix: string, id: string) => [prefix, id], {
-  numberOfKeys: 0,
-  lua: `${PRELUDE}
-local id = ARGV[2]
-if redis.call('EXISTS', jobKey(id)) == 0 then
-  return 'not-found'
-end
-if redis.call('HGET', jobKey(id), 'state') == 'active' then
-  return 'active'
-end
-redis.call('ZREM', key('ready'), id)
-redis.call('ZREM', key('delayed'), id)
-redis.call('ZREM', key('completed'), id)
-redis.call('ZREM', key('failed'), id)
-redis.call('ZREM', key('waiting-children'), id)
-redis.call('ZREM', key('cancelled'), id)
-settleKey(id, redis.call('HGET', jobKey(id), 'dedup'), true)
-local link = parentOf(id)
-deleteJob(id)
-emit('removed', id, nil)
-settleParent(id, link, 'failed', '${REMOVED_REASON}')
-return 'removed'
-`,
-}).withReturnType<string>();
-
 /** ARGV: prefix, deduplication key. Returns the id of the job that holds it, or nil. */
 export const getDeduplicationJob = Redis.script((prefix: string, id: string) => [prefix, id], {
   numberOfKeys: 0,
@@ -1248,34 +1275,6 @@ if not holderOf(ARGV[2]) then
   return 0
 end
 addNext(ARGV[2], true)
-return 1
-`,
-}).withReturnType<number>();
-
-/**
- * ARGV: prefix, id. Moves a failed job back to waiting. Returns 1, or 0 when the job is not failed, or failed because
- * of a child.
- */
-export const retryJob = Redis.script((prefix: string, id: string) => [prefix, id], {
-  numberOfKeys: 0,
-  lua: `${PRELUDE}
-local id = ARGV[2]
-if redis.call('HGET', jobKey(id), 'state') ~= 'failed' then
-  return 0
-end
-local children = redis.call('HMGET', childrenKey(id), 'pending', 'failed')
-if children[2] and children[2] ~= '0' then
-  return 0
-end
-reopen(id)
-if children[1] and children[1] ~= '0' then
-  waitForChildren(id)
-else
-  toReady(id)
-  emit('added', id, nil)
-  wake()
-end
-reopenWithParent(id)
 return 1
 `,
 }).withReturnType<number>();

@@ -39,6 +39,14 @@ export * as JobMetric from './job/job.metric.ts';
 export * as MemoryBackend from './backend/memory.backend.ts';
 export type { CancelOptions, CancelResult } from './backend/contract/cancel.type.ts';
 export type { StoredLimits } from './backend/contract/limits.type.ts';
+export type {
+  CleanableState,
+  EditResult,
+  FinishedState,
+  PromoteResult,
+  RemoveResult,
+  RetryResult,
+} from './backend/contract/control.type.ts';
 export type { PriorityCount, RecordSearch, RecordSearchPage } from './backend/contract/search.type.ts';
 export { LockLostError, QueueBackend, QueueBackendError } from './backend/queue-backend.service.ts';
 export type {
@@ -53,7 +61,6 @@ export type {
   NewFlowChild,
   NewJob,
   QueueBackendShape,
-  RemoveResult,
   StalledResult,
   StateGroup,
   StateGroupPage,

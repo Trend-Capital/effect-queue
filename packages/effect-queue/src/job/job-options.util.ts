@@ -1,4 +1,4 @@
-import { Duration, Formatter, Option } from 'effect';
+import { DateTime, Duration, Formatter, Option } from 'effect';
 import { invalidJobId } from './job-id.util.ts';
 import type {
   Backoff,
@@ -59,6 +59,9 @@ export function invalidDeduplication(deduplication: Deduplication): string | und
       return `deduplication.ttl must be a finite duration of at least 1ms, got ${Formatter.format(deduplication.ttl)}`;
     }
   }
+  if (deduplication.mode === 'debounce' && !['first', 'last', undefined].includes(deduplication.payload)) {
+    return `deduplication.payload must be 'first' or 'last', got ${Formatter.format(deduplication.payload)}`;
+  }
   return undefined;
 }
 
@@ -101,7 +104,13 @@ export function toMillis(input: Duration.Input): number | undefined {
   return Option.isSome(millis) && isMillis(millis.value) ? Math.ceil(millis.value) : undefined;
 }
 
-function isCount(value: number): boolean {
+/** Epoch milliseconds, or undefined when `at` is not a valid date. */
+export function toEpochMillis(at: Date | DateTime.DateTime): number | undefined {
+  const millis = at instanceof Date ? at.getTime() : DateTime.isDateTime(at) ? DateTime.toEpochMillis(at) : NaN;
+  return Number.isFinite(millis) ? millis : undefined;
+}
+
+export function isCount(value: number): boolean {
   return Number.isSafeInteger(value) && value >= 0;
 }
 

@@ -678,7 +678,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
 
         isFixed = true;
         yield* queue.pause();
-        expect(yield* queue.retryJob(id)).toBe(true);
+        expect(yield* queue.retryJob(id)).toBe('retried');
         yield* Effect.sleep('250 millis');
         const requeued = Option.getOrThrow(yield* queue.getJob(id));
         expect(requeued.state).toBe(JobState.WAITING);
@@ -691,7 +691,6 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         expect(job.attemptsMade).toBe(1);
         expect(log.runs(id)).toBe(3);
         expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, completed: 1 });
-        expect(yield* queue.retryJob(id)).toBe(false);
       }),
     );
   });

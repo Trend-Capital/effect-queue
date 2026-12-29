@@ -373,11 +373,11 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           yield* fail(child, 'a');
           yield* fail(child, 'b');
           // The failure is the child's, so that is what to retry.
-          expect(yield* parent.retryJob('middle')).toBe(false);
-          expect(yield* parent.retryJob('root')).toBe(false);
-          expect(yield* child.retryJob('a')).toBe(true);
+          expect(yield* parent.retryJob('middle')).toBe('failed-by-child');
+          expect(yield* parent.retryJob('root')).toBe('failed-by-child');
+          expect(yield* child.retryJob('a')).toBe('retried');
           expect(yield* stateOf(parent, 'middle')).toBe('failed');
-          expect(yield* child.retryJob('b')).toBe(true);
+          expect(yield* child.retryJob('b')).toBe('retried');
           expect(yield* parent.getCounts()).toEqual({ ...NO_JOBS, 'waiting-children': 2 });
           expect(Option.getOrThrow(yield* parent.getJob('middle')).finishedAt).toBeUndefined();
           expect((yield* JobFlow.getChildren(parent, 'middle', child)).map((entry) => entry.state)).toEqual([
@@ -400,13 +400,13 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           yield* fail(child, 'a');
           yield* claimAll(parent);
           yield* fail(parent, 'p');
-          expect(yield* parent.retryJob('p')).toBe(true);
+          expect(yield* parent.retryJob('p')).toBe('retried');
           expect(yield* claimAll(parent)).toEqual(['p']);
           yield* fail(parent, 'p');
 
-          expect(yield* child.retryJob('a')).toBe(true);
+          expect(yield* child.retryJob('a')).toBe('retried');
           expect(yield* stateOf(parent, 'p')).toBe('failed');
-          expect(yield* parent.retryJob('p')).toBe(true);
+          expect(yield* parent.retryJob('p')).toBe('retried');
           expect(yield* stateOf(parent, 'p')).toBe('waiting-children');
           yield* claimAll(child);
           yield* complete(child, 'a');
@@ -437,7 +437,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(yield* stateOf(parent, 'p')).toBe('waiting-children');
           yield* fail(child, 'b');
           expect(yield* child.remove('b')).toBe('removed');
-          expect(yield* parent.retryJob('p')).toBe(false);
+          expect(yield* parent.retryJob('p')).toBe('failed-by-child');
         }));
 
       test('a waiting parent leaves its children to run, and fails its own parent', (parent, child) =>
@@ -528,6 +528,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             ),
             (pages) => pages.flat().flatMap(({ jobs }) => jobs.map((job) => job.id)),
           );
+          const retried = new Set<string>();
           const step = Effect.gen(function* () {
             const queue = pick(queues);
             const token = crypto.randomUUID();
@@ -540,8 +541,16 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
               yield* Effect.catchTag(settled, 'LockLostError', () => Effect.void);
             }
             yield* backend.recoverStalled(pick(queues).name, { maxStalledCount: pick([0, 3]), intervalMs: 1 });
-            yield* pick(queues).retryJob(pick(ids));
+            const id = pick(ids);
+            if ((yield* pick(queues).retryJob(id)) === 'retried') {
+              retried.add(id);
+            }
             yield* Math.random() < 0.1 ? pick(queues).remove(pick(ids)) : Effect.void;
+            yield* Math.random() < 0.02 ? pick(queues).remove(pick(ids), { children: true }) : Effect.void;
+            yield* Math.random() < 0.05 ? pick(queues).retryJobs({ state: JobState.FAILED, limit: 5 }) : Effect.void;
+            yield* Math.random() < 0.02
+              ? pick(queues).clean({ state: JobState.COMPLETED, olderThan: 0, limit: 3 })
+              : Effect.void;
           });
           yield* Effect.repeat(step, { times: 40 }).pipe(Effect.replicateEffect(8, { concurrency: 8, discard: true }));
 
@@ -554,22 +563,28 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
                   const found = yield* backend.getJob(record.queue, record.id);
                   const childState = Option.match(found, { onNone: () => 'gone', onSome: (it) => String(it.state) });
                   const isFinished = ['completed', 'failed'].includes(childState);
+                  // A parent keeps the result it was put in line with when that child is retried.
+                  const isKept = record.state === 'completed' && retried.has(record.id);
                   const isRight =
                     childState === 'gone'
                       ? record.state !== 'pending'
-                      : record.state === (isFinished ? childState : 'pending');
+                      : isKept || record.state === (isFinished ? childState : 'pending');
                   if (!isRight) {
                     disagreements.push(`${job.id}: ${record.id} is ${childState}, recorded as ${record.state}`);
                   }
                 }
                 const isFailedByChild = records.some((it) => it.state === 'failed' && it.onFailure === 'fail');
+                // Only a child that is retried after its parent completed can fail under a completed parent.
+                const isDoneWithout =
+                  state === JobState.COMPLETED &&
+                  records.every((it) => it.state !== 'failed' || it.onFailure === 'ignore' || retried.has(it.id));
                 const hasPending = records.some((it) => it.state === 'pending');
                 // A parent that was put in line stays there when a child whose failure it ignores is retried.
                 const isRight =
                   state === JobState.WAITING_CHILDREN
                     ? hasPending && !isFailedByChild
                     : isFailedByChild
-                      ? state === JobState.FAILED
+                      ? state === JobState.FAILED || isDoneWithout
                       : !hasPending || records.some((it) => it.onFailure === 'ignore') || job.attemptsStarted > 0;
                 if (!isRight) {
                   disagreements.push(`${job.id} is ${state} with ${records.map((it) => it.state).join(', ')}`);

@@ -1,19 +1,20 @@
-import { Clock, Data, Effect, Formatter, Option, Schema, Stream } from 'effect';
+import { Clock, Effect, Formatter, Option, Schema, Stream } from 'effect';
+import type { EditResult } from '../backend/contract/control.type.ts';
 import { QueueBackend } from '../backend/queue-backend.service.ts';
-import type {
-  AddResult,
-  NewDeduplication,
-  NewJob,
-  QueueBackendError,
-  RemoveResult,
-} from '../backend/queue-backend.service.ts';
+import type { AddResult, NewDeduplication, NewJob, QueueBackendError } from '../backend/queue-backend.service.ts';
 import type { InvalidSearchError } from '../backend/search.util.ts';
 import { bytesOver, idOfKey, invalidJobTraits, keyOfType } from '../job/job-definition.util.ts';
 import type { JobTraits, MetadataOf } from '../job/job-definition.util.ts';
 import { generateJobId, invalidJobId } from '../job/job-id.util.ts';
 import { invalidFields, invalidMetadata, invalidMetadataValue, mergeMetadata } from '../job/job-metadata.util.ts';
 import { count } from '../job/job-metric.util.ts';
-import { invalidDeduplication, invalidJobOptions, toMillis, toStoredOptions } from '../job/job-options.util.ts';
+import {
+  invalidDeduplication,
+  invalidJobOptions,
+  toEpochMillis,
+  toMillis,
+  toStoredOptions,
+} from '../job/job-options.util.ts';
 import { invalidPriority } from '../job/job-priority.util.ts';
 import { invalidJobTypeDefaults, withDefaults } from '../job/job-type.definition.ts';
 import type { Any as AnyJobType, JobTypeDefaults } from '../job/job-type.definition.ts';
@@ -35,6 +36,9 @@ import type {
 import { currentTraceContext } from '../job/trace-context.util.ts';
 import { cancelMethods } from './cancel.queue.ts';
 import type { CancelMethods } from './cancel.queue.ts';
+import { controlMethods } from './control.queue.ts';
+import type { ControlMethods } from './control.queue.ts';
+import { InvalidJobOptionsError } from './invalid-job-options.error.ts';
 import { limitMethods } from './limits.queue.ts';
 import type { LimitMethods } from './limits.queue.ts';
 import { invalidQueueName } from './queue-name.util.ts';
@@ -42,13 +46,10 @@ import { searchMethods, searchRecords } from './search.queue.ts';
 import type { JobSearch, JobSearchPage, SearchMethods, UncheckedSearch } from './search.queue.ts';
 
 export { InvalidSearchError } from '../backend/search.util.ts';
+export { InvalidJobOptionsError } from './invalid-job-options.error.ts';
 export { MAX_PRIORITY } from '../job/job-priority.util.ts';
 export { DEFAULT_JOB_OPTIONS } from '../job/job.type.ts';
 export { InvalidLimitsError } from './limits.queue.ts';
-
-export class InvalidJobOptionsError extends Data.TaggedError('InvalidJobOptionsError')<{
-  readonly message: string;
-}> {}
 
 export type DispatchItem<Payload> = {
   readonly payload: Payload;
@@ -70,7 +71,7 @@ export type JobPageOptions = {
 };
 
 /** What a queue and a group both get from the slices of the store. */
-type SharedMethods = CancelMethods & LimitMethods & SearchMethods;
+type SharedMethods = CancelMethods & ControlMethods & LimitMethods & SearchMethods;
 
 /**
  * A typed queue. It holds no state: every method reads or writes through the `QueueBackend` in context, so the same
@@ -160,8 +161,18 @@ export type JobQueue<
   readonly pause: () => Effect.Effect<void, QueueBackendError, QueueBackend>;
   readonly resume: () => Effect.Effect<void, QueueBackendError, QueueBackend>;
   readonly isPaused: () => Effect.Effect<boolean, QueueBackendError, QueueBackend>;
-  /** Removes a job that is not active, and frees its deduplication key. */
-  readonly remove: (id: string) => Effect.Effect<RemoveResult, QueueBackendError, QueueBackend>;
+  /**
+   * Replaces the payload of a job that is not running. That of a finished job is replaced too, for `retryJob`. `'changed'`
+   * means that its next run gets the new one, also if a worker is about to claim it. The job's id and metadata stay.
+   */
+  readonly updatePayload: (
+    id: string,
+    payload: P['Type'],
+  ) => Effect.Effect<
+    Exclude<EditResult, 'finished'>,
+    QueueBackendError | InvalidJobOptionsError | Schema.SchemaError,
+    QueueBackend | P['EncodingServices']
+  >;
   /** The id of the job that holds a deduplication key. */
   readonly getDeduplicationJob: (id: string) => Effect.Effect<Option.Option<string>, QueueBackendError, QueueBackend>;
   /**
@@ -169,11 +180,6 @@ export type JobQueue<
    * waiting for the running job is added at once.
    */
   readonly releaseDeduplication: (id: string) => Effect.Effect<boolean, QueueBackendError, QueueBackend>;
-  /**
-   * Moves a failed job back to waiting with its attempts reset. If its failure failed its parent in a flow, the parent
-   * waits for it again. A parent that failed because of a child returns false: retry the child.
-   */
-  readonly retryJob: (id: string) => Effect.Effect<boolean, QueueBackendError, QueueBackend>;
   readonly events: (options?: {
     readonly after?: string | undefined;
   }) => Stream.Stream<QueueEvent, QueueBackendError, QueueBackend>;
@@ -321,18 +327,25 @@ function make<
         );
   };
 
+  /** The payload as it is stored, if it is not too large. */
+  const toData = (payload: P['Type']) =>
+    Effect.flatMap(encodePayload(payload), (data) => {
+      const maxBytes = maxBytesOf(payload);
+      const bytes = bytesOver(data, maxBytes);
+      return bytes === undefined
+        ? Effect.succeed(data)
+        : Effect.fail(
+            new InvalidJobOptionsError({
+              message: `the payload takes ${bytes} bytes, and maxPayloadBytes is ${maxBytes}`,
+            }),
+          );
+    });
+
   const toNewJob = (item: DispatchItem<P['Type']>, now: number, traceContext: string | undefined) =>
     Effect.gen(function* () {
       const options = item.options ?? {};
       const resolved = yield* resolveOptions(defaults, options);
-      const data = yield* encodePayload(item.payload);
-      const maxBytes = maxBytesOf(item.payload);
-      const bytes = bytesOver(data, maxBytes);
-      if (bytes !== undefined) {
-        return yield* new InvalidJobOptionsError({
-          message: `the payload takes ${bytes} bytes, and maxPayloadBytes is ${maxBytes}`,
-        });
-      }
+      const data = yield* toData(item.payload);
       const job = {
         ...resolved,
         id: options.jobId ?? (yield* makeId(item.payload, now)),
@@ -439,20 +452,21 @@ function make<
     pause: () => withBackend((backend) => backend.pause(name)),
     resume: () => withBackend((backend) => backend.resume(name)),
     isPaused: () => withBackend((backend) => backend.isPaused(name)),
-    remove: (id) => withBackend((backend) => backend.remove(name, id)),
+    updatePayload: (id, payload) =>
+      Effect.flatMap(toData(payload), (data) => withBackend((backend) => backend.updatePayload(name, id, data))),
     getDeduplicationJob: (id) =>
       Effect.map(
         withBackend((backend) => backend.getDeduplicationJob(name, id)),
         Option.fromUndefinedOr,
       ),
     releaseDeduplication: (id) => withBackend((backend) => backend.releaseDeduplication(name, id)),
-    retryJob: (id) => withBackend((backend) => backend.retryJob(name, id)),
     events: (options) =>
       Stream.unwrap(Effect.map(Effect.service(QueueBackend), (backend) => backend.events(name, options))),
     obliterate: () => withBackend((backend) => backend.obliterate(name)),
     ...cancelMethods(name),
     ...limitMethods(name),
     ...searchMethods(name),
+    ...controlMethods(name),
     encodePayload,
     decodePayload,
     encodeResult,
@@ -522,8 +536,6 @@ export type JobQueueGroup<T extends AnyJobType, Field extends string = never, Na
   | 'pause'
   | 'resume'
   | 'isPaused'
-  | 'remove'
-  | 'retryJob'
   | 'getDeduplicationJob'
   | 'releaseDeduplication'
   | 'events'
@@ -556,6 +568,17 @@ export type JobQueueGroup<T extends AnyJobType, Field extends string = never, Na
 
     /** `dispatch` and `dispatchMany` for one job type, for `JobScheduler` or anything else that needs only that type. */
     readonly producer: <U extends T>(type: U) => JobProducer<U['payload'], U['result'], U['error']>;
+
+    /** `JobQueue.updatePayload`. The job is one of `type` from then on, but `search` finds it by the type it had. */
+    readonly updatePayload: <U extends T>(
+      type: U,
+      id: string,
+      payload: U['payload']['Type'],
+    ) => Effect.Effect<
+      Exclude<EditResult, 'finished'>,
+      QueueBackendError | InvalidJobOptionsError | Schema.SchemaError,
+      QueueBackend | U['payload']['EncodingServices']
+    >;
 
     readonly getJob: (
       id: string,
@@ -700,7 +723,7 @@ export function group<
       ),
   });
 
-  const { name, getCounts, isPaused, pause, resume, remove, retryJob, events, obliterate } = queue;
+  const { name, getCounts, isPaused, pause, resume, events, obliterate } = queue;
   const { getDeduplicationJob, releaseDeduplication } = queue;
   return {
     name,
@@ -708,8 +731,6 @@ export function group<
     isPaused,
     pause,
     resume,
-    remove,
-    retryJob,
     getDeduplicationJob,
     releaseDeduplication,
     events,
@@ -717,11 +738,14 @@ export function group<
     ...cancelMethods(name),
     ...limitMethods(name),
     ...searchMethods(name),
+    ...controlMethods(name),
     jobs: config.jobs,
     queue,
     producer,
     dispatch: (type, payload, options) => producer(type).dispatch(payload, options),
     dispatchMany: (items) => queue.dispatchMany(items.map(toItem)),
+    updatePayload: (type, id, payload) =>
+      queue.updatePayload(id, { name: type.name, payload } as GroupPayload<AnyJobType> as GroupPayload<T>),
     getJob: (id) => Effect.map(queue.getJob(id), Option.map(toGroupJob)),
     getJobs: (state, page) =>
       Effect.map(queue.getJobs(state, page), ({ jobs, unreadable }) => ({ jobs: jobs.map(toGroupJob), unreadable })),
@@ -756,6 +780,18 @@ function resolveOptions(
   if (delayMs === undefined) {
     return invalid(`delay must be a valid, finite, non-negative duration, got ${Formatter.format(options.delay)}`);
   }
+  const atMs = options.at === undefined ? undefined : toEpochMillis(options.at);
+  if (options.at !== undefined && (atMs === undefined || options.delay !== undefined)) {
+    return invalid(
+      atMs === undefined
+        ? `at must be a valid date, got ${Formatter.format(options.at)}`
+        : 'give delay or at, not both',
+    );
+  }
+  const { order = 'fifo' } = options;
+  if (order !== 'fifo' && order !== 'lifo') {
+    return invalid(`order must be 'fifo' or 'lifo', got ${Formatter.format(order)}`);
+  }
   const invalidId = options.jobId === undefined ? undefined : invalidJobId(options.jobId);
   if (invalidId !== undefined) {
     return invalid(invalidId);
@@ -765,22 +801,24 @@ function resolveOptions(
   if (reason !== undefined) {
     return invalid(reason);
   }
+  const placed = { priority, delayMs, atMs, isLifo: order === 'lifo', options: stored };
   const { deduplication } = options;
   if (deduplication === undefined) {
-    return Effect.succeed({ priority, delayMs, options: stored });
+    return Effect.succeed(placed);
   }
   const badDeduplication = invalidDeduplication(deduplication);
   if (badDeduplication !== undefined) {
     return invalid(badDeduplication);
   }
-  return Effect.succeed({ priority, delayMs, options: stored, deduplication: resolveDeduplication(deduplication) });
+  return Effect.succeed({ ...placed, deduplication: resolveDeduplication(deduplication) });
 }
 
 function resolveDeduplication(deduplication: Deduplication): NewDeduplication {
   const { id, mode = 'until-finished' } = deduplication;
-  return deduplication.mode === 'throttle'
-    ? { id, mode, ttlMs: toMillis(deduplication.ttl), isExtended: deduplication.extend }
-    : { id, mode };
+  if (deduplication.mode === 'throttle') {
+    return { id, mode, ttlMs: toMillis(deduplication.ttl), isExtended: deduplication.extend };
+  }
+  return deduplication.mode === 'debounce' ? { id, mode, isExtended: deduplication.payload === 'first' } : { id, mode };
 }
 
 function safeParse(data: string): unknown {

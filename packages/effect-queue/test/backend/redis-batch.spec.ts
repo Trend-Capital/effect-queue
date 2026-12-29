@@ -1,25 +1,19 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Cause, Effect, Exit, Fiber, Layer, Option, Schema } from 'effect';
+import { Cause, Effect, Exit, Fiber, Option, Schema } from 'effect';
 import type { Scope } from 'effect';
 import { Redis } from 'effect/persistence';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import type { NewJob } from '../../src/backend/queue-backend.service.ts';
-import * as RedisBackend from '../../src/backend/redis.backend.ts';
 import { JobState } from '../../src/job/job.type.ts';
 import type { Retention } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { eventually, FAST } from '../support/job-test.util.ts';
-import { REDIS_CLIENTS } from '../support/redis.util.ts';
+import { probedBackend, REDIS_CLIENTS } from '../support/redis.util.ts';
+import type { Probe } from '../support/redis.util.ts';
 
 const LOCK_MS = 30_000;
-
-/** Counts the scripts a backend runs, and can hold one up or fail it. */
-type Probe = {
-  scripts: number;
-  before: Effect.Effect<void, Redis.RedisError>;
-};
 
 function newJob(id: string): NewJob {
   return {
@@ -29,24 +23,6 @@ function newJob(id: string): NewJob {
     priority: 0,
     delayMs: 0,
   };
-}
-
-function probedBackend(client: Layer.Layer<Redis.Redis, unknown>, probe: Probe) {
-  const probed = Layer.effect(
-    Redis.Redis,
-    Effect.map(Effect.service(Redis.Redis), (redis) => ({
-      ...redis,
-      eval: ((script: Parameters<typeof redis.eval>[0]) => {
-        const run = redis.eval(script);
-        return (...args: Parameters<typeof run>) =>
-          Effect.suspend(() => {
-            probe.scripts++;
-            return Effect.andThen(probe.before, run(...args));
-          });
-      }) as typeof redis.eval,
-    })),
-  );
-  return RedisBackend.layer().pipe(Layer.provide(probed), Layer.provide(client));
 }
 
 for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {

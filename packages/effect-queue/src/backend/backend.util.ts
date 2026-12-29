@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 import type { ChildFailurePolicy } from '../job/job.type.ts';
 import type { NewFlow, NewJob } from './queue-backend.service.ts';
 
@@ -16,6 +17,38 @@ export function childFailedReason(queue: string, id: string, reason: string): st
 /** Why a child that was cancelled counts as failed. The Redis scripts build the same text. */
 export function cancelledReason(reason: string | undefined): string {
   return reason === undefined ? 'cancelled' : `cancelled: ${reason}`;
+}
+
+/**
+ * When a job is due, as one number: its delay in milliseconds, or below zero the point in time, in epoch milliseconds.
+ * The store makes a delay of that with its own clock, once the delay starts. So both take the same room.
+ */
+export function dueCode({ atMs, delayMs }: Pick<NewJob, 'atMs' | 'delayMs'>): number {
+  if (atMs !== undefined) {
+    return Number.isFinite(atMs) && atMs > 0 ? -Math.ceil(atMs) : 0;
+  }
+  return Number.isFinite(delayMs) ? Math.max(0, Math.ceil(delayMs)) : 0;
+}
+
+/** The delay from now on that a `dueCode` stands for. */
+export function delayFrom(code: number, now: number): number {
+  return code < 0 ? Math.max(0, -code - now) : code;
+}
+
+/** Runs one batch after another until one is the last. Returns the sum of what they did. */
+export function sumBatches<E>(
+  batch: (done: number) => Effect.Effect<{ readonly count: number; readonly isLast: boolean }, E>,
+): Effect.Effect<number, E> {
+  return Effect.gen(function* () {
+    let done = 0;
+    for (;;) {
+      const { count, isLast } = yield* batch(done);
+      done += count;
+      if (isLast) {
+        return done;
+      }
+    }
+  });
 }
 
 /** One job of a flow, with its place among the others. */

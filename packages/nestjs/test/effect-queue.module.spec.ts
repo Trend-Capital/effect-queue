@@ -340,6 +340,37 @@ for (const [backendName, backend] of Object.entries(BACKENDS)) {
       expect(await queue.cancelByDeduplication('lead-2')).toBe('not-found');
     });
 
+    it('changes, removes and retries jobs', async () => {
+      const work = makeWork();
+      const { queueOf } = await startApp({ backend, imports: [EffectQueueModule.forFeature([work])] });
+      const queue = queueOf(work);
+      const at = new Date(Date.now() + 3_600_000);
+      const { id } = await queue.dispatch(LeadProcess, { leadId: 1 }, { at });
+      expect((await queue.getJob(id))?.processAt).toBe(at.getTime());
+      expect(await queue.updatePayload(LeadProcess, id, { leadId: 2 })).toBe('changed');
+      expect(await queue.changePriority(id, 3)).toBe('changed');
+      expect(await queue.changeDelay(id, '1 minute')).toBe('changed');
+      expect(await queue.promote(id)).toBe('promoted');
+      expect(await queue.getJob(id)).toMatchObject({ state: 'waiting', payload: { leadId: 2 }, priority: 3 });
+      await expect(queue.changePriority(id, -1)).rejects.toThrow(/priority/);
+
+      await queue.cancel(id);
+      expect(await queue.retryJobs({ state: JobState.CANCELLED })).toBe(1);
+      await queue.cancel(id);
+      expect(await queue.retryJob(id)).toBe('retried');
+      expect(await queue.retryJob(id)).toBe('unfinished');
+      expect(await queue.drain()).toBe(1);
+
+      await queue.dispatch(ClickCheck, { clickId: 'a' }, { jobId: 'a', delay: '1 minute' });
+      await queue.dispatch(ClickCheck, { clickId: 'b' }, { jobId: 'b', order: 'lifo' });
+      expect(await queue.promoteAll()).toBe(1);
+      expect((await queue.getJobs(JobState.WAITING)).jobs.map((job) => job.id)).toEqual(['b', 'a']);
+      expect(await queue.remove('a', { children: true })).toBe('removed');
+      expect(await queue.removeMany(['a', 'b'])).toEqual(['not-found', 'removed']);
+      expect(await queue.clean({ state: JobState.WAITING, olderThan: 0 })).toBe(0);
+      expect(await queue.trimEvents(0)).toBeGreaterThan(0);
+    });
+
     it("streams the queue's events as an async iterable", async () => {
       const { queue } = await start();
       const seen: Array<string> = [];

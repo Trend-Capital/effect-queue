@@ -63,8 +63,9 @@ const { id, isDuplicate } = yield* EmailQueue.dispatch(
   { to: 'ada@example.com', subject: 'Welcome' },
   {
     jobId: 'welcome:ada', // optional; dispatching an existing id is a no-op
-    delay: '10 minutes',
+    delay: '10 minutes', // or `at`: a Date or DateTime
     priority: 0, // integer in [0, 2^21 - 1]; lower runs first
+    order: 'fifo', // or 'lifo': in front of the waiting jobs of its priority
     attempts: 3,
     backoff: { type: 'exponential', delay: 1_000, maxDelay: 60_000, jitter: 0.25 },
     removeOnComplete: { count: 1_000 },
@@ -77,6 +78,13 @@ const { id, isDuplicate } = yield* EmailQueue.dispatch(
 
 yield* EmailQueue.dispatchMany(users.map((user) => ({ payload: { to: user.email, subject: 'Hi' } }))); // atomic
 ```
+
+- `at` is a time of the store's clock. One that has passed means no delay.
+- A `lifo` job goes in front of every waiting job of its priority, so the one dispatched last runs first. That holds
+  within a `dispatchMany` too: the last `lifo` job of the batch runs first. A job keeps the place it was dispatched to
+  when it is delayed, retried or put back.
+- **Upgrade every process of the queue before you use `lifo` or `at`.** An earlier version cannot read a `lifo` job on
+  Redis, and does not wait for the time of a flow's parent or of a job that `keep-last` kept.
 
 ### One job per key
 
@@ -96,13 +104,13 @@ each job type has its own keys, and the id is `<type>/<key>`.
 
 It is not [deduplication](#deduplication):
 
-|                           | `idempotencyKey`                                             | `deduplication`                                  |
-| ------------------------- | ------------------------------------------------------------ | ------------------------------------------------ |
-| is for                    | one job per thing, however often it is asked for             | fewer jobs while one is already on its way       |
-| holds                     | as long as the job is stored, also once it has finished      | until the job finishes or starts, or for a `ttl` |
-| a dispatch meanwhile      | is dropped                                                   | is dropped, replaces the job, or runs after it   |
-| the job's id              | is the key                                                   | has nothing to do with the key                   |
-| to run it again on demand | `retryJob` if it failed, else `remove` it and dispatch again | dispatch again once the key is free              |
+|                           | `idempotencyKey`                                        | `deduplication`                                  |
+| ------------------------- | ------------------------------------------------------- | ------------------------------------------------ |
+| is for                    | one job per thing, however often it is asked for        | fewer jobs while one is already on its way       |
+| holds                     | as long as the job is stored, also once it has finished | until the job finishes or starts, or for a `ttl` |
+| a dispatch meanwhile      | is dropped                                              | is dropped, replaces the job, or runs after it   |
+| the job's id              | is the key                                              | has nothing to do with the key                   |
+| to run it again on demand | `retryJob`, or `remove` it and dispatch again           | dispatch again once the key is free              |
 
 So how long a key holds is up to `removeOnComplete`, `removeOnFail` and `removeOnCancel`: once the job has been deleted,
 the same payload makes a new job.
@@ -115,12 +123,12 @@ Give dispatches a key, and those that share it become one job while a job holds 
 yield* SyncQueue.dispatch({ userId }, { deduplication: { id: `sync-${userId}`, mode: 'keep-last' } });
 ```
 
-| `mode`                       | The key is held                            | A dispatch meanwhile                                                                           |
-| ---------------------------- | ------------------------------------------ | ---------------------------------------------------------------------------------------------- |
-| `until-finished` _(default)_ | until the job completes or fails for good  | is dropped                                                                                     |
-| `throttle`                   | for `ttl`, even if the job finishes before | is dropped; with `extend: true` it starts the `ttl` again                                      |
-| `debounce`                   | until the job starts                       | replaces the job's payload and options, restarts its `delay`                                   |
-| `keep-last`                  | until the job finishes                     | as `debounce` before the start; after it, the last one is kept and added when the job finishes |
+| `mode`                       | The key is held                            | A dispatch meanwhile                                                                            |
+| ---------------------------- | ------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| `until-finished` _(default)_ | until the job completes or fails for good  | is dropped                                                                                      |
+| `throttle`                   | for `ttl`, even if the job finishes before | is dropped; with `extend: true` it starts the `ttl` again                                       |
+| `debounce`                   | until the job starts                       | replaces the job's payload and options, restarts its `delay`; with `payload: 'first'` only that |
+| `keep-last`                  | until the job finishes                     | as `debounce` before the start; after it, the last one is kept and added when the job finishes  |
 
 - `dispatch` returns the id of the job that stands for the dispatch, and `isDuplicate: true` if it added none. The
   first dispatch that `keep-last` keeps for later gets the id of the job to come, with `isDuplicate: false`. That job
@@ -373,11 +381,14 @@ const handleReport = (job: JobContext<Report>) =>
   children carry on. With `onFailure: 'ignore'` the parent still runs, and finds the failure among its children. A child
   that is [cancelled](#cancel), or removed before it finished, counts as failed.
 - **To retry a flow, retry the child that failed** (`ExportQueue.retryJob(id)`): the parents that failed because of it wait
-  again. `retryJob` on such a parent returns false.
+  again. `retryJob` on such a parent answers `'failed-by-child'`.
+- A completed child can be retried too. A parent that still waits, or has finished, gets the new outcome in place of the
+  old one. A parent that is in line or runs keeps the result it was given.
 - The children's results are stored with the parent, so they are there even if the children themselves are deleted.
 - Dispatching a flow whose root id exists is a no-op with `isDuplicate: true`. If only a child's id exists, nothing is
   added and the dispatch fails with `InvalidJobOptionsError`.
-- Removing a parent does not remove its children. `cancel(id, { children: true })` stops a whole flow.
+- Removing a parent does not remove its children, unless you say `remove(id, { children: true })`. That removes nothing if
+  one of them is running. `cancel(id, { children: true })` stops a whole flow, running or not.
 
 A flow is a fixed tree. For steps that depend on earlier results, loops, timers or signals, use a [workflow](#workflows).
 
@@ -421,9 +432,7 @@ yield* EmailQueue.getJobs(JobState.FAILED, { offset: 0, limit: 50, order: 'asc' 
 yield* EmailQueue.search({ state: JobState.FAILED, createdAfter: yesterday }); // see "Metadata and search"
 yield* EmailQueue.getCounts(); // { waiting, delayed, active, completed, failed, cancelled, 'waiting-children' }
 yield* EmailQueue.getCountsByPriority(); // of the waiting jobs, the first to run first: [{ priority, count }]
-yield* EmailQueue.retryJob(id); // failed -> waiting, attempts reset
-yield* EmailQueue.remove(id); // any state but active
-yield* EmailQueue.cancel(id, { reason: 'unsubscribed' }); // any state: see below
+yield* EmailQueue.cancel(id, { reason: 'unsubscribed' }); // stops a job in any state: see below
 yield* EmailQueue.pause(); // and resume(), isPaused()
 yield* EmailQueue.setLimits({ concurrency: 50 }); // on all workers together: see below
 yield* EmailQueue.events().pipe(Stream.runForEach(Effect.log)); // added, active, progress, completed, failed, ...
@@ -441,6 +450,40 @@ yield* EmailQueue.events().pipe(Stream.runForEach(Effect.log)); // added, active
 - An `events()` stream that loses its connection logs the error, reconnects and resumes after the last event it
   delivered, so nothing is skipped or repeated. It fails only if the store cannot be reached when it starts, or for an
   `after` that is not an event id.
+
+### Change, retry and remove jobs
+
+| One job                      | Does                                                | Answers                                                 |
+| ---------------------------- | --------------------------------------------------- | ------------------------------------------------------- |
+| `promote(id)`                | puts a delayed job in line now                      | `promoted`, `not-delayed`, `not-found`                  |
+| `changeDelay(id, '1 hour')`  | makes a job due that long from now, or now with `0` | `changed`, `active`, `finished`, `not-found`            |
+| `changePriority(id, 5)`      | moves a job in line                                 | the same                                                |
+| `updatePayload(id, payload)` | replaces the payload, also of a finished job        | `changed`, `active`, `not-found`                        |
+| `retryJob(id)`               | runs a completed, failed or cancelled job again     | `retried`, `unfinished`, `failed-by-child`, `not-found` |
+| `remove(id, { children })`   | deletes a job, and frees its deduplication key      | `removed`, `active`, `not-found`                        |
+
+| Many jobs                            | Does                                                                                       |
+| ------------------------------------ | ------------------------------------------------------------------------------------------ |
+| `promoteAll()`                       | promotes every delayed job                                                                 |
+| `retryJobs({ state, limit })`        | retries the jobs in a final state, or the first `limit` of them to have ended              |
+| `removeMany(ids)`                    | as `remove`, with an answer for each id                                                    |
+| `drain({ delayed })`                 | removes every waiting job, and with `delayed: true` every delayed one                      |
+| `clean({ state, olderThan, limit })` | removes jobs that ended that long ago, or in a state that is not final, were dispatched so |
+| `trimEvents(count)`                  | deletes the events but the last `count`                                                    |
+
+- **A running job is not changed.** Its handler already has its payload. If a worker claims the job at the same moment, one
+  of the two comes first: the run has the new payload, or the answer is `active`. Use `cancel` to stop it.
+- A retried job starts over: no attempts, no result. Fix the payload of a failed job with `updatePayload`, then retry it.
+  On a group that is `updatePayload(type, id, payload)`. The job keeps its id, also one from an
+  `idempotencyKey`, and the metadata and type name that `search` finds it by.
+- The operations for many jobs return how many they changed. They go through the queue in short batches, so workers
+  and dispatches carry on, and they deal with the jobs that were there when they began, each of them once: a job that
+  fails again while `retryJobs` runs is not retried twice, and one that is dispatched while `drain` runs stays. If one is
+  interrupted, call it again for the rest.
+- `drain` also removes the parents that it puts in line by removing their children, and what `keep-last` had put aside for
+  the jobs it removes. It leaves running and finished jobs, and parents that wait for a child elsewhere.
+- `clean` deletes finished jobs as their retention would: without an event, and the key of a `throttle` is held to its end.
+  Every other removal emits `removed`.
 
 ### Cancel
 
@@ -560,7 +603,7 @@ const NightlyReport = JobScheduler.layer(ReportQueue, {
   cron: '0 3 * * *', // 5 fields, or 6 with seconds
   timeZone: 'Europe/Berlin', // optional; defaults to UTC
   payload: (firesAt) => ({ day: firesAt.toISOString().slice(0, 10) }), // or a fixed payload
-  options: { attempts: 5 }, // optional, any dispatch option except jobId, delay and deduplication
+  options: { attempts: 5 }, // optional, any dispatch option except jobId, delay, at and deduplication
 });
 // or { id: 'heartbeat', every: '30 seconds', payload: {} }: intervals aligned to the Unix epoch
 ```
@@ -843,7 +886,7 @@ undefined; a page before that can be short or empty.
   lock expired, and fails one that stalls more than `maxStalledCount` times. It cancels one that was to be cancelled.
 - **A process that crashes runs its unconfirmed jobs again**: those in progress, and up to `concurrency` more that had
   completed while the store had yet to confirm it. A worker does not wait for that answer to start its next job.
-- **Ordering.** Lower `priority` first, FIFO within a priority. Released and stalled jobs keep their original place.
+- **Ordering.** Lower `priority` first, FIFO within a priority, behind the `lifo` jobs. Released and stalled jobs keep their original place.
 - **Time comes from the store**, never the client clock: Redis `TIME`, or `Clock` in memory, which works with
   `TestClock`. Clock skew between hosts does not shift delays.
 
@@ -932,7 +975,7 @@ yield* sql.withTransaction(
   of a field, and none over several states at once.
 - **Workflow executions are listed, not searched.** There is no index by status, payload or time.
 - **Another store needs a backend of its own.** The `QueueBackend` interface and its conformance suite
-  (`test/backend/backend.conformance.ts`, and `cancel.spec.ts`, `limits.spec.ts` and `search.spec.ts` next to it) are the
+  (`test/backend/backend.conformance.ts`, and the `cancel`, `control`, `limits` and `search` specs next to it) are the
   contract it has to meet.
 
 ## Development

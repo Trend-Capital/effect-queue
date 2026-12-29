@@ -1,4 +1,4 @@
-import type { Duration, Schema } from 'effect';
+import type { DateTime, Duration, Schema } from 'effect';
 
 export enum JobState {
   WAITING = 'waiting',
@@ -70,7 +70,8 @@ export type JobDefaults = {
  * - `throttle`: held for `ttl` from the dispatch that took it, even if the job finishes before; with `extend`, every later
  *   dispatch starts the `ttl` again. Later payloads are dropped.
  * - `debounce`: held until the job starts. Until then a later dispatch replaces its payload and options and starts its
- *   `delay` again, so a burst becomes one job with the last payload.
+ *   `delay` again, so a burst becomes one job with the last payload. With `payload: 'first'` it only moves the due time,
+ *   and the job keeps the payload and options of the first.
  * - `keep-last`: `debounce` until the job starts. While it runs, and between its attempts, the latest dispatch is kept
  *   aside and added when the job finishes. So one job per key runs at a time, and the last payload always gets its run.
  *
@@ -78,7 +79,8 @@ export type JobDefaults = {
  * then the key is held until that job finishes. Keys belong to one queue, across its job types.
  */
 export type Deduplication =
-  | { readonly id: string; readonly mode?: 'until-finished' | 'debounce' | 'keep-last' | undefined }
+  | { readonly id: string; readonly mode?: 'until-finished' | 'keep-last' | undefined }
+  | { readonly id: string; readonly mode: 'debounce'; readonly payload?: 'first' | 'last' | undefined }
   | {
       readonly id: string;
       readonly mode: 'throttle';
@@ -95,8 +97,15 @@ export type DispatchOptions = JobDefaults & {
    */
   readonly jobId?: string | undefined;
   readonly delay?: Duration.Input | undefined;
+  /** When the job is due, by the store's clock, in place of `delay`. A time that has passed is no delay. */
+  readonly at?: Date | DateTime.DateTime | undefined;
   /** Integer in `[0, 2^21 - 1]`. Lower runs first. Defaults to `0`. */
   readonly priority?: number | undefined;
+  /**
+   * Where the job goes among the waiting ones of its priority: behind them (`fifo`, the default), or in front of them
+   * (`lifo`). So the `lifo` job dispatched last runs first, also of those dispatched in one call.
+   */
+  readonly order?: 'fifo' | 'lifo' | undefined;
   readonly deduplication?: Deduplication | undefined;
   /**
    * Adds to the metadata that the definition gives the job, or replaces fields of it. Up to 32 fields, named with letters,

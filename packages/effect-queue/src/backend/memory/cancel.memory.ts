@@ -1,6 +1,6 @@
 import { JobState } from '../../job/job.type.ts';
 import type { CancelOperations, CancelResult } from '../contract/cancel.type.ts';
-import { cancelJob, detach, liveKey } from './internal.memory.ts';
+import { cancelJob, descendantsOf, detach, liveKey } from './internal.memory.ts';
 import type { MemoryInternals, MemoryQueue, StoredJob } from './internal.memory.ts';
 
 export function cancelOperations({ withQueue }: MemoryInternals): CancelOperations {
@@ -44,19 +44,4 @@ function cancel(state: MemoryQueue, job: StoredJob, reason: string | undefined, 
   detach(state, job);
   cancelJob(state, job, reason ?? '', now);
   return 'cancelled';
-}
-
-/** The jobs below one in its flow, each after its parent. */
-function descendantsOf(
-  state: MemoryQueue,
-  job: StoredJob,
-): ReadonlyArray<{ readonly state: MemoryQueue; readonly job: StoredJob }> {
-  return job.children.flatMap(({ id, queue }) => {
-    const childState = state.queues.get(queue);
-    const child = childState?.jobs.get(id);
-    // The child may be gone, and its id in use again.
-    return childState === undefined || child?.parent?.id !== job.id || child.parent.queue !== state.name
-      ? []
-      : [{ state: childState, job: child }, ...descendantsOf(childState, child)];
-  });
 }

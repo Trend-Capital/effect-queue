@@ -4,6 +4,7 @@ import { JobState, QueueEventType } from '../job/job.type.ts';
 import { flattenFlow, stalledReason } from './backend.util.ts';
 import { roomFor, rateLimitDelay, windowAt } from './limits.util.ts';
 import { cancelOperations } from './memory/cancel.memory.ts';
+import { controlOperations } from './memory/control.memory.ts';
 import {
   NO_RATE_STATE,
   REMOVED,
@@ -11,28 +12,22 @@ import {
   addJobs,
   applyRetention,
   cancelIfAsked,
-  detach,
   emit,
   failJob,
   heldKey,
   insertDelayed,
   insertReady,
-  isFailure,
   isLockHeld,
-  isPending,
   jobsIn,
   limiterRoom,
   liveKey,
   makeMemoryInternals,
   promoteDue,
   release,
-  reopen,
-  reopenWithParent,
   settleKey,
   settleParent,
   storeJob,
   toRecord,
-  waitForChildren,
   wake,
   wakeFreed,
   wakeIfReady,
@@ -42,13 +37,7 @@ import { limitOperations } from './memory/limits.memory.ts';
 import { searchOperations } from './memory/search.memory.ts';
 import { wakeOperations } from './memory/wake.memory.ts';
 import { QueueBackend, QueueBackendError } from './queue-backend.service.ts';
-import type {
-  ClaimResult,
-  QueueBackendShape,
-  RemoveResult,
-  StalledResult,
-  StateEntry,
-} from './queue-backend.service.ts';
+import type { ClaimResult, QueueBackendShape, StalledResult, StateEntry } from './queue-backend.service.ts';
 import { defaultOrder } from './search.util.ts';
 
 /**
@@ -293,42 +282,6 @@ function makeMemoryBackend(): QueueBackendShape {
         return key !== undefined;
       }),
 
-    remove: (name, id) =>
-      withQueue(name, (state, now): RemoveResult => {
-        const job = state.jobs.get(id);
-        if (job === undefined) {
-          return 'not-found';
-        }
-        if (job.state === JobState.ACTIVE) {
-          return 'active';
-        }
-        detach(state, job);
-        settleKey(state, job, now, true);
-        state.jobs.delete(id);
-        emit(state, QueueEventType.REMOVED, id, undefined, now);
-        settleParent(state, job, REMOVED, now);
-        return 'removed';
-      }),
-
-    retryJob: (name, id) =>
-      withQueue(name, (state, now) => {
-        const job = state.jobs.get(id);
-        if (job?.state !== JobState.FAILED || job.children.some(isFailure)) {
-          return false;
-        }
-        reopen(state, job);
-        if (job.children.some(isPending)) {
-          waitForChildren(state, job, now);
-        } else {
-          job.state = JobState.WAITING;
-          insertReady(state, job);
-          emit(state, QueueEventType.ADDED, id, undefined, now);
-          wakeIfReady(state);
-        }
-        reopenWithParent(state, job, now);
-        return true;
-      }),
-
     events: (name, options) =>
       options?.after !== undefined && !/^\d+$/.test(options.after)
         ? Stream.fail(new QueueBackendError({ message: `Memory backend: invalid event id ${options.after}` }))
@@ -404,6 +357,7 @@ function makeMemoryBackend(): QueueBackendShape {
     ...cancelOperations(internals),
     ...searchOperations(internals),
     ...limitOperations(internals),
+    ...controlOperations(internals),
     ...wakeOperations(internals),
 
     obliterate: (name) =>

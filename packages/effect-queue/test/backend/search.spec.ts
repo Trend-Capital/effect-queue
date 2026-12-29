@@ -134,6 +134,64 @@ for (const [name, { countEntries, layer }] of Object.entries(STORES)) {
         : Effect.map(countEntries(queue), (entries) => expect(entries).toBe(count));
     }
 
+    test('finds last-in, first-out jobs, page by page, and counts them with their priority', (queue) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const jobs = Array.from({ length: 12 }, (_, i) =>
+          tagged(`j${i}`, { tenant: 'acme' }, { isLifo: i % 3 !== 0, priority: Math.floor(i / 6) }),
+        );
+        yield* addOverTime(queue, jobs, 1);
+        yield* add(queue, [tagged('later', { tenant: 'acme' }, { isLifo: true, delayMs: 60_000 })]);
+        const line = ['j5', 'j4', 'j2', 'j1', 'j0', 'j3', 'j11', 'j10', 'j8', 'j7', 'j6', 'j9'];
+        const created = [...jobs.map((job) => job.id), 'later'];
+        for (const limit of [1, 5, 100]) {
+          const waiting = { state: JobState.WAITING, limit } as const;
+          expect(yield* findIds(queue, waiting)).toEqual(line);
+          expect(yield* findIds(queue, { ...waiting, order: 'desc' })).toEqual(line.toReversed());
+          expect(yield* findIds(queue, { metadata: { tenant: 'acme' }, limit })).toEqual(created);
+          expect(yield* findIds(queue, { metadata: { tenant: 'acme' }, limit, order: 'desc' })).toEqual(
+            created.toReversed(),
+          );
+        }
+        expect(yield* findIds(queue, { state: JobState.DELAYED })).toEqual(['later']);
+        expect(yield* backend.getCountsByPriority(queue)).toEqual([
+          { priority: 0, count: 6 },
+          { priority: 1, count: 6 },
+        ]);
+      }));
+
+    test('keeps up with jobs that are changed, retried and removed from outside', (queue) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const acme = { metadata: { tenant: 'acme' } };
+        const ids = ['a', 'b', 'c', 'd', 'e', 'f'];
+        yield* add(
+          queue,
+          ids.map((id, i) => tagged(id, { tenant: 'acme' }, { isLifo: i % 2 === 1 })),
+        );
+        yield* backend.changePriority(queue, 'a', 5);
+        yield* backend.updatePayload(queue, 'b', '"new"');
+        yield* backend.changeDelay(queue, 'c', 60_000);
+        expect((yield* findIds(queue, acme)).toSorted()).toEqual(ids);
+        expect(yield* backend.getCountsByPriority(queue)).toEqual([
+          { priority: 0, count: 4 },
+          { priority: 5, count: 1 },
+        ]);
+        yield* backend.remove(queue, 'a');
+        yield* backend.removeMany(queue, ['b']);
+        yield* expectEntries(queue, 4);
+        expect(yield* backend.clean(queue, { state: JobState.DELAYED, olderThanMs: 0 })).toBe(1);
+        yield* finish(queue, 'f', {});
+        expect(yield* backend.retryJobs(queue, { state: JobState.COMPLETED })).toBe(1);
+        yield* finish(queue, 'f', { isFailure: true });
+        expect(yield* findIds(queue, { ...acme, state: JobState.FAILED })).toEqual(['f']);
+        expect(yield* backend.clean(queue, { state: JobState.FAILED, olderThanMs: 0 })).toBe(1);
+        yield* expectEntries(queue, 2);
+        yield* backend.drain(queue, {});
+        yield* expectEntries(queue, 0);
+        expect(yield* findIds(queue, acme)).toEqual([]);
+      }));
+
     test('stores metadata with a job and returns it with every read and claim', (queue) =>
       Effect.gen(function* () {
         const metadata = { tenant: 'acme', note: '50%, "a"; b=c\n:é😀', empty: '' };

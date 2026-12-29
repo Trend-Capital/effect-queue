@@ -146,7 +146,8 @@ export function batchStatement(names: Names, isCounted: boolean): string {
     settled AS MATERIALIZED (SELECT * FROM completed UNION ALL SELECT * FROM removed),${isCounted ? counted : ''}
     q AS MATERIALIZED (
       SELECT q.is_paused, q.concurrency,
-        q.rate_max IS NOT NULL OR q.stopped_until > (SELECT now FROM input) AS is_counted,
+        q.rate_max IS NOT NULL OR q.stopped_until > (SELECT now FROM input) OR q.lane_channel IS NOT NULL AS is_counted,
+        q.lane_channel IS NOT NULL AS has_lanes,
         CASE WHEN q.concurrency IS NOT NULL THEN (
           SELECT count(*) FROM ${job} WHERE queue = $1 AND state = 'active'
         ) END AS active
@@ -163,26 +164,26 @@ export function batchStatement(names: Names, isCounted: boolean): string {
       FROM (SELECT 1) AS one LEFT JOIN q ON true
     ),
     due AS MATERIALIZED (
-      SELECT ctid AS place, priority, sequence, true AS is_due FROM ${job}
+      SELECT ctid AS place, priority, sequence, lane, true AS is_due FROM ${job}
       WHERE queue = $1 AND state = 'delayed' AND process_at >= $10::bigint AND process_at <= (SELECT now FROM input)
       AND (SELECT room FROM room) > 0
       ORDER BY process_at LIMIT ${BATCH} FOR UPDATE SKIP LOCKED
     ),
     ready AS MATERIALIZED (
-      SELECT ctid AS place, priority, sequence, false AS is_due FROM ${job}
+      SELECT ctid AS place, priority, sequence, NULL::text AS lane, false AS is_due FROM ${job}
       WHERE queue = $1 AND state = 'waiting' AND (priority, sequence) >= ($8::integer, $9::bigint)
       ORDER BY priority, sequence LIMIT (SELECT room FROM room) FOR UPDATE SKIP LOCKED
     ),
     chosen AS MATERIALIZED (
-      SELECT place, is_due, row_number() OVER (ORDER BY priority, sequence) AS n
+      SELECT place, is_due, lane, row_number() OVER (ORDER BY lane IS NOT NULL, priority, sequence) AS n
       FROM (SELECT * FROM due UNION ALL SELECT * FROM ready) AS found
     ),
     taken AS (
-      SELECT chosen.*, n <= room.room AS is_taken FROM chosen, room WHERE CASE WHEN is_due OR n <= room.room THEN 1 ELSE 0 END = 1
+      SELECT chosen.*, n <= room.room AND lane IS NULL AS is_taken FROM chosen, room WHERE CASE WHEN is_due OR n <= room.room THEN 1 ELSE 0 END = 1
     ),
     moved AS (
       UPDATE ${job} AS j SET
-        state = CASE WHEN t.is_taken THEN 'active' ELSE 'waiting' END,
+        state = CASE WHEN t.is_taken THEN 'active' WHEN t.lane IS NULL THEN 'waiting' ELSE 'laned' END,
         attempts_started = j.attempts_started + CASE WHEN t.is_taken THEN 1 ELSE 0 END,
         processed_at = CASE WHEN t.is_taken THEN input.now ELSE j.processed_at END,
         lock_token = CASE WHEN t.is_taken THEN $4::text END,
@@ -221,6 +222,7 @@ export function batchStatement(names: Names, isCounted: boolean): string {
           AND (
             (SELECT 1 FROM ${job} WHERE queue = $1 AND state = 'waiting' ORDER BY priority, sequence LIMIT 1) IS NOT NULL
             OR (SELECT min(process_at) FROM ${job} WHERE queue = $1 AND state = 'delayed') <= (SELECT now FROM input)
+            OR (SELECT has_lanes FROM q)
           )
         )
       )
@@ -235,6 +237,8 @@ export function batchStatement(names: Names, isCounted: boolean): string {
           WHEN (SELECT is_paused FROM q) THEN 'paused'
           WHEN $3::integer > 0 AND (SELECT count(*) FROM claimed) = 0 AND (
             (SELECT is_counted OR concurrency IS NOT NULL FROM q) OR (SELECT count(*) FROM taken) > 0
+            -- The queue was obliterated while a job with a lane was added, and does not know that it has one.
+            OR EXISTS (SELECT 1 FROM ${job} WHERE queue = $1 AND state = 'laned')
           ) THEN 'transaction'
           ELSE 'done' END AS outcome,
         CASE WHEN $3::integer > 0 AND (SELECT count(*) FROM claimed) = 0 THEN (

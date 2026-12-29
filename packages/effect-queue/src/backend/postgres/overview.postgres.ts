@@ -1,21 +1,21 @@
 import { Effect } from 'effect';
 import type { Statement } from 'effect/sql';
-import { QueueEventType } from '../../job/job.type.ts';
-import type { JobState } from '../../job/job.type.ts';
+import { JobState, QueueEventType } from '../../job/job.type.ts';
 import type { OverviewOperations } from '../contract/overview.type.ts';
 import { countsBy } from '../overview.util.ts';
 import { endedIn, SUMS } from './counts.postgres.ts';
 import type { CountRow } from './counts.postgres.ts';
-import { run } from './internal.postgres.ts';
+import { run, stateOf, storedStates } from './internal.postgres.ts';
 import type { Int, PostgresInternals } from './internal.postgres.ts';
-import { limitsOf } from './limits.postgres.ts';
+import type { LaneQueueRow } from './lanes.postgres.ts';
+import { allLimitsOf } from './limits.postgres.ts';
 import type { LimitRow } from './limits.postgres.ts';
 
 /** Jobs of a priority, and priorities, that are looked at for the job that has waited the longest. */
 const LOOKED_AT = 1_000;
 const PRIORITIES = 20;
 
-type OverviewRow = Partial<LimitRow> &
+type OverviewRow = Partial<LimitRow & LaneQueueRow> &
   CountRow & {
     readonly asked: string;
     readonly now: Int;
@@ -42,30 +42,36 @@ export function overviewOperations(internals: PostgresInternals): OverviewOperat
   `;
 
   /** Ordered by all of the index, or Postgres may read and sort the whole queue while it has no statistics of the table. */
-  const lowerPriority = (condition: Statement.Fragment) => sql`
-    SELECT priority FROM ${jobTable} WHERE queue = asked.name AND state = 'waiting' AND ${condition}
+  const lowerPriority = (stored: string, condition: Statement.Fragment) => sql`
+    SELECT priority FROM ${jobTable} WHERE queue = asked.name AND state = ${sql.literal(stored)} AND ${condition}
     ORDER BY priority DESC, sequence DESC LIMIT 1
   `;
 
-  const firstOf = (condition: string, order: string) => sql`
+  const firstOf = (stored: string, condition: string, order: string) => sql`
     SELECT GREATEST(created_at, process_at, processed_at) AS since FROM ${jobTable}
-    WHERE queue = asked.name AND state = 'waiting' AND priority = lowest.priority AND ${sql.literal(condition)}
+    WHERE queue = asked.name AND state = ${sql.literal(stored)} AND priority = lowest.priority AND ${sql.literal(condition)}
     ORDER BY priority ${sql.literal(order)}, sequence ${sql.literal(order)} LIMIT ${LOOKED_AT}
   `;
 
-  /** When the job began to wait that has waited the longest. Last-in, first-out jobs have numbers that count down. */
-  const oldest = sql`
+  /** Since when the first jobs of each priority have waited. Last-in, first-out jobs have numbers that count down. */
+  const waitingSince = (stored: string) => sql`(
     WITH RECURSIVE priorities AS (
-      (${lowerPriority(sql`true`)})
+      (${lowerPriority(stored, sql`true`)})
       UNION ALL
-      SELECT (${lowerPriority(sql`priority < priorities.priority`)}) FROM priorities WHERE priorities.priority IS NOT NULL
+      SELECT (${lowerPriority(stored, sql`priority < priorities.priority`)}) FROM priorities
+      WHERE priorities.priority IS NOT NULL
     )
+    SELECT waiting.since
+    FROM (SELECT priority FROM priorities WHERE priority IS NOT NULL LIMIT ${PRIORITIES}) AS lowest
+    CROSS JOIN LATERAL (
+      (${firstOf(stored, 'sequence >= 0', 'ASC')}) UNION ALL (${firstOf(stored, 'sequence < 0', 'DESC')})
+    ) AS waiting
+  )`;
+
+  /** When the job began to wait that has waited the longest. */
+  const oldest = sql`
     SELECT min(since) AS since FROM (
-      SELECT waiting.since
-      FROM (SELECT priority FROM priorities WHERE priority IS NOT NULL LIMIT ${PRIORITIES}) AS lowest
-      CROSS JOIN LATERAL (
-        (${firstOf('sequence >= 0', 'ASC')}) UNION ALL (${firstOf('sequence < 0', 'DESC')})
-      ) AS waiting
+      ${sql.join(' UNION ALL ', false)(storedStates(JobState.WAITING).map(waitingSince))}
       UNION ALL
       (
         SELECT process_at FROM ${jobTable} WHERE queue = asked.name AND state = 'delayed'
@@ -117,12 +123,16 @@ export function overviewOperations(internals: PostgresInternals): OverviewOperat
                 return queues.map((queue) => {
                   const row = found.get(queue);
                   const count = (state: JobState) =>
-                    Number(counts.find((entry) => entry.queue === queue && entry.state === state)?.count ?? 0);
+                    counts.reduce(
+                      (sum, entry) =>
+                        entry.queue === queue && stateOf(entry.state) === state ? sum + Number(entry.count) : sum,
+                      0,
+                    );
                   return {
                     queue,
                     counts: countsBy(count),
                     isPaused: row?.is_paused === true,
-                    limits: limitsOf(row ?? {}),
+                    limits: allLimitsOf(row ?? {}),
                     oldestWaitingMs: row?.oldest == null ? 0 : Math.max(0, Number(row.now) - Number(row.oldest)),
                     ended:
                       row?.counts_keep_ms == null

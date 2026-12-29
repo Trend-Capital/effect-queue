@@ -35,6 +35,22 @@ const MIN_IDLE_MS = 1_000;
 /** The store clock in epoch milliseconds. `clock_timestamp()`, unlike `now()`, is not frozen at transaction start. */
 export const NOW_MS = 'floor(extract(epoch from clock_timestamp()) * 1000)::bigint';
 
+/**
+ * The state that a waiting job with a lane is stored with. So claims of a queue without lanes read an index that has none
+ * of them, and a worker of an earlier release, which knows no lanes, passes over them.
+ */
+export const LANED = 'laned';
+
+/** The states that a job is stored with while it is in a state, as SQL literals. */
+export function storedStates(state: JobState): ReadonlyArray<string> {
+  return state === JobState.WAITING ? [`'${state}'`, `'${LANED}'`] : [`'${state}'`];
+}
+
+/** The state of a job from the one that it is stored with. */
+export function stateOf(stored: string): JobState {
+  return stored === LANED ? JobState.WAITING : (stored as JobState);
+}
+
 const JOB_COLUMNS = [
   'id',
   'state',
@@ -182,8 +198,18 @@ export type Names = {
   readonly mailbox: string;
   readonly count: string;
   readonly worker: string;
+  readonly lane: string;
+  readonly laneChange: string;
+  /** The function that the triggers of the job table run. */
+  readonly noteLane: string;
   readonly indexes: {
     readonly jobWaiting: string;
+    readonly jobLaned: string;
+    readonly jobLanedOrder: string;
+    readonly jobLaneActive: string;
+    readonly laneTurn: string;
+    readonly laneHeld: string;
+    readonly laneEnd: string;
     readonly jobDelayed: string;
     readonly jobActive: string;
     readonly jobFinished: string;
@@ -255,10 +281,15 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
   const waitTable = sql(names.wait);
   const countTable = sql(names.count);
   const workerTable = sql(names.worker);
+  const laneTable = sql(names.lane);
+  const laneChangeTable = sql(names.laneChange);
   const counting = makeCounting(sql, { countTable, queueTable });
   const sequence = quoteIdentifier(names.sequence);
   const now = sql.literal(NOW_MS);
   const columns = (alias: string) => sql.literal(JOB_COLUMNS.map((column) => `${alias}.${column}`).join(', '));
+
+  /** The state for a job that is put in line. */
+  const inLine = sql.literal(`CASE WHEN lane IS NULL THEN 'waiting' ELSE '${LANED}' END`);
 
   /** How many more jobs this process finishes before it trims again, by queue, state and limit. */
   const finishesUntilTrim = new Map<string, number>();
@@ -311,7 +342,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     return delay > 0
       ? sql`state = 'delayed', process_at = ${at + delay}`
       : // One that never had a delay is due since it was dispatched.
-        sql`state = 'waiting', process_at = CASE WHEN process_at IS NOT NULL THEN ${at}::bigint END`;
+        sql`state = ${inLine}, process_at = CASE WHEN process_at IS NOT NULL THEN ${at}::bigint END`;
   }
 
   /** Trims a queue's events if one of those just recorded is due to. */
@@ -382,7 +413,33 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
   )`;
 
   const hasReadyOrDelayed = (queue: string) =>
-    sql`EXISTS (SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND state IN ('waiting', 'delayed'))`;
+    sql`(
+      EXISTS (SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND state IN ('waiting', 'delayed'))
+      OR ${hasLaneWork(queue, sql`${Number.MAX_SAFE_INTEGER}::bigint`)}
+    )`;
+
+  /** Whether a claim at a time may find a job in a lane, which it does not if all lanes are held back until then. */
+  function hasLaneWork(queue: string, at: number | Statement.Fragment): Statement.Fragment {
+    return sql`(
+      EXISTS (SELECT 1 FROM ${laneTable} WHERE queue = ${queue} AND turn IS NOT NULL)
+      OR EXISTS (SELECT 1 FROM ${laneTable} WHERE queue = ${queue} AND held_until <= ${at})
+      OR EXISTS (SELECT 1 FROM ${laneChangeTable} WHERE queue = ${queue})
+    )`;
+  }
+
+  /** Lets the claims of these queues serve lanes from now on. In the transaction that adds jobs with a lane. */
+  function useLanes(queues: ReadonlyArray<string>): Statement.Statement<unknown> {
+    const input = JSON.stringify(
+      [...new Set(queues)].sort().map((queue) => ({ queue, channel: channelOf(names.prefix, queue) })),
+    );
+    return sql`
+      INSERT INTO ${queueTable} (name, lane_channel)
+      SELECT i.queue, i.channel FROM json_to_recordset(${input}::json) AS i(queue text, channel text)
+      WHERE NOT EXISTS (SELECT 1 FROM ${queueTable} AS q WHERE q.name = i.queue AND q.lane_channel IS NOT NULL)
+      ORDER BY i.queue
+      ON CONFLICT (name) DO UPDATE SET lane_channel = EXCLUDED.lane_channel
+    `;
+  }
 
   /**
    * Whether a job that is no longer active leaves room for work that waited for it: the queue has a `concurrency`, and a
@@ -394,6 +451,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
         SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND state = 'waiting' ORDER BY priority, sequence LIMIT 1
       ) IS NOT NULL
       OR (SELECT min(process_at) FROM ${jobTable} WHERE queue = ${queue} AND state = 'delayed') <= ${at}
+      OR (q.lane_channel IS NOT NULL AND ${hasLaneWork(queue, at)})
     )`;
   }
 
@@ -809,7 +867,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     return Effect.gen(function* () {
       // Set without a delay as well: it is due from now, not from when it was dispatched.
       yield* sql`
-        UPDATE ${jobTable} SET state = ${delay > 0 ? 'delayed' : 'waiting'}, process_at = ${at + delay}, lock_token = NULL,
+        UPDATE ${jobTable} SET state = ${delay > 0 ? sql`'delayed'` : inLine}, process_at = ${at + delay}, lock_token = NULL,
           lock_expires_at = NULL
         WHERE queue = ${queue} AND id = ${id}
       `;
@@ -1212,12 +1270,14 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
         priority: Math.floor(job.priority),
         direction: job.isLifo === true ? -1 : 1,
         due: dueCode(job),
+        lane: job.options.lane,
         trace_context: job.traceContext ?? null,
         deduplication_id: job.deduplication?.id ?? null,
         ...tagColumns(job),
         is_awaited: job.isAwaited,
       })),
     );
+    const isLaned = jobs.some((job) => job.options.lane !== undefined);
     const isIndexed = jobs.some((job) => job.name !== undefined || (job.index ?? []).length > 0);
     // One statement, so `add` is atomic on its own and joins the caller's transaction without a savepoint. It never
     // locks the queue row, so a long caller transaction does not hold up claims. pg_notify is delivered on commit.
@@ -1231,22 +1291,23 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
           SELECT i.*, clock.now, CASE WHEN i.due < 0 THEN greatest(0, -i.due - clock.now) ELSE i.due END AS delay_ms
           FROM json_to_recordset(${input}::json)
             AS i(ord integer, id text, data text, options text, priority integer, direction integer, due bigint,
-              trace_context text, deduplication_id text, metadata text, terms text, is_awaited boolean)
+              trace_context text, deduplication_id text, metadata text, terms text, is_awaited boolean, lane text)
           CROSS JOIN clock
           ORDER BY i.ord
         ) AS ordered
       ),
       inserted AS (
         INSERT INTO ${jobTable} (queue, id, state, data, options, priority, sequence, created_at, process_at, trace_context,
-          deduplication_id, metadata, terms, is_awaited)
-        SELECT ${queue}, id, CASE WHEN delay_ms > 0 THEN 'delayed' ELSE 'waiting' END, data, options, priority,
+          deduplication_id, metadata, terms, is_awaited, lane)
+        SELECT ${queue}, id, CASE WHEN delay_ms > 0 THEN 'delayed' ELSE ${inLine} END, data, options, priority,
           sequence, now, CASE WHEN delay_ms > 0 THEN now + delay_ms END, trace_context, deduplication_id, metadata, terms,
-          is_awaited
+          is_awaited, lane
         FROM input
         ORDER BY id, ord
         ON CONFLICT (queue, id) DO NOTHING
         RETURNING id, state, sequence, created_at, process_at, terms
       ),
+      ${isLaned ? sql`lanes AS (${useLanes([queue])}),` : sql``}
       ${
         isIndexed
           ? sql`indexed AS (
@@ -1344,6 +1405,8 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     waitTable,
     countTable,
     workerTable,
+    laneTable,
+    laneChangeTable,
     counting,
     sequence,
     now,
@@ -1355,6 +1418,9 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     trimEventsAfter,
     trimEvents,
     placeDue,
+    inLine,
+    hasLaneWork,
+    useLanes,
     wake,
     hasFreedWork,
     wakeFreed,
@@ -1508,7 +1574,7 @@ export function toRecord(row: JobRow): JobRecord {
   return {
     id: row.id,
     data: row.data,
-    state: row.state as JobState,
+    state: stateOf(row.state),
     priority: Number(row.priority),
     options: JSON.parse(row.options) as StoredJobOptions,
     attemptsMade: Number(row.attempts_made),

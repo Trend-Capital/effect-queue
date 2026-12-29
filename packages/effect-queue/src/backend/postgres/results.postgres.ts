@@ -8,7 +8,7 @@ import type { AddResult, NewJob } from '../queue-backend.service.ts';
 import { MAILBOX_TTL_MS, makeResultOperations, RESULT_BATCH } from '../results-hub.util.ts';
 import type { Mailbox, RegisteredWait, Registration } from '../results-hub.util.ts';
 import { makeGather } from './gather.util.ts';
-import { endOf, mailboxChannel, parseNext, run, toEnd } from './internal.postgres.ts';
+import { endOf, mailboxChannel, parseNext, run, stateOf, toEnd } from './internal.postgres.ts';
 import type { EndRow, Int, KeyRow, NewRow, PostgresInternals } from './internal.postgres.ts';
 import type { Listen } from './listen.postgres.ts';
 import { isRefused } from './refusal.util.ts';
@@ -132,7 +132,7 @@ export function resultOperations(
             queue,
             waits.filter((wait) => found.get(wait.id) === 'pending'),
           );
-          if (rows.some((row) => row.state === JobState.WAITING || row.state === JobState.DELAYED)) {
+          if (rows.some((row) => stateOf(row.state) === JobState.WAITING || row.state === JobState.DELAYED)) {
             // A worker that claims meanwhile passes over them, and may go to sleep.
             yield* wake(queue);
           }

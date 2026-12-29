@@ -3,7 +3,7 @@ import { SqlClient } from 'effect/sql';
 import type { SqlError } from 'effect/sql';
 import { AttemptOutcome } from '../job/job-history.type.ts';
 import { toMillis } from '../job/job-options.util.ts';
-import type { QueueEvent, Retention } from '../job/job.type.ts';
+import type { JobRecord, QueueEvent, Retention } from '../job/job.type.ts';
 import { JobState, QueueEventType } from '../job/job.type.ts';
 import { delayFrom, dueCode, stalledReason } from './backend.util.ts';
 import type { AttemptNote } from './contract/history.type.ts';
@@ -13,6 +13,8 @@ import { packNote } from './history.util.ts';
 import { gatherAdds } from './postgres/add.postgres.ts';
 import { batchOperations } from './postgres/batch.postgres.ts';
 import { cancelOperations } from './postgres/cancel.postgres.ts';
+import { makeLaneClaim } from './postgres/claim-lanes.postgres.ts';
+import type { ClaimSteps } from './postgres/claim-lanes.postgres.ts';
 import { controlOperations } from './postgres/control.postgres.ts';
 import { copyOperations } from './postgres/copy.postgres.ts';
 import { countOperations } from './postgres/counts.postgres.ts';
@@ -21,13 +23,16 @@ import { historyOperations } from './postgres/history.postgres.ts';
 import {
   BATCH,
   channelOf,
+  LANED,
   limitIdle,
   makePostgresInternals,
   pairKey,
   parseNext,
   retryGrown,
   run,
+  stateOf,
   storable,
+  storedStates,
   tagColumns,
   toRecord,
   TreeGrownError,
@@ -46,6 +51,8 @@ import type {
   NewEvent,
   NewRow,
 } from './postgres/internal.postgres.ts';
+import { laneOperations, makeLanes, stopLane } from './postgres/lanes.postgres.ts';
+import type { LaneQueueRow } from './postgres/lanes.postgres.ts';
 import { limitOperations, makeAdmission } from './postgres/limits.postgres.ts';
 import type { Admission, LimitRow } from './postgres/limits.postgres.ts';
 import { linkOperations } from './postgres/link.postgres.ts';
@@ -203,6 +210,8 @@ function makePostgresBackend(
     scheduleDue,
     countTable,
     workerTable,
+    laneTable,
+    laneChangeTable,
     counting,
     sequence,
     now,
@@ -224,6 +233,9 @@ function makePostgresBackend(
     settleParentAndTrim,
     settleEnded,
     placeDue,
+    inLine,
+    hasLaneWork,
+    useLanes,
     answer,
     answerWhere,
     cancelIfAsked,
@@ -236,6 +248,8 @@ function makePostgresBackend(
     insertJobs,
   } = internals;
   const { admit, isHeldBack, isLimited, limitColumns, promoteDue } = makeAdmission(internals);
+  const claimLanes = makeLaneClaim(internals);
+  const { changeLane } = makeLanes(internals);
 
   /** Cancels an active job whose lock expired if that was asked for, and else fails it. */
   function endStalled(
@@ -493,11 +507,14 @@ function makePostgresBackend(
         WITH clock AS (SELECT ${now} AS now)
         SELECT
           (SELECT is_paused FROM ${queueTable} WHERE name = ${queue}) AS is_paused,
-          EXISTS (
+          (EXISTS (
             SELECT 1 FROM ${jobTable}, clock
             WHERE queue = ${queue} AND (state = 'waiting' OR (state = 'delayed' AND process_at <= clock.now))
-          ) AND NOT ${isHeldBack(queue, sql`(SELECT clock.now FROM clock)`)} AS has_ready,
-          (SELECT min(process_at) FROM ${jobTable} WHERE queue = ${queue} AND state = 'delayed') AS next_due
+          ) OR ${hasLaneWork(queue, sql`(SELECT clock.now FROM clock)`)}) AND NOT ${isHeldBack(queue, sql`(SELECT clock.now FROM clock)`)} AS has_ready,
+          LEAST(
+            (SELECT min(process_at) FROM ${jobTable} WHERE queue = ${queue} AND state = 'delayed'),
+            (SELECT min(held_until) FROM ${laneTable} WHERE queue = ${queue})
+          ) AS next_due
       `,
       ([row]) => ({
         isPaused: row?.is_paused === true,
@@ -642,12 +659,16 @@ function makePostgresBackend(
       }
       const delay = delayFrom(dueCode(job), at);
       const { metadata = null, terms = null } = tagColumns(job);
+      const { lane } = job.options;
+      if (lane !== undefined) {
+        yield* useLanes([queue]);
+      }
       const change =
         isExtended === true
           ? placeDue(at, delay)
           : sql`data = ${job.data}, options = ${JSON.stringify(job.options)}, priority = ${Math.floor(job.priority)},
-              trace_context = ${job.traceContext ?? null}, state = ${delay > 0 ? 'delayed' : 'waiting'},
-              process_at = ${delay > 0 ? at + delay : null}, metadata = ${metadata}, terms = ${terms}`;
+              trace_context = ${job.traceContext ?? null}, lane = ${lane ?? null},
+              state = ${delay > 0 ? 'delayed' : lane === undefined ? 'waiting' : LANED}, process_at = ${delay > 0 ? at + delay : null}, metadata = ${metadata}, terms = ${terms}`;
       // A throttle key outlives its job, whose id may belong to another job by now: hence `deduplication_id`.
       const [replaced] = yield* sql<IndexedRow & { readonly old_terms: string | null }>`
         UPDATE ${jobTable} AS j SET ${change}
@@ -697,6 +718,74 @@ function makePostgresBackend(
     });
   }
 
+  /** Opens a new window of a worker's limiter if the last one is over, and returns how many claims are left in it. */
+  const openWindow: ClaimSteps['openWindow'] = (queue, limiter, at) => {
+    const windowEndsAt = at + Math.max(1, whole(limiter.durationMs));
+    // Upserting locks the queue row, so limited claims on one queue take their slots one at a time.
+    return Effect.map(
+      sql<{ readonly ends_at: Int; readonly count: Int }>`
+        INSERT INTO ${queueTable} AS q (name, limiter_window_ends_at, limiter_count)
+        VALUES (${queue}, ${windowEndsAt}, 0)
+        ON CONFLICT (name) DO UPDATE SET
+          limiter_window_ends_at = CASE WHEN q.limiter_window_ends_at <= ${at} THEN ${windowEndsAt}
+            ELSE q.limiter_window_ends_at END,
+          limiter_count = CASE WHEN q.limiter_window_ends_at <= ${at} THEN 0 ELSE q.limiter_count END
+        RETURNING limiter_window_ends_at AS ends_at, limiter_count AS count
+      `,
+      ([window]) => ({
+        left: Math.max(1, Math.floor(limiter.max)) - Number(window?.count ?? 0),
+        endsAt: Number(window?.ends_at ?? at),
+      }),
+    );
+  };
+
+  const countInWindow: ClaimSteps['countInWindow'] = (queue, granted) =>
+    sql`UPDATE ${queueTable} SET limiter_count = limiter_count + ${granted} WHERE name = ${queue}`;
+
+  /** Makes jobs active that are locked, and returns them in the same order. */
+  function start(
+    queue: string,
+    jobs: ReadonlyArray<{ readonly id: string; readonly row: string }>,
+    { at, lockMs, token }: { readonly token: string; readonly lockMs: number; readonly at: number },
+  ): Effect.Effect<ReadonlyArray<JobRecord>, SqlError.SqlError> {
+    if (jobs.length === 0) {
+      return Effect.succeed([]);
+    }
+    const ids = jobs.map((job) => job.id);
+    return Effect.gen(function* () {
+      const rows = yield* sql<JobRow>`
+        UPDATE ${jobTable} AS j
+        SET state = 'active', attempts_started = j.attempts_started + 1, processed_at = ${at},
+          lock_token = ${token}, lock_expires_at = ${at + Math.max(1, whole(lockMs))}
+        WHERE j.ctid = ANY(ARRAY(
+          SELECT value::tid FROM json_array_elements_text(${JSON.stringify(jobs.map((job) => job.row))}::json)
+        ))
+        RETURNING ${columns('j')}
+      `;
+      // RETURNING has no order; hand the jobs back in claim order.
+      const byId = new Map(rows.map((row) => [row.id, toRecord(row)]));
+      const deduplicated = rows.flatMap((row) => row.deduplication_id ?? []);
+      if (deduplicated.length > 0) {
+        // Locked in the order of `lockKeys`, and only the keys to free.
+        yield* sql`
+          DELETE FROM ${keyTable} WHERE ctid = ANY(ARRAY(
+            SELECT ctid FROM ${keyTable}
+            WHERE queue = ${queue} AND mode = 'debounce' AND ${inIds(deduplicated)}
+            AND job_id = ANY(ARRAY(SELECT json_array_elements_text(${JSON.stringify(ids)}::json)))
+            ORDER BY id
+            FOR UPDATE
+          ))
+        `;
+      }
+      yield* emit(
+        queue,
+        at,
+        ids.map((id) => ({ type: QueueEventType.ACTIVE, jobId: id })),
+      );
+      return ids.flatMap((id) => byId.get(id) ?? []);
+    });
+  }
+
   const core: Omit<QueueBackendShape, 'add' | keyof ResultOperations> & { readonly addJobs: AddJobs } = {
     addJobs,
 
@@ -708,8 +797,10 @@ function makePostgresBackend(
           Effect.gen(function* (): Effect.fn.Return<ClaimResult, SqlError.SqlError> {
             // Once the lock it would take has run out, a claim is of no use.
             const idleLimit = yield* limitIdle(sql, lockMs);
-            const [meta] = yield* sql<LimitRow & { readonly now: Int; readonly schedule_due: Int | null }>`
-              SELECT clock.now, ${limitColumns}, ${scheduleDue(queue)} AS schedule_due, ${idleLimit} AS idle_limit
+            const [meta] = yield* sql<
+              LimitRow & Pick<LaneQueueRow, 'lane_channel'> & { readonly now: Int; readonly schedule_due: Int | null }
+            >`
+              SELECT clock.now, ${limitColumns}, q.lane_channel, ${scheduleDue(queue)} AS schedule_due, ${idleLimit} AS idle_limit
               FROM (SELECT ${now} AS now) AS clock LEFT JOIN ${queueTable} AS q ON q.name = ${queue}
             `;
             let at = Number(meta?.now ?? 0);
@@ -717,6 +808,15 @@ function makePostgresBackend(
               meta?.schedule_due == null ? undefined : Math.max(0, Number(meta.schedule_due) - at);
             if (meta?.is_paused === true) {
               return { _tag: 'Paused', nextScheduleInMs };
+            }
+            const steps: ClaimSteps = {
+              openWindow,
+              countInWindow,
+              start: (jobs, startsAt) => start(queue, jobs, { token, lockMs, at: startsAt }),
+            };
+            if (meta !== undefined && meta.lane_channel !== null) {
+              const claimed = yield* claimLanes(queue, { count: Math.max(1, Math.floor(count)), limiter }, steps);
+              return { ...claimed, nextScheduleInMs };
             }
             let admission: Admission | undefined;
             if (meta !== undefined && isLimited(meta, at)) {
@@ -738,78 +838,37 @@ function makePostgresBackend(
               FOR UPDATE SKIP LOCKED
             `;
             if (ready.length === 0) {
-              const [delayed] = yield* sql<{ readonly due: Int | null }>`
-                SELECT min(process_at) AS due FROM ${jobTable} WHERE queue = ${queue} AND state = 'delayed'
+              const [left] = yield* sql<{ readonly due: Int | null; readonly has_lanes: boolean }>`
+                SELECT min(process_at) AS due, EXISTS (
+                  SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND state = ${LANED}
+                ) AS has_lanes
+                FROM ${jobTable} WHERE queue = ${queue} AND state = 'delayed'
               `;
+              if (left?.has_lanes === true) {
+                // The queue was obliterated while a job with a lane was added, and does not know that it has one.
+                yield* useLanes([queue]);
+                return { _tag: 'Empty', nextDelayedInMs: 0, nextScheduleInMs };
+              }
               return {
                 _tag: 'Empty',
-                nextDelayedInMs: delayed?.due == null ? undefined : Math.max(0, Number(delayed.due) - at),
+                nextDelayedInMs: left?.due == null ? undefined : Math.max(0, Number(left.due) - at),
                 nextScheduleInMs,
               };
             }
             let granted = ready.length;
             if (limiter !== undefined) {
-              const max = Math.max(1, Math.floor(limiter.max));
-              const windowEndsAt = at + Math.max(1, whole(limiter.durationMs));
-              // Upserting locks the queue row, so limited claims on one queue take their slots one at a time.
-              const [window] = yield* sql<{ readonly ends_at: Int; readonly count: Int }>`
-                INSERT INTO ${queueTable} AS q (name, limiter_window_ends_at, limiter_count)
-                VALUES (${queue}, ${windowEndsAt}, 0)
-                ON CONFLICT (name) DO UPDATE SET
-                  limiter_window_ends_at = CASE WHEN q.limiter_window_ends_at <= ${at} THEN ${windowEndsAt}
-                    ELSE q.limiter_window_ends_at END,
-                  limiter_count = CASE WHEN q.limiter_window_ends_at <= ${at} THEN 0 ELSE q.limiter_count END
-                RETURNING limiter_window_ends_at AS ends_at, limiter_count AS count
-              `;
-              granted = Math.min(granted, max - Number(window?.count ?? 0));
+              const window = yield* openWindow(queue, limiter, at);
+              granted = Math.min(granted, window.left);
               if (granted <= 0) {
-                return {
-                  _tag: 'RateLimited',
-                  retryInMs: Math.max(1, Number(window?.ends_at ?? at) - at),
-                  nextScheduleInMs,
-                };
+                return { _tag: 'RateLimited', retryInMs: Math.max(1, window.endsAt - at), nextScheduleInMs };
               }
-              yield* sql`UPDATE ${queueTable} SET limiter_count = limiter_count + ${granted} WHERE name = ${queue}`;
+              yield* countInWindow(queue, granted);
             }
             yield* admission?.take(granted) ?? Effect.void;
-            const taken = ready.slice(0, granted);
-            const ids = taken.map((job) => job.id);
-            const rows = yield* sql<JobRow>`
-              UPDATE ${jobTable} AS j
-              SET state = 'active', attempts_started = j.attempts_started + 1, processed_at = ${at},
-                lock_token = ${token}, lock_expires_at = ${at + Math.max(1, whole(lockMs))}
-              WHERE j.ctid = ANY(ARRAY(
-                SELECT value::tid FROM json_array_elements_text(${JSON.stringify(taken.map((job) => job.row))}::json)
-              ))
-              RETURNING ${columns('j')}
-            `;
-            // RETURNING has no order; hand the jobs back in claim order.
-            const byId = new Map(rows.map((row) => [row.id, toRecord(row)]));
-            const [first, ...rest] = ids.flatMap((id) => {
-              const job = byId.get(id);
-              return job === undefined ? [] : [job];
-            });
+            const [first, ...rest] = yield* start(queue, ready.slice(0, granted), { token, lockMs, at });
             if (first === undefined) {
               return { _tag: 'Empty', nextDelayedInMs: 0, nextScheduleInMs };
             }
-            const deduplicated = rows.flatMap((row) => row.deduplication_id ?? []);
-            if (deduplicated.length > 0) {
-              // Locked in the order of `lockKeys`, and only the keys to free.
-              yield* sql`
-                DELETE FROM ${keyTable} WHERE ctid = ANY(ARRAY(
-                  SELECT ctid FROM ${keyTable}
-                  WHERE queue = ${queue} AND mode = 'debounce' AND ${inIds(deduplicated)}
-                  AND job_id = ANY(ARRAY(SELECT json_array_elements_text(${JSON.stringify(ids)}::json)))
-                  ORDER BY id
-                  FOR UPDATE
-                ))
-              `;
-            }
-            yield* emit(
-              queue,
-              at,
-              ids.map((id) => ({ type: QueueEventType.ACTIVE, jobId: id })),
-            );
             if ((admission?.capacity ?? Infinity) <= granted) {
               // The queue is full. Whatever ends a job wakes the workers.
               return { _tag: 'Claimed', jobs: [first, ...rest], nextScheduleInMs };
@@ -866,7 +925,7 @@ function makePostgresBackend(
         finishJob(queue, { id, token, state: JobState.COMPLETED, result, reason: null, error: null, retention, note }),
       ),
 
-    retry: (queue, { delayMs, id, isAttempt, note, rateLimitMs = 0, reason: rawReason, token }) =>
+    retry: (queue, { delayMs, id, isAttempt, laneLimitMs = 0, note, rateLimitMs = 0, reason: rawReason, token }) =>
       settle(
         queue,
         { id, note, token },
@@ -874,20 +933,27 @@ function makePostgresBackend(
         Effect.gen(function* (): Effect.fn.Return<JobState | undefined, SqlError.SqlError> {
           const reason = rawReason === undefined ? undefined : storable(rawReason);
           const at = yield* begin;
-          if (rateLimitMs > 0) {
+          if (rateLimitMs > 0 || laneLimitMs > 0) {
             // The queue is locked before the job: whoever has its row must not have to wait for one that wants it.
             yield* sql`SELECT 1 FROM ${queueTable} WHERE name = ${queue} FOR UPDATE`;
             // Also for a job that is to be cancelled, which the update below passes over.
-            const [job] = yield* sql`
-              SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND id = ${id} AND ${held(token, at)} FOR UPDATE
+            const [job] = yield* sql<{ readonly lane: string | null }>`
+              SELECT lane FROM ${jobTable} WHERE queue = ${queue} AND id = ${id} AND ${held(token, at)} FOR UPDATE
             `;
             if (job === undefined) {
               return undefined;
             }
-            yield* stopClaims(queue, rateLimitMs, at);
+            if (rateLimitMs > 0) {
+              yield* stopClaims(queue, rateLimitMs, at);
+            }
+            if (laneLimitMs > 0 && job.lane !== null) {
+              yield* changeLane(queue, job.lane, at, (lane) => {
+                stopLane(lane, laneLimitMs, at);
+              });
+            }
           }
           const delay = whole(delayMs);
-          const placement = delay > 0 ? sql`state = 'delayed', process_at = ${at + delay}` : sql`state = 'waiting'`;
+          const placement = delay > 0 ? sql`state = 'delayed', process_at = ${at + delay}` : sql`state = ${inLine}`;
           const outcome = isAttempt ? AttemptOutcome.RETRIED : AttemptOutcome.RELEASED;
           const released = yield* sql`
             UPDATE ${jobTable}
@@ -1006,7 +1072,7 @@ function makePostgresBackend(
               UPDATE ${jobTable} AS j
               SET stalled_count = j.stalled_count + 1, lock_token = NULL, lock_expires_at = NULL,
                 attempts = ${withAttempt(AttemptOutcome.STALLED, at)},
-                state = CASE WHEN ${isOverLimit} THEN 'failed' ELSE 'waiting' END,
+                state = CASE WHEN ${isOverLimit} THEN 'failed' ELSE ${inLine} END,
                 attempts_made = CASE WHEN ${isOverLimit} THEN j.attempts_made + 1 ELSE j.attempts_made END,
                 finished_at = CASE WHEN ${isOverLimit} THEN ${at} ELSE j.finished_at END,
                 failed_reason = CASE WHEN ${isOverLimit} THEN ${reason} ELSE j.failed_reason END,
@@ -1074,14 +1140,36 @@ function makePostgresBackend(
       }
       const direction = sql.literal(order === 'asc' ? 'ASC' : 'DESC');
       const places = placeColumns(state).map((column) => sql`${sql.literal(`j.${column}`)} ${direction}`);
+      const from = Math.max(0, Math.floor(offset));
+      const size = Math.floor(limit);
+      const list = (stored: string, skipped: number, count: number) => sql<JobRow>`
+        SELECT ${columns('j')} FROM ${jobTable} AS j
+        WHERE j.queue = ${queue} AND j.state = ${sql.literal(stored)}
+        ORDER BY ${sql.csv(places)}
+        OFFSET ${skipped}
+        LIMIT ${count}
+      `;
+      if (state !== JobState.WAITING) {
+        return run(list(`'${state}'`, from, size), 'list jobs').pipe(Effect.map((rows) => rows.map(toRecord)));
+      }
+      // First those without a lane, or last if the order is the other way around.
+      const parts = order === 'asc' ? storedStates(state) : storedStates(state).toReversed();
       return run(
-        sql<JobRow>`
-          SELECT ${columns('j')} FROM ${jobTable} AS j
-          WHERE j.queue = ${queue} AND j.state = ${state}
-          ORDER BY ${sql.csv(places)}
-          OFFSET ${Math.max(0, Math.floor(offset))}
-          LIMIT ${Math.floor(limit)}
-        `,
+        Effect.gen(function* () {
+          const [first = '', second = ''] = parts;
+          const head = yield* list(first, from, size);
+          if (head.length >= size) {
+            return head;
+          }
+          const [skipped] =
+            head.length > 0 || from === 0
+              ? []
+              : yield* sql<{ readonly count: Int }>`
+                  SELECT count(*) AS count FROM ${jobTable} WHERE queue = ${queue} AND state = ${sql.literal(first)}
+                `;
+          const tail = yield* list(second, Math.max(0, from - Number(skipped?.count ?? from)), size - head.length);
+          return [...head, ...tail];
+        }),
         'list jobs',
       ).pipe(Effect.map((rows) => rows.map(toRecord)));
     },
@@ -1094,7 +1182,8 @@ function makePostgresBackend(
         'count jobs',
       ).pipe(
         Effect.map((rows) => {
-          const count = (state: JobState) => Number(rows.find((row) => row.state === state)?.count ?? 0);
+          const count = (state: JobState) =>
+            rows.reduce((sum, row) => (stateOf(row.state) === state ? sum + Number(row.count) : sum), 0);
           return {
             [JobState.WAITING]: count(JobState.WAITING),
             [JobState.DELAYED]: count(JobState.DELAYED),
@@ -1320,6 +1409,7 @@ function makePostgresBackend(
     ...cancelOperations(internals),
     ...searchOperations(internals),
     ...limitOperations(internals),
+    ...laneOperations(internals),
     ...copyOperations(internals, addJobs),
     ...linkOperations(internals),
     ...countOperations(internals),
@@ -1373,6 +1463,8 @@ function makePostgresBackend(
               yield* sql`DELETE FROM ${stateTable} WHERE queue = ${queue}`;
               yield* sql`DELETE FROM ${eventTable} WHERE queue = ${queue}`;
               yield* sql`DELETE FROM ${queueTable} WHERE name = ${queue}`;
+              yield* sql`DELETE FROM ${laneTable} WHERE queue = ${queue}`;
+              yield* sql`DELETE FROM ${laneChangeTable} WHERE queue = ${queue}`;
               yield* answerWhere(sql`queue = ${queue}`, { state: 'removed' });
             }),
           );
@@ -1401,8 +1493,17 @@ function tableNames(prefix: string): Names {
     mailbox: `${prefix}mailbox`,
     count: `${prefix}count`,
     worker: `${prefix}worker`,
+    lane: `${prefix}lane`,
+    laneChange: `${prefix}lane_change`,
+    noteLane: `${prefix}note_lane`,
     indexes: {
       jobWaiting: `${prefix}job_waiting`,
+      jobLaned: `${prefix}job_laned`,
+      jobLanedOrder: `${prefix}job_laned_order`,
+      jobLaneActive: `${prefix}job_lane_active`,
+      laneTurn: `${prefix}lane_turn`,
+      laneHeld: `${prefix}lane_held`,
+      laneEnd: `${prefix}lane_end`,
       jobDelayed: `${prefix}job_delayed`,
       jobActive: `${prefix}job_active`,
       jobFinished: `${prefix}job_finished`,

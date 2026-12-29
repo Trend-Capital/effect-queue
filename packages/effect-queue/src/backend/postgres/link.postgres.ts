@@ -17,7 +17,7 @@ export function linkOperations(internals: PostgresInternals): LinkOperations {
                 const rows = yield* sql<JobRow>`
                   WITH found AS (
                     SELECT id FROM ${jobTable}
-                    WHERE queue = ${queue} AND ${inIds(ids)} AND state IN ('waiting', 'delayed')
+                    WHERE queue = ${queue} AND ${inIds(ids)} AND state IN ('waiting', 'laned', 'delayed')
                     ORDER BY abs(sequence) DESC
                     FOR UPDATE
                   )

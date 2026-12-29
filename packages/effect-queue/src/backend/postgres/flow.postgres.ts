@@ -8,7 +8,7 @@ import type { AddFlowsResult, ChildPage, DetachResult, FlowOperations, SuspendRe
 import { packNote } from '../history.util.ts';
 import { LockLostError, QueueBackendError } from '../queue-backend.service.ts';
 import type { AddFlowResult, ChildRecord, NewFlow, NewJob, QueueBackendShape } from '../queue-backend.service.ts';
-import { pairKey, parseWaits, retryGrown, run, tagColumns, toRecord, TreeGrownError } from './internal.postgres.ts';
+import { LANED, pairKey, parseWaits, retryGrown, run, tagColumns, toRecord, TreeGrownError } from './internal.postgres.ts';
 import type {
   ChildRow,
   FailableRow,
@@ -52,6 +52,7 @@ export function flowOperations(
     sql,
     stopWaiting,
     treeOf,
+    useLanes,
     wake,
     wakeFreed,
     withAttempt,
@@ -71,7 +72,8 @@ export function flowOperations(
           ord,
           queue,
           id: job.id,
-          state: childCount > 0 ? 'waiting-children' : delayOf(job) > 0 ? 'delayed' : 'waiting',
+          state: childCount > 0 ? 'waiting-children' : delayOf(job) > 0 ? 'delayed' : job.options.lane === undefined ? 'waiting' : LANED,
+          lane: job.options.lane ?? null,
           data: job.data,
           options: JSON.stringify(job.options),
           priority: Math.floor(job.priority),
@@ -86,17 +88,21 @@ export function flowOperations(
           ...tagColumns(job),
         })),
       );
+      const laned = entries.filter(({ job }) => job.options.lane !== undefined);
+      if (laned.length > 0) {
+        yield* useLanes(laned.map(({ queue }) => queue));
+      }
       const inserted = yield* sql<IndexedRow & { readonly queue: string }>`
         INSERT INTO ${jobTable} (queue, id, state, data, options, priority, sequence, created_at, process_at,
           trace_context, parent_queue, parent_id, child_position, child_count, pending_children, release_delay, metadata,
-          terms)
+          terms, lane)
         SELECT queue, id, state, data, options, priority, sequence, ${at}, process_at,
-          trace_context, parent_queue, parent_id, child_position, child_count, child_count, release_delay, metadata, terms
+          trace_context, parent_queue, parent_id, child_position, child_count, child_count, release_delay, metadata, terms, lane
         FROM (
           SELECT *, nextval(${sequence}::regclass) * direction AS sequence FROM (
             SELECT * FROM json_to_recordset(${jobs}::json) AS j(ord integer, queue text, id text, state text, data text,
               options text, priority integer, direction integer, process_at bigint, trace_context text, parent_queue text,
-              parent_id text, child_position integer, child_count integer, release_delay bigint, metadata text, terms text)
+              parent_id text, child_position integer, child_count integer, release_delay bigint, metadata text, terms text, lane text)
             ORDER BY ord
           ) AS ordered
         ) AS input

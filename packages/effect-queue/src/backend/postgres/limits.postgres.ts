@@ -6,6 +6,8 @@ import type { RateState } from '../limits.util.ts';
 import type { ClaimOutcome, Limiter } from '../queue-backend.service.ts';
 import { BATCH, optionalNumber, run, whole } from './internal.postgres.ts';
 import type { Int, PostgresInternals } from './internal.postgres.ts';
+import { makeLanes, parseLimits } from './lanes.postgres.ts';
+import type { LaneQueueRow } from './lanes.postgres.ts';
 
 /** What a queue's row says of its limits. All null when it has no row. */
 export type LimitRow = {
@@ -42,7 +44,7 @@ export type Admission = {
 };
 
 /** How a claim keeps to the limits of its queue. */
-export function makeAdmission({ jobTable, now, queueTable, sql }: PostgresInternals) {
+export function makeAdmission({ inLine, jobTable, now, queueTable, sql }: PostgresInternals) {
   const limitColumns = sql.literal(
     `q.is_paused, q.concurrency, q.rate_max, q.rate_duration, q.rate_started_at, q.rate_count, q.stopped_until,
       q.limiter_window_ends_at, q.limiter_count`,
@@ -102,17 +104,17 @@ export function makeAdmission({ jobTable, now, queueTable, sql }: PostgresIntern
     if (limiter !== undefined && limiterEndsAt > at && Number(row.limiter_count) >= limiter.max) {
       return { _tag: 'RateLimited', retryInMs: limiterEndsAt - at };
     }
-    const retryInMs = rateLimitDelay(limits, stateOf(row), at);
+    const retryInMs = rateLimitDelay(limits, rateStateOf(row), at);
     if (retryInMs > 0) {
       return { _tag: 'RateLimited', retryInMs, isQueueWide: true };
     }
-    return roomFor(limits, stateOf(row), active, at) > 0 ? undefined : { _tag: 'AtCapacity', nextDelayedInMs };
+    return roomFor(limits, rateStateOf(row), active, at) > 0 ? undefined : { _tag: 'AtCapacity', nextDelayedInMs };
   }
 
   /** Puts delayed jobs that came due by `at` in line. */
   function promoteDue(queue: string, at: number): Effect.Effect<unknown, SqlError.SqlError> {
     return sql`
-      UPDATE ${jobTable} SET state = 'waiting'
+      UPDATE ${jobTable} SET state = ${inLine}
       WHERE ctid = ANY(ARRAY(
         SELECT ctid FROM ${jobTable}
         WHERE queue = ${queue} AND state = 'delayed' AND process_at <= ${at}
@@ -162,21 +164,27 @@ export function makeAdmission({ jobTable, now, queueTable, sql }: PostgresIntern
         }
         return late;
       }
-      const state = stateOf(locked);
-      const window = windowAt(limits.rate, state, work.at);
-      return {
-        at: work.at,
-        room: roomFor(limits, state, work.active, work.at),
-        capacity: (limits.concurrency ?? Infinity) - work.active,
-        take: (granted: number) =>
-          limits.rate === undefined
-            ? Effect.void
-            : Effect.asVoid(sql`
-                UPDATE ${queueTable} SET rate_started_at = ${window.startedAt}, rate_count = ${window.count + granted}
-                WHERE name = ${queue}
-              `),
-      };
+      return admissionOf(queue, locked, work);
     });
+  }
+
+  /** What a claim that holds the lock of the queue's row, and is not refused, may take. */
+  function admissionOf(queue: string, row: LimitRow, { active, at }: Pick<Work, 'active' | 'at'>): Admission {
+    const limits = limitsOf(row);
+    const state = rateStateOf(row);
+    const window = windowAt(limits.rate, state, at);
+    return {
+      at,
+      room: roomFor(limits, state, active, at),
+      capacity: (limits.concurrency ?? Infinity) - active,
+      take: (granted: number) =>
+        limits.rate === undefined
+          ? Effect.void
+          : Effect.asVoid(sql`
+              UPDATE ${queueTable} SET rate_started_at = ${window.startedAt}, rate_count = ${window.count + granted}
+              WHERE name = ${queue}
+            `),
+    };
   }
 
   /** Whether limits of the queue refuse every claim at the time `at`, as a condition. */
@@ -193,24 +201,26 @@ export function makeAdmission({ jobTable, now, queueTable, sql }: PostgresIntern
     )`;
   }
 
-  return { limitColumns, isLimited, admit, promoteDue, isHeldBack };
+  return { limitColumns, isLimited, readWork, refusal, admissionOf, admit, promoteDue, isHeldBack };
 }
 
 export function limitOperations(internals: PostgresInternals): LimitOperations {
   const { begin, hasReadyOrDelayed, queueTable, readNow, sql, stopClaims, wake } = internals;
+  const { setLimits: setLaneLimits } = makeLanes(internals);
 
   const readRow = (queue: string) =>
     Effect.map(
-      sql<LimitRow>`SELECT * FROM ${queueTable} WHERE name = ${queue}`,
-      ([row]): Partial<LimitRow> => row ?? {},
+      sql<LimitRow & LaneQueueRow>`SELECT * FROM ${queueTable} WHERE name = ${queue}`,
+      ([row]): Partial<LimitRow & LaneQueueRow> => row ?? {},
     );
 
   return {
-    setLimits: (queue, { concurrency, rate }) =>
+    setLimits: (queue, { concurrency, perLane = {}, rate }) =>
       run(
         sql.withTransaction(
           Effect.gen(function* () {
-            yield* begin;
+            const at = yield* begin;
+            yield* setLaneLimits(queue, perLane, at);
             const max = rate === undefined ? null : Math.floor(rate.max);
             const duration = rate === undefined ? null : Math.max(1, whole(rate.durationMs));
             yield* sql`
@@ -226,14 +236,14 @@ export function limitOperations(internals: PostgresInternals): LimitOperations {
         'set the limits',
       ),
 
-    getLimits: (queue) => run(Effect.map(readRow(queue), limitsOf), 'read the limits'),
+    getLimits: (queue) => run(Effect.map(readRow(queue), allLimitsOf), 'read the limits'),
 
     rateLimit: (queue, durationMs) =>
       run(sql.withTransaction(Effect.flatMap(begin, (at) => stopClaims(queue, durationMs, at))), 'stop the queue'),
 
     getRateLimitDelay: (queue) =>
       run(
-        Effect.zipWith(readRow(queue), readNow, (row, at) => rateLimitDelay(limitsOf(row), stateOf(row), at)),
+        Effect.zipWith(readRow(queue), readNow, (row, at) => rateLimitDelay(limitsOf(row), rateStateOf(row), at)),
         'read the rate limit',
       ),
 
@@ -251,6 +261,12 @@ export function limitOperations(internals: PostgresInternals): LimitOperations {
   };
 }
 
+/** The limits of a queue, with those that each of its lanes has. */
+export function allLimitsOf(row: Partial<LimitRow & LaneQueueRow>): StoredLimits {
+  const perLane = parseLimits(row.lane_limits);
+  return { ...limitsOf(row), ...(perLane === undefined ? {} : { perLane }) };
+}
+
 export function limitsOf(row: Partial<LimitRow>): StoredLimits {
   const { concurrency = null, rate_duration: duration = null, rate_max: max = null } = row;
   return {
@@ -259,7 +275,7 @@ export function limitsOf(row: Partial<LimitRow>): StoredLimits {
   };
 }
 
-function stateOf(row: Partial<LimitRow>): RateState {
+function rateStateOf(row: Partial<LimitRow>): RateState {
   return {
     stoppedUntil: Number(row.stopped_until ?? 0),
     startedAt: Number(row.rate_started_at ?? 0),

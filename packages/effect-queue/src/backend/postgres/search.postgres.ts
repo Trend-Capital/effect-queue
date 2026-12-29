@@ -5,7 +5,7 @@ import { JobState } from '../../job/job.type.ts';
 import type { SearchOperations } from '../contract/search.type.ts';
 import { decodeCursor, encodeCursor, orderOf, SEARCH_SCAN } from '../search.util.ts';
 import type { SearchOrder } from '../search.util.ts';
-import { run, toRecord } from './internal.postgres.ts';
+import { run, storedStates, toRecord } from './internal.postgres.ts';
 import type { Int, JobRow, PostgresInternals } from './internal.postgres.ts';
 
 /** The place of a job: up to three numbers, in the columns `p0`, `p1` and `p2`. */
@@ -19,6 +19,9 @@ type FoundRow = (JobRow | { readonly [K in keyof JobRow]: null }) &
     readonly last_p1: Int | null;
     readonly last_p2: Int | null;
   };
+
+/** What a search reads: the jobs, or their entries in the index, for which one of the conditions holds. */
+type Source = { readonly isState: boolean; readonly conditions: ReadonlyArray<Statement.Fragment> };
 
 /** The columns that order the jobs of a search. An index has each of these orders, except for active jobs. */
 export function placeColumns(by: SearchOrder): ReadonlyArray<string> {
@@ -41,7 +44,12 @@ export function searchOperations(internals: PostgresInternals): SearchOperations
   const { columns, indexTable, jobTable, sql } = internals;
 
   // The state is a literal, so that a plan made for any parameters can use the partial index.
-  const inState = (queue: string, state: JobState) => sql`queue = ${queue} AND state = ${sql.literal(`'${state}'`)}`;
+  const inState = (queue: string, state: JobState) =>
+    storedStates(state).map((stored) => sql`queue = ${queue} AND state = ${sql.literal(stored)}`);
+
+  /** The rows of some queries together. */
+  const allOf = (queries: ReadonlyArray<Statement.Fragment>) =>
+    sql.join(' UNION ALL ', false)(queries.map((query) => sql`(${query})`));
 
   const inIndex = (queue: string, [field, value]: readonly [string, string]) =>
     sql`queue = ${queue} AND field = ${field} AND value = ${value}`;
@@ -55,23 +63,31 @@ export function searchOperations(internals: PostgresInternals): SearchOperations
     queue: string,
     values: ReadonlyArray<readonly [string, string]>,
     state: JobState | undefined,
-  ): Effect.Effect<{ readonly isState: boolean; readonly condition: Statement.Fragment }, SqlError.SqlError> {
-    const sources = values.map((value) => ({ isState: false, condition: inIndex(queue, value), order: 'created_at' }));
+  ): Effect.Effect<Source, SqlError.SqlError> {
+    const sources = values.map((value) => ({
+      isState: false,
+      conditions: [inIndex(queue, value)],
+      order: 'created_at',
+    }));
     if (state !== undefined) {
       const order = state === JobState.ACTIVE ? 'lock_expires_at' : (placeColumns(state)[0] ?? '');
-      sources.push({ isState: true, condition: inState(queue, state), order });
+      sources.push({ isState: true, conditions: inState(queue, state), order });
     }
     const [only] = sources;
     if (only !== undefined && sources.length === 1) {
       return Effect.succeed(only);
     }
     const counts = sources.map(
-      ({ condition, isState, order }, i) => sql`
+      ({ conditions, isState, order }, i) => sql`
         SELECT ${i}::integer AS source, (
-          SELECT count(*) FROM (
-            SELECT 1 FROM ${isState ? jobTable : indexTable} WHERE ${condition}
-            ORDER BY ${sql(order)} LIMIT ${SEARCH_SCAN + 1}
-          ) AS counted
+          SELECT count(*) FROM (${allOf(
+            conditions.map(
+              (condition) => sql`
+                SELECT 1 FROM ${isState ? jobTable : indexTable} WHERE ${condition}
+                ORDER BY ${sql(order)} LIMIT ${SEARCH_SCAN + 1}
+              `,
+            ),
+          )}) AS counted
         ) AS size
       `,
     );
@@ -84,7 +100,7 @@ export function searchOperations(internals: PostgresInternals): SearchOperations
           (best, { isState }, i) => (sizeOf(i) < sizeOf(best) && (!isState || sizeOf(i) <= SEARCH_SCAN) ? i : best),
           0,
         );
-        return sources[smallest] ?? { isState: false, condition: sql`false` };
+        return sources[smallest] ?? { isState: false, conditions: [sql`false`] };
       },
     );
   }
@@ -105,7 +121,7 @@ export function searchOperations(internals: PostgresInternals): SearchOperations
         const source =
           by === 'created'
             ? yield* run(sourceOf(queue, values, state), 'search for jobs')
-            : { isState: true, condition: inState(queue, by) };
+            : { isState: true, conditions: inState(queue, by) };
         const created = sql.and([
           sql`true`,
           ...(createdAfter === undefined ? [] : [sql`created_at >= ${createdAfter}`]),
@@ -122,7 +138,7 @@ export function searchOperations(internals: PostgresInternals): SearchOperations
         const scan = isExact ? limit + 1 : SEARCH_SCAN;
         const matches = sql.and([
           created,
-          ...(state === undefined ? [] : [sql`state = ${state}`]),
+          ...(state === undefined ? [] : [sql`state IN (${sql.literal(storedStates(state).join(', '))})`]),
           ...(values.length === 0 ? [] : [sql`terms::jsonb @> ${JSON.stringify(Object.fromEntries(values))}::jsonb`]),
         ]);
 
@@ -130,9 +146,17 @@ export function searchOperations(internals: PostgresInternals): SearchOperations
         const rows = yield* run(
           sql<FoundRow>`
             WITH candidates AS MATERIALIZED (
-              SELECT id, sequence, ${sql.literal([0, 1, 2].map((i) => `${places[i] ?? '0'} AS p${i}`).join(', '))}
-              FROM ${source.isState ? jobTable : indexTable}
-              WHERE ${source.condition} AND ${isAfterCursor} AND ${by === 'created' ? created : sql`true`}
+              SELECT * FROM (${allOf(
+                source.conditions.map(
+                  (condition) => sql`
+                    SELECT id, sequence, ${sql.literal([0, 1, 2].map((i) => `${places[i] ?? '0'} AS p${i}`).join(', '))}
+                    FROM ${source.isState ? jobTable : indexTable}
+                    WHERE ${condition} AND ${isAfterCursor} AND ${by === 'created' ? created : sql`true`}
+                    ORDER BY ${orderBy('', direction)}
+                    LIMIT ${scan}
+                  `,
+                ),
+              )}) AS found
               ORDER BY ${orderBy('', direction)}
               LIMIT ${scan}
             ),
@@ -177,7 +201,9 @@ export function searchOperations(internals: PostgresInternals): SearchOperations
     getCountsByPriority: (queue) =>
       run(
         sql<{ readonly priority: Int; readonly count: Int }>`
-          SELECT priority, count(*) AS count FROM ${jobTable} WHERE ${inState(queue, JobState.WAITING)}
+          SELECT priority, count(*) AS count FROM (${allOf(
+            inState(queue, JobState.WAITING).map((condition) => sql`SELECT priority FROM ${jobTable} WHERE ${condition}`),
+          )}) AS waiting
           GROUP BY priority ORDER BY priority
         `,
         'count jobs by priority',

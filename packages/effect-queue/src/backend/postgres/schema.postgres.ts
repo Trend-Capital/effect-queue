@@ -1,3 +1,4 @@
+import { NOW_MS } from './internal.postgres.ts';
 import type { Names } from './internal.postgres.ts';
 import type { PostgresSchema } from './migration.postgres.ts';
 import { quoteIdentifier, quoteText } from './sql-text.util.ts';
@@ -6,7 +7,7 @@ import { quoteIdentifier, quoteText } from './sql-text.util.ts';
  * The version of the tables. Raise it with every change of `schemaStatements`, so that a database that was made before gets
  * the change.
  */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 /**
  * The columns of the job table. Those that never change come first and those that every job changes last: an update then
@@ -29,6 +30,8 @@ const JOB_COLUMNS = {
   terms: 'text',
   parent_queue: 'text',
   parent_id: 'text',
+  // Its lane, in the order of code points as on the other backends.
+  lane: 'text COLLATE "C"',
   release_delay: 'bigint NOT NULL DEFAULT 0',
   pending_children: 'integer NOT NULL DEFAULT 0',
   failed_children: 'integer NOT NULL DEFAULT 0',
@@ -77,6 +80,7 @@ const ADDED_COLUMNS = {
     'log_count',
     'is_awaited',
     'waits',
+    'lane',
   ],
   // A null limit is none.
   queue: {
@@ -90,6 +94,12 @@ const ADDED_COLUMNS = {
     counts_since: 'bigint',
     counts_complete_from: 'bigint',
     version: 'text',
+    // The channel of the queue, once a job of it has had a lane: `lanes.postgres.ts` says what the rest is.
+    lane_channel: 'text',
+    lane_limits: 'text',
+    lane_turn: 'bigint NOT NULL DEFAULT 0',
+    lane_free_turn: 'bigint NOT NULL DEFAULT 0',
+    lane_first_turn: 'bigint NOT NULL DEFAULT 0',
   },
   // Groups written before it was added are listed last.
   state: { sequence: 'bigint NOT NULL DEFAULT 0' },
@@ -133,6 +143,8 @@ function schemaStatements(names: Names): ReadonlyArray<string> {
   const mailbox = quoteIdentifier(names.mailbox);
   const worker = quoteIdentifier(names.worker);
   const count = quoteIdentifier(names.count);
+  const lane = quoteIdentifier(names.lane);
+  const laneChange = quoteIdentifier(names.laneChange);
   const indexOn = (name: string, on: string) => `CREATE INDEX IF NOT EXISTS ${quoteIdentifier(name)} ON ${on}`;
   return [
     `CREATE SEQUENCE IF NOT EXISTS ${quoteIdentifier(names.sequence)}`,
@@ -261,6 +273,32 @@ ${columnsOf(JOB_COLUMNS)},
   failed bigint NOT NULL DEFAULT 0,
   cancelled bigint NOT NULL DEFAULT 0
 ) WITH (fillfactor = 50)`,
+    `CREATE TABLE IF NOT EXISTS ${lane} (
+  queue text NOT NULL,
+  name text COLLATE "C" NOT NULL,
+  is_waiting boolean NOT NULL,
+  turn bigint,
+  held_until bigint,
+  ends_at bigint,
+  rate_started_at bigint NOT NULL,
+  rate_count bigint NOT NULL,
+  stopped_until bigint NOT NULL,
+  is_paused boolean NOT NULL,
+  limits text,
+  PRIMARY KEY (queue, name)
+) WITH (fillfactor = 70)`,
+    `CREATE TABLE IF NOT EXISTS ${laneChange} (
+  queue text NOT NULL,
+  id bigserial NOT NULL,
+  lane text COLLATE "C" NOT NULL,
+  waiting smallint NOT NULL,
+  active smallint NOT NULL,
+  at bigint NOT NULL,
+  statement bigint NOT NULL,
+  rank bigint NOT NULL,
+  place bigint NOT NULL,
+  PRIMARY KEY (queue, id)
+)`,
     ...addedColumns(names).flatMap(([table, columns]) =>
       Object.entries(columns).map(
         ([column, type]) => `ALTER TABLE ${quoteIdentifier(table)} ADD COLUMN IF NOT EXISTS ${column} ${type}`,
@@ -291,6 +329,12 @@ END $$`,
     indexOn(indexes.waitJob, `${wait} (queue, job_id) WHERE state IS NULL`),
     indexOn(indexes.waitAnswered, `${wait} (mailbox, nonce) WHERE state IS NOT NULL`),
     indexOn(indexes.jobWaiting, `${job} (queue, priority, sequence) WHERE state = 'waiting'`),
+    indexOn(indexes.jobLaned, `${job} (queue, lane, priority, sequence) WHERE state = 'laned'`),
+    indexOn(indexes.jobLanedOrder, `${job} (queue, priority, sequence) WHERE state = 'laned'`),
+    indexOn(indexes.jobLaneActive, `${job} (queue, lane) WHERE state = 'active' AND lane IS NOT NULL`),
+    indexOn(indexes.laneTurn, `${lane} (queue, turn) WHERE turn IS NOT NULL`),
+    indexOn(indexes.laneHeld, `${lane} (queue, held_until, name) WHERE held_until IS NOT NULL`),
+    indexOn(indexes.laneEnd, `${lane} (queue, ends_at) WHERE ends_at IS NOT NULL`),
     indexOn(indexes.jobWaitingChildren, `${job} (queue, priority, sequence) WHERE state = 'waiting-children'`),
     indexOn(indexes.jobDelayed, `${job} (queue, process_at) WHERE state = 'delayed'`),
     indexOn(indexes.jobActive, `${job} (queue, lock_expires_at) WHERE state = 'active'`),
@@ -304,6 +348,82 @@ END $$`,
     indexOn(indexes.countMinute, `${count} (queue, minute)`),
     indexOn(indexes.eventRead, `${event} (queue, xid, id)`),
     `DROP INDEX IF EXISTS ${quoteIdentifier(`${names.prefix}event_trim`)}`,
+    ...laneTriggers(names),
+  ];
+}
+
+/**
+ * Notes every change that can give a lane a job to claim, or room for one, or take that away: a job of it begins to wait,
+ * ends to wait without being claimed, or is active no longer. Claims, which are what these notes are for, need none of
+ * their own. The database does this itself, so that no statement can forget it. For a job without a lane it only has to
+ * see that there is none.
+ *
+ * `statement`, `rank` and `place` tell in which order the jobs that one statement changes come after each other: in that
+ * in which they were due or ended, and then in that in which they were dispatched.
+ */
+function laneTriggers(names: Names): ReadonlyArray<string> {
+  const job = quoteIdentifier(names.job);
+  const queue = quoteIdentifier(names.queue);
+  const lane = quoteIdentifier(names.lane);
+  const change = quoteIdentifier(names.laneChange);
+  const note = quoteIdentifier(names.noteLane);
+  const trigger = (kind: 'insert' | 'update' | 'delete', on: string, when: string) => {
+    const name = `${names.noteLane}_${kind}`;
+    return `DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger WHERE tgrelid = to_regclass(${quoteText(job)}) AND tgname = ${quoteText(name)}
+  ) THEN
+    CREATE TRIGGER ${quoteIdentifier(name)} AFTER ${on} ON ${job} FOR EACH ROW WHEN (${when})
+      EXECUTE FUNCTION ${note}();
+  END IF;
+END $$`;
+  };
+  return [
+    `CREATE OR REPLACE FUNCTION ${note}() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  noted_at bigint := ${NOW_MS};
+  stamp bigint := (extract(epoch from statement_timestamp()) * 1000000)::bigint;
+  position bigint := 0;
+  left_active smallint := 0;
+  left_waiting smallint := 0;
+BEGIN
+  IF TG_OP <> 'INSERT' THEN
+    position := COALESCE(CASE OLD.state
+      WHEN 'delayed' THEN OLD.process_at WHEN 'active' THEN OLD.lock_expires_at ELSE OLD.finish_sequence END, 0);
+    IF OLD.lane IS NOT NULL THEN
+      left_active := CASE WHEN OLD.state = 'active' THEN 1 ELSE 0 END;
+      left_waiting := CASE
+        WHEN OLD.state = 'laned' AND (TG_OP = 'DELETE' OR NEW.state <> 'active') THEN 1 ELSE 0 END;
+    END IF;
+    IF left_active = 1 THEN
+      -- Whatever it finds waiting, as another transaction may be adding a job that this one does not see.
+      PERFORM pg_notify(q.lane_channel, '') FROM ${queue} AS q
+      LEFT JOIN ${lane} AS l ON l.queue = q.name AND l.name = OLD.lane
+      WHERE q.name = OLD.queue AND q.lane_channel IS NOT NULL AND NOT q.is_paused
+      AND COALESCE(l.limits, q.lane_limits)::json ->> 'concurrency' IS NOT NULL;
+    END IF;
+    IF left_active + left_waiting > 0 AND (TG_OP = 'DELETE' OR NEW.state <> 'laned' OR NEW.lane <> OLD.lane) THEN
+      INSERT INTO ${change} (queue, lane, waiting, active, at, statement, rank, place)
+      VALUES (OLD.queue, OLD.lane, -left_waiting, -left_active, noted_at, stamp, position, abs(OLD.sequence));
+      left_active := 0;
+    END IF;
+  END IF;
+  IF TG_OP <> 'DELETE' THEN
+    IF NEW.state = 'laned' THEN
+      INSERT INTO ${change} (queue, lane, waiting, active, at, statement, rank, place)
+      VALUES (NEW.queue, NEW.lane, 1, -left_active, noted_at, stamp, position, abs(NEW.sequence));
+    END IF;
+  END IF;
+  RETURN NULL;
+END $$`,
+    trigger('insert', 'INSERT', "NEW.state = 'laned'"),
+    trigger(
+      'update',
+      'UPDATE OF state, lane',
+      `(OLD.lane IS NOT NULL OR NEW.lane IS NOT NULL) AND (OLD.state <> NEW.state OR OLD.lane IS DISTINCT FROM NEW.lane)
+        AND NEW.state <> 'active'`,
+    ),
+    trigger('delete', 'DELETE', "OLD.lane IS NOT NULL AND OLD.state IN ('laned', 'active')"),
   ];
 }
 
@@ -338,5 +458,7 @@ function tablesOf(names: Names): ReadonlyArray<string> {
     names.mailbox,
     names.worker,
     names.count,
+    names.lane,
+    names.laneChange,
   ];
 }

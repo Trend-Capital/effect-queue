@@ -11,7 +11,7 @@ import type {
 } from '../contract/control.type.ts';
 import { isReporterQueue } from '../link.util.ts';
 import type { QueueBackendError } from '../queue-backend.service.ts';
-import { parseNext, retryGrown, run, tagColumns, whole } from './internal.postgres.ts';
+import { parseNext, retryGrown, run, stateOf, storedStates, tagColumns, whole } from './internal.postgres.ts';
 import type {
   IndexedRow,
   Int,
@@ -66,6 +66,7 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
     findCarriedOver,
     indexJobs,
     inIds,
+    inLine,
     jobTable,
     keyTable,
     lockJob,
@@ -86,7 +87,7 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
 
   /** Wakes a worker for a job that was locked: it may be due sooner now, and a claim meanwhile has passed over it. */
   function wakeAfter({ queue, state }: LockedJob): Effect.Effect<void, SqlError.SqlError> {
-    return state === JobState.WAITING || state === JobState.DELAYED ? wake(queue) : Effect.void;
+    return stateOf(state) === JobState.WAITING || state === JobState.DELAYED ? wake(queue) : Effect.void;
   }
 
   /** Changes a job that is not active. */
@@ -121,7 +122,7 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
   }
 
   /** What to set on a job to make it as if it had never run, and to take it from its holder if it has one. */
-  const reset = sql`state = CASE WHEN pending_children > 0 THEN 'waiting-children' ELSE 'waiting' END, attempts_made = 0,
+  const reset = sql`state = CASE WHEN pending_children > 0 THEN 'waiting-children' ELSE ${inLine} END, attempts_made = 0,
     stalled_count = 0, finished_at = NULL, finish_sequence = NULL, cancel_reason = NULL, result = NULL, error = NULL,
     is_awaited = NULL, lock_token = NULL, lock_expires_at = NULL,
     failed_reason = CASE WHEN state = 'cancelled' THEN NULL ELSE failed_reason END`;
@@ -144,7 +145,7 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
         // Not if the parent has the outcome of the job, and may be reading it, or has used it: then it waits for children
         // that its handler added after that.
         condition: sql`r.state <> 'pending' AND (${isCause} OR NOT (
-          (r.state = 'completed' AND p.state IN ('waiting', 'delayed', 'active'))
+          (r.state = 'completed' AND p.state IN ('waiting', 'laned', 'delayed', 'active'))
           OR ${Number(job.child_position)} < COALESCE((p.waits::json -> -1 ->> 'from')::integer, 0)
         ))`,
         pending: sql`1`,
@@ -203,13 +204,15 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
       ' UNION ALL ',
       false,
     )(
-      states.map(
-        (state) => sql`(
-          SELECT id, ${isAlone} AS is_alone FROM ${jobTable}
-          WHERE queue = ${queue} AND state = ${sql.literal(`'${state}'`)} AND ${condition}
-          ORDER BY ${sql.literal(ORDER[state])}
-          LIMIT ${Math.min(SCAN, limit)}
-        )`,
+      states.flatMap((state) =>
+        storedStates(state).map(
+          (stored) => sql`(
+            SELECT id, ${isAlone} AS is_alone FROM ${jobTable}
+            WHERE queue = ${queue} AND state = ${sql.literal(stored)} AND ${condition}
+            ORDER BY ${sql.literal(ORDER[state])}
+            LIMIT ${Math.min(SCAN, limit)}
+          )`,
+        ),
       ),
     )}` as Effect.Effect<ReadonlyArray<FoundJob>, SqlError.SqlError>;
   }
@@ -223,7 +226,7 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
       SELECT queue, id, state, options, deduplication_id, parent_queue, parent_id, child_position, is_awaited,
         pending_children, failed_children, release_delay, waits, finished_at
       FROM ${jobTable}
-      WHERE queue = ${queue} AND ${inIds(ids)} AND state = ANY(ARRAY(SELECT json_array_elements_text(${JSON.stringify(states)}::json)))
+      WHERE queue = ${queue} AND ${inIds(ids)} AND state IN (${sql.literal(states.flatMap(storedStates).join(', '))})
       AND ${condition} AND (${isAlone}) = ${areAlone}
       ORDER BY abs(sequence) DESC
       FOR UPDATE

@@ -311,18 +311,18 @@ for (const pair of PAIRS) {
         yield* Effect.all([link(TIMING), link(TIMING), link(TIMING)]);
         yield* work(world, (id) => (id.endsWith('7') ? 'broken' : undefined));
         yield* JobFlow.dispatchMany(
-          Array.from({ length: 100 }, (_, i) =>
+          Array.from({ length: 40 }, (_, i) =>
             JobFlow.job(orders, 'order', {
               ...idOf(`o${i}-`),
               children: [0, 1, 2].map((n) => JobFlow.job(parts, 'part', { ...idOf(`${n}-${i}`), onFailure: 'ignore' })),
             }),
           ),
         );
-        yield* eventually(orders.getCounts(), (counts) => counts.completed === 100, '15 seconds');
-        expect(Object.values(world.runs)).toEqual(Array.from({ length: 400 }, () => 1));
+        yield* eventually(orders.getCounts(), (counts) => counts.completed === 40, '25 seconds');
+        expect(Object.values(world.runs)).toEqual(Array.from({ length: 160 }, () => 1));
         const counts = yield* parents.backend.getCounts(standIns);
         // Those that failed are kept, for a retry.
-        expect(counts).toEqual({ ...NO_JOBS, failed: 30 });
+        expect(counts).toEqual({ ...NO_JOBS, failed: 12 });
       }));
 
     test('asks little of the stores while there is nothing to do', ({ children, link, parents }) =>

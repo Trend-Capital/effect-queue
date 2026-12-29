@@ -69,7 +69,9 @@ they have in `QueueBackend`: `add`, `addFlow`, `claim`, `complete`, `retry`, `ex
 dispatched twice.
 
 **Workflows** run on it as on any store: provide `QueueWorkflowEngine.layer()` with `TestQueue.layer`. `awaitIdle` lets the
-days of a `DurableClock.sleep` pass, up to where the execution waits for something from outside.
+days of a `DurableClock.sleep` pass, up to where the execution waits for something from outside. It waits for jobs that are in
+the store, not for a fiber that is about to add one. So start an execution with `{ discard: true }` before it, or run
+`Workflow.execute` with `fastForward`, but do not fork it and call `awaitIdle` right after.
 
 **NestJS** apps have [helpers for it](../packages/nestjs/README.md#test) that need no Effect.
 

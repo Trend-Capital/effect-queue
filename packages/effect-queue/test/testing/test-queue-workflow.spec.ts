@@ -55,8 +55,9 @@ describe('TestQueue with workflows', () => {
 
   it.effect('runs an execution that is awaited to its end', () =>
     Effect.gen(function* () {
+      // `awaitIdle` waits for jobs, not for a fiber that has yet to start the execution.
+      const executionId = yield* Trial.execute({ user: 'bob' }, { discard: true });
       const execution = yield* Effect.forkChild(Trial.execute({ user: 'bob' }));
-      const executionId = yield* Trial.executionId({ user: 'bob' });
       yield* TestQueue.awaitIdle;
       yield* pay(executionId);
       yield* TestQueue.awaitIdle;

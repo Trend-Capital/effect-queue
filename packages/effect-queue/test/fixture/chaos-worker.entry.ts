@@ -43,10 +43,15 @@ const killing = Layer.effect(
     const spawn = yield* Worker.Spawner;
     const longest = Number(CHAOS_KILL_MS);
     const threads = new Set<RawThread>();
+    /** Those that have said something, so they run jobs. On a slow machine most of the others are still starting. */
+    const started = new Set<RawThread>();
     const killOne = Effect.suspend(() => {
-      const thread = [...threads][Math.floor(Math.random() * threads.size)];
+      const isAny = started.size === 0 || Math.random() < 0.5;
+      const candidates = [...(isAny ? threads : started)];
+      const thread = candidates[Math.floor(Math.random() * candidates.length)];
       if (thread !== undefined) {
         threads.delete(thread);
+        started.delete(thread);
         process.stdout.write('@killed\n');
         if (thread.terminate === undefined) {
           thread.kill?.(Math.random() < 0.5 ? 'SIGKILL' : 'SIGSEGV');
@@ -65,7 +70,15 @@ const killing = Layer.effect(
       threads.add(thread);
       const forget = () => {
         threads.delete(thread);
+        started.delete(thread);
       };
+      const noteStart = () => {
+        if (threads.has(thread)) {
+          started.add(thread);
+        }
+      };
+      thread.addEventListener?.('message', noteStart);
+      thread.on?.('message', noteStart);
       thread.addEventListener?.('close', forget);
       thread.on?.('exit', forget);
       return thread;

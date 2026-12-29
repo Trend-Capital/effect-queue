@@ -32,7 +32,14 @@ import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { awaitState, eventually, FAST, NO_JOBS } from '../support/job-test.util.ts';
 import { awaitBlocked, outside } from '../support/postgres-lock.util.ts';
-import { freezingProxy, namedPostgresClient, POSTGRES_BACKENDS, POSTGRES_CLIENT } from '../support/postgres.util.ts';
+import {
+  dropTablesAfterwards,
+  freezingProxy,
+  namedPostgresClient,
+  POSTGRES_BACKENDS,
+  POSTGRES_CLIENT,
+  uniquePrefix,
+} from '../support/postgres.util.ts';
 
 for (const [client, layer] of Object.entries(POSTGRES_BACKENDS)) {
   testQueueBackend({ name: client, layer, runner: { describe, expect, it }, parts: ['core'] });
@@ -354,10 +361,6 @@ function newJob(id: string, overrides: Partial<NewJob> = {}): NewJob {
 }
 
 /** A table prefix no other test uses, so the tables under it can be created and dropped freely. */
-function uniquePrefix(label: string): string {
-  return `eq_${label}_${crypto.randomUUID().slice(0, 8)}_`;
-}
-
 function tablesUnder(sql: SqlClient.SqlClient, prefix: string) {
   return Effect.map(
     sql<{ readonly name: string }>`
@@ -366,32 +369,6 @@ function tablesUnder(sql: SqlClient.SqlClient, prefix: string) {
       ORDER BY relname
     `,
     (rows) => rows.map((row) => row.name.slice(prefix.length)),
-  );
-}
-
-/** Drops what a backend created under `prefix` when the test ends. */
-function dropTablesAfterwards(sql: SqlClient.SqlClient, prefix: string) {
-  return Effect.addFinalizer(() =>
-    Effect.gen(function* () {
-      for (const table of [
-        'job',
-        'event',
-        'queue',
-        'state',
-        'deduplication',
-        'child',
-        'index',
-        'schedule',
-        'schedule_group',
-        'wait',
-        'mailbox',
-        'count',
-        'worker',
-      ]) {
-        yield* sql`DROP TABLE IF EXISTS ${sql(`${prefix}${table}`)}`.unprepared;
-      }
-      yield* sql`DROP SEQUENCE IF EXISTS ${sql(`${prefix}sequence`)}`.unprepared;
-    }).pipe(Effect.orDie),
   );
 }
 
@@ -1172,7 +1149,7 @@ describe('postgres backend cost', () => {
       expect(last.count).toBeLessThan(100);
     }));
 
-  test('completing a job takes one statement in its transaction', (_sql, _prefix) =>
+  test('completing a job takes one statement', (_sql, _prefix) =>
     Effect.gen(function* () {
       const backend = yield* QueueBackend;
       let requests = 0;
@@ -1187,8 +1164,7 @@ describe('postgres backend cost', () => {
         .complete('known', { id: 'known-0', token: 't', result: 'null', retention: false })
         .pipe(Effect.withTracer(counting));
       expect((yield* backend.getCounts('known')).completed).toBe(1);
-      // BEGIN, the statement and COMMIT.
-      expect(requests).toBe(3);
+      expect(requests).toBe(1);
     }));
 
   for (const settle of ['complete', 'fail'] as const) {
@@ -1295,7 +1271,9 @@ describe('postgres backend on a host that freezes', () => {
       );
       const claim = (on: typeof backend) => on.claim(queue, { token: 't', lockMs: 1_000 });
       yield* backend.add(queue, [newJob('a')]);
-      const fiber = yield* Effect.forkChild(Effect.exit(claim(frozen)));
+      // With a limiter, a claim is a transaction of several statements.
+      const limiter = { max: 100, durationMs: 1_000 };
+      const fiber = yield* Effect.forkChild(Effect.exit(frozen.claim(queue, { token: 't', lockMs: 1_000, limiter })));
       yield* proxy.frozen;
       expect(yield* claim(backend)).toEqual({ _tag: 'Empty', nextDelayedInMs: undefined });
 
@@ -1439,7 +1417,7 @@ describe('postgres backend schema', () => {
       }).pipe(Effect.forever);
       const workers = yield* Effect.forkScoped(Effect.all([work, work, work, work], { concurrency: 'unbounded' }));
 
-      for (const missing of ['job_waiting', 'schedule_list', 'event_trim', 'schedule_due', 'state_list']) {
+      for (const missing of ['job_waiting', 'schedule_list', 'event_read', 'schedule_due', 'state_list']) {
         yield* sql`DROP INDEX ${sql(`${prefix}${missing}`)}`.unprepared;
         const before = yield* Ref.get(handled);
         yield* eventually(Ref.get(handled), (count) => count > before + 8);

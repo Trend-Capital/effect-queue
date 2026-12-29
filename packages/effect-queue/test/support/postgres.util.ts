@@ -1,5 +1,7 @@
 import { PgClient } from '@effect/sql-pg';
 import { Deferred, Effect, Layer, Redacted } from 'effect';
+import { SqlClient } from 'effect/sql';
+import type { SqlError } from 'effect/sql';
 import Net from 'node:net';
 import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
 
@@ -18,6 +20,45 @@ export const POSTGRES_BACKENDS = {
  */
 export function namedPostgresClient(applicationName: string, url = POSTGRES_URL) {
   return PgClient.layer({ url: Redacted.make(url), applicationName });
+}
+
+/** A client with one connection, so that all statements are of one session. */
+export const SINGLE_CONNECTION_CLIENT = PgClient.layer({ url: Redacted.make(POSTGRES_URL), maxConnections: 1 });
+
+/** Counts the statements in which a backend settles and claims together, and can hold one up or fail it. */
+export type Probe = {
+  statements: number;
+  before: Effect.Effect<void, SqlError.SqlError>;
+};
+
+/** A backend whose batches go through `probe`, and the client that it runs on, without the probe. */
+export function probedPostgres(probe: Probe) {
+  const probed = Layer.effect(
+    SqlClient.SqlClient,
+    Effect.map(Effect.service(SqlClient.SqlClient), (sql) => probedClient(sql, probe)),
+  );
+  return PostgresBackend.layer().pipe(Layer.provide(probed), Layer.provideMerge(POSTGRES_CLIENT));
+}
+
+function probedClient(client: SqlClient.SqlClient, probe: Probe): SqlClient.SqlClient {
+  const unsafe = (text: string, parameters?: ReadonlyArray<unknown>) => {
+    const statement = client.unsafe(text, parameters);
+    // Those for jobs that somebody waits for go to the client with another statement.
+    const isBatch = text.includes('WITH input') && parameters?.[6] === false;
+    return isBatch
+      ? Effect.suspend(() => {
+          probe.statements++;
+          return Effect.andThen(probe.before, statement);
+        })
+      : statement;
+  };
+  const replaced: Record<PropertyKey, unknown> = {
+    unsafe,
+    withoutTransforms: () => probedClient(client.withoutTransforms(), probe),
+  };
+  return new Proxy(client, {
+    get: (target, property, receiver) => replaced[property] ?? (Reflect.get(target, property, receiver) as unknown),
+  });
 }
 
 /**
@@ -82,4 +123,34 @@ export function freezingProxy(statement: string) {
       }),
     };
   });
+}
+
+export function uniquePrefix(label: string): string {
+  return `eq_${label}_${crypto.randomUUID().slice(0, 8)}_`;
+}
+
+/** Drops what a backend created under `prefix` when the test ends. */
+export function dropTablesAfterwards(sql: SqlClient.SqlClient, prefix: string) {
+  return Effect.addFinalizer(() =>
+    Effect.gen(function* () {
+      for (const table of [
+        'job',
+        'event',
+        'queue',
+        'state',
+        'deduplication',
+        'child',
+        'index',
+        'schedule',
+        'schedule_group',
+        'wait',
+        'mailbox',
+        'count',
+        'worker',
+      ]) {
+        yield* sql`DROP TABLE IF EXISTS ${sql(`${prefix}${table}`)}`.unprepared;
+      }
+      yield* sql`DROP SEQUENCE IF EXISTS ${sql(`${prefix}sequence`)}`.unprepared;
+    }).pipe(Effect.orDie),
+  );
 }

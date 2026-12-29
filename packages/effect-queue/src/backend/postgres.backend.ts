@@ -11,6 +11,7 @@ import type { AttemptNote } from './contract/history.type.ts';
 import type { ResultOperations } from './contract/results.type.ts';
 import { MINUTE_MS, NO_ENDED } from './counts.util.ts';
 import { packNote } from './history.util.ts';
+import { batchOperations } from './postgres/batch.postgres.ts';
 import { cancelOperations } from './postgres/cancel.postgres.ts';
 import { controlOperations } from './postgres/control.postgres.ts';
 import { copyOperations } from './postgres/copy.postgres.ts';
@@ -51,6 +52,7 @@ import { overviewOperations } from './postgres/overview.postgres.ts';
 import { resultOperations } from './postgres/results.postgres.ts';
 import type { AddJobs, Listen } from './postgres/results.postgres.ts';
 import { scheduleOperations } from './postgres/schedule.postgres.ts';
+import { checkSchema, migrateSchema, SCHEMA_VERSION, schemaScript } from './postgres/schema.postgres.ts';
 import { placeColumns, searchOperations } from './postgres/search.postgres.ts';
 import { wakeOperations } from './postgres/wake.postgres.ts';
 import { workerOperations } from './postgres/workers.postgres.ts';
@@ -67,53 +69,10 @@ import type {
 } from './queue-backend.service.ts';
 import { defaultOrder } from './search.util.ts';
 
+const DEFAULT_PREFIX = 'eq_';
 const EVENT_BATCH = 100;
 const EVENT_RETRY_DELAY = Duration.seconds(1);
 const DEFAULT_POLL_INTERVAL_MS = 500;
-
-/** Columns the job table gained after its first version, with their types. */
-const ADDED_JOB_COLUMNS = {
-  deduplication_id: 'text',
-  parent_queue: 'text',
-  parent_id: 'text',
-  child_position: 'integer',
-  child_count: 'integer NOT NULL DEFAULT 0',
-  pending_children: 'integer NOT NULL DEFAULT 0',
-  failed_children: 'integer NOT NULL DEFAULT 0',
-  release_delay: 'bigint NOT NULL DEFAULT 0',
-  cancel_reason: 'text',
-  error: 'text',
-  metadata: 'text',
-  terms: 'text',
-  // The runs that were recorded, as `history.util.ts` describes. With the job, so that they go away with it.
-  attempts: 'text[]',
-  // Where its log is, with how many lines it has had, once it has one.
-  log_id: 'bigint',
-  log_count: 'bigint',
-  is_awaited: 'boolean',
-  // `JobRecord.waits` as JSON.
-  waits: 'text',
-} as const;
-
-/** The same for what a parent records of its children. */
-const ADDED_CHILD_COLUMNS = { error: 'text' } as const;
-
-/** The same for the queue table. A null limit is none. */
-const ADDED_QUEUE_COLUMNS = {
-  concurrency: 'bigint',
-  rate_max: 'bigint',
-  rate_duration: 'bigint',
-  rate_started_at: 'bigint NOT NULL DEFAULT 0',
-  rate_count: 'bigint NOT NULL DEFAULT 0',
-  stopped_until: 'bigint NOT NULL DEFAULT 0',
-  counts_keep_ms: 'bigint',
-  counts_since: 'bigint',
-  counts_complete_from: 'bigint',
-  version: 'text',
-} as const;
-
-/** The same for the state table. Groups written before it was added are listed last. */
-const ADDED_STATE_COLUMNS = { sequence: 'bigint NOT NULL DEFAULT 0' } as const;
 
 export type PostgresBackendOptions = {
   /** Prepended to every table, index, sequence and notification channel. Defaults to `eq_`. */
@@ -123,7 +82,23 @@ export type PostgresBackendOptions = {
    * `LISTEN`. Defaults to 500 milliseconds.
    */
   readonly pollInterval?: Duration.Input | undefined;
+  /**
+   * Whether to create the tables, and to bring them up to date, when the layer is built. Defaults to true. With false, the
+   * library never changes the schema: it fails to start if that is missing or too old. Run `schemaSql()` as a migration.
+   */
+  readonly migrate?: boolean | undefined;
 };
+
+/** The version of the tables that this library needs. It goes up with every release that changes them. */
+export const schemaVersion: number = SCHEMA_VERSION;
+
+/**
+ * The tables as SQL, for whoever runs their migrations with a tool of their own. The same script creates them and brings those of any earlier
+ * version up to date, also while jobs run. Every release that raises `schemaVersion` needs a new migration with it.
+ */
+export function schemaSql(options: Pick<PostgresBackendOptions, 'prefix'> = {}): string {
+  return schemaScript(tableNames(options.prefix ?? DEFAULT_PREFIX));
+}
 
 /** Rolls back a dispatch that found the job it may have to replace locked. */
 class HolderLockedError extends Data.TaggedError('HolderLockedError')<{ readonly jobId: string }> {}
@@ -160,7 +135,7 @@ type EventCursor = {
 export function layer(
   options: PostgresBackendOptions = {},
 ): Layer.Layer<QueueBackend, QueueBackendError, SqlClient.SqlClient> {
-  const prefix = options.prefix ?? 'eq_';
+  const prefix = options.prefix ?? DEFAULT_PREFIX;
   const pollMs = options.pollInterval === undefined ? DEFAULT_POLL_INTERVAL_MS : toMillis(options.pollInterval);
   if (pollMs === undefined || pollMs < 1) {
     throw new RangeError(
@@ -173,7 +148,9 @@ export function layer(
     Effect.gen(function* () {
       const client = yield* SqlClient.SqlClient;
       const sql = client.withoutTransforms();
-      yield* run(createSchema(sql, names), 'create its tables');
+      yield* options.migrate === false
+        ? Effect.catchTag(checkSchema(sql, names), 'SqlError', (error) => run(Effect.fail(error), 'read its schema'))
+        : run(migrateSchema(sql, names), 'create its tables');
       const listen = listenOf(client);
       const internals = makePostgresInternals(sql, names);
       const { addJobs, ...backend } = makePostgresBackend(internals, names, listen, pollMs);
@@ -696,7 +673,7 @@ function makePostgresBackend(
     });
   }
 
-  return {
+  const core: Omit<QueueBackendShape, keyof ResultOperations> & { readonly addJobs: AddJobs } = {
     addJobs,
 
     time: () => run(readNow, 'read the clock'),
@@ -1379,410 +1356,7 @@ function makePostgresBackend(
         'obliterate the queue',
       ),
   };
-}
-
-/**
- * Creates the tables, columns, sequence and indexes that are missing. It only takes locks when something is missing:
- * `CREATE INDEX IF NOT EXISTS` locks its table against writes even when the index exists, which would stall a
- * running queue behind any long transaction.
- */
-function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<void, SqlError.SqlError> {
-  const all = [
-    names.sequence,
-    names.queue,
-    names.job,
-    names.event,
-    names.state,
-    names.key,
-    names.child,
-    names.index,
-    names.log,
-    names.schedule,
-    names.scheduleGroup,
-    names.wait,
-    names.mailbox,
-    names.count,
-    names.worker,
-    ...Object.values(names.indexes),
-  ];
-  const job = sql(names.job);
-  const event = sql(names.event);
-  const index = names.indexes;
-  // The first version listed the job states in a check constraint, which would refuse the ones added since.
-  const checkConstraints = sql`
-    SELECT conname::text AS name FROM pg_constraint
-    WHERE conrelid = to_regclass(quote_ident(${names.job})) AND contype = 'c'
-  `;
-  const isComplete = Effect.gen(function* () {
-    const missing = yield* sql<{ readonly name: string }>`
-      SELECT value AS name FROM json_array_elements_text(${JSON.stringify(all)}::json)
-      WHERE to_regclass(quote_ident(value)) IS NULL
-      UNION ALL
-      SELECT value AS name FROM json_array_elements_text(${JSON.stringify(Object.keys(ADDED_JOB_COLUMNS))}::json)
-      WHERE NOT EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = to_regclass(quote_ident(${names.job})) AND attname = value AND NOT attisdropped
-      )
-      UNION ALL
-      SELECT value AS name FROM json_array_elements_text(${JSON.stringify(Object.keys(ADDED_STATE_COLUMNS))}::json)
-      WHERE NOT EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = to_regclass(quote_ident(${names.state})) AND attname = value AND NOT attisdropped
-      )
-      UNION ALL
-      SELECT value AS name FROM json_array_elements_text(${JSON.stringify(Object.keys(ADDED_CHILD_COLUMNS))}::json)
-      WHERE NOT EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = to_regclass(quote_ident(${names.child})) AND attname = value AND NOT attisdropped
-      )
-      UNION ALL
-      SELECT value AS name FROM json_array_elements_text(${JSON.stringify(Object.keys(ADDED_QUEUE_COLUMNS))}::json)
-      WHERE NOT EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = to_regclass(quote_ident(${names.queue})) AND attname = value AND NOT attisdropped
-      )
-      UNION ALL
-      ${checkConstraints}
-    `;
-    return missing.length === 0;
-  });
-  /**
-   * A transaction for each statement, because a running queue uses several tables in one: holding the lock of one table
-   * while waiting for the next would end in a deadlock with it. A start that is cut short leaves the rest to the next one.
-   */
-  const step = <A>(statement: Effect.Effect<A, SqlError.SqlError>) =>
-    sql.withTransaction(
-      Effect.gen(function* () {
-        // Serialises concurrent first starts, which would otherwise race on the catalog.
-        yield* sql`
-          SELECT ${yield* limitIdle(sql)} AS idle_limit
-          FROM (SELECT pg_advisory_xact_lock(hashtext('effect-queue'), hashtext(${names.prefix}))) AS lock
-        `;
-        return yield* statement;
-      }),
-    );
-  return Effect.gen(function* () {
-    // Again once it has its turn: another start may have done it all in the meantime.
-    if ((yield* isComplete) || (yield* step(isComplete))) {
-      return;
-    }
-    yield* step(sql`CREATE SEQUENCE IF NOT EXISTS ${sql(names.sequence)}`.unprepared);
-    yield* step(
-      sql`
-      CREATE TABLE IF NOT EXISTS ${sql(names.queue)} (
-        name text PRIMARY KEY,
-        is_paused boolean NOT NULL DEFAULT false,
-        limiter_window_ends_at bigint NOT NULL DEFAULT 0,
-        limiter_count integer NOT NULL DEFAULT 0,
-        next_stalled_sweep_at bigint NOT NULL DEFAULT 0
-      )
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE TABLE IF NOT EXISTS ${job} (
-        queue text NOT NULL,
-        id text NOT NULL,
-        state text NOT NULL,
-        data text NOT NULL,
-        options text NOT NULL,
-        priority integer NOT NULL,
-        sequence bigint NOT NULL,
-        attempts_made integer NOT NULL DEFAULT 0,
-        attempts_started integer NOT NULL DEFAULT 0,
-        stalled_count integer NOT NULL DEFAULT 0,
-        created_at bigint NOT NULL,
-        process_at bigint,
-        processed_at bigint,
-        finished_at bigint,
-        finish_sequence bigint,
-        result text,
-        failed_reason text,
-        progress text,
-        trace_context text,
-        lock_token text,
-        lock_expires_at bigint,
-        PRIMARY KEY (queue, id)
-      )
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE TABLE IF NOT EXISTS ${event} (
-        id bigserial PRIMARY KEY,
-        queue text NOT NULL,
-        xid xid8 NOT NULL DEFAULT pg_current_xact_id(),
-        type text NOT NULL,
-        job_id text,
-        detail text,
-        at bigint NOT NULL
-      )
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE TABLE IF NOT EXISTS ${sql(names.state)} (
-        queue text NOT NULL,
-        grp text NOT NULL,
-        key text NOT NULL,
-        value text NOT NULL,
-        version bigint NOT NULL,
-        PRIMARY KEY (queue, grp, key)
-      )
-    `.unprepared,
-    );
-    for (const [column, type] of Object.entries(ADDED_QUEUE_COLUMNS)) {
-      yield* step(
-        sql`
-        ALTER TABLE ${sql(names.queue)} ADD COLUMN IF NOT EXISTS ${sql(column)} ${sql.literal(type)}
-      `.unprepared,
-      );
-    }
-    for (const [column, type] of Object.entries(ADDED_JOB_COLUMNS)) {
-      yield* step(sql`ALTER TABLE ${job} ADD COLUMN IF NOT EXISTS ${sql(column)} ${sql.literal(type)}`.unprepared);
-    }
-    for (const [column, type] of Object.entries(ADDED_STATE_COLUMNS)) {
-      yield* step(
-        sql`
-        ALTER TABLE ${sql(names.state)} ADD COLUMN IF NOT EXISTS ${sql(column)} ${sql.literal(type)}
-      `.unprepared,
-      );
-    }
-    yield* step(
-      sql`
-      CREATE INDEX IF NOT EXISTS ${sql(index.stateList)} ON ${sql(names.state)} (queue, key, sequence, grp)
-    `.unprepared,
-    );
-    for (const constraint of yield* sql<{ readonly name: string }>`${checkConstraints}`) {
-      yield* step(sql`ALTER TABLE ${job} DROP CONSTRAINT IF EXISTS ${sql(constraint.name)}`.unprepared);
-    }
-    yield* step(
-      sql`
-      CREATE TABLE IF NOT EXISTS ${sql(names.child)} (
-        parent_queue text NOT NULL,
-        parent_id text NOT NULL,
-        position integer NOT NULL,
-        queue text NOT NULL,
-        id text NOT NULL,
-        on_failure text NOT NULL,
-        state text NOT NULL,
-        value text,
-        PRIMARY KEY (parent_queue, parent_id, position)
-      )
-    `.unprepared,
-    );
-    for (const [column, type] of Object.entries(ADDED_CHILD_COLUMNS)) {
-      yield* step(
-        sql`
-        ALTER TABLE ${sql(names.child)} ADD COLUMN IF NOT EXISTS ${sql(column)} ${sql.literal(type)}
-      `.unprepared,
-      );
-    }
-    yield* step(
-      sql`
-      CREATE TABLE IF NOT EXISTS ${sql(names.index)} (
-        queue text NOT NULL,
-        field text NOT NULL,
-        value text NOT NULL,
-        created_at bigint NOT NULL,
-        sequence bigint NOT NULL,
-        id text NOT NULL,
-        PRIMARY KEY (queue, field, value, created_at, sequence)
-      )
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE TABLE IF NOT EXISTS ${sql(names.log)} (
-        log_id bigint NOT NULL,
-        position bigint NOT NULL,
-        at bigint NOT NULL,
-        attempt integer NOT NULL,
-        line text NOT NULL,
-        PRIMARY KEY (log_id, position)
-      )
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE INDEX IF NOT EXISTS ${sql(index.jobWaitingChildren)} ON ${job} (queue, priority, sequence)
-      WHERE state = 'waiting-children'
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE TABLE IF NOT EXISTS ${sql(names.key)} (
-        queue text NOT NULL,
-        id text NOT NULL,
-        job_id text NOT NULL,
-        mode text NOT NULL,
-        expires_at bigint,
-        next text,
-        PRIMARY KEY (queue, id)
-      )
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE INDEX IF NOT EXISTS ${sql(index.keyExpiry)} ON ${sql(names.key)} (queue, expires_at)
-      WHERE expires_at IS NOT NULL
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE INDEX IF NOT EXISTS ${sql(index.keyNext)} ON ${sql(names.key)} (queue) WHERE next IS NOT NULL
-    `.unprepared,
-    );
-    // A process that waits for jobs has a mailbox, and a row per wait, which gets its answer when the job ends.
-    yield* step(
-      sql`
-      CREATE TABLE IF NOT EXISTS ${sql(names.mailbox)} (id text PRIMARY KEY, expires_at bigint NOT NULL)
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE TABLE IF NOT EXISTS ${sql(names.wait)} (
-        mailbox text NOT NULL,
-        nonce bigint NOT NULL,
-        queue text NOT NULL,
-        job_id text NOT NULL,
-        state text,
-        value text,
-        error text,
-        PRIMARY KEY (mailbox, nonce)
-      )
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE INDEX IF NOT EXISTS ${sql(index.waitJob)} ON ${sql(names.wait)} (queue, job_id) WHERE state IS NULL
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE INDEX IF NOT EXISTS ${sql(index.waitAnswered)} ON ${sql(names.wait)} (mailbox, nonce)
-      WHERE state IS NOT NULL
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE INDEX IF NOT EXISTS ${sql(index.jobWaiting)} ON ${job} (queue, priority, sequence)
-      WHERE state = 'waiting'
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE INDEX IF NOT EXISTS ${sql(index.jobDelayed)} ON ${job} (queue, process_at) WHERE state = 'delayed'
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE INDEX IF NOT EXISTS ${sql(index.jobActive)} ON ${job} (queue, lock_expires_at) WHERE state = 'active'
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE INDEX IF NOT EXISTS ${sql(index.jobFinished)} ON ${job} (queue, state, finish_sequence)
-      WHERE state IN ('completed', 'failed')
-    `.unprepared,
-    );
-    // Ids are compared by code point, as on the other backends, so that pages of schedules are the same on all.
-    yield* step(
-      sql`
-      CREATE TABLE IF NOT EXISTS ${sql(names.schedule)} (
-        queue text NOT NULL,
-        id text COLLATE "C" NOT NULL,
-        revision bigint NOT NULL,
-        timing text NOT NULL,
-        data text NOT NULL,
-        options text NOT NULL,
-        priority integer NOT NULL,
-        is_lifo boolean NOT NULL,
-        deduplication text,
-        tags text,
-        job_name text,
-        grp text,
-        is_paused boolean NOT NULL,
-        due_at bigint,
-        runs bigint NOT NULL DEFAULT 0,
-        last_due_at bigint,
-        created_at bigint NOT NULL,
-        PRIMARY KEY (queue, id)
-      )
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE INDEX IF NOT EXISTS ${sql(index.scheduleDue)} ON ${sql(names.schedule)} (queue, due_at)
-      WHERE due_at IS NOT NULL
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE INDEX IF NOT EXISTS ${sql(index.scheduleList)} ON ${sql(names.schedule)} (queue, grp, id)
-      WHERE grp IS NOT NULL
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE TABLE IF NOT EXISTS ${sql(names.scheduleGroup)} (
-        queue text NOT NULL,
-        name text NOT NULL,
-        version bigint,
-        PRIMARY KEY (queue, name)
-      )
-    `.unprepared,
-    );
-    // An index of its own, because the one of the other finished jobs exists in databases from before.
-    yield* step(
-      sql`
-      CREATE INDEX IF NOT EXISTS ${sql(index.jobCancelled)} ON ${job} (queue, finish_sequence)
-      WHERE state = 'cancelled'
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE INDEX IF NOT EXISTS ${sql(index.jobCancelRequested)} ON ${job} (queue) WHERE cancel_reason IS NOT NULL
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE TABLE IF NOT EXISTS ${sql(names.worker)} (
-        queue text NOT NULL,
-        id text NOT NULL,
-        report text NOT NULL,
-        started_at bigint NOT NULL,
-        seen_at bigint NOT NULL,
-        expires_at bigint NOT NULL,
-        PRIMARY KEY (queue, id)
-      )
-    `.unprepared,
-    );
-    // Half of each page is left free, so that adding to a count seldom writes to the indexes.
-    yield* step(
-      sql`
-      CREATE TABLE IF NOT EXISTS ${sql(names.count)} (
-        id bigserial PRIMARY KEY,
-        queue text NOT NULL,
-        minute bigint NOT NULL,
-        is_closed boolean NOT NULL DEFAULT false,
-        completed bigint NOT NULL DEFAULT 0,
-        failed bigint NOT NULL DEFAULT 0,
-        cancelled bigint NOT NULL DEFAULT 0
-      ) WITH (fillfactor = 50)
-    `.unprepared,
-    );
-    yield* step(
-      sql`
-      CREATE INDEX IF NOT EXISTS ${sql(index.countOpen)} ON ${sql(names.count)} (queue, minute) WHERE NOT is_closed
-    `.unprepared,
-    );
-    yield* step(
-      sql`CREATE INDEX IF NOT EXISTS ${sql(index.countMinute)} ON ${sql(names.count)} (queue, minute)`.unprepared,
-    );
-    yield* step(sql`CREATE INDEX IF NOT EXISTS ${sql(index.eventRead)} ON ${event} (queue, xid, id)`.unprepared);
-    yield* step(sql`CREATE INDEX IF NOT EXISTS ${sql(index.eventTrim)} ON ${event} (queue, id)`.unprepared);
-  });
+  return { ...core, ...batchOperations(internals, core) };
 }
 
 function tableNames(prefix: string): Names {
@@ -1811,7 +1385,6 @@ function tableNames(prefix: string): Names {
       jobCancelled: `${prefix}job_cancelled`,
       jobCancelRequested: `${prefix}job_cancel_requested`,
       eventRead: `${prefix}event_read`,
-      eventTrim: `${prefix}event_trim`,
       keyExpiry: `${prefix}deduplication_expiry`,
       jobWaitingChildren: `${prefix}job_waiting_children`,
       stateList: `${prefix}state_list`,

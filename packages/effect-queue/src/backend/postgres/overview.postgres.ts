@@ -30,7 +30,7 @@ export function overviewOperations(internals: PostgresInternals): OverviewOperat
     internals;
 
   /** The names in the `queue` column of a table, which has an index that begins with it. Reads one entry for each. */
-  const namesIn = (table: Statement.Identifier) => sql`
+  const namesIn = (table: Statement.Fragment | Statement.Identifier) => sql`
     SELECT name FROM (
       WITH RECURSIVE names AS (
         SELECT min(queue) AS name FROM ${table}

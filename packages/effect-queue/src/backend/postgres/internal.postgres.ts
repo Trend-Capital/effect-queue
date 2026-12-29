@@ -1,4 +1,4 @@
-import { Data, Effect, Option } from 'effect';
+import { Clock, Data, Deferred, Effect, Option } from 'effect';
 import type { SqlClient, SqlError, Statement } from 'effect/sql';
 import { AttemptOutcome, MAX_ATTEMPTS_KEPT } from '../../job/job-history.type.ts';
 import { indexedValues } from '../../job/job-metadata.util.ts';
@@ -12,20 +12,27 @@ import { isEnd } from '../counts.util.ts';
 import { QueueBackendError } from '../queue-backend.service.ts';
 import type { AddResult, NewDeduplication, NewJob } from '../queue-backend.service.ts';
 import { makeCounting } from './counts.postgres.ts';
+import { makePlans } from './plan.util.ts';
+import { makeStarts, MAX_KEYS } from './scan-start.util.ts';
+import { quoteIdentifier } from './sql-text.util.ts';
 
-const MAX_EVENTS = 10_000;
+export const MAX_EVENTS = 10_000;
 /** Events are trimmed when an inserted event id is a multiple of this, so trimming stays approximate and cheap. */
-const TRIM_EVERY = 500;
+export const TRIM_EVERY = 500;
 /** Bounds the rows one transition touches, like the Redis scripts' `LIMIT 0 1000`. */
 export const BATCH = 1_000;
-/** The most finished jobs between two trims of a queue: less than `BATCH`, so that trimming keeps up. */
+/** The most finished jobs between two trims of a queue: less than `BATCH`, so that a trim in a transaction keeps up. */
 const MAX_TRIM_INTERVAL = 500;
+/** The same for trims on their own, which go on until all is gone. */
+const MAX_LONE_TRIM_INTERVAL = 5_000;
+/** The most milliseconds between two looks for jobs that are past an age. */
+const MAX_AGE_INTERVAL_MS = 1_000;
 /** Bounds how long a transaction of our own may wait for its next statement before Postgres ends its session. */
 const MAX_IDLE_MS = 30_000;
 const MIN_IDLE_MS = 1_000;
 
 /** The store clock in epoch milliseconds. `clock_timestamp()`, unlike `now()`, is not frozen at transaction start. */
-const NOW_MS = 'floor(extract(epoch from clock_timestamp()) * 1000)::bigint';
+export const NOW_MS = 'floor(extract(epoch from clock_timestamp()) * 1000)::bigint';
 
 const JOB_COLUMNS = [
   'id',
@@ -182,7 +189,6 @@ export type Names = {
     readonly jobCancelled: string;
     readonly jobCancelRequested: string;
     readonly eventRead: string;
-    readonly eventTrim: string;
     readonly keyExpiry: string;
     readonly jobWaitingChildren: string;
     readonly stateList: string;
@@ -194,6 +200,18 @@ export type Names = {
     readonly countOpen: string;
     readonly countMinute: string;
   };
+};
+
+/** The finished jobs of a queue to delete: those that ended before a time, or all but the last `count`. */
+type Trim = {
+  readonly queue: string;
+  readonly state: FinishedState;
+  readonly before?: number;
+  readonly count?: number;
+  /** The `finish_sequence` of the job whose retention this is. Those that finished after it do not count. */
+  readonly finish?: string | Statement.Fragment | undefined;
+  /** The `finish_sequence` of the last one to delete, once that is known. */
+  readonly until?: string;
 };
 
 /** Rolls back a transaction that found more jobs in a flow than it has locked. */
@@ -210,11 +228,20 @@ export function retryGrown<A, E, R>(
   >;
 }
 
+/**
+ * Whether a job that is looked up by its id is active. Written like this, Postgres cannot use the index of active jobs for
+ * it, which it takes for the smaller one. While a transaction stays open, that one fills up with jobs that were active.
+ */
+export function isActive(state: string): string {
+  return `COALESCE(${state}, '') = 'active'`;
+}
+
 export type PostgresInternals = ReturnType<typeof makePostgresInternals>;
 
 /** What the backend and its slices build their transitions from: the tables, the clock and the steps they share. */
 export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
-  const jobTable = sql(names.job);
+  const plans = makePlans();
+  const jobTable = plans.fresh(sql, names.job);
   const queueTable = sql(names.queue);
   const eventTable = sql(names.event);
   const stateTable = sql(names.state);
@@ -234,6 +261,10 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
 
   /** How many more jobs this process finishes before it trims again, by queue, state and limit. */
   const finishesUntilTrim = new Map<string, number>();
+  /** When this process looks again for jobs that are past an age, by queue, state and age. */
+  const ageTrimmedAgainAt = new Map<string, number>();
+  const trimStarts = makeStarts<string>();
+  const eventStarts = makeStarts<{ readonly xid: string; readonly id: string }>();
 
   const readNow = Effect.map(sql<{ readonly now: Int }>`SELECT ${now} AS now`, ([row]) => Number(row?.now ?? 0));
 
@@ -245,7 +276,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
   );
 
   function held(token: string, at: number | Statement.Fragment): Statement.Fragment {
-    return sql`state = 'active' AND lock_token = ${token} AND lock_expires_at > ${at}`;
+    return sql`${sql.literal(isActive('state'))} AND lock_token = ${token} AND lock_expires_at > ${at}`;
   }
 
   function emit(queue: string, at: number, events: ReadonlyArray<NewEvent>): Effect.Effect<void, SqlError.SqlError> {
@@ -294,21 +325,43 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
 
   /**
    * Deletes a queue's events but the last `count`, and returns how many. Leaves out events that another transaction is
-   * trimming: it may trim the events of a second queue, as a flow does.
+   * trimming: it may trim the events of a second queue, as a flow does. Where it starts is as in `trimFinished`.
    */
   function trimEvents(queue: string, count: number): Effect.Effect<number, SqlError.SqlError> {
-    return Effect.map(
-      sql`
-      DELETE FROM ${eventTable} WHERE ctid = ANY(ARRAY(
-        SELECT ctid FROM ${eventTable}
-        WHERE queue = ${queue}
-        AND id <= (SELECT id FROM ${eventTable} WHERE queue = ${queue} ORDER BY id DESC OFFSET ${count} LIMIT 1)
-        FOR UPDATE SKIP LOCKED
-      ))
-      RETURNING id
-    `,
-      (rows) => rows.length,
-    );
+    return Effect.gen(function* () {
+      const start = eventStarts.next(queue, yield* Clock.currentTimeMillis);
+      const [trimmed] = yield* sql<{
+        readonly count: Int;
+        readonly xid: string | null;
+        readonly id: Int | null;
+        readonly took: number;
+      }>`
+        WITH clock AS MATERIALIZED (SELECT clock_timestamp() AS began),
+        last AS MATERIALIZED (
+          SELECT e.xid, e.id FROM clock, ${eventTable} AS e WHERE e.queue = ${queue}
+          ORDER BY e.xid DESC, e.id DESC OFFSET ${count} LIMIT 1
+        ),
+        gone AS (
+          DELETE FROM ${eventTable} WHERE ctid = ANY(ARRAY(
+            SELECT ctid FROM ${eventTable}
+            WHERE queue = ${queue} AND (xid, id) >= (${start?.xid ?? '0'}::xid8, ${start?.id ?? '0'}::bigint)
+            AND (xid, id) <= (SELECT xid, id FROM last)
+            FOR UPDATE SKIP LOCKED
+          ))
+          RETURNING 1
+        )
+        SELECT (SELECT count(*) FROM gone) AS count, last.xid::text AS xid, last.id,
+          (extract(epoch from clock_timestamp() - clock.began) * 1000)::float8 AS took
+        FROM clock LEFT JOIN last ON true
+      `;
+      const isFound = trimmed !== undefined && trimmed.xid !== null && trimmed.id !== null;
+      eventStarts.note(queue, {
+        at: yield* Clock.currentTimeMillis,
+        tookMs: trimmed?.took ?? 0,
+        next: isFound ? { xid: String(trimmed.xid), id: String(trimmed.id) } : undefined,
+      });
+      return Number(trimmed?.count ?? 0);
+    });
   }
 
   /** Notifies the queue's waiters, on commit, unless the queue is paused. */
@@ -369,51 +422,54 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     retention: Retention,
     at: number,
   ): Effect.Effect<void, SqlError.SqlError> {
-    if (retention === false) {
-      return Effect.void;
-    }
     if (retention === true) {
       return deleteJobs(queue, sql`queue = ${queue} AND id = ${id}`);
     }
-    const byAge =
-      retention.age === undefined
-        ? Effect.void
-        : deleteFinished(
-            queue,
-            state,
-            // Up to the oldest one to keep, so that this reads only what it deletes.
-            sql`finish_sequence < (
-              SELECT finish_sequence FROM ${jobTable} WHERE queue = ${queue} AND state = ${sql.literal(`'${state}'`)}
-              AND finished_at >= ${at - whole(retention.age)}
-              ORDER BY finish_sequence
-              LIMIT 1
-            )`,
-          );
-    const count = Math.max(0, Math.floor(retention.count ?? 0));
-    const byCount =
-      retention.count === undefined || !isTrimDue(queue, state, count)
-        ? Effect.void
-        : deleteFinished(
-            queue,
-            state,
-            // Counted from this job. Its parent may have ended after it, in the same step.
-            sql`finish_sequence <= (
-              SELECT finish_sequence FROM ${jobTable} WHERE queue = ${queue} AND state = ${sql.literal(`'${state}'`)}
-              AND finish_sequence <= (SELECT finish_sequence FROM ${jobTable} WHERE queue = ${queue} AND id = ${id})
-              ORDER BY finish_sequence DESC
-              OFFSET ${count}
-              LIMIT 1
-            )`,
-          );
-    return Effect.andThen(byAge, byCount);
+    // Counted from this job. Its parent may have ended after it, in the same step.
+    const finish = sql`(SELECT finish_sequence FROM ${jobTable} WHERE queue = ${queue} AND id = ${id})`;
+    return Effect.forEach(dueTrims(queue, state, retention, { at, finish }), trimFinished, { discard: true });
   }
 
   /**
-   * Whether this finish is the one that trims its queue to `count`. Finding what is past the limit reads every job
-   * within it, so with a large limit only the first finish does, and then one in every tenth of the limit.
+   * What a finish has to trim, if it is its turn. Finding what is past a count reads every job within it, so with a large
+   * count only the first finish does, and then one in every tenth of it. An age is only looked at now and then as well.
    */
-  function isTrimDue(queue: string, state: JobState, count: number): boolean {
-    const every = Math.min(MAX_TRIM_INTERVAL, Math.floor(count / 10));
+  function dueTrims(
+    queue: string,
+    state: FinishedState,
+    retention: Retention,
+    asOf: { readonly at: number; readonly finish?: string | Statement.Fragment | undefined; readonly isAlone?: boolean },
+  ): ReadonlyArray<Trim> {
+    if (typeof retention === 'boolean') {
+      return [];
+    }
+    const { age } = retention;
+    const count = retention.count === undefined ? undefined : Math.max(0, Math.floor(retention.count));
+    const maxInterval = asOf.isAlone === true ? MAX_LONE_TRIM_INTERVAL : MAX_TRIM_INTERVAL;
+    return [
+      ...(age === undefined || !isAgeDue(queue, state, whole(age), asOf.at)
+        ? []
+        : [{ queue, state, before: asOf.at - whole(age) }]),
+      ...(count === undefined || !isTrimDue(queue, state, count, maxInterval)
+        ? []
+        : [{ queue, state, count, finish: asOf.finish }]),
+    ];
+  }
+
+  function isAgeDue(queue: string, state: JobState, age: number, at: number): boolean {
+    const key = pairKey(queue, `${state}/${age}`);
+    if (at < (ageTrimmedAgainAt.get(key) ?? 0)) {
+      return false;
+    }
+    if (ageTrimmedAgainAt.size >= MAX_KEYS) {
+      ageTrimmedAgainAt.clear();
+    }
+    ageTrimmedAgainAt.set(key, at + Math.min(MAX_AGE_INTERVAL_MS, age / 10));
+    return true;
+  }
+
+  function isTrimDue(queue: string, state: JobState, count: number, max: number): boolean {
+    const every = Math.min(max, Math.floor(count / 10));
     if (every <= 1) {
       return true;
     }
@@ -424,24 +480,88 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
   }
 
   /**
-   * Deletes the oldest finished jobs that match, leaving out any that another settlement is deleting. The state is a
-   * literal, so that a plan made for any parameters can use the partial index.
+   * Deletes the oldest finished jobs that are past a limit, with all that belongs to them, and leaves out any that another
+   * transaction has locked. The state is a literal, so that a plan made for any parameters can use the partial index.
+   *
+   * A transaction that stays open keeps the entries of deleted jobs in that index, and a trim reads them all again to get to
+   * the oldest one left. Once that is slow, it starts where the last one ended, and only now and then from the beginning.
    */
-  function deleteFinished(
-    queue: string,
-    state: FinishedState,
-    condition: Statement.Fragment,
-  ): Effect.Effect<void, SqlError.SqlError> {
-    return deleteJobs(
-      queue,
-      sql`ctid = ANY(ARRAY(
-        SELECT ctid FROM ${jobTable}
-        WHERE queue = ${queue} AND state = ${sql.literal(`'${state}'`)} AND ${condition}
-        ORDER BY finish_sequence
-        LIMIT ${BATCH}
-        FOR UPDATE SKIP LOCKED
-      ))`,
-    );
+  function trimFinished(trim: Trim): Effect.Effect<void, SqlError.SqlError> {
+    const { before, count, finish, queue, state, until } = trim;
+    return Effect.gen(function* () {
+      const isState = sql.literal(`state = '${state}'`);
+      const last =
+        until !== undefined
+          ? sql`${until}::bigint`
+          : before === undefined
+            ? sql`(
+              SELECT finish_sequence FROM ${jobTable} WHERE queue = ${queue} AND ${isState}
+              ${finish === undefined ? sql`` : sql`AND finish_sequence <= ${finish}::bigint`}
+              ORDER BY finish_sequence DESC OFFSET ${count ?? 0} LIMIT 1
+            )`
+            : // Up to the oldest one to keep, so that this reads only what it deletes.
+              sql`(
+              SELECT finish_sequence - 1 FROM ${jobTable} WHERE queue = ${queue} AND ${isState}
+              AND finish_sequence > (SELECT value FROM start) AND finished_at >= ${before}
+              ORDER BY finish_sequence LIMIT 1
+            )`;
+      const key = pairKey(queue, `${state}/${before === undefined ? 'count' : 'age'}`);
+      const start = trimStarts.next(key, yield* Clock.currentTimeMillis);
+      const isAlone = Option.isNone(yield* Effect.serviceOption(sql.transactionService));
+      const [trimmed] = yield* sql<{
+        readonly last: Int | null;
+        readonly count: Int;
+        readonly until: Int | null;
+        readonly took: number;
+      }>`
+        WITH clock AS MATERIALIZED (
+          -- Losing this in a crash of the server only means to trim again, so it does not wait for the disk.
+          SELECT clock_timestamp() AS began ${isAlone ? sql`, set_config('synchronous_commit', 'off', true)` : sql``}
+        ),
+        start AS MATERIALIZED (SELECT ${start ?? '-1'}::bigint AS value FROM clock),
+        last AS MATERIALIZED (SELECT ${last} AS value FROM start),
+        gone AS (
+          DELETE FROM ${jobTable} WHERE ctid = ANY(ARRAY(
+            SELECT ctid FROM ${jobTable}
+            WHERE queue = ${queue} AND ${isState} AND finish_sequence > (SELECT value FROM start) AND finish_sequence <= (SELECT value FROM last)
+            ORDER BY finish_sequence LIMIT ${BATCH} FOR UPDATE SKIP LOCKED
+          ))
+          RETURNING id, child_count, log_id, terms, created_at, sequence, finish_sequence
+        ),
+        children AS (
+          DELETE FROM ${childTable} WHERE parent_queue = ${queue}
+          AND parent_id = ANY(ARRAY(SELECT id FROM gone WHERE child_count > 0))
+        ),
+        logs AS (DELETE FROM ${logTable} WHERE log_id = ANY(ARRAY(SELECT log_id FROM gone WHERE log_id IS NOT NULL))),
+        terms AS (
+          DELETE FROM ${indexTable} WHERE ctid = ANY(ARRAY(
+            SELECT found.place FROM gone CROSS JOIN LATERAL json_each_text(gone.terms::json) AS term
+            CROSS JOIN LATERAL (
+              SELECT t.ctid AS place FROM ${indexTable} AS t
+              WHERE t.queue = ${queue} AND t.field = term.key AND t.value = term.value AND t.created_at = gone.created_at
+              AND t.sequence = gone.sequence OFFSET 0
+            ) AS found
+            WHERE gone.terms IS NOT NULL
+          ))
+        )
+        SELECT max(finish_sequence) AS last, count(*) AS count, (SELECT value FROM last) AS until, (
+          SELECT extract(epoch from clock_timestamp() - began) * 1000 FROM clock
+        )::float8 AS took FROM gone
+      `;
+      trimStarts.note(key, {
+        at: yield* Clock.currentTimeMillis,
+        tookMs: trimmed?.took ?? 0,
+        next: trimmed?.last == null ? undefined : String(trimmed.last),
+      });
+      if (trimmed?.until != null && Number(trimmed.count) === BATCH) {
+        if (isAlone) {
+          yield* trimFinished({ ...trim, until: String(trimmed.until) });
+        } else {
+          // There is more, which is for the next one to finish.
+          ageTrimmedAgainAt.clear();
+        }
+      }
+    });
   }
 
   /** Deletes jobs of a queue, with what they recorded of their children, and their logs. */
@@ -1139,9 +1259,56 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     );
   }
 
+  /** Channels to notify in the next statement for that, and the one that is under way. */
+  let mailboxesToNotify = new Set<string>();
+  let notifying: Deferred.Deferred<void> | undefined;
+
+  /**
+   * Notifies mailboxes in a transaction of its own, with whatever else there is to notify by then. Returns once that is
+   * done. It never fails, because whoever waits also looks for itself now and then.
+   */
+  function notifyLater(mailboxes: ReadonlyArray<string>): Effect.Effect<void> {
+    return Effect.suspend(() => {
+      if (mailboxes.length === 0) {
+        return Effect.void;
+      }
+      mailboxes.forEach((mailbox) => mailboxesToNotify.add(mailbox));
+      return sendNotifications();
+    });
+  }
+
+  function sendNotifications(): Effect.Effect<void> {
+    return Effect.suspend(() => {
+      if (notifying !== undefined) {
+        // What is under way may have left without these.
+        return Effect.andThen(Deferred.await(notifying), Effect.suspend(sendNotifications));
+      }
+      if (mailboxesToNotify.size === 0) {
+        return Effect.void;
+      }
+      const channels = JSON.stringify([...mailboxesToNotify].map((mailbox) => mailboxChannel(names.prefix, mailbox)));
+      const done = Deferred.makeUnsafe<void>();
+      mailboxesToNotify = new Set();
+      notifying = done;
+      return sql`SELECT count(pg_notify(value, '')) FROM json_array_elements_text(${channels}::json)`.pipe(
+        Effect.catchCause((cause) => Effect.logWarning('Postgres backend failed to notify who waits for jobs', cause)),
+        Effect.andThen(
+          Effect.suspend(() => {
+            notifying = undefined;
+            return Deferred.succeed(done, undefined);
+          }),
+        ),
+        Effect.uninterruptible,
+        Effect.asVoid,
+      );
+    });
+  }
+
   return {
     sql,
     names,
+    plans,
+    notifyLater,
     jobTable,
     queueTable,
     eventTable,
@@ -1172,7 +1339,8 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     stopClaims,
     scheduleDue,
     hasReadyOrDelayed,
-    applyRetention,
+    dueTrims,
+    trimFinished,
     deleteJobs,
     indexJobs,
     unindexJobs,
@@ -1244,10 +1412,6 @@ export function fnv1a(text: string, seed: number): string {
     hash = Math.imul(hash, 0x01000193);
   }
   return (hash >>> 0).toString(16).padStart(8, '0');
-}
-
-export function quoteIdentifier(name: string): string {
-  return `"${name.replaceAll('"', '""')}"`;
 }
 
 /** One string for two, neither of which can hold a NUL character. */

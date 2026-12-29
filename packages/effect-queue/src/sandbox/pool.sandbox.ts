@@ -100,6 +100,8 @@ type Thread = {
   /** `ending` when it was asked to, or killed. It takes no more jobs. */
   status: 'starting' | 'idle' | 'busy' | 'ending';
   ticket: Ticket | undefined;
+  /** The value of `failures` when it was started. */
+  readonly failuresBefore: number;
   /** The jobs it has run. */
   jobs: number;
   idleSince: number;
@@ -128,7 +130,7 @@ export function makePool(
     const idle: Array<Thread> = [];
     const waiting = new Set<Ticket>();
     let nextId = 0;
-    /** Threads in a row that ended without having run a job. */
+    /** Times in a row that threads ended without having run a job. Those that were started together count once. */
     let failures = 0;
     let restartAt = 0;
     let isClosing = false;
@@ -184,6 +186,7 @@ export function makePool(
         port: undefined,
         status: 'starting',
         ticket: undefined,
+        failuresBefore: failures,
         jobs: 0,
         idleSince: 0,
         crash: undefined,
@@ -332,7 +335,7 @@ export function makePool(
         const error = new SandboxError({ reason: 'crashed', message: `sandbox thread failed: ${why}`, cause });
         finish(ticket, { _tag: 'Lost', error: describeCrash(error, thread.crash) });
       } else if (!isAsked && !isClosing) {
-        failures++;
+        failures = Math.max(failures, thread.failuresBefore + 1);
         const delay = Math.min(MAX_RESTART_DELAY_MS, MIN_RESTART_DELAY_MS * 2 ** (failures - 1));
         restartAt = now() + delay;
         const hasStarted = status === 'idle';

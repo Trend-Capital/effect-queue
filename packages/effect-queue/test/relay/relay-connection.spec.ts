@@ -9,6 +9,7 @@ import { eventually } from '../support/job-test.util.ts';
 import {
   ALL_RELAY_STORES,
   collect,
+  crash,
   makeRelay,
   Progress,
   REMOTE_RELAY_STORES,
@@ -50,11 +51,11 @@ for (const [store, remote] of Object.entries(REMOTE_RELAY_STORES)) {
         makeRelay({ namespace, ...options }),
         context as Context.Context<RelayStore>,
       );
-      return { publisher, subscriber };
+      return { namespace, publisher, subscriber };
     });
   }
 
-  describe(`Relay connection (${store})`, () => {
+  describe.concurrent(`Relay connection (${store})`, () => {
     it.live(
       'gets every message once, in order, over a connection that drops and comes back',
       () =>
@@ -164,6 +165,37 @@ for (const [store, remote] of Object.entries(REMOTE_RELAY_STORES)) {
               '15 seconds',
             );
             expect(events).toEqual([1, 2, 3]);
+          }),
+        ),
+      30_000,
+    );
+
+    it.live(
+      'announces a gap when the store lost its data, and goes on',
+      () =>
+        runTest(
+          local,
+          Effect.gen(function* () {
+            const { namespace, publisher, subscriber } = yield* pair(url, { resumeWindow: '1 seconds' });
+            const topic = Progress.with({ id: 1 });
+            const events = yield* collect(yield* subscriber.subscribe(topic));
+            yield* publisher.publish(topic, 1);
+            yield* eventually(
+              Effect.sync(() => events.length),
+              (length) => length === 1,
+            );
+            yield* crash(store, namespace);
+            // What is published before the process noticed is gone, as the gap says.
+            yield* eventually(
+              Effect.sync(() => events.length),
+              (length) => length === 2,
+            );
+            yield* publisher.publish(topic, 2);
+            yield* eventually(
+              Effect.sync(() => events.length),
+              (length) => length === 3,
+            );
+            expect(events).toEqual([1, 'Gap', 2]);
           }),
         ),
       30_000,

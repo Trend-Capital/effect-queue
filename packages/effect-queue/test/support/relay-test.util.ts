@@ -104,3 +104,20 @@ export function stored(store: string, namespace: string) {
     return keys.map((key) => key.slice(prefix.length)).toSorted();
   });
 }
+
+/** Empties what the store loses when its server crashes: all on Redis, and on Postgres the tables without a log. */
+export function crash(store: string, namespace: string) {
+  return Effect.promise(async () => {
+    if (store === 'postgres') {
+      const sql = new Bun.SQL(POSTGRES_URL);
+      for (const table of ['counter', 'message', 'node']) {
+        await sql`DELETE FROM ${sql(`eq_relay_${table}`)} WHERE namespace = ${namespace}`;
+      }
+      await sql.close();
+      return;
+    }
+    const redis = new Bun.RedisClient(REDIS_URL);
+    await redis.send('DEL', (await redis.send('KEYS', [`eq:relay:{${namespace}}:*`])) as Array<string>);
+    redis.close();
+  });
+}

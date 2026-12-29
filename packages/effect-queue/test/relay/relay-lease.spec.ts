@@ -14,7 +14,7 @@ import {
 } from '../support/relay-test.util.ts';
 
 for (const [store, layer] of Object.entries(ALL_RELAY_STORES)) {
-  describe(`Relay leases (${store})`, () => {
+  describe.concurrent(`Relay leases (${store})`, () => {
     const fleet = Effect.gen(function* () {
       const namespace = uniqueNamespace();
       const a = yield* makeRelay({ namespace, name: 'a' });

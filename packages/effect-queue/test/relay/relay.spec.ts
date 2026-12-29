@@ -1,5 +1,6 @@
 import { describe, expect, it } from '@effect/vitest';
 import { Effect, Exit, Fiber, Result, Schema, Scope, Stream } from 'effect';
+import { Relay } from '../../src/relay/relay.service.ts';
 import * as Topic from '../../src/relay/topic.definition.ts';
 import { runTest } from '../support/effect-test.util.ts';
 import { eventually } from '../support/job-test.util.ts';
@@ -331,3 +332,18 @@ for (const [store, layer] of Object.entries(ALL_RELAY_STORES)) {
     );
   });
 }
+
+describe('Relay.layer', () => {
+  it('refuses options that make no sense', () => {
+    for (const [options, reason] of [
+      [{ namespace: 'a.b' }, 'namespace'],
+      [{ namespace: '' }, 'namespace'],
+      [{ resumeWindow: '10 millis' }, 'resumeWindow'],
+      [{ resumeWindow: 'Infinity' }, 'resumeWindow'],
+      [{ maxBacklog: 0 }, 'maxBacklog'],
+      [{ maxMessageBytes: 1.5 }, 'maxMessageBytes'],
+    ] as const) {
+      expect(() => Relay.layer(options)).toThrow(`Relay: ${reason} must be`);
+    }
+  });
+});

@@ -27,6 +27,7 @@ import * as PostgresApi from '../../src/postgres.ts';
 import { PostgresBackend } from '../../src/postgres.ts';
 import * as RedisApi from '../../src/redis.ts';
 import { RedisBackend } from '../../src/redis.ts';
+import * as RelayApi from '../../src/relay.ts';
 import * as SandboxApi from '../../src/sandbox.ts';
 import { Sandbox, SandboxError } from '../../src/sandbox.ts';
 import * as WorkflowApi from '../../src/workflow.ts';
@@ -89,8 +90,17 @@ describe('public API', () => {
       'RetryLaterError',
       'UnrecoverableError',
     ]);
-    expect(Object.keys(RedisApi)).toEqual(['RedisBackend']);
-    expect(Object.keys(PostgresApi)).toEqual(['PostgresBackend']);
+    expect(Object.keys(RedisApi).sort()).toEqual(['RedisBackend', 'RedisRelay']);
+    expect(Object.keys(PostgresApi).sort()).toEqual(['PostgresBackend', 'PostgresRelay']);
+    expect(Object.keys(RelayApi).sort()).toEqual([
+      'LeaseHeldError',
+      'LeaseLostError',
+      'MemoryRelay',
+      'Relay',
+      'RelayError',
+      'RelayStore',
+      'Topic',
+    ]);
     expect(Object.keys(SandboxApi).sort()).toEqual(['Sandbox', 'SandboxError']);
     expect(Object.keys(WorkflowApi)).toEqual(['QueueWorkflowEngine', 'JobStep']);
   });
@@ -102,11 +112,14 @@ describe('public API', () => {
     expect(files).not.toContain('backend/postgres.backend.ts');
     expect(files).not.toContain('sandbox/job.sandbox.ts');
     expect(files).not.toContain('workflow/queue-workflow.engine.ts');
+    expect(files.filter((file) => file.startsWith('relay/'))).toEqual([]);
     const packages = new Set([...graph.values()].flat());
     expect(SUBPATH_ONLY.filter((module) => packages.has(module))).toEqual([]);
     // The walk itself works: each subpath entry does reach its module.
     const redis = await importGraph(path.join(SRC, 'redis.ts'));
     expect(new Set([...redis.values()].flat()).has('effect/persistence')).toBe(true);
+    const relay = await importGraph(path.join(SRC, 'relay.ts'));
+    expect(SUBPATH_ONLY.filter((module) => [...relay.values()].flat().includes(module))).toEqual([]);
     // The workflow entry needs no backend of its own: it runs on whichever `QueueBackend` is provided.
     const workflow = await importGraph(path.join(SRC, 'workflow.ts'));
     const workflowPackages = new Set([...workflow.values()].flat());

@@ -33,6 +33,7 @@
     ".": "./src/index.ts",
     "./redis": "./src/redis.ts",
     "./postgres": "./src/postgres.ts",
+    "./relay": "./src/relay.ts",
     "./sandbox": "./src/sandbox.ts",
     "./workflow": "./src/workflow.ts"
   },

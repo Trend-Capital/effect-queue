@@ -5,6 +5,7 @@ import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import { JobState } from '../../src/job/job.type.ts';
 import { claim, complete, expectClaimed, LOCK_MS, newJob } from '../support/backend-test.util.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
+import { eventually } from '../support/job-test.util.ts';
 import { REDIS_CLIENTS, redisBackend } from '../support/redis.util.ts';
 
 /**
@@ -74,6 +75,37 @@ describe.each(Object.entries(REDIS_CLIENTS))('a Redis without memory left, over 
         yield* roomy.setLimits(queue, {});
         // Told when the next one is due.
         expect((yield* full.claim(queue, { token: 't', lockMs: LOCK_MS }))._tag).toBe('Empty');
+        yield* full.obliterate(queue);
+      }),
+    ),
+  );
+
+  it.live('takes the results of plain jobs, and serves lanes', () =>
+    runTest(
+      redisBackend().pipe(Layer.provideMerge(makeClient())),
+      Effect.gen(function* () {
+        const { full, roomy } = yield* makeBoth;
+        const queue = uniqueQueueName('full');
+        const laned = (id: string, lane: string) => newJob(id, { options: { ...newJob(id).options, lane } });
+        yield* roomy.add(queue, [newJob('a'), newJob('b')]);
+        yield* roomy.claim(queue, { token: 't', lockMs: LOCK_MS, count: 2 });
+        yield* Effect.forEach(
+          ['a', 'b'],
+          (id) => full.complete(queue, { id, token: 't', result: '1', retention: false }),
+          { concurrency: 'unbounded' },
+        );
+        yield* roomy.setLimits(queue, { perLane: { concurrency: 1, rate: { max: 1, durationMs: 1 } } });
+        yield* roomy.add(queue, [laned('x1', 'x'), laned('x2', 'x'), newJob('later', { delayMs: 60_000 })]);
+        // Until the window of the lane's rate is over.
+        const claimLane = eventually(
+          full.claim(queue, { token: 't', lockMs: LOCK_MS }),
+          ({ _tag }) => _tag === 'Claimed',
+        );
+        expect(expectClaimed(yield* claimLane).id).toBe('x1');
+        yield* full.fail(queue, { id: 'x1', token: 't', reason: 'no', retention: false });
+        expect(expectClaimed(yield* claimLane).id).toBe('x2');
+        yield* full.retry(queue, { id: 'x2', token: 't', reason: 'no', delayMs: 0, isAttempt: true });
+        expect(yield* roomy.getCounts(queue)).toMatchObject({ completed: 2, failed: 1, waiting: 1, delayed: 1 });
         yield* full.obliterate(queue);
       }),
     ),

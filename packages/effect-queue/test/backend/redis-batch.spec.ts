@@ -331,6 +331,18 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         expect(waiting.map((job) => job.id)).toEqual(['there-before', ...calls.flat()]);
       }));
 
+    test('adds large jobs in several scripts, so that no store has to take them all in one call', (queue, probe) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const large = Array.from({ length: 5 }, (_, i) => ({
+          ...newJob(`large-${i}`),
+          data: `"${'x'.repeat(400_000)}"`,
+        }));
+        yield* Effect.forEach(large, (job) => backend.add(queue, [job]), { concurrency: 'unbounded' });
+        expect(probe.scripts).toBe(3);
+        expect((yield* backend.getCounts(queue)).waiting).toBe(5);
+      }));
+
     test('fails every call whose script fails, and adds what comes after', (queue, probe) =>
       Effect.gen(function* () {
         const backend = yield* QueueBackend;

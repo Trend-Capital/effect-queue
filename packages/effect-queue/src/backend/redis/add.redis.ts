@@ -1,5 +1,6 @@
 import { Effect } from 'effect';
 import type { Context } from 'effect';
+import { MAX_BATCH_SIZE } from '../backend.util.ts';
 import type { AddResult, NewJob, QueueBackendError, QueueBackendShape } from '../queue-backend.service.ts';
 import * as Lua from '../redis.lua.ts';
 import type { RedisInternals } from './internal.redis.ts';
@@ -15,8 +16,8 @@ type PendingCall = {
   readonly resume: (result: Effect.Effect<Results, QueueBackendError>) => void;
 };
 
-/** Calls that are yet to be sent, and how many jobs they have together. */
-type Batch = { readonly calls: Set<PendingCall>; size: number };
+/** Calls that are yet to be sent, how many jobs they have together, and how many characters of data. */
+type Batch = { readonly calls: Set<PendingCall>; count: number; size: number };
 
 /**
  * Adds jobs. Calls that are made at the same moment, by many fibers that dispatch a job each, go out as one script, which
@@ -77,7 +78,8 @@ export function makeAdd({ prefixOf, redis, run }: RedisInternals): QueueBackendS
     }
     return Effect.withFiber(({ context }) => {
       const waiting = batches.get(queue);
-      if (waiting !== undefined && waiting.size + jobs.length > ADD_BATCH) {
+      const size = jobs.reduce((sum, { data }) => sum + data.length, 0);
+      if (waiting !== undefined && (waiting.count + jobs.length > ADD_BATCH || waiting.size + size > MAX_BATCH_SIZE)) {
         // First, so that jobs are in the order of the calls.
         flush(queue, waiting, context);
       }
@@ -87,7 +89,7 @@ export function makeAdd({ prefixOf, redis, run }: RedisInternals): QueueBackendS
       return Effect.callback((resume) => {
         let batch = batches.get(queue);
         if (batch === undefined) {
-          const opened: Batch = { calls: new Set(), size: 0 };
+          const opened: Batch = { calls: new Set(), count: 0, size: 0 };
           batches.set(queue, opened);
           queueMicrotask(() => flush(queue, opened, context));
           batch = opened;
@@ -95,7 +97,8 @@ export function makeAdd({ prefixOf, redis, run }: RedisInternals): QueueBackendS
         const call: PendingCall = { jobs, resume };
         const { calls } = batch;
         calls.add(call);
-        batch.size += jobs.length;
+        batch.count += jobs.length;
+        batch.size += size;
         // One that is interrupted before it was sent is not sent.
         return Effect.sync(() => calls.delete(call));
       });

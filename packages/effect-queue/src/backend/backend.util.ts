@@ -53,8 +53,8 @@ export function delayFrom(code: number, now: number): number {
   return code < 0 ? Math.max(0, -code - now) : code;
 }
 
-/** The most characters that jobs which end together bring to the store in one call, unless one of them alone has more. */
-const MAX_BATCH_SIZE = 1_000_000;
+/** The most characters that calls which are sent together bring to the store, unless one of them alone has more. */
+export const MAX_BATCH_SIZE = 1_000_000;
 
 /** `items` in order, in parts of at most `maxCount` that are not too large for one call. */
 export function splitBatch<A>(

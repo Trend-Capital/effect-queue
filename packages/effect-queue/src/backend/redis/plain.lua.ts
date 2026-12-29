@@ -135,7 +135,9 @@ if settlements > 0 then
   local events = prefix .. 'events'
   local score = math.max(now * 1000, tonumber(meta[4] or '0') + 1) - 1
   -- What is written once for all of them. ended has the ids, finished also their scores, gone the keys to delete.
-  local ended, finished, gone, isEnded = {}, {}, {}, {}
+  local ended, finished, gone = {}, {}, {}
+  -- By id, how many attempts a job has made, and where its arguments are.
+  local made, places = {}, {}
 
   local function drop(id)
     local n = #gone
@@ -148,38 +150,36 @@ if settlements > 0 then
   for n = 1, plain do
     local i = n * 8 - 5
     local id = ARGV[i + 1]
-    if tokens[n] ~= ARGV[i + 2] or isEnded[id] then
+    if tokens[n] ~= ARGV[i + 2] or made[id] then
       result[n] = 0
     else
-      local jobKey = prefix .. 'job:' .. id
-      local job = call('HMGET', jobKey, 'made', 'dedup', 'parentQueue', 'awaited')
+      local job = call('HMGET', prefix .. 'job:' .. id, 'made', 'dedup', 'parentQueue', 'awaited')
       if job[2] or job[3] or job[4] then
         plain = n - 1
         break
       end
       result[n] = 1
-      isEnded[id] = true
+      made[id], places[id] = (job[1] or 0) + 1, i
       ended[#ended + 1] = id
-      if #ended == 1 then
-        -- Before all else that is written, because a Redis without memory left refuses a script that begins to take some.
-        call('DEL', locks[n])
-      else
-        gone[#gone + 1] = locks[n]
-      end
+      gone[#gone + 1] = locks[n]
+    end
+  end
+
+  if #ended > 0 then
+    -- The first write, because a Redis without memory left refuses a script that begins to take some.
+    call('SREM', prefix .. 'active', unpack(ended))
+    for _, id in ipairs(ended) do
       if mode == 'remove' then
         drop(id)
       else
-        call('HSET', jobKey, 'state', 'completed', 'result', ARGV[i + 3], 'finishedAt', nowText, 'made', (job[1] or 0) + 1)
+        call('HSET', prefix .. 'job:' .. id,
+          'state', 'completed', 'result', ARGV[places[id] + 3], 'finishedAt', nowText, 'made', made[id])
         score = score + 1
         finished[#finished + 1] = string.format('%.0f', score)
         finished[#finished + 1] = id
       end
       call('XADD', events, 'MAXLEN', '~', '10000', '*', 'type', 'completed', 'job', id)
     end
-  end
-
-  if #ended > 0 then
-    call('SREM', prefix .. 'active', unpack(ended))
     if #finished > 0 then
       local completed = prefix .. 'completed'
       call('ZADD', completed, unpack(finished))
@@ -232,7 +232,7 @@ local claimed
 if #popped == 0 then
   claimed = { 'empty', due and tonumber(due) - now or -1 }
   if due then
-    -- As `insist` does in the whole script.
+    -- As insist does in the whole script.
     call('DEL', prefix)
     call('HSET', prefix .. 'meta', 'awaitedDue', due)
   end

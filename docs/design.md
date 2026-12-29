@@ -100,9 +100,9 @@ example to copy:
 The worker is split by what it does. `worker/job.worker.ts` puts the parts together and shuts them down, and
 `lease.worker.ts` puts them together for a single job. `claim.worker.ts` claims and starts jobs, and is paused and resumed;
 `slot.worker.ts` counts those that run, for one worker or several; `process.worker.ts` reads one job and runs its handler,
-which `group.worker.ts` picks by the job's type; `settle.worker.ts` tells the store its outcome, `lock.worker.ts` keeps the
-locks, and `stalled.worker.ts` recovers other workers' jobs. What they share is in `internal.worker.ts`; options are in
-`job-worker.type.ts` and `worker-options.util.ts`.
+which `group.worker.ts` picks by the job's type; `history.worker.ts` sends what the handler logs; `settle.worker.ts` tells
+the store the job's outcome, `lock.worker.ts` keeps the locks, and `stalled.worker.ts` recovers other workers' jobs. What
+they share is in `internal.worker.ts`; options are in `job-worker.type.ts` and `worker-options.util.ts`.
 
 ### State transitions
 
@@ -139,6 +139,10 @@ token first, and is refused with `LockLostError` if the lock has lapsed or belon
 
 A release can also stop the queue's claims for a time (`RateLimitedError`). That is part of the same step, also when the job
 is to be cancelled.
+
+A run that ends leaves an entry in the job's attempts in the same step: `retried`, `failed`, `released`, `stalled` or
+`cancelled`, and `completed` if the job asks for all of them. A step that finds the job not running leaves none. The step
+that deletes a job, whichever it is, deletes its attempts and its log.
 
 What follows from it:
 
@@ -196,6 +200,7 @@ do cannot wait for each other.
 6. **Index rows**, only with their job locked or added in the same transaction. No two jobs share one.
 7. **Waits for a job**, only with the job locked, or the key that keeps a dispatch for later. What deletes waits by their
    mailbox says `SKIP LOCKED`.
+8. **Log lines**, only with their job locked, or deleted just before. Nothing locks one first.
 
 - A claim with a worker's `limiter` on a queue without limits goes the other way round: it has locked waiting jobs when it
   comes to the queue's row. Nobody waits for those jobs while they hold the row, as claims skip locked jobs.
@@ -258,6 +263,28 @@ do cannot wait for each other.
 - **A parent that has been given its children's results keeps them.** When a completed child is retried, a parent that
   still waits has to wait for it again. One that is in line or runs may be reading the result, so its record stays as
   it is, whatever the new run comes to. A parent that has finished gets the new outcome, for when it is retried itself.
+- **The attempts are written by the settlement, from a note of the worker.** The worker knows the error and itself, the
+  store knows the run's number, its times and how it really ended. So the note travels with the settlement and the store
+  makes the entry. A completion has no note, so the usual job sends and stores nothing for this.
+- **Attempts are bounded by number and by bytes**: 20 entries of at most 8,000 bytes of error. Runs released in a row are
+  one entry, because a rate-limited job can be released thousands of times, and would push out the failure that somebody
+  is looking for. A stalled run has no worker on any backend: the sweep does not know it, and storing it with each claim
+  would cost every job for the few that stall.
+- **An error is stored by a list of what to keep**, its tag, message, stack and causes. A list of what to leave out would
+  miss the next client that hangs a request on its error. Texts are not searched for secrets: that would find some of
+  them, and be trusted to find all. The stack ends where Effect's run loop starts. Bun's stacks have those frames, and
+  they would take the room of the ones that matter.
+- **A log line does not wait for the store.** One call is under way at a time, and what is logged meanwhile goes in the next,
+  so the number of calls follows the round trip and not the number of lines. The settlement waits for the last call,
+  which is why no line is lost when a handler fails. The lines are not in the settlement itself: they can be many, and a
+  settlement is retried. The buffer holds twice `keepLogs` at most, and counts what it leaves out.
+- **Appending checks the lock token**, unlike BullMQ's `addLog`, so a run that was taken over cannot write into the log
+  of the next. `getLogs` says for each line which run wrote it.
+- **On Redis a queue notes that it has a history** (`hasHistory` in its `meta`). Until it does, removing a job does not look
+  for the two keys that few jobs have. The mark stays until the queue is obliterated.
+- **On Postgres attempts are a column and log lines are rows.** There are few attempts, always read together and written with
+  the job's row. A log can be long, and is read by the page. It has an id of its own on the job (`log_id`), so a job that
+  reuses an id never finds the lines of the one before it.
 - **Job options that only some jobs have are stored by name.** The packed form on Redis has six places that never
   change, and then `name=value` for each option that is set. Nothing depends on how many there are, a version that does
   not know one leaves it out, and a job without any takes the same bytes as before.

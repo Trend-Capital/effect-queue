@@ -1,10 +1,12 @@
 import { Clock, Effect, Layer, Option, Queue, Stream } from 'effect';
+import { AttemptOutcome } from '../job/job-history.type.ts';
 import type { JobCounts, QueueEvent } from '../job/job.type.ts';
 import { JobState, QueueEventType } from '../job/job.type.ts';
 import { flattenFlow, stalledReason } from './backend.util.ts';
 import { roomFor, rateLimitDelay, windowAt } from './limits.util.ts';
 import { cancelOperations } from './memory/cancel.memory.ts';
 import { controlOperations } from './memory/control.memory.ts';
+import { historyOperations } from './memory/history.memory.ts';
 import {
   NO_RATE_STATE,
   REMOVED,
@@ -25,6 +27,7 @@ import {
   liveKey,
   makeMemoryInternals,
   promoteDue,
+  recordAttempt,
   release,
   settleKey,
   settleParent,
@@ -150,6 +153,9 @@ function makeMemoryBackend(): QueueBackendShape {
         job.finishedAt = now;
         job.result = lock.result;
         job.finishSequence = state.finishSequence++;
+        if (lock.note !== undefined) {
+          recordAttempt(job, AttemptOutcome.COMPLETED, now, lock.note);
+        }
         state.completed.push(job.id);
         emit(state, QueueEventType.COMPLETED, job.id, undefined, now);
         answerWaiters(job);
@@ -165,6 +171,7 @@ function makeMemoryBackend(): QueueBackendShape {
         if (lock.isAttempt) {
           job.attemptsMade += 1;
         }
+        recordAttempt(job, lock.isAttempt ? AttemptOutcome.RETRIED : AttemptOutcome.RELEASED, now, lock.note);
         if (lock.reason !== undefined) {
           job.failedReason = lock.reason;
         }
@@ -183,6 +190,7 @@ function makeMemoryBackend(): QueueBackendShape {
 
     fail: (name, lock) =>
       settle(name, lock, (state, job, now) => {
+        recordAttempt(job, AttemptOutcome.FAILED, now, lock.note);
         failJob(state, job, lock.reason, lock.retention, now, lock.error);
         return JobState.FAILED;
       }),
@@ -226,7 +234,10 @@ function makeMemoryBackend(): QueueBackendShape {
           emit(state, QueueEventType.STALLED, id, undefined, now);
           if (cancelIfAsked(state, job, now)) {
             cancelled.push(id);
-          } else if (job.stalledCount > maxStalledCount) {
+            continue;
+          }
+          recordAttempt(job, AttemptOutcome.STALLED, now);
+          if (job.stalledCount > maxStalledCount) {
             failJob(state, job, stalledReason(maxStalledCount), job.options.removeOnFail, now);
             failed.push(id);
           } else {
@@ -367,6 +378,8 @@ function makeMemoryBackend(): QueueBackendShape {
     ...wakeOperations(internals),
     ...scheduleOperations(internals),
     ...resultOperations(internals),
+
+    ...historyOperations(internals),
 
     obliterate: (name) =>
       withQueue(name, (state, now) => {

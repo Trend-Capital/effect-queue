@@ -8,6 +8,7 @@ import type { RecordSearch } from '../../src/backend/contract/search.type.ts';
 import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import * as RedisBackend from '../../src/backend/redis.backend.ts';
+import { AttemptOutcome } from '../../src/job/job-history.type.ts';
 import { JobState } from '../../src/job/job.type.ts';
 import {
   claimIds,
@@ -71,6 +72,7 @@ function restorePostgres(prefix: string) {
           'deduplication',
           'child',
           'index',
+          'log',
           'schedule',
           'schedule_group',
           'wait',
@@ -129,12 +131,27 @@ function checkJobs(queue: string) {
     expect(swept).toEqual({ requeued: ['active'], failed: [], cancelled: ['held'] });
     expect((yield* getJobOrFail(queue, 'next')).options.removeOnFail).toEqual({ count: 5 });
 
+    // A job from before there was a history has one from now on.
+    expect(yield* backend.getAttempts(queue, 'active')).toMatchObject([{ number: 1, outcome: AttemptOutcome.STALLED }]);
+    expect(yield* backend.getAttempts(queue, 'failed')).toEqual([]);
+    expect(yield* backend.getLogs(queue, 'active', { offset: 0, limit: 10 })).toEqual({
+      lines: [],
+      total: 0,
+      dropped: 0,
+    });
+
     expect(yield* backend.cancel(queue, 'rich', {})).toBe('cancelled');
     expect(yield* backend.cancel(queue, 'removed-on-fail', {})).toBe('cancelled');
     expect(yield* backend.cancel(queue, 'optional', {})).toBe('cancelled');
     expect(yield* idsIn(queue, JobState.CANCELLED)).toEqual(['optional', 'rich', 'held']);
 
     expect(yield* claimIds(queue, 2)).toEqual(['active', 'plain']);
+    const lines = ['carried on'];
+    yield* backend.appendLogs(queue, { id: 'active', token: 'order-0', lines, keep: 10, skipped: 0 });
+    expect(yield* backend.getLogs(queue, 'active', { offset: 0, limit: 10 })).toMatchObject({
+      lines: [{ text: 'carried on', attempt: 2 }],
+      total: 1,
+    });
     expect(yield* complete(queue, 'active', 'order-0')).toBe(JobState.COMPLETED);
     const rest = expectClaimedMany(yield* claimMany(queue, 't', 10)).map((job) => job.id);
     expect(rest).toEqual(['delayed', 'child', 'next']);

@@ -16,7 +16,9 @@ import type {
   GroupJob,
   GroupSchedule,
   GroupScheduleOptions,
+  JobAttempt,
   JobCounts,
+  JobLogPage,
   JobPage,
   JobPageOptions,
   JobQueueGroup,
@@ -144,6 +146,14 @@ export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>,
   readonly cancel: (id: string, options?: CancelOptions) => Promise<CancelResult>;
   /** `cancel` for the job that holds a deduplication key. */
   readonly cancelByDeduplication: (id: string, options?: Pick<CancelOptions, 'reason'>) => Promise<CancelResult>;
+  /** What went wrong on each run of a job, oldest first, with the error and its stack. */
+  readonly getAttempts: (id: string) => Promise<ReadonlyArray<JobAttempt>>;
+  /** Reads what a job's processor logged with `job.log`, oldest first: up to `limit` lines (100 by default). */
+  readonly getLogs: (
+    id: string,
+    page?: { readonly offset?: number | undefined; readonly limit?: number | undefined },
+  ) => Promise<JobLogPage>;
+  readonly clearLogs: (id: string) => Promise<void>;
   /**
    * Sets how much of the queue may run, on all workers together, from now on. It replaces both limits: `{}` lifts them.
    */
@@ -227,6 +237,9 @@ export function makePromiseQueue<T extends AnyJobType, Field extends string, Nam
     releaseDeduplication: async (id) => await run(group.releaseDeduplication(id)),
     cancel: async (id, options) => await run(group.cancel(id, options)),
     cancelByDeduplication: async (id, options) => await run(group.cancelByDeduplication(id, options)),
+    getAttempts: async (id) => await run(group.getAttempts(id)),
+    getLogs: async (id, page) => await run(group.getLogs(id, page)),
+    clearLogs: async (id) => await run(group.clearLogs(id)),
     setLimits: async (limits) => await run(group.setLimits(limits)),
     getLimits: async () => await run(group.getLimits()),
     rateLimit: async (duration) => await run(group.rateLimit(duration)),

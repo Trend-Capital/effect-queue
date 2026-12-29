@@ -1,15 +1,34 @@
-import { Cause, Data, Deferred, Duration, Effect, Exit, Latch, Layer, Option, Queue, Schema, Stream } from 'effect';
+import {
+  Cause,
+  Data,
+  Deferred,
+  Duration,
+  Effect,
+  Exit,
+  identity,
+  Latch,
+  Layer,
+  Option,
+  Queue,
+  Schema,
+  Stream,
+} from 'effect';
 import type { Scope } from 'effect';
 import { Rpc, RpcClient, RpcGroup, RpcServer } from 'effect/rpc';
 import type { RpcMessage } from 'effect/rpc';
 import { Worker } from 'effect/workers';
 import type { WorkerError, WorkerRunner } from 'effect/workers';
 import type { QueueBackend } from '../backend/queue-backend.service.ts';
+import { describeAs, describeFailure } from '../job/job-error.util.ts';
 import { describeCause } from '../job/job-failure.util.ts';
+import { DEFAULT_KEEP_LOGS } from '../job/job-history.type.ts';
+import type { JobError } from '../job/job-history.type.ts';
 import { toMillis } from '../job/job-options.util.ts';
 import { RateLimitedError, RetryLaterError, UnrecoverableError } from '../job/job.error.ts';
 import type { JobRecord } from '../job/job.type.ts';
 import type { JobQueue } from '../queue/job-queue.definition.ts';
+import { capturingLogs, makeLineBuffer, SkippedLines } from '../worker/history.worker.ts';
+import type { LineBuffer, LogBatch } from '../worker/history.worker.ts';
 import * as JobWorker from '../worker/job.worker.ts';
 import type { JobContext, JobHandler, JobWorkerOptions } from '../worker/job.worker.ts';
 
@@ -32,16 +51,23 @@ class SandboxJobError extends Schema.TaggedError<SandboxJobError, { readonly bra
     delayMs: Schema.optional(Schema.Finite),
     /** The reason of a `RetryLaterError` or `RateLimitedError`, if it has one. */
     reason: Schema.optional(Schema.String),
+    /** What the handler failed with in the thread, as JSON: a `JobError`, for `getAttempts`. */
+    description: Schema.optional(Schema.String),
   },
 ) {}
 
 const SandboxEvent = Schema.Union([
   Schema.TaggedStruct('Progress', { value: Schema.String }),
+  Schema.TaggedStruct('Logs', { lines: Schema.Array(Schema.String), skipped: Schema.Finite }),
   Schema.TaggedStruct('Done', { result: Schema.String }),
 ]);
 type SandboxEvent = typeof SandboxEvent.Type;
 
-/** The protocol between a worker and its sandbox threads. Streams progress, then the encoded result. */
+/** Holds the place of the lines that wait to be sent, so that a handler that logs faster than they are sent holds few. */
+type LogsWaiting = { readonly _tag: 'LogsWaiting' };
+type ThreadEvent = Exclude<SandboxEvent, { _tag: 'Logs' }> | LogsWaiting;
+
+/** The protocol between a worker and its sandbox threads. Streams progress and log lines, then the encoded result. */
 export const SandboxRpcs = RpcGroup.make(
   Rpc.make('Process', {
     payload: { record: Schema.String },
@@ -235,7 +261,8 @@ function isEventTarget(value: unknown): value is EventTarget {
  * A handler that runs each job in a sandbox thread instead of the worker's own thread, for CPU-heavy or untrusted
  * work. Pass it to `JobWorker.run` or `JobWorker.layer`; the thread runs whatever `serve` was given.
  *
- * Progress reported in the thread reaches the job. A crashed thread fails the job's attempt and is respawned.
+ * Progress and log lines reported in the thread reach the job, and so does the error that its handler failed with. A
+ * crashed thread fails the job's attempt and is respawned.
  */
 export function handler<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint>(
   queue: JobQueue<P, Res, Err>,
@@ -258,7 +285,9 @@ export function handler<P extends Schema.Constraint, Res extends Schema.Constrai
           (result, event: SandboxEvent) =>
             event._tag === 'Done'
               ? Effect.succeedSome(event.result)
-              : context.updateProgress(JSON.parse(event.value)).pipe(Effect.ignore, Effect.as(result)),
+              : event._tag === 'Logs'
+                ? Effect.as(forwardLogs(context.log, event), result)
+                : context.updateProgress(JSON.parse(event.value)).pipe(Effect.ignore, Effect.as(result)),
         ),
         Effect.flatMap(
           (encoded): Effect.Effect<Res['Type'], SandboxError | UnrecoverableError, Res['DecodingServices']> =>
@@ -314,10 +343,13 @@ export function layer<P extends Schema.Constraint, Res extends Schema.Constraint
  * ```ts
  * Sandbox.serve(EmailQueue, sendEmail).pipe(Layer.provide(BunWorkerRunner.layer), Layer.launch, BunRuntime.runMain)
  * ```
+ *
+ * `captureLogs` is the worker's option of that name, which only sees what is logged on the worker's own thread.
  */
 export function serve<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R>(
   queue: JobQueue<P, Res, Err>,
   handle: JobHandler<P['Type'], Res['Type'], E, R>,
+  options: Pick<JobWorkerOptions, 'captureLogs'> = {},
 ): Layer.Layer<
   never,
   WorkerError.WorkerError,
@@ -330,13 +362,17 @@ export function serve<P extends Schema.Constraint, Res extends Schema.Constraint
       >();
       return SandboxRpcs.of({
         Process: ({ record }) =>
-          Stream.callback<SandboxEvent, SandboxJobError>(
-            (output) =>
-              // Every requirement is in `context`; TypeScript cannot reduce the Exclude over a generic R.
-              processInSandbox(queue, handle, JSON.parse(record) as JobRecord, output).pipe(
-                Effect.provideContext(context),
-              ) as Effect.Effect<void>,
-          ),
+          Stream.suspend(() => {
+            const job = JSON.parse(record) as JobRecord;
+            const log = makeLineBuffer(job.options.keepLogs ?? DEFAULT_KEEP_LOGS);
+            return Stream.callback<ThreadEvent, SandboxJobError>(
+              (output) =>
+                // Every requirement is in `context`; TypeScript cannot reduce the Exclude over a generic R.
+                processInSandbox(queue, handle, options, job, log, output).pipe(
+                  Effect.provideContext(context),
+                ) as Effect.Effect<void>,
+            ).pipe(Stream.map((event) => (event._tag === 'LogsWaiting' ? { _tag: 'Logs', ...log.take() } : event)));
+          }),
       });
     }),
   );
@@ -356,8 +392,10 @@ function processInSandbox<
 >(
   queue: JobQueue<P, Res, Err>,
   handle: JobHandler<P['Type'], Res['Type'], E, R>,
+  { captureLogs = false }: Pick<JobWorkerOptions, 'captureLogs'>,
   record: JobRecord,
-  output: Queue.Queue<SandboxEvent, SandboxJobError | Cause.Done>,
+  waiting: LineBuffer,
+  output: Queue.Queue<ThreadEvent, SandboxJobError | Cause.Done>,
 ) {
   return Effect.gen(function* () {
     const payload = yield* Effect.exit(queue.decodePayload(record.data));
@@ -365,11 +403,24 @@ function processInSandbox<
       Queue.failCauseUnsafe(
         output,
         Cause.fail(
-          new SandboxJobError({ kind: 'unrecoverable', message: `invalid payload: ${describeCause(payload.cause)}` }),
+          new SandboxJobError({
+            kind: 'unrecoverable',
+            message: `invalid payload: ${describeCause(payload.cause)}`,
+            description: packError(payload.cause),
+          }),
         ),
       );
       return;
     }
+    const log = (line: string) => {
+      if (record.options.keepLogs === 0) {
+        return;
+      }
+      if (waiting.isEmpty()) {
+        Queue.offerUnsafe(output, { _tag: 'LogsWaiting' });
+      }
+      waiting.add(line);
+    };
     const context: JobContext<P['Type']> = {
       id: record.id,
       payload: payload.value,
@@ -381,9 +432,12 @@ function processInSandbox<
         Effect.sync(() => {
           Queue.offerUnsafe(output, { _tag: 'Progress', value: JSON.stringify(progress) ?? 'null' });
         }),
+      log: (line) => Effect.sync(() => log(line)),
     };
     // Suspended, so a handler that throws before returning its Effect fails the attempt like any defect.
-    const exit = yield* Effect.exit(Effect.suspend(() => handle(context)));
+    const exit = yield* Effect.exit(
+      Effect.suspend(() => handle(context)).pipe(captureLogs ? capturingLogs(log) : identity),
+    );
     if (exit._tag === 'Failure') {
       const failure = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
       const typed = yield* queue.encodeError(failure instanceof UnrecoverableError ? failure.cause : failure);
@@ -396,7 +450,11 @@ function processInSandbox<
       Queue.failCauseUnsafe(
         output,
         Cause.fail(
-          new SandboxJobError({ kind: 'unrecoverable', message: `invalid result: ${describeCause(encoded.cause)}` }),
+          new SandboxJobError({
+            kind: 'unrecoverable',
+            message: `invalid result: ${describeCause(encoded.cause)}`,
+            description: packError(encoded.cause),
+          }),
         ),
       );
       return;
@@ -429,15 +487,31 @@ function toSandboxJobError(cause: Cause.Cause<unknown>, typed: string | undefine
       reason: error.reason,
     });
   }
+  const description = packError(cause);
   if (error instanceof UnrecoverableError) {
-    return new SandboxJobError({ kind: 'unrecoverable', message: error.message, error: typed });
+    return new SandboxJobError({ kind: 'unrecoverable', message: error.message, error: typed, description });
   }
-  return new SandboxJobError({ kind: 'retryable', message: describeCause(cause), error: typed });
+  return new SandboxJobError({ kind: 'retryable', message: describeCause(cause), error: typed, description });
+}
+
+/** Logs the lines of a thread on the worker's side. */
+function forwardLogs(
+  log: (line: string, skipped?: SkippedLines) => Effect.Effect<void>,
+  { lines, skipped }: LogBatch,
+): Effect.Effect<void> {
+  return Effect.forEach(lines, (line, i) => (i === 0 ? log(line, new SkippedLines(skipped)) : log(line)), {
+    discard: true,
+  });
+}
+
+function packError(cause: Cause.Cause<unknown>): string | undefined {
+  const error = describeFailure(cause);
+  return error === undefined ? undefined : JSON.stringify(error);
 }
 
 function fromSandboxJobError<Err extends Schema.Constraint>(
   queue: Pick<JobQueue<Schema.Constraint, Schema.Constraint, Err>, 'decodeError'>,
-  { delayMs, error, kind, message, reason }: SandboxJobError,
+  { delayMs, description, error, kind, message, reason }: SandboxJobError,
 ): Effect.Effect<
   never,
   Err['Type'] | SandboxError | UnrecoverableError | RetryLaterError | RateLimitedError,
@@ -454,10 +528,12 @@ function fromSandboxJobError<Err extends Schema.Constraint>(
   }
   return Effect.gen(function* () {
     const typed = error === undefined ? Option.none<Err['Type']>() : yield* queue.decodeError(error);
+    const thrown = description === undefined ? undefined : (JSON.parse(description) as JobError);
     if (kind === 'unrecoverable') {
-      return yield* new UnrecoverableError({ message, cause: Option.getOrUndefined(typed) });
+      return yield* describeAs(new UnrecoverableError({ message, cause: Option.getOrUndefined(typed) }), thrown);
     }
     // As the handler failed with it, so that the worker stores it and asks `retryable` as for an inline handler.
-    return yield* Effect.fail(Option.getOrElse(typed, () => new SandboxError({ message })));
+    const failure: Err['Type'] | SandboxError = Option.getOrElse(typed, () => new SandboxError({ message }));
+    return yield* Effect.fail(describeAs(failure, thrown));
   });
 }

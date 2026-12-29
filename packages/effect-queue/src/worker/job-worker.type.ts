@@ -17,6 +17,12 @@ export type JobContext<Payload> = {
   readonly schedule: JobScheduleReference | undefined;
   /** Stores progress (any JSON value) on the job and emits a progress event. */
   readonly updateProgress: (progress: unknown) => Effect.Effect<void, QueueBackendError | LockLostError>;
+  /**
+   * Adds a line to the job's log, which `getLogs` reads. It does not wait for the store: lines are sent in the background,
+   * as many together as there are, and the job is settled once the last of them is stored. A line of more than 4,000 bytes
+   * is cut. What a fiber logs that the handler leaves behind when it returns may not be stored.
+   */
+  readonly log: (line: string) => Effect.Effect<void>;
 };
 
 export type JobHandler<Payload, Result, E, R> = (job: JobContext<Payload>) => Effect.Effect<Result, E, R>;
@@ -78,6 +84,11 @@ export type JobWorkerOptions<Payload = unknown> = {
    * dispatcher's trace instead.
    */
   readonly trace?: 'link' | 'parent' | undefined;
+  /**
+   * Also writes what the handler logs with `Effect.log` and the like to the job's log, as `job.log` does: the level, the
+   * message, the annotations and spans, and the cause. The level is limited as for the other loggers. Off by default.
+   */
+  readonly captureLogs?: boolean | undefined;
 };
 
 /** Made by `JobWorker.sharedConcurrency`. */

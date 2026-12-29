@@ -1,4 +1,5 @@
 import type { DateTime, Duration, Schema } from 'effect';
+import type { AttemptRecording } from './job-history.type.ts';
 
 export enum JobState {
   WAITING = 'waiting',
@@ -40,6 +41,13 @@ export type StoredJobOptions = {
   readonly removeOnCancel?: Retention | undefined;
   /** Longest a single attempt may run. The worker's own `timeout` applies as well: the shorter one wins. */
   readonly timeoutMs?: number | undefined;
+  /**
+   * Which runs of the job `getAttempts` lists: those that did not complete (`failed`, the default), `all` of them, or
+   * `none`. It keeps the last 20.
+   */
+  readonly recordAttempts?: AttemptRecording | undefined;
+  /** How many lines of the job's log are kept: the last ones. Defaults to 1,000. With 0 it has no log. */
+  readonly keepLogs?: number | undefined;
   /** On the job of a stored schedule: which one, and when this run was due. Set by the store, not by a dispatch. */
   readonly schedule?: JobScheduleReference | undefined;
 };

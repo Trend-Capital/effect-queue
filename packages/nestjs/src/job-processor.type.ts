@@ -12,7 +12,7 @@ export type AnyJobType = JobType.Any & {
 };
 
 /** What a processor sees: the job of type `T`, with promises where the library has Effects. */
-export type ProcessorJob<T extends AnyJobType> = Omit<GroupJobContext<T>, 'updateProgress'> & {
+export type ProcessorJob<T extends AnyJobType> = Omit<GroupJobContext<T>, 'updateProgress' | 'log'> & {
   readonly queueName: string;
   /**
    * Aborted when the job is taken away from this run: the worker's `shutdownTimeout` or `timeout` ran out, its lock was
@@ -22,6 +22,11 @@ export type ProcessorJob<T extends AnyJobType> = Omit<GroupJobContext<T>, 'updat
   readonly signal: AbortSignal;
   /** Stores progress (any JSON value) on the job and emits a progress event. */
   readonly updateProgress: (progress: unknown) => Promise<void>;
+  /**
+   * Adds a line to the job's log, which `queue.getLogs` reads. It returns at once: lines are stored in the background, and
+   * the job is settled once the last of them is.
+   */
+  readonly log: (line: string) => void;
 };
 
 /**

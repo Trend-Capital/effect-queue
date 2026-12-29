@@ -5,6 +5,7 @@ import type { DynamicModule, OnModuleDestroy, OnModuleInit, Provider } from '@ne
 import { Test } from '@nestjs/testing';
 import { Effect, Layer, Schema } from 'effect';
 import {
+  AttemptOutcome,
   JobFlow,
   JobQueue,
   JobState,
@@ -57,6 +58,7 @@ class LeadProcessor implements JobProcessor<typeof LeadProcess> {
     this.log.push(`lead ${payload.leadId} attempt ${attempt} of ${job.maxAttempts}`);
     switch (payload.kind) {
       case 'flaky':
+        job.log(`attempt ${attempt}`);
         if (attempt < 3) {
           throw new Error('flaky');
         }
@@ -83,6 +85,7 @@ class LeadProcessor implements JobProcessor<typeof LeadProcess> {
         this.log.push('aborted');
         break;
     }
+    job.log(`selling ${payload.leadId}`);
     await job.updateProgress({ sold: payload.leadId });
     this.log.push(`lead ${payload.leadId} done`);
     return `sold ${payload.leadId}`;
@@ -252,6 +255,28 @@ for (const [backendName, backend] of Object.entries(BACKENDS)) {
       const { id } = await queue.dispatch(LeadProcess, { leadId: 1, kind: 'rejected' });
       const job = await settled(queue, id);
       expect(job?.name === 'lead-process' ? job.error : undefined).toEqual(new LeadRejectedError({ buyer: 'acme' }));
+    });
+
+    it("reads and clears a job's log, and reads its attempts", async () => {
+      const { queue } = await start();
+      const { id } = await queue.dispatch(LeadProcess, { leadId: 1, kind: 'flaky' });
+      await settled(queue, id);
+      const { lines, total } = await queue.getLogs(id);
+      expect(lines.map(({ text }) => text)).toEqual(['attempt 1', 'attempt 2', 'attempt 3', 'selling 1']);
+      expect(total).toBe(4);
+      expect((await queue.getLogs(id, { offset: 3, limit: 1 })).lines).toMatchObject([
+        { text: 'selling 1', attempt: 3 },
+      ]);
+      await queue.clearLogs(id);
+      expect(await queue.getLogs(id)).toMatchObject({ lines: [], total: 0 });
+
+      const attempts = await queue.getAttempts(id);
+      expect(attempts).toMatchObject([
+        { number: 1, outcome: AttemptOutcome.RETRIED, error: { tag: 'Error', message: 'flaky' } },
+        { number: 2, outcome: AttemptOutcome.RETRIED },
+      ]);
+      // It points at the processor's own code, through the promise.
+      expect(attempts[0]?.error?.stack).toContain('effect-queue.module.spec.ts');
     });
 
     it('puts a job back without counting an attempt on RetryLaterError', async () => {
@@ -425,8 +450,10 @@ for (const [backendName, backend] of Object.entries(BACKENDS)) {
         await using lease = await queue.take();
         expect(lease).toMatchObject({ id, name: 'lead-process', payload: { leadId: 1 }, queueName: work.name });
         await lease?.updateProgress('halfway');
+        lease?.log('half of it');
       }
       expect(await queue.getJob(id)).toMatchObject({ state: JobState.WAITING, attemptsMade: 0, progress: 'halfway' });
+      expect(await queue.getLogs(id)).toMatchObject({ lines: [{ text: 'half of it', attempt: 1 }] });
       {
         await using lease = await queue.take({ waitFor: '5 seconds' });
         if (lease?.name !== 'lead-process') {

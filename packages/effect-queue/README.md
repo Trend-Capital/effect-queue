@@ -298,6 +298,7 @@ yield* step.pipe(Effect.tapError(Effect.logError), Effect.retry(Schedule.spaced(
 - A taker respects pauses, limits and the options `name`, `limiter`, `maxAttemptsStarted`, `backoff`, `removeOnComplete`,
   `removeOnFail` and those of locks and stalls [as a worker does](#worker-options). It recovers stalled jobs too, so a
   queue needs no worker besides. There is no span around the work, since it is yours.
+- `lease.log` writes to the job's [log](#logs), as in a handler.
 - While it waits it holds a connection to the store, like an idle worker.
 - `JobWorker.takeGroup(group)` takes a job of any type of a group: `lease.name` tells which, and narrows the rest.
 
@@ -319,6 +320,7 @@ yield* step.pipe(Effect.tapError(Effect.logError), Effect.retry(Schedule.spaced(
 | `maxStalledCount`                  | 1        | how often a job may stall before it fails                                                                   |
 | `shutdownTimeout`                  | 30 s     | how long a shutdown waits for jobs before it interrupts them                                                |
 | `blockTimeout`                     | 5 s      | longest wait before an idle worker asks again                                                               |
+| `captureLogs`                      | `false`  | what a handler logs with `Effect.log` goes to the job's [log](#logs) too                                    |
 | `trace`                            | `'link'` | see [Observability](#observability)                                                                         |
 
 ### Typed errors
@@ -493,8 +495,9 @@ const Worker = Sandbox.layer(EmailQueue, { size: 4, timeout: '1 minute' }).pipe(
 
 The sandbox behaves like an inline handler:
 
-- progress, `RetryLaterError`, `RateLimitedError`, `UnrecoverableError` and failures that fit the `error` schema cross
-  the boundary;
+- progress, log lines, `RetryLaterError`, `RateLimitedError`, `UnrecoverableError` and failures that fit the `error`
+  schema cross the boundary, and so do the tag, stack and causes of any error, for `getAttempts`. To capture `Effect.log`,
+  use `Sandbox.serve(queue, handler, { captureLogs: true })`;
 - a handler that dies fails only its own job;
 - a thread that crashes or exits (`process.exit`) fails its job's attempt and is replaced, on Bun and Node alike;
 - an interrupted handler (worker `timeout`, `cancel`, lost lock, shutdown) runs its finalizers and keeps its thread. If it has not
@@ -510,6 +513,8 @@ yield* EmailQueue.search({ state: JobState.FAILED, createdAfter: yesterday }); /
 yield* EmailQueue.getCounts(); // { waiting, delayed, active, completed, failed, cancelled, 'waiting-children' }
 yield* EmailQueue.getCountsByPriority(); // of the waiting jobs, the first to run first: [{ priority, count }]
 yield* EmailQueue.cancel(id, { reason: 'unsubscribed' }); // stops a job in any state: see below
+yield* EmailQueue.getAttempts(id); // each run that went wrong, with its error and stack: see below
+yield* EmailQueue.getLogs(id, { offset: 0, limit: 100 }); // what the handler logged: see below
 yield* EmailQueue.pause(); // and resume(), isPaused()
 yield* EmailQueue.setLimits({ concurrency: 50 }); // on all workers together: see below
 yield* EmailQueue.events().pipe(Stream.runForEach(Effect.log)); // added, active, progress, completed, failed, ...
@@ -550,7 +555,7 @@ yield* EmailQueue.events().pipe(Stream.runForEach(Effect.log)); // added, active
 
 - **A running job is not changed.** Its handler already has its payload. If a worker claims the job at the same moment, one
   of the two comes first: the run has the new payload, or the answer is `active`. Use `cancel` to stop it.
-- A retried job starts over: no attempts, no result. Fix the payload of a failed job with `updatePayload`, then retry it.
+- A retried job starts over: no attempts, no result. Its history and log stay. Fix the payload of a failed job with `updatePayload`, then retry it.
   On a group that is `updatePayload(type, id, payload)`. The job keeps its id, also one from an
   `idempotencyKey`. `search` finds it by the new payload: the fields that the definition's `metadata` gives are replaced,
   and other metadata stays.
@@ -670,6 +675,53 @@ yield* Work.search({ name: 'lead-process', metadata: { tenant: 'acme' } });
   removing one makes searches by it fail.
 - **Upgrade every worker before you index a queue.** An older worker deletes jobs without their index entries. A search
   never returns those. Redis drops them when a search comes across them; Postgres keeps their rows until `obliterate`.
+
+### Attempts
+
+```ts
+yield* EmailQueue.getAttempts(id);
+// [{ number: 1, outcome: 'retried', startedAt, endedAt, worker: '0Vf9…', count: 1,
+//    error: { tag: 'MailError', message: 'refused', stack: 'at send (email.queue.ts:12:9)\nat send-mail (…)', cause: {…} } }]
+```
+
+- **Every run that did not complete is recorded**, in the same atomic step that ends it: `retried` and `failed` (also by a
+  `timeout`, with the tag `JobTimeoutError`), `released` (`RetryLaterError`, `RateLimitedError`, a shutdown), `stalled` and `cancelled`. A job
+  that completes the first time stores nothing. The option `recordAttempts: 'all'` also records completed runs, and
+  `'none'` records nothing.
+- `number` counts the job's runs from 1, and goes on after `retryJob`. Something that ends a job while it is not running
+  (`cancel`, a failed child) is not a run, so it is not listed.
+- The last 20 are kept. Runs that are released one after another are one entry with a `count`, so a job that is rate
+  limited for a day still shows why it failed the day before.
+- A `stalled` run has no `worker` and no `error`: nobody was there to say.
+- `stack` has the frames of your own code, without Effect's, and then the spans that the error passed through. The error,
+  with its causes, takes at most 8,000 bytes: 2,000 for a message and 4,000 for a stack. What is cut says so.
+- **Only the tag, message, stack and causes of an error are stored**, not its other fields: an HTTP client's error may
+  carry a request with its credentials. An error without a message is described by its fields, with `Redacted` ones
+  redacted. A secret that you put in a message is stored.
+
+### Logs
+
+```ts
+const handler = ({ log, payload }) =>
+  Effect.gen(function* () {
+    yield* log(`sending to ${payload.to}`);
+    // ...
+  });
+
+yield* EmailQueue.getLogs(id); // { lines: [{ text, at, attempt }], total: 1, dropped: 0 }
+yield* EmailQueue.clearLogs(id);
+```
+
+- `log` returns at once and never fails. Lines go to the store in the background, as many together as there are, so
+  thousands of lines take a few calls. The job is settled after its last line is stored, also when the handler fails, times
+  out or is interrupted. If the store does not take them, the job is settled without them, with a warning.
+  Fork with `Effect.forkChild` and join: what a fiber logs that outlives its handler may not be stored.
+- With the worker option `captureLogs: true`, what the handler logs with `Effect.log` goes to the job's log as well.
+- `keepLogs` (a job option, 1,000 by default) is how many lines are kept: the last ones. `dropped` counts the others. A line
+  is cut at 4,000 bytes. `keepLogs: 0` keeps no log.
+- A handler that lost its lock cannot write to the log any more. If the store's answer is lost, its lines can be there twice.
+- Attempts and logs are deleted with their job. **Upgrade every worker before you use them on Redis**: a worker of a version
+  without them removes a job but not its history, which then stays, and a job with the same id would go on with it.
 
 ## Schedule recurring jobs
 
@@ -1043,6 +1095,8 @@ undefined; a page before that can be short or empty.
 | `removeOnComplete`           | keep the newest 1000                               |
 | `removeOnFail`               | keep the newest 5000                               |
 | `removeOnCancel`             | as `removeOnFail`                                  |
+| `recordAttempts`             | `'failed'`: the last 20 runs that did not complete |
+| `keepLogs`                   | 1,000 lines                                        |
 | `timeout`, `maxPayloadBytes` | none                                               |
 
 For those of a worker see [Worker options](#worker-options).
@@ -1090,7 +1144,7 @@ yield* sql.withTransaction(
   not come. Dispatch in the transaction and wait after it.
 - A failing `dispatch` aborts your transaction, as any failing statement does in Postgres. Wrap it in a nested
   `withTransaction` (a savepoint) if you want to recover from that.
-- Tables (`eq_job`, `eq_queue`, `eq_event`, `eq_state`, `eq_deduplication`, `eq_child`, `eq_index`,
+- Tables (`eq_job`, `eq_queue`, `eq_event`, `eq_state`, `eq_deduplication`, `eq_child`, `eq_index`, `eq_log`,
   `eq_schedule`, `eq_schedule_group`, `eq_wait`, `eq_mailbox`, `eq_sequence`; change the prefix with
   `PostgresBackend.layer({ prefix })`) are created at layer build when missing, and so are columns that a
   newer version adds. A database made by an earlier version is upgraded on the next start.
@@ -1123,8 +1177,8 @@ yield* sql.withTransaction(
   of a field, and none over several states at once.
 - **Workflow executions are listed, not searched.** There is no index by status, payload or time.
 - **Another store needs a backend of its own.** The `QueueBackend` interface and its conformance suite
-  (`test/backend/backend.conformance.ts`, and the `cancel`, `control`, `limits`, `results`, `schedule` and `search` specs
-  next to it) are the contract it has to meet.
+  (`test/backend/backend.conformance.ts`, and the `cancel`, `control`, `history`, `limits`, `results`, `schedule` and
+  `search` specs next to it) are the contract it has to meet.
 
 ## More
 

@@ -1,4 +1,5 @@
 import { DateTime, Duration, Formatter, Option } from 'effect';
+import { ATTEMPT_RECORDINGS } from './job-history.type.ts';
 import { invalidJobId } from './job-id.util.ts';
 import type {
   Backoff,
@@ -19,6 +20,8 @@ export function toStoredOptions(defaults: StoredJobOptions, options: JobDefaults
     removeOnComplete: options.removeOnComplete ?? defaults.removeOnComplete,
     removeOnFail: options.removeOnFail ?? defaults.removeOnFail,
     removeOnCancel: options.removeOnCancel ?? defaults.removeOnCancel,
+    recordAttempts: options.recordAttempts ?? defaults.recordAttempts,
+    keepLogs: options.keepLogs ?? defaults.keepLogs,
     // An invalid duration becomes a number that is refused.
     timeoutMs: options.timeout === undefined ? defaults.timeoutMs : (toMillis(options.timeout) ?? Number.NaN),
   };
@@ -39,7 +42,8 @@ export function invalidJobOptions(options: StoredJobOptions): string | undefined
     invalidBackoff(options.backoff) ??
     invalidRetention('removeOnComplete', options.removeOnComplete) ??
     invalidRetention('removeOnFail', options.removeOnFail) ??
-    (options.removeOnCancel === undefined ? undefined : invalidRetention('removeOnCancel', options.removeOnCancel))
+    (options.removeOnCancel === undefined ? undefined : invalidRetention('removeOnCancel', options.removeOnCancel)) ??
+    invalidHistory(options)
   );
 }
 
@@ -63,6 +67,13 @@ export function invalidDeduplication(deduplication: Deduplication): string | und
     return `deduplication.payload must be 'first' or 'last', got ${Formatter.format(deduplication.payload)}`;
   }
   return undefined;
+}
+
+function invalidHistory({ keepLogs = 0, recordAttempts = 'failed' }: StoredJobOptions): string | undefined {
+  if (!ATTEMPT_RECORDINGS.includes(recordAttempts)) {
+    return `recordAttempts must be one of ${ATTEMPT_RECORDINGS.join(', ')}, got ${Formatter.format(recordAttempts)}`;
+  }
+  return isCount(keepLogs) ? undefined : `keepLogs must be a non-negative integer, got ${keepLogs}`;
 }
 
 function invalidBackoff(backoff: Backoff): string | undefined {

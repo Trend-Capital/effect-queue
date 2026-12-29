@@ -1,4 +1,5 @@
 import { Redis } from 'effect/persistence';
+import { MAX_ATTEMPTS_KEPT } from '../job/job-history.type.ts';
 import { REMOVED_REASON } from './backend.util.ts';
 import { LIMITS } from './redis/limits.lua.ts';
 import { MAILBOX_TTL_MS } from './results-hub.util.ts';
@@ -25,6 +26,9 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *                      The options can end in `tags`: the job's metadata and name as `packTags` writes them.
  *                      `error` is the failure of a failed job as JSON, if it is typed. `awaited` names the mailboxes
  *                      of the processes that wait for it: `<mailbox>:<nonce>:<when registered>`, separated by commas.
+ *                      `logsDropped` counts the lines that its log no longer has.
+ *   attempts:<id> list the runs of a job that were recorded, as `history.util.ts` describes
+ *   logs:<id>  list    a job's log: `<time>;<number of the run>;<line>`
  *   lock:<id>  string  the lock token, with a PX expiry
  *   ready      zset    waiting jobs, scored priority * 2^32 + sequence. So those of a priority are between
  *                      priority * 2^32 plus the lowest and the highest sequence given out, `lifo` and `sequence` in meta
@@ -39,8 +43,9 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *                      is the job's sequence plus 2^32 in ten digits, then its id. An empty field holds the job's name
  *   meta       hash    paused flag, sequence counter, `lifo`, which counts down for last-in, first-out jobs, score of the
  *                      last job to finish, the due time that the last worker with nothing to claim was told to wait for,
- *                      `hasCancels` while `cancels` has any, `hasIndex` once a job was indexed, the queue's own limits
- *                      as in `LIMITS`, `scheduleDue`, when the first schedule is due, and the last revision of a schedule
+ *                      `hasCancels` while `cancels` has any, `hasIndex` once a job was indexed, `hasHistory` once one had
+ *                      an `attempts` or `logs` key, the queue's own limits as in `LIMITS`, `scheduleDue`, when the first
+ *                      schedule is due, and the last revision of a schedule
  *   marker     list    at most one wake-up token for idle workers
  *   limiter    string  claims in the current window of the workers' `limiter`
  *   stalled-check string  throttles the stalled sweep across workers
@@ -203,9 +208,33 @@ local function forgetJob(id)
   end
 end
 
+local function attemptsKey(id) return prefix .. 'attempts:' .. id end
+local function logsKey(id) return prefix .. 'logs:' .. id end
+
+-- Whether a queue has jobs with a history, by its prefix, once that is known. Deleting a job names the keys of its history
+-- only then, so that queues without any do not pay for it.
+local histories = {}
+local function hasHistory()
+  if histories[prefix] == nil then
+    histories[prefix] = redis.call('HGET', key('meta'), 'hasHistory') == '1'
+  end
+  return histories[prefix]
+end
+
+local function noteHistory()
+  if not hasHistory() then
+    redis.call('HSET', key('meta'), 'hasHistory', '1')
+    histories[prefix] = true
+  end
+end
+
 local function deleteJob(id)
   forgetJob(id)
-  redis.call('DEL', jobKey(id), lockKey(id), childrenKey(id))
+  if hasHistory() then
+    redis.call('DEL', jobKey(id), lockKey(id), childrenKey(id), attemptsKey(id), logsKey(id))
+  else
+    redis.call('DEL', jobKey(id), lockKey(id), childrenKey(id))
+  end
 end
 
 -- While a batch of jobs is settled: the finish score of each queue, and what to trim of each list, both dealt with once
@@ -218,6 +247,12 @@ local function dropOldest(listKey, ids)
     forgetJob(id)
     keys[i * 2 - 1] = jobKey(id)
     keys[i * 2] = childrenKey(id)
+  end
+  if #ids > 0 and hasHistory() then
+    for _, id in ipairs(ids) do
+      keys[#keys + 1] = attemptsKey(id)
+      keys[#keys + 1] = logsKey(id)
+    end
   end
   if #ids > 0 then
     callMany('ZREM', listKey, ids)
@@ -542,6 +577,28 @@ endJob = function(state, id, reason, mode, count, age, err)
   settleParent(id, link, 'failed', reason, err)
 end
 
+-- Records how the run of a job ended, unless the job wants none recorded. The note is what the worker says of it, or nil.
+local function recordAttempt(id, outcome, note)
+  local job = redis.call('HMGET', jobKey(id), 'meta', 'started', 'processedAt')
+  if optionIn(job[1], 'record') == 'none' then
+    return
+  end
+  local list = attemptsKey(id)
+  local count = 1
+  if outcome == 'released' then
+    local last = redis.call('LINDEX', list, -1)
+    local released = last and string.match(last, '^%d+;released;%d*;%d+;(%d+);')
+    if released then
+      count = tonumber(released) + 1
+      redis.call('RPOP', list)
+    end
+  end
+  redis.call('RPUSH', list, table.concat(
+    { job[2] or '0', outcome, job[3] or '', int(now), int(count), note or '' }, ';'))
+  redis.call('LTRIM', list, -${MAX_ATTEMPTS_KEPT}, -1)
+  noteHistory()
+end
+
 -- Fails a job that was claimed, and that nobody holds any more.
 local function failJob(id, reason, mode, count, age, err)
   redis.call('HINCRBY', jobKey(id), 'made', 1)
@@ -568,13 +625,14 @@ local function dropCancel(id)
 end
 
 -- Cancels a job that was claimed, and that nobody holds any more, if that was asked for. Returns whether it was.
-local function cancelIfAsked(id)
+local function cancelIfAsked(id, note)
   local reason = redis.call('HGET', jobKey(id), 'cancel')
   if not reason then
     return false
   end
   dropCancel(id)
   redis.call('HDEL', jobKey(id), 'cancel')
+  recordAttempt(id, 'cancelled', note)
   cancelJob(id, reason)
   return true
 end
@@ -964,8 +1022,12 @@ local function claimJobs(token, lockMs, limiterMax, limiterMs, count)
 end
 `;
 
-/** Script arguments that settle one job: `complete`, `retry` or `fail`, the job's id, its token, then five more. */
+/**
+ * Script arguments that settle one job: `complete`, `retry` or `fail`, the job's id, its token, then five more. What the
+ * worker says of the run, if anything, goes before them.
+ */
 export type SettlementArgs = readonly [
+  ...note: readonly [] | readonly ['note', note: string],
   kind: 'complete' | 'retry' | 'fail',
   id: string,
   token: string,
@@ -1007,13 +1069,16 @@ export const settleAndClaim = Redis.script(
     lua: `${PRELUDE}${CLAIM_JOBS}
 finishScores, trims = {}, {}
 
-local function completeJob(id, result, mode, count, age)
+local function completeJob(id, result, mode, count, age, note)
   local job = redis.call('HMGET', jobKey(id), 'made', 'dedup', 'parentQueue', 'parentId', 'childPosition', 'awaited')
   if mode == 'remove' then
     deleteJob(id)
   else
     redis.call('HSET', jobKey(id),
       'state', 'completed', 'result', result, 'finishedAt', int(now), 'made', int(tonumber(job[1] or '0') + 1))
+    if note then
+      recordAttempt(id, 'completed', note)
+    end
     redis.call('ZADD', key('completed'), finishScore(), id)
     applyRetention('completed', id, mode, count, age)
   end
@@ -1023,7 +1088,8 @@ local function completeJob(id, result, mode, count, age)
   settleParent(id, { job[3], job[4], job[5] }, 'completed', result)
 end
 
-local function retryJob(id, reason, delay, isAttempt)
+local function retryJob(id, reason, delay, isAttempt, note)
+  recordAttempt(id, isAttempt and 'retried' or 'released', note)
   if isAttempt then
     redis.call('HINCRBY', jobKey(id), 'made', 1)
   end
@@ -1044,15 +1110,22 @@ local function retryJob(id, reason, delay, isAttempt)
 end
 
 local result = {}
-local last = 2 + tonumber(ARGV[2]) * 8
+local settlements = tonumber(ARGV[2])
 local canBeCancelled = false
 local limits
-if last > 2 then
-  local meta = redis.call('HMGET', key('meta'), 'finishScore', 'hasCancels', 'hasIndex', 'limits')
-  lastScore, canBeCancelled, hasIndex[prefix] = tonumber(meta[1] or '0'), meta[2] == '1', meta[3] == '1'
-  limits = meta[4]
+if settlements > 0 then
+  local meta = redis.call('HMGET', key('meta'), 'finishScore', 'hasCancels', 'hasIndex', 'hasHistory', 'limits')
+  lastScore, canBeCancelled = tonumber(meta[1] or '0'), meta[2] == '1'
+  hasIndex[prefix], histories[prefix] = meta[3] == '1', meta[4] == '1'
+  limits = meta[5]
 end
-for i = 3, last, 8 do
+local i = 3
+for _ = 1, settlements do
+  local note
+  if ARGV[i] == 'note' then
+    note = ARGV[i + 1]
+    i = i + 2
+  end
   local kind, id = ARGV[i], ARGV[i + 1]
   if holds(id, ARGV[i + 2]) then
     redis.call('DEL', lockKey(id))
@@ -1061,28 +1134,30 @@ for i = 3, last, 8 do
       stopClaims(tonumber(ARGV[i + 6]))
     end
     local outcome = 1
-    if canBeCancelled and cancelIfAsked(id) then
+    if canBeCancelled and cancelIfAsked(id, note) then
       outcome = 'cancelled'
     elseif kind == 'complete' then
-      completeJob(id, ARGV[i + 3], ARGV[i + 4], tonumber(ARGV[i + 5]), tonumber(ARGV[i + 6]))
+      completeJob(id, ARGV[i + 3], ARGV[i + 4], tonumber(ARGV[i + 5]), tonumber(ARGV[i + 6]), note)
     elseif kind == 'fail' then
+      recordAttempt(id, 'failed', note)
       local err = ARGV[i + 7] ~= '' and ARGV[i + 7] or nil
       failJob(id, ARGV[i + 3], ARGV[i + 4], tonumber(ARGV[i + 5]), tonumber(ARGV[i + 6]), err)
     else
-      retryJob(id, ARGV[i + 3], tonumber(ARGV[i + 4]), ARGV[i + 5] == '1')
+      retryJob(id, ARGV[i + 3], tonumber(ARGV[i + 4]), ARGV[i + 5] == '1', note)
     end
     result[#result + 1] = outcome
   else
     result[#result + 1] = 0
   end
+  i = i + 8
 end
 for queue, score in pairs(finishScores) do
   redis.call('HSET', queue .. 'meta', 'finishScore', int(score))
 end
 trimAll()
-if #ARGV > last then
+if #ARGV >= i then
   result[#result + 1] = claimJobs(
-    ARGV[last + 1], ARGV[last + 2], tonumber(ARGV[last + 3]), ARGV[last + 4], tonumber(ARGV[last + 5]))
+    ARGV[i], ARGV[i + 1], tonumber(ARGV[i + 2]), ARGV[i + 3], tonumber(ARGV[i + 4]))
 elseif limits then
   wakeFreed()
 end
@@ -1158,10 +1233,12 @@ for _, id in ipairs(redis.call('SMEMBERS', key('active'))) do
     if canBeCancelled and cancelIfAsked(id) then
       table.insert(cancelled, id)
     elseif count > maxStalledCount then
+      recordAttempt(id, 'stalled')
       -- Its lock is gone already. The stalled run counts as an attempt.
       failJob(id, ARGV[4], retentionOf(id, 'failed'))
       table.insert(failed, id)
     else
+      recordAttempt(id, 'stalled')
       toReady(id)
       table.insert(requeued, id)
     end

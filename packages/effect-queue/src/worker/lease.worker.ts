@@ -326,6 +326,8 @@ function makeLease<P extends Schema.Constraint, Res extends Schema.Constraint, E
       Effect.suspend(() => {
         job.isSettling = false;
         if (Exit.isFailure(exit) && !job.isLockLost) {
+          // The settlement closed its log. What is logged from here on starts another.
+          job.log = undefined;
           return Effect.void;
         }
         isSettled = true;

@@ -1,8 +1,11 @@
 import { Cause, Effect, ErrorReporter, Exit, Formatter, Option, Random, Schedule } from 'effect';
 import type { Schema } from 'effect';
+import type { AttemptNote } from '../backend/contract/history.type.ts';
 import { LockLostError, QueueBackendError } from '../backend/queue-backend.service.ts';
 import { backoffDelay } from '../job/backoff.util.ts';
+import { describeFailure, errorOf } from '../job/job-error.util.ts';
 import { describeCause } from '../job/job-failure.util.ts';
+import type { JobError } from '../job/job-history.type.ts';
 import { toMillis } from '../job/job-options.util.ts';
 import { RateLimitedError, RetryLaterError, UnrecoverableError } from '../job/job.error.ts';
 import { JobOutcome } from '../job/job.metric.ts';
@@ -49,8 +52,16 @@ export type Settlement<Payload, Services> = {
   readonly complete: (job: InFlight, result: string, onSent?: () => void) => Settled;
   /** Fails a job for good. */
   readonly fail: (job: InFlight, reason: string, cause: Cause.Cause<unknown>) => Settled;
-  /** Puts a job back without counting the attempt, and stops the queue's claims for `rateLimitMs` (none by default). */
-  readonly release: (job: InFlight, delayMs: number, reason: string | undefined, rateLimitMs?: number) => Settled;
+  /**
+   * Puts a job back without counting the attempt, and stops the queue's claims for `rateLimitMs` (none by default).
+   * `tag` is that of the error that asks for it, if one does.
+   */
+  readonly release: (
+    job: InFlight,
+    delayMs: number,
+    reason: string | undefined,
+    options?: { readonly tag?: string; readonly rateLimitMs?: number },
+  ) => Settled;
   /** Puts back a job of a type that is not in the group, for a worker that has its handler. */
   readonly releaseUnknown: (job: InFlight, jobName: string) => Settled;
 };
@@ -64,12 +75,16 @@ export function makeSettlement<
   Res extends Schema.Constraint,
   Err extends Schema.Constraint,
 >(
-  { backend, callStore, config, metricsOf }: WorkerInternals,
+  { backend, callStore, config, metricsOf, workerId }: WorkerInternals,
   queue: JobQueue<P, Res, Err>,
   backoff: JobWorkerOptions<P['Type']>['backoff'],
   naming: JobNaming<P['Type']> | undefined,
   onCompletionSent?: (job: InFlight) => void,
 ): Settlement<P['Type'], Res['EncodingServices'] | Err['EncodingServices']> {
+  /** What to record of a run that did not complete. Undefined if the job wants nothing recorded. */
+  const noteOf = ({ record }: InFlight, describe: () => JobError | undefined): AttemptNote | undefined =>
+    record.options.recordAttempts === 'none' ? undefined : { worker: workerId, error: describe() };
+
   const settle: Settlement<P['Type'], Res['EncodingServices'] | Err['EncodingServices']>['settle'] = (
     job,
     exit,
@@ -88,11 +103,14 @@ export function makeSettlement<
     const error = Option.getOrUndefined(Cause.findErrorOption(cause));
     if (error instanceof RetryLaterError) {
       // An invalid delay must not leave the job unsettled; release it at once instead.
-      return release(job, toMillis(error.delay) ?? 0, error.reason);
+      return release(job, toMillis(error.delay) ?? 0, error.reason, { tag: error._tag });
     }
     if (error instanceof RateLimitedError) {
       // The same: with an invalid delay the queue is not stopped.
-      return release(job, 0, error.reason, Math.min(toMillis(error.delay) ?? 0, MAX_RATE_LIMIT_MS));
+      return release(job, 0, error.reason, {
+        tag: error._tag,
+        rateLimitMs: Math.min(toMillis(error.delay) ?? 0, MAX_RATE_LIMIT_MS),
+      });
     }
     const attempt = job.record.attemptsMade + 1;
     const isLast = error instanceof UnrecoverableError || attempt >= job.record.options.attempts;
@@ -132,14 +150,16 @@ export function makeSettlement<
           token: job.token,
           result,
           retention: retentionOf(job, 'removeOnComplete'),
+          note: job.record.options.recordAttempts === 'all' ? { worker: workerId } : undefined,
         }),
       onSent,
     );
 
   // The cause is reported once the store has the job as failed, and only then: it may be cancelled instead, and a lost
   // lock means it is not ours.
-  const fail = (job: InFlight, reason: string, cause: Cause.Cause<unknown>, error?: string) =>
-    Effect.tap(
+  const fail = (job: InFlight, reason: string, cause: Cause.Cause<unknown>, error?: string) => {
+    const note = noteOf(job, () => describeFailure(cause));
+    return Effect.tap(
       send(JobOutcome.FAILED, job, () =>
         backend.fail(queue.name, {
           id: job.id,
@@ -147,14 +167,30 @@ export function makeSettlement<
           reason,
           error,
           retention: retentionOf(job, 'removeOnFail'),
+          note,
         }),
       ),
       (state) => (state === JobState.FAILED ? ErrorReporter.report(cause) : Effect.void),
     );
+  };
 
-  const release = (job: InFlight, delayMs: number, reason: string | undefined, rateLimitMs: number = 0) =>
+  // Without a reason or a tag it was interrupted.
+  const release: Settlement<P['Type'], Res['EncodingServices'] | Err['EncodingServices']>['release'] = (
+    job,
+    delayMs,
+    reason,
+    { rateLimitMs, tag } = {},
+  ) =>
     send(JobOutcome.RELEASED, job, () =>
-      backend.retry(queue.name, { id: job.id, token: job.token, delayMs, reason, isAttempt: false, rateLimitMs }),
+      backend.retry(queue.name, {
+        id: job.id,
+        token: job.token,
+        delayMs,
+        reason,
+        isAttempt: false,
+        rateLimitMs,
+        note: noteOf(job, () => ((reason ?? tag) === undefined ? undefined : errorOf(reason ?? '', tag))),
+      }),
     );
 
   const releaseUnknown = (job: InFlight, jobName: string) =>
@@ -172,6 +208,7 @@ export function makeSettlement<
     Effect.gen(function* () {
       const customMs = context === undefined ? undefined : yield* customBackoff(context, cause);
       const delayMs = customMs ?? backoffDelay(job.record.options.backoff, attempt, yield* Random.next);
+      const note = noteOf(job, () => describeFailure(cause));
       return yield* send(JobOutcome.RETRIED, job, () =>
         backend.retry(queue.name, {
           id: job.id,
@@ -179,6 +216,7 @@ export function makeSettlement<
           delayMs,
           reason: describeCause(cause),
           isAttempt: true,
+          note,
         }),
       );
     });
@@ -242,7 +280,9 @@ export function makeSettlement<
         );
       };
       const attempts = job.isAnswerMissing ? tryAgain() : Effect.catchTag(attempt, 'QueueBackendError', tryAgain);
-      return Effect.flatMap(callStore(job, attempts, onSent), (answer): Settled => {
+      // The last lines of its log first, while its lock is still held.
+      const call = job.log === undefined || job.log.isStored() ? attempts : Effect.andThen(job.log.flush, attempts);
+      return Effect.flatMap(callStore(job, call, onSent), (answer): Settled => {
         if (Option.isSome(answer)) {
           metricsOf(job.name).settledAs(FINISHED_OUTCOMES[answer.value] ?? outcome);
           return Effect.succeed(answer.value);

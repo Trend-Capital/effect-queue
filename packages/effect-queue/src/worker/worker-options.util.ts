@@ -20,6 +20,7 @@ export type ResolvedOptions = {
   readonly removeOnComplete: Retention | undefined;
   readonly removeOnFail: Retention | undefined;
   readonly trace: 'link' | 'parent';
+  readonly captureLogs: boolean;
 };
 
 /** Validates worker options. Throws a RangeError for a misconfigured worker, before it starts. */
@@ -52,6 +53,7 @@ export function resolveOptions<Payload>(options: JobWorkerOptions<Payload>): Res
     removeOnComplete: retentionOption('removeOnComplete', options.removeOnComplete),
     removeOnFail: retentionOption('removeOnFail', options.removeOnFail),
     trace: options.trace ?? 'link',
+    captureLogs: options.captureLogs ?? false,
   };
 }
 

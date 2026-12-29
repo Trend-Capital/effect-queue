@@ -66,12 +66,13 @@ export async function takeJob<T extends AnyJobType>(
     await taken.close();
     return state;
   };
-  const { awaitRevoked: _, complete, fail, release, updateProgress, ...job } = taken.value;
+  const { awaitRevoked: _, complete, fail, log, release, updateProgress, ...job } = taken.value;
   const promised: PromiseLease<AnyJobType> = {
     ...job,
     queueName: group.name,
     signal: controller.signal,
     updateProgress: async (progress) => await runtime.run(updateProgress(progress)),
+    log: (line) => Effect.runSync(log(line)),
     complete: async (result) => await settle(complete(result)),
     fail: async (error) => await settle(fail(error)),
     release: async (how) => await settle(release(how)),

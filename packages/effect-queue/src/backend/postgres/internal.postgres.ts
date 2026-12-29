@@ -1,5 +1,6 @@
 import { Effect, Option } from 'effect';
 import type { SqlClient, SqlError, Statement } from 'effect/sql';
+import { AttemptOutcome, MAX_ATTEMPTS_KEPT } from '../../job/job-history.type.ts';
 import { indexedValues } from '../../job/job-metadata.util.ts';
 import type { JobTags } from '../../job/job-metadata.util.ts';
 import type { JobMetadata, JobRecord, Retention, StoredJobOptions } from '../../job/job.type.ts';
@@ -160,6 +161,7 @@ export type Names = {
   readonly key: string;
   readonly child: string;
   readonly index: string;
+  readonly log: string;
   readonly schedule: string;
   readonly scheduleGroup: string;
   readonly wait: string;
@@ -195,6 +197,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
   const keyTable = sql(names.key);
   const childTable = sql(names.child);
   const indexTable = sql(names.index);
+  const logTable = sql(names.log);
   const scheduleTable = sql(names.schedule);
   const scheduleGroupTable = sql(names.scheduleGroup);
   const waitTable = sql(names.wait);
@@ -407,22 +410,57 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     );
   }
 
-  /** Deletes jobs of a queue, with what they recorded of their children. */
+  /** Deletes jobs of a queue, with what they recorded of their children, and their logs. */
   function deleteJobs(queue: string, condition: Statement.Fragment): Effect.Effect<void, SqlError.SqlError> {
-    return sql<IndexedRow & { readonly child_count: Int }>`
-      DELETE FROM ${jobTable} WHERE ${condition} RETURNING id, child_count, terms, created_at, sequence
-    `.pipe(
-      Effect.tap((rows) => unindexJobs(queue, rows)),
-      Effect.flatMap((rows) => {
-        const parents = rows.filter((row) => Number(row.child_count) > 0).map((row) => row.id);
-        return parents.length === 0
-          ? Effect.void
-          : Effect.asVoid(sql`
-              DELETE FROM ${childTable} WHERE parent_queue = ${queue}
-              AND parent_id IN (SELECT json_array_elements_text(${JSON.stringify(parents)}::json))
-            `);
-      }),
-    );
+    return Effect.gen(function* () {
+      const rows = yield* sql<IndexedRow & { readonly child_count: Int; readonly log_id: Int | null }>`
+        DELETE FROM ${jobTable} WHERE ${condition} RETURNING id, child_count, log_id, terms, created_at, sequence
+      `;
+      yield* unindexJobs(queue, rows);
+      const parents = rows.filter((row) => Number(row.child_count) > 0).map((row) => row.id);
+      if (parents.length > 0) {
+        yield* sql`
+          DELETE FROM ${childTable} WHERE parent_queue = ${queue}
+          AND parent_id IN (SELECT json_array_elements_text(${JSON.stringify(parents)}::json))
+        `;
+      }
+      yield* deleteLogs(rows);
+    });
+  }
+
+  /**
+   * Deletes the logs of jobs that were deleted just before. In a statement of its own: one that waited for a job would
+   * not see the lines that were written meanwhile.
+   */
+  function deleteLogs(jobs: ReadonlyArray<{ readonly log_id: Int | null }>): Effect.Effect<unknown, SqlError.SqlError> {
+    const logs = jobs.flatMap((job) => job.log_id ?? []).map(String);
+    return logs.length === 0
+      ? Effect.void
+      : sql`
+          DELETE FROM ${logTable}
+          WHERE log_id = ANY(ARRAY(SELECT value::bigint FROM json_array_elements_text(${JSON.stringify(logs)}::json)))
+        `;
+  }
+
+  /**
+   * What the column `attempts` becomes in the update that ends a run: with an entry for that run, as `history.util.ts`
+   * describes it, unless the job wants none recorded. A run that was released takes the place of one before it that was.
+   */
+  function withAttempt(outcome: AttemptOutcome, at: number | Statement.Fragment, note = ''): Statement.Fragment {
+    const isReleased = outcome === AttemptOutcome.RELEASED;
+    const isRepeated = sql`attempts[cardinality(attempts)] ~ '^[0-9]+;released;'`;
+    const count = isReleased
+      ? sql`CASE WHEN ${isRepeated} THEN split_part(attempts[cardinality(attempts)], ';', 5)::integer + 1 ELSE 1 END`
+      : sql`1`;
+    const earlier = isReleased
+      ? sql`CASE WHEN ${isRepeated} THEN attempts[:cardinality(attempts) - 1] ELSE COALESCE(attempts, '{}') END`
+      : sql`COALESCE(attempts, '{}')`;
+    const others = MAX_ATTEMPTS_KEPT - 1;
+    // The options are stored as JSON, and none of them is a text that a user chose.
+    return sql`CASE WHEN options LIKE '%"recordAttempts":"none"%' THEN attempts ELSE (
+      (${earlier})[GREATEST(1, cardinality(${earlier}) - ${sql.literal(String(others - 1))}):]
+      || concat_ws(';', attempts_started, ${outcome}::text, COALESCE(processed_at, 0), ${at}::bigint, ${count}, ${note}::text)
+    ) END`;
   }
 
   /** Adds the rows of jobs that were just added or replaced to the index. The jobs are locked. */
@@ -637,20 +675,24 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     `);
   }
 
-  /** Cancels a job that has a request for it and matches `condition`. Returns whether there was one. */
+  /**
+   * Cancels a job that has a request for it and matches `condition`. Returns whether there was one. The note is about the
+   * run that this ends, if the job is active.
+   */
   function cancelIfAsked(
     queue: string,
     id: string,
     condition: Statement.Fragment,
     at: number,
-    isStalled = false,
+    { isStalled = false, note }: { readonly isStalled?: boolean; readonly note?: string } = {},
   ): Effect.Effect<boolean, SqlError.SqlError> {
     return Effect.gen(function* () {
       const [job] = yield* sql<FailableRow & Pick<JobRow, 'failed_reason'>>`
         UPDATE ${jobTable}
         SET state = 'cancelled', failed_reason = NULLIF(cancel_reason, ''), cancel_reason = NULL, lock_token = NULL,
           lock_expires_at = NULL, stalled_count = stalled_count + ${isStalled ? 1 : 0}, finished_at = ${at},
-          finish_sequence = nextval(${sequence}::regclass)
+          finish_sequence = nextval(${sequence}::regclass),
+          attempts = CASE WHEN state = 'active' THEN ${withAttempt(AttemptOutcome.CANCELLED, at, note)} ELSE attempts END
         WHERE queue = ${queue} AND id = ${id} AND cancel_reason IS NOT NULL AND ${condition}
         RETURNING id, options, deduplication_id, parent_queue, parent_id, child_position, is_awaited, failed_reason
       `;
@@ -941,6 +983,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     keyTable,
     childTable,
     indexTable,
+    logTable,
     scheduleTable,
     scheduleGroupTable,
     waitTable,
@@ -964,6 +1007,8 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     deleteJobs,
     indexJobs,
     unindexJobs,
+    deleteLogs,
+    withAttempt,
     changeRecord,
     settleParent,
     settleEnded,
@@ -1048,11 +1093,11 @@ export function whole(value: number): number {
 }
 
 /**
- * Postgres text cannot hold a NUL character, and a failure reason comes from whatever a handler threw. Replacing it
- * keeps a job with such a reason from being impossible to settle.
+ * Postgres text cannot hold a NUL character, nor its JSON half a surrogate pair, and a failure reason comes from
+ * whatever a handler threw. Replacing them keeps a job with such a reason from being impossible to settle.
  */
 export function storable(text: string): string {
-  return text.includes('\u0000') ? text.replaceAll('\u0000', '\ufffd') : text;
+  return (text.includes('\u0000') ? text.replaceAll('\u0000', '\ufffd') : text).toWellFormed();
 }
 
 /** What a job is found by and shown with, as its row has it: undefined, which JSON leaves out, for what it does not have. */

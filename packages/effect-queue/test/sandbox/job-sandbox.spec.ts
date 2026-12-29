@@ -3,6 +3,7 @@ import { Effect, Fiber, Layer, Option, Schedule, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import { AttemptOutcome } from '../../src/job/job-history.type.ts';
 import { JobState, QueueEventType } from '../../src/job/job.type.ts';
 import { fromTraceContext } from '../../src/job/trace-context.util.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
@@ -124,6 +125,36 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
         const { id } = yield* queue.dispatch({ kind: 'progress' });
         const job = yield* awaitState(queue, id, JobState.COMPLETED);
         expect(job.progress).toEqual({ percent: 50 });
+      }));
+
+    test('stores what the handler logs, and the error it fails with, of each attempt', (queue) =>
+      Effect.gen(function* () {
+        const { id } = yield* queue.dispatch({ kind: 'log-and-fail' });
+        yield* awaitState(queue, id, JobState.FAILED);
+        const steps = ['step 1', 'step 2', 'step 3', 'step 4', 'step 5', 'WARN captured'];
+        const { lines } = yield* queue.getLogs(id);
+        expect(lines.map(({ attempt, text }) => [attempt, text])).toEqual([
+          ...steps.map((text) => [1, text]),
+          ...steps.map((text) => [2, text]),
+        ]);
+        const attempts = yield* queue.getAttempts(id);
+        expect(attempts).toMatchObject([
+          { number: 1, outcome: AttemptOutcome.RETRIED, error: { tag: 'TypeError', message: 'failed after logging' } },
+          { number: 2, outcome: AttemptOutcome.FAILED, error: { cause: { tag: 'Error', message: 'the cause' } } },
+        ]);
+        expect(attempts[0]?.error?.stack).toContain('sandbox.fixture.ts');
+      }));
+
+    test('keeps the last lines of a handler that logs a lot, and counts the others', (queue) =>
+      Effect.gen(function* () {
+        const { id } = yield* queue.dispatch({ kind: 'log-many' }, { keepLogs: 10 });
+        const none = yield* queue.dispatch({ kind: 'log-many' }, { keepLogs: 0 });
+        yield* awaitState(queue, id, JobState.COMPLETED);
+        yield* awaitState(queue, none.id, JobState.COMPLETED);
+        const { dropped, lines, total } = yield* queue.getLogs(id);
+        expect([dropped, total, lines.length]).toEqual([4_990, 10, 10]);
+        expect(lines[9]?.text).toMatch(/^5000 x+… \[\d+ characters cut\]$/);
+        expect(yield* queue.getLogs(none.id)).toEqual({ lines: [], total: 0, dropped: 0 });
       }));
 
     test('fails only the job whose handler dies', (queue) =>

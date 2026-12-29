@@ -114,6 +114,8 @@ export class WorkerModule {}
 - Resolving completes the job and rejecting retries it. Throw `UnrecoverableError` to fail it at once,
   `RetryLaterError` to put it back without counting the attempt, or `RateLimitedError` to do that and stop the whole
   queue for a while, as when a provider answers 429.
+- `job.log('...')` adds a line to the job's log. It returns at once, and the job is settled once its last line is stored.
+  `queue.getLogs(id)` reads the log, and `queue.getAttempts(id)` the runs that went wrong, each with its error and stack.
 - List every processor in `processors` **and** in some module's `providers`. The app does not start if a job type has no
   processor, or if a processor is missing its decorator, not provided, or request-scoped.
 - `around` is an injectable class that wraps every job, for shared logging and the like:

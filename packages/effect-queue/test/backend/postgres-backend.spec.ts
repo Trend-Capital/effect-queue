@@ -1317,6 +1317,7 @@ describe('postgres backend schema', () => {
     'event_id_seq',
     'index',
     'job',
+    'log',
     'mailbox',
     'queue',
     'schedule',

@@ -39,6 +39,23 @@ describe('describeCause', () => {
     expect(describeCause(Cause.fail(new EmptyError()))).toBe('EmptyError');
   });
 
+  // Regression: the request of an HTTP client's error, with its credentials, became part of the reason.
+  it('describes an error inside another by its name and message only', () => {
+    const refused = Object.assign(new Error('503'), { request: { authorization: 'Bearer hunter2' } });
+    class MailError extends Data.TaggedError('MailError')<{ readonly error: unknown }> {}
+    for (const error of [new Error('', { cause: refused }), new MailError({ error: refused }), { errors: [refused] }]) {
+      const reason = describeCause(Cause.fail(error));
+      expect(reason).toContain('"message":"503"');
+      expect(reason).not.toContain('hunter2');
+    }
+  });
+
+  it('is quick for an object that has the same ones in it many times over', () => {
+    // Written out in full, this one has 2^40 objects in it.
+    const shared = Array.from({ length: 40 }).reduce<unknown>((inner) => ({ left: inner, right: inner }), 'end');
+    expect(describeCause(Cause.fail(shared)).length).toBeLessThanOrEqual(4_001);
+  });
+
   it('describes a non-Error failure as JSON', () => {
     expect(describeCause(Cause.fail('out of stock'))).toBe('"out of stock"');
     expect(describeCause(Cause.fail({ code: 42, retryable: false }))).toBe('{"code":42,"retryable":false}');
@@ -100,5 +117,15 @@ describe('describeCause', () => {
     expect(reason.startsWith('Error: xxx')).toBe(true);
     expect(describeCause(Cause.fail('y'.repeat(10_000)))).toHaveLength(4_001);
     expect(describeCause(Cause.die(new Error('z'.repeat(10_000))))).toHaveLength(4_001);
+  });
+
+  // Regression: half a character is not valid JSON to Postgres, which could not settle the job.
+  it('does not cut a character in half', () => {
+    // At 4,000 characters it is halfway through an emoji for one of the two.
+    for (const start of ['', 'x']) {
+      const reason = describeCause(Cause.fail(new Error(start + '😀'.repeat(3_000))));
+      expect(reason.isWellFormed()).toBe(true);
+      expect(reason.endsWith('😀…')).toBe(true);
+    }
   });
 });

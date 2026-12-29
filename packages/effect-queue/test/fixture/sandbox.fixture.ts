@@ -47,7 +47,7 @@ export const SANDBOX_QUEUE = JobQueue.define({
 let cleanups = 0;
 
 /** Behaves according to `kind`, so one entry file can exercise every outcome. */
-export function handleTask({ payload, record, updateProgress }: JobContext<typeof Task.Type>) {
+export function handleTask({ log, payload, record, updateProgress }: JobContext<typeof Task.Type>) {
   if (payload.kind === 'throw') {
     // Thrown before any Effect exists, as plain code at the top of a handler would.
     throw new Error('thrown before the effect');
@@ -57,6 +57,17 @@ export function handleTask({ payload, record, updateProgress }: JobContext<typeo
     const startedAt = Date.now();
     const result = () => ({ pid: process.pid, isMainThread, threadId, startedAt, finishedAt: Date.now(), cleanups });
     switch (payload.kind) {
+      case 'log-and-fail':
+        for (let step = 1; step <= 5; step++) {
+          yield* log(`step ${step}`);
+        }
+        yield* Effect.logWarning('captured');
+        return yield* Effect.fail(new TypeError('failed after logging', { cause: new Error('the cause') }));
+      case 'log-many':
+        for (let step = 1; step <= 5_000; step++) {
+          yield* log(`${step} ${'x'.repeat(5_000)}`);
+        }
+        break;
       case 'fail':
         return yield* Effect.fail(new Error('task failed in the sandbox'));
       case 'rejected':

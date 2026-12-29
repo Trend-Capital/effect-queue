@@ -56,6 +56,7 @@ export type { ScheduleTimes } from './scheduler/schedule-timing.util.ts';
 export * as JobMetric from './job/job.metric.ts';
 export * as MemoryBackend from './backend/memory.backend.ts';
 export type { CancelOptions, CancelResult } from './backend/contract/cancel.type.ts';
+export type { AttemptNote, LogPageOptions } from './backend/contract/history.type.ts';
 export type { StoredLimits } from './backend/contract/limits.type.ts';
 export type {
   CleanableState,
@@ -106,6 +107,8 @@ export {
   RetryLaterError,
   UnrecoverableError,
 } from './job/job.error.ts';
+export { AttemptOutcome } from './job/job-history.type.ts';
+export type { AttemptRecording, JobAttempt, JobError, JobLogLine, JobLogPage } from './job/job-history.type.ts';
 export { JobState, QueueEventType } from './job/job.type.ts';
 export type {
   Backoff,

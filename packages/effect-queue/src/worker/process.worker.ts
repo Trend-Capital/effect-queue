@@ -1,4 +1,4 @@
-import { Cause, Data, Duration, Effect, Option } from 'effect';
+import { Cause, Data, Duration, Effect, identity, Option } from 'effect';
 import type { Schema } from 'effect';
 import type { LockLostError, QueueBackendError } from '../backend/queue-backend.service.ts';
 import { describeCause } from '../job/job-failure.util.ts';
@@ -6,6 +6,7 @@ import { UnrecoverableError } from '../job/job.error.ts';
 import type { JobRecord } from '../job/job.type.ts';
 import { fromTraceContext } from '../job/trace-context.util.ts';
 import type { JobQueue } from '../queue/job-queue.definition.ts';
+import { capturingLogs, logOf, SkippedLines } from './history.worker.ts';
 import { annotateJobName } from './internal.worker.ts';
 import type { InFlight, WorkerInternals } from './internal.worker.ts';
 import type { JobContext, JobHandler, JobNaming } from './job-worker.type.ts';
@@ -24,7 +25,7 @@ type Restore = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, 
  * gives undefined: its payload does not decode, it was started too often, or its type is one this worker does not know.
  */
 export function makeOpenJob<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint>(
-  { backend, config, metricsOf }: WorkerInternals,
+  internals: WorkerInternals,
   queue: JobQueue<P, Res, Err>,
   settlement: Settlement<P['Type'], Res['EncodingServices'] | Err['EncodingServices']>,
   naming: JobNaming<P['Type']> | undefined,
@@ -32,26 +33,33 @@ export function makeOpenJob<P extends Schema.Constraint, Res extends Schema.Cons
   job: InFlight,
   restore: Restore,
 ) => Effect.Effect<JobContext<P['Type']> | undefined, QueueBackendError | LockLostError, P['DecodingServices']> {
+  const { backend, config, metricsOf } = internals;
+
   const countWait = ({ name, record }: InFlight) => {
     if (record.attemptsStarted === 1 && record.processedAt !== undefined) {
       metricsOf(name).waited(Math.max(0, record.processedAt - (record.processAt ?? record.createdAt)));
     }
   };
 
-  const contextOf = (job: InFlight, payload: P['Type']): JobContext<P['Type']> => ({
-    id: job.id,
-    payload,
-    attempt: job.record.attemptsMade + 1,
-    maxAttempts: job.record.options.attempts,
-    record: job.record,
-    schedule: job.record.options.schedule,
-    updateProgress: (progress) =>
-      backend.updateProgress(queue.name, {
-        id: job.id,
-        token: job.token,
-        progress: JSON.stringify(progress) ?? 'null',
-      }),
-  });
+  const contextOf = (job: InFlight, payload: P['Type']): JobContext<P['Type']> => {
+    const log = logOf(internals, job);
+    return {
+      id: job.id,
+      payload,
+      attempt: job.record.attemptsMade + 1,
+      maxAttempts: job.record.options.attempts,
+      record: job.record,
+      schedule: job.record.options.schedule,
+      updateProgress: (progress) =>
+        backend.updateProgress(queue.name, {
+          id: job.id,
+          token: job.token,
+          progress: JSON.stringify(progress) ?? 'null',
+        }),
+      log: (line: string, skipped?: unknown) =>
+        Effect.sync(() => log(line, skipped instanceof SkippedLines ? skipped.count : 0)),
+    };
+  };
 
   const settleUnread = (job: InFlight, cause: Cause.Cause<unknown>) => {
     if (Cause.hasInterruptsOnly(cause)) {
@@ -128,7 +136,10 @@ export function makeProcessJob<
     const attempt = withTimeout(
       Effect.suspend(() => handler(context)),
       attemptTimeout(config.timeout, job.record.options.timeoutMs),
-    ).pipe(Effect.withSpan('effect-queue.process', spanOptions(job.record, context.attempt, job.name)));
+    ).pipe(
+      config.captureLogs ? capturingLogs(logOf(internals, job)) : identity,
+      Effect.withSpan('effect-queue.process', spanOptions(job.record, context.attempt, job.name)),
+    );
     return annotateJobName(job)(
       Effect.flatMap(Effect.exit(restore(attempt)), (exit) => {
         metricsOf(job.name).ran(currentTimeMillis() - startedAt);

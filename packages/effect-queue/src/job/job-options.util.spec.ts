@@ -47,6 +47,10 @@ describe('invalidJobOptions', () => {
     ['an infinite retention count', { ...VALID, removeOnFail: { count: Infinity } }, 'removeOnFail.count'],
     ['a negative retention age', { ...VALID, removeOnComplete: { age: -1 } }, 'removeOnComplete.age'],
     ['an infinite retention age', { ...VALID, removeOnFail: { age: Infinity } }, 'removeOnFail.age'],
+    ['an unknown kind of attempts to record', { ...VALID, recordAttempts: 'some' }, 'recordAttempts'],
+    ['a negative number of log lines', { ...VALID, keepLogs: -1 }, 'keepLogs'],
+    ['a fractional number of log lines', { ...VALID, keepLogs: 1.5 }, 'keepLogs'],
+    ['infinitely many log lines', { ...VALID, keepLogs: Infinity }, 'keepLogs'],
   ] as const)('rejects %s', (_, options, field) => {
     expect(invalidJobOptions(options as StoredJobOptions)?.startsWith(field)).toBe(true);
   });
@@ -59,6 +63,7 @@ describe('invalidJobOptions', () => {
     ['jitter of 1', { ...VALID, backoff: { type: 'fixed', delay: 1, jitter: 1 } }],
     ['a zero retention count and age', { ...VALID, removeOnComplete: { count: 0, age: 0 } }],
     ['an empty retention object', { ...VALID, removeOnFail: {} }],
+    ['all attempts recorded and no log', { ...VALID, recordAttempts: 'all', keepLogs: 0 }],
     ['boolean retention', { ...VALID, removeOnComplete: true, removeOnFail: false }],
   ] as const)('accepts %s', (_, options) => {
     expect(invalidJobOptions(options as StoredJobOptions)).toBeUndefined();

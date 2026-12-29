@@ -12,7 +12,7 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - Jobs in Redis and Postgres stay as they are and are read as before. A Postgres database gets its new tables and columns on
   the next start.
 - Upgrade every process of a queue before you use what its older ones do not know: `cancel`, `setLimits` and `rateLimit`, an
-  `index`, `at` and `order: 'lifo'`. The README says for each what goes wrong otherwise. Without them, what is stored
+  `index`, `at`, `order: 'lifo'` and, on Redis, attempts and job logs. The README says for each what goes wrong otherwise. Without them, what is stored
   is what the older version reads and writes. Old and new processes side by side have not been tested.
 
 ### Breaking
@@ -41,6 +41,10 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - **A handle on a running worker**: `JobWorker.make` returns one to `pause`, `resume`, `setConcurrency`, `cancel`, `awaitIdle`
   and see its jobs. `JobWorker.sharedConcurrency` is one limit for several workers of a process.
 - **Jobs by hand**: `JobWorker.take` gives one job as a lease, for a loop of your own.
+- **Attempts**: `getAttempts(id)` lists the last 20 runs of a job that did not complete, each with its outcome, times, worker, and
+  the error with its stack and causes. `recordAttempts` makes it all runs, or none.
+- **Job logs**: `log` in a handler, `getLogs` and `clearLogs`. `keepLogs` says how many lines are kept. The worker option
+  `captureLogs` adds what the handler logs with `Effect.log`.
 - **Stored schedules**, which the queue's workers run: `JobScheduler.upsert`, `sync` for those declared in code, `get`, `list`,
   `trigger`, `pause`, `resume` and `remove`, also from NestJS. A due time gives one job, whatever crashes when.
   `JobScheduler.run` and `layer`, which store nothing, stay.
@@ -53,3 +57,9 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - Importing `effect-queue` no longer loads Effect's HTTP modules: 47 modules fewer to load at every start.
 - An idle worker no longer asks the store once a second about jobs that it does not have.
 - A worker that stops for good, for example because its options are invalid, says so once in the log.
+
+### Fixed
+
+- Postgres could not store a failure whose text was cut in the middle of an emoji, so the job was never settled.
+- The `failedReason` of an error without a message no longer shows the fields of an error inside it, which can be a request with
+  its credentials. Describing an error that refers to the same objects many times over no longer blocks the worker.

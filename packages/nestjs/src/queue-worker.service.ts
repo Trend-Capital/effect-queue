@@ -120,6 +120,7 @@ export class QueueWorker<T extends AnyJobType> implements OnModuleInit, OnApplic
       queueName: this.group.name,
       signal,
       updateProgress: async (progress) => await this.runtime.run(context.updateProgress(progress)),
+      log: (line) => Effect.runSync(context.log(line)),
     };
   }
 

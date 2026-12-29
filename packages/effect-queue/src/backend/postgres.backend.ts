@@ -2,14 +2,18 @@ import { Clock, Data, Duration, Effect, Formatter, Layer, Option, Queue, Stream 
 import type { Scope } from 'effect';
 import { SqlClient } from 'effect/sql';
 import type { SqlError } from 'effect/sql';
+import { AttemptOutcome } from '../job/job-history.type.ts';
 import { toMillis } from '../job/job-options.util.ts';
 import type { QueueEvent, Retention } from '../job/job.type.ts';
 import { JobState, QueueEventType } from '../job/job.type.ts';
 import { delayFrom, dueCode, flattenFlow, stalledReason } from './backend.util.ts';
 import type { FlowEntry } from './backend.util.ts';
+import type { AttemptNote } from './contract/history.type.ts';
 import type { ResultOperations } from './contract/results.type.ts';
+import { packNote } from './history.util.ts';
 import { cancelOperations } from './postgres/cancel.postgres.ts';
 import { controlOperations } from './postgres/control.postgres.ts';
+import { historyOperations } from './postgres/history.postgres.ts';
 import {
   BATCH,
   channelOf,
@@ -77,6 +81,11 @@ const ADDED_JOB_COLUMNS = {
   error: 'text',
   metadata: 'text',
   terms: 'text',
+  // The runs that were recorded, as `history.util.ts` describes. With the job, so that they go away with it.
+  attempts: 'text[]',
+  // Where its log is, with how many lines it has had, once it has one.
+  log_id: 'bigint',
+  log_count: 'bigint',
   is_awaited: 'boolean',
 } as const;
 
@@ -195,6 +204,8 @@ function makePostgresBackend(
     applyRetention,
     indexJobs,
     unindexJobs,
+    deleteLogs,
+    withAttempt,
     settleParent,
     settleEnded,
     placeDue,
@@ -323,7 +334,7 @@ function makePostgresBackend(
     return Effect.gen(function* () {
       const at = yield* begin;
       const isStalled = sql`state = 'active' AND lock_expires_at <= ${at}`;
-      if (yield* cancelIfAsked(queue, id, isStalled, at, true)) {
+      if (yield* cancelIfAsked(queue, id, isStalled, at, { isStalled: true })) {
         yield* wakeFreed(queue, at);
         return JobState.CANCELLED;
       }
@@ -331,6 +342,7 @@ function makePostgresBackend(
         UPDATE ${jobTable}
         SET state = 'failed', stalled_count = stalled_count + 1, attempts_made = attempts_made + 1, lock_token = NULL,
           lock_expires_at = NULL, finished_at = ${at}, failed_reason = ${reason},
+          attempts = ${withAttempt(AttemptOutcome.STALLED, at)},
           finish_sequence = nextval(${sequence}::regclass)
         WHERE queue = ${queue} AND id = ${id} AND ${isStalled} AND cancel_reason IS NULL
         RETURNING id, options, deduplication_id, parent_queue, parent_id, child_position, is_awaited
@@ -355,7 +367,7 @@ function makePostgresBackend(
    */
   function settle(
     queue: string,
-    { id, token }: Lock,
+    { id, note, token }: Lock & { readonly note?: AttemptNote | undefined },
     action: string,
     transition: Effect.Effect<JobState | undefined, SqlError.SqlError>,
   ): Effect.Effect<JobState, QueueBackendError | LockLostError> {
@@ -365,7 +377,7 @@ function makePostgresBackend(
         return state;
       }
       const at = yield* readNow;
-      if (!(yield* cancelIfAsked(queue, id, held(token, at), at))) {
+      if (!(yield* cancelIfAsked(queue, id, held(token, at), at, { note: packNote(note) }))) {
         return undefined;
       }
       yield* wakeFreed(queue, at);
@@ -389,11 +401,17 @@ function makePostgresBackend(
       readonly reason: string | null;
       readonly error: string | null;
       readonly retention: Retention;
+      readonly note: AttemptNote | undefined;
     },
   ): Effect.Effect<JobState | undefined, SqlError.SqlError> {
-    const { error, id, reason, result, retention, state, token } = options;
+    const { error, id, note, reason, result, retention, state, token } = options;
     return Effect.gen(function* () {
       const isCompleted = state === JobState.COMPLETED;
+      const outcome = isCompleted ? AttemptOutcome.COMPLETED : AttemptOutcome.FAILED;
+      const recorded =
+        isCompleted && note === undefined
+          ? sql``
+          : sql`, attempts = ${withAttempt(outcome, sql`clock.now`, packNote(note))}`;
       // One statement, because every job pays for each round trip that settling it takes.
       const [job] = yield* sql<
         LinkedRow & AwaitedRow & Pick<JobRow, 'deduplication_id'> & { readonly now: Int; readonly event_id: Int }
@@ -403,7 +421,7 @@ function makePostgresBackend(
           UPDATE ${jobTable}
           SET state = ${state}, result = COALESCE(${result}, result), failed_reason = COALESCE(${reason}, failed_reason),
             error = ${error}, lock_token = NULL, lock_expires_at = NULL, attempts_made = attempts_made + 1, finished_at = clock.now,
-            finish_sequence = nextval(${sequence}::regclass)
+            finish_sequence = nextval(${sequence}::regclass)${recorded}
           FROM clock
           WHERE queue = ${queue} AND id = ${id} AND cancel_reason IS NULL AND ${held(token, sql`clock.now`)}
           RETURNING id, deduplication_id, parent_queue, parent_id, child_position, is_awaited, clock.now
@@ -885,18 +903,18 @@ function makePostgresBackend(
       });
     },
 
-    complete: (queue, { id, result, retention, token }) =>
+    complete: (queue, { id, note, result, retention, token }) =>
       settle(
         queue,
-        { id, token },
+        { id, note, token },
         'complete a job',
-        finishJob(queue, { id, token, state: JobState.COMPLETED, result, reason: null, error: null, retention }),
+        finishJob(queue, { id, token, state: JobState.COMPLETED, result, reason: null, error: null, retention, note }),
       ),
 
-    retry: (queue, { delayMs, id, isAttempt, rateLimitMs = 0, reason: rawReason, token }) =>
+    retry: (queue, { delayMs, id, isAttempt, note, rateLimitMs = 0, reason: rawReason, token }) =>
       settle(
         queue,
-        { id, token },
+        { id, note, token },
         'retry a job',
         Effect.gen(function* (): Effect.fn.Return<JobState | undefined, SqlError.SqlError> {
           const reason = rawReason === undefined ? undefined : storable(rawReason);
@@ -915,9 +933,10 @@ function makePostgresBackend(
           }
           const delay = whole(delayMs);
           const placement = delay > 0 ? sql`state = 'delayed', process_at = ${at + delay}` : sql`state = 'waiting'`;
+          const outcome = isAttempt ? AttemptOutcome.RETRIED : AttemptOutcome.RELEASED;
           const released = yield* sql`
             UPDATE ${jobTable}
-            SET ${placement}, lock_token = NULL, lock_expires_at = NULL,
+            SET ${placement}, attempts = ${withAttempt(outcome, at, packNote(note))}, lock_token = NULL, lock_expires_at = NULL,
               attempts_made = attempts_made + ${isAttempt ? 1 : 0}, failed_reason = COALESCE(${reason ?? null}, failed_reason)
             WHERE queue = ${queue} AND id = ${id} AND cancel_reason IS NULL AND ${held(token, at)}
             RETURNING id
@@ -931,10 +950,10 @@ function makePostgresBackend(
         }),
       ),
 
-    fail: (queue, { error = null, id, reason, retention, token }) =>
+    fail: (queue, { error = null, id, note, reason, retention, token }) =>
       settle(
         queue,
-        { id, token },
+        { id, note, token },
         'fail a job',
         finishJob(queue, {
           id,
@@ -944,6 +963,7 @@ function makePostgresBackend(
           reason: storable(reason),
           error,
           retention,
+          note,
         }),
       ),
 
@@ -1030,6 +1050,7 @@ function makePostgresBackend(
           const stalled = yield* sql<FailableRow & Pick<JobRow, 'state'>>`
               UPDATE ${jobTable} AS j
               SET stalled_count = j.stalled_count + 1, lock_token = NULL, lock_expires_at = NULL,
+                attempts = ${withAttempt(AttemptOutcome.STALLED, at)},
                 state = CASE WHEN ${isOverLimit} THEN 'failed' ELSE 'waiting' END,
                 attempts_made = CASE WHEN ${isOverLimit} THEN j.attempts_made + 1 ELSE j.attempts_made END,
                 finished_at = CASE WHEN ${isOverLimit} THEN ${at} ELSE j.finished_at END,
@@ -1340,6 +1361,8 @@ function makePostgresBackend(
     ...wakeOperations(),
     ...scheduleOperations(internals, addJobs),
 
+    ...historyOperations(internals),
+
     obliterate: (queue) =>
       run(
         Effect.gen(function* () {
@@ -1365,7 +1388,11 @@ function makePostgresBackend(
                   FOR UPDATE
                 ) AS flow
               `;
-              yield* sql`DELETE FROM ${jobTable} WHERE queue = ${queue}`;
+              const logged = yield* sql<{ readonly log_id: Int }>`
+                WITH deleted AS (DELETE FROM ${jobTable} WHERE queue = ${queue} RETURNING log_id)
+                SELECT log_id FROM deleted WHERE log_id IS NOT NULL
+              `;
+              yield* deleteLogs(logged);
               yield* sql`DELETE FROM ${indexTable} WHERE queue = ${queue}`;
               yield* sql`DELETE FROM ${childTable} WHERE parent_queue = ${queue}`;
               yield* sql`DELETE FROM ${keyTable} WHERE queue = ${queue}`;
@@ -1396,6 +1423,7 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
     names.key,
     names.child,
     names.index,
+    names.log,
     names.schedule,
     names.scheduleGroup,
     names.wait,
@@ -1557,6 +1585,16 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
           )
         `.unprepared;
         yield* sql`
+          CREATE TABLE IF NOT EXISTS ${sql(names.log)} (
+            log_id bigint NOT NULL,
+            position bigint NOT NULL,
+            at bigint NOT NULL,
+            attempt integer NOT NULL,
+            line text NOT NULL,
+            PRIMARY KEY (log_id, position)
+          )
+        `.unprepared;
+        yield* sql`
           CREATE INDEX IF NOT EXISTS ${sql(index.jobWaitingChildren)} ON ${job} (queue, priority, sequence)
           WHERE state = 'waiting-children'
         `.unprepared;
@@ -1680,6 +1718,7 @@ function tableNames(prefix: string): Names {
     key: `${prefix}deduplication`,
     child: `${prefix}child`,
     index: `${prefix}index`,
+    log: `${prefix}log`,
     schedule: `${prefix}schedule`,
     scheduleGroup: `${prefix}schedule_group`,
     wait: `${prefix}wait`,

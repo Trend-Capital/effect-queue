@@ -1,3 +1,4 @@
+import type { AttemptRecording } from './job-history.type.ts';
 import type { JobScheduleReference, Retention, StoredJobOptions } from './job.type.ts';
 
 type OptionalKey = {
@@ -17,6 +18,8 @@ type Part<Value> = {
 const OPTIONAL_PARTS: { readonly [K in OptionalKey]: Part<NonNullable<StoredJobOptions[K]>> } = {
   removeOnCancel: { name: 'cancel', pack: packRetention, unpack: unpackRetention },
   timeoutMs: { name: 'timeout', pack: String, unpack: Number },
+  recordAttempts: { name: 'record', pack: String, unpack: (text) => text as AttemptRecording },
+  keepLogs: { name: 'logs', pack: String, unpack: Number },
   schedule: { name: 'schedule', pack: packSchedule, unpack: unpackSchedule },
 };
 

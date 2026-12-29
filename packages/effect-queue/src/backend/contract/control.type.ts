@@ -71,8 +71,8 @@ export type ControlOperations = {
   ) => Effect.Effect<RemoveResult, QueueBackendError>;
 
   /**
-   * Moves a finished job back to waiting, as if it had never run: its attempts, its result and the reason it was
-   * cancelled for are gone.
+   * Moves a finished job back to waiting, as if it had never run: its attempts are counted anew, and its result and the
+   * reason it was cancelled for are gone. What `getAttempts` and `getLogs` return stays, and is added to.
    *
    * A parent that still waits for its children waits for a child that is retried, and one that the failure of that
    * child, and of no other, had failed goes back to `WAITING_CHILDREN`. A parent that has been put in line since keeps

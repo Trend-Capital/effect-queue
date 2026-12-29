@@ -33,6 +33,7 @@ describe('packJobOptions', () => {
       { attempts: 2, backoff: { type: 'fixed', delay: 10 }, removeOnComplete: {}, removeOnFail: { count: 1 } },
     ],
     ['a timeout', { ...DEFAULT_JOB_OPTIONS, timeoutMs: 1_500 }],
+    ['what is kept of its runs', { ...DEFAULT_JOB_OPTIONS, recordAttempts: 'all', keepLogs: 0 }],
     [
       'the schedule of a job, whatever its id',
       { ...DEFAULT_JOB_OPTIONS, schedule: { id: 'a;b=c/d%2F ü😀', dueAt: 8.64e15 }, removeOnCancel: true },

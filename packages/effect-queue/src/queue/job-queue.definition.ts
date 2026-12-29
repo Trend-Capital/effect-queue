@@ -45,6 +45,8 @@ import { cancelMethods } from './cancel.queue.ts';
 import type { CancelMethods } from './cancel.queue.ts';
 import { controlMethods } from './control.queue.ts';
 import type { ControlMethods } from './control.queue.ts';
+import { historyMethods } from './history.queue.ts';
+import type { HistoryMethods } from './history.queue.ts';
 import { InvalidJobOptionsError } from './invalid-job-options.error.ts';
 import { limitMethods } from './limits.queue.ts';
 import type { LimitMethods } from './limits.queue.ts';
@@ -80,7 +82,7 @@ export type JobPageOptions = {
 };
 
 /** What a queue and a group both get from the slices of the store. */
-type SharedMethods = CancelMethods & ControlMethods & LimitMethods & SearchMethods;
+type SharedMethods = CancelMethods & ControlMethods & HistoryMethods & LimitMethods & SearchMethods;
 
 /** What a queue gets from them. */
 type QueueMethods<
@@ -513,6 +515,7 @@ function make<
       Stream.unwrap(Effect.map(Effect.service(QueueBackend), (backend) => backend.events(name, options))),
     obliterate: () => withBackend((backend) => backend.obliterate(name)),
     ...cancelMethods(name),
+    ...historyMethods(name),
     ...limitMethods(name),
     ...searchMethods(name),
     ...controlMethods(name),
@@ -831,6 +834,7 @@ export function group<
     events,
     obliterate,
     ...cancelMethods(name),
+    ...historyMethods(name),
     ...limitMethods(name),
     ...searchMethods(name),
     ...controlMethods(name),

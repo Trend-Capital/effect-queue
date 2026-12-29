@@ -1,9 +1,12 @@
 import { Clock, Effect, Queue } from 'effect';
+import { AttemptOutcome, MAX_ATTEMPTS_KEPT } from '../../job/job-history.type.ts';
+import type { JobAttempt, JobLogLine } from '../../job/job-history.type.ts';
 import { indexedValues } from '../../job/job-metadata.util.ts';
 import type { DeduplicationMode, JobMetadata, JobRecord, QueueEvent, Retention } from '../../job/job.type.ts';
 import { JobState, QueueEventType } from '../../job/job.type.ts';
 import { cancelledReason, childFailedReason, delayFrom, dueCode, REMOVED_REASON } from '../backend.util.ts';
 import type { FlowEntry } from '../backend.util.ts';
+import type { AttemptNote } from '../contract/history.type.ts';
 import type { StoredLimits } from '../contract/limits.type.ts';
 import type { JobEnd } from '../contract/results.type.ts';
 import type { ScheduleRecord } from '../contract/schedule.type.ts';
@@ -44,6 +47,9 @@ export type StoredJob = Mutable<JobRecord> & {
   /** Its place among the jobs that finished. */
   finishSequence: number;
   readonly children: Array<Mutable<ChildRecord>>;
+  /** The runs that were recorded, oldest first. */
+  attempts: ReadonlyArray<JobAttempt>;
+  log: { readonly lines: ReadonlyArray<JobLogLine>; readonly dropped: number } | undefined;
   /** Those who wait for its end. */
   waiters: Set<ResultWaiter> | undefined;
 };
@@ -194,13 +200,13 @@ export function makeMemoryInternals() {
    */
   function settle(
     name: string,
-    lock: Lock & { readonly rateLimitMs?: number | undefined },
+    lock: Lock & { readonly note?: AttemptNote | undefined; readonly rateLimitMs?: number | undefined },
     f: (state: MemoryQueue, job: StoredJob, now: number) => JobState,
   ): Effect.Effect<JobState, LockLostError> {
     return withLock(name, lock, (state, job, now) => {
       release(state, job);
       stopClaims(state, lock.rateLimitMs ?? 0, now);
-      const settled = cancelIfAsked(state, job, now) ? JobState.CANCELLED : f(state, job, now);
+      const settled = cancelIfAsked(state, job, now, lock.note) ? JobState.CANCELLED : f(state, job, now);
       wakeFreed(state, now);
       return settled;
     });
@@ -633,12 +639,15 @@ export function createJob(state: MemoryQueue, newJob: NewJob, now: number): Stor
     indexed: indexedValues(newJob),
     finishSequence: 0,
     children: [],
+    attempts: [],
+    log: undefined,
     waiters: undefined,
   };
 }
 
 export function toRecord(job: StoredJob): JobRecord {
   const {
+    attempts: _attempts,
     cancelReason: _cancelReason,
     childPosition: _childPosition,
     children: _children,
@@ -646,6 +655,7 @@ export function toRecord(job: StoredJob): JobRecord {
     indexed: _indexed,
     lockExpiresAt: _lockExpiresAt,
     lockToken: _lockToken,
+    log: _log,
     releaseDue: _releaseDue,
     score: _score,
     sequence: _sequence,
@@ -664,6 +674,25 @@ export function release(state: MemoryQueue, job: StoredJob): void {
   state.active.delete(job.id);
   job.lockToken = undefined;
   job.lockExpiresAt = 0;
+}
+
+/** Records how the run of a job ended, unless the job wants none recorded. */
+export function recordAttempt(job: StoredJob, outcome: AttemptOutcome, now: number, note: AttemptNote = {}): void {
+  if (job.options.recordAttempts === 'none') {
+    return;
+  }
+  const last = job.attempts.at(-1);
+  const isRepeated = outcome === AttemptOutcome.RELEASED && last?.outcome === AttemptOutcome.RELEASED;
+  const attempt: JobAttempt = {
+    number: job.attemptsStarted,
+    outcome,
+    startedAt: job.processedAt ?? 0,
+    endedAt: now,
+    worker: note.worker,
+    error: note.error,
+    count: isRepeated ? last.count + 1 : 1,
+  };
+  job.attempts = [...(isRepeated ? job.attempts.slice(0, -1) : job.attempts), attempt].slice(-MAX_ATTEMPTS_KEPT);
 }
 
 /** Fails a job that was claimed, and that nobody holds any more. */
@@ -687,12 +716,13 @@ export function cancelJob(state: MemoryQueue, job: StoredJob, reason: string, no
 }
 
 /** Cancels a job that was claimed, and that nobody holds any more, if that was asked for. Returns whether it was. */
-export function cancelIfAsked(state: MemoryQueue, job: StoredJob, now: number): boolean {
+export function cancelIfAsked(state: MemoryQueue, job: StoredJob, now: number, note?: AttemptNote): boolean {
   const reason = job.cancelReason;
   if (reason === undefined) {
     return false;
   }
   job.cancelReason = undefined;
+  recordAttempt(job, AttemptOutcome.CANCELLED, now, note);
   cancelJob(state, job, reason, now);
   return true;
 }

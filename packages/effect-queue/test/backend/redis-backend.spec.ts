@@ -159,6 +159,7 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         yield* backend.claim(queue, { token: 't1', lockMs: LOCK_MS, limiter, count: 3 });
         const child = { queue, job: newJob('child'), children: [], onFailure: 'fail' } as const;
         yield* backend.addFlow({ queue, job: newJob('parent'), children: [child] });
+        yield* backend.appendLogs(queue, { id: 'completed', token: 't1', lines: ['a line'], keep: 10 });
         yield* backend.complete(queue, { id: 'completed', token: 't1', result: 'null', retention: false });
         yield* backend.fail(queue, { id: 'failed', token: 't1', reason: 'boom', retention: false });
         yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 60_000 });
@@ -172,6 +173,7 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         expect(yield* keysUnder(prefix)).toEqual(
           [
             'active',
+            'attempts:failed',
             'children:parent',
             'completed',
             'dedup:key',
@@ -189,6 +191,7 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
             'job:waiting',
             'limiter',
             'lock:active',
+            'logs:completed',
             'marker',
             'meta',
             'ready',

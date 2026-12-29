@@ -14,6 +14,7 @@ import type {
 } from '../job/job.type.ts';
 import type { CancelOperations } from './contract/cancel.type.ts';
 import type { ControlOperations } from './contract/control.type.ts';
+import type { AttemptNote, HistoryOperations } from './contract/history.type.ts';
 import type { LimitOperations } from './contract/limits.type.ts';
 import type { ResultOperations } from './contract/results.type.ts';
 import type { ScheduleOperations } from './contract/schedule.type.ts';
@@ -198,6 +199,7 @@ export type Waiter = {
 export type QueueBackendShape = CoreOperations &
   CancelOperations &
   ControlOperations &
+  HistoryOperations &
   LimitOperations &
   SearchOperations &
   WakeOperations &
@@ -253,9 +255,14 @@ type CoreOperations = {
 
   readonly waiter: (queue: string) => Effect.Effect<Waiter, QueueBackendError, Scope.Scope>;
 
+  /** With a `note`, the run is recorded for `getAttempts`. `retry` and `fail` record theirs also without one. */
   readonly complete: (
     queue: string,
-    options: Lock & { readonly result: string; readonly retention: Retention },
+    options: Lock & {
+      readonly result: string;
+      readonly retention: Retention;
+      readonly note?: AttemptNote | undefined;
+    },
   ) => Effect.Effect<JobState, QueueBackendError | LockLostError>;
 
   /**
@@ -271,6 +278,7 @@ type CoreOperations = {
       readonly reason: string | undefined;
       readonly isAttempt: boolean;
       readonly rateLimitMs?: number | undefined;
+      readonly note?: AttemptNote | undefined;
     },
   ) => Effect.Effect<JobState, QueueBackendError | LockLostError>;
 
@@ -281,6 +289,7 @@ type CoreOperations = {
       /** The failure as JSON, if it is typed. It is kept with the job, and with what its parent knows of it. */
       readonly error?: string | undefined;
       readonly retention: Retention;
+      readonly note?: AttemptNote | undefined;
     },
   ) => Effect.Effect<JobState, QueueBackendError | LockLostError>;
 

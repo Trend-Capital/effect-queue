@@ -6,6 +6,7 @@ import { generateJobId } from '../job/job-id.util.ts';
 import { jobDuration, jobsSettled, jobWait } from '../job/job.metric.ts';
 import type { JobOutcome } from '../job/job.metric.ts';
 import type { JobRecord } from '../job/job.type.ts';
+import type { JobLog } from './history.worker.ts';
 import type { ResolvedOptions } from './worker-options.util.ts';
 
 export const BACKEND_RETRY_DELAY = Duration.seconds(1);
@@ -35,6 +36,8 @@ export type InFlight = {
   isUnconfirmed: boolean;
   /** The job type's name, once the payload is read. Undefined for a queue that is not a group. */
   name: string | undefined;
+  /** What the handler logged, once it has. */
+  log: JobLog | undefined;
   /** What to interrupt when the job is taken away from this run. */
   fiber: Pick<Fiber.Fiber<unknown>, 'interruptUnsafe'> | undefined;
 };
@@ -57,6 +60,7 @@ export function toInFlight(record: JobRecord, token: string, lapsesAt: number): 
     hasLeftSlot: false,
     isUnconfirmed: false,
     name: undefined,
+    log: undefined,
     fiber: undefined,
   };
 }
@@ -164,6 +168,7 @@ export function makeWorkerInternals(
   function loseLock(job: InFlight, message: string): Effect.Effect<void> {
     return Effect.gen(function* () {
       job.isLockLost = true;
+      job.log?.close();
       storeCalls.get(job)?.giveUp();
       if (job.isSettling) {
         return;
@@ -190,6 +195,7 @@ export function makeWorkerInternals(
     backend,
     queue,
     config,
+    context,
     workerId: generateJobId(),
     inFlight,
     currentTimeMillis: () => clock.currentTimeMillisUnsafe(),

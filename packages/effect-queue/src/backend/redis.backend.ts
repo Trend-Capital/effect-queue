@@ -5,7 +5,9 @@ import type { QueueEvent, QueueEventType } from '../job/job.type.ts';
 import { JobState } from '../job/job.type.ts';
 import { dueCode, flattenFlow, stalledReason } from './backend.util.ts';
 import type { FlowEntry } from './backend.util.ts';
+import type { AttemptNote } from './contract/history.type.ts';
 import type { ResultOperations } from './contract/results.type.ts';
+import { packNote } from './history.util.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
 import type {
   AddFlowResult,
@@ -18,6 +20,7 @@ import * as Lua from './redis.lua.ts';
 import type { ClaimArgs, SettlementArgs } from './redis.lua.ts';
 import { cancelOperations } from './redis/cancel.redis.ts';
 import { controlOperations } from './redis/control.redis.ts';
+import { historyOperations } from './redis/history.redis.ts';
 import {
   jobArgs,
   makeRedisInternals,
@@ -89,11 +92,12 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
     queue: string,
     action: string,
     state: JobState,
+    jobId: string,
     args: SettlementArgs,
   ): Effect.Effect<JobState, QueueBackendError | LockLostError> {
     return Effect.withFiber((fiber) =>
       Effect.callback<JobState, QueueBackendError | LockLostError>((resume) => {
-        const settlement = { args, state, action, resume };
+        const settlement = { args, jobId, state, action, resume };
         const waiting = batches.get(queue);
         if (waiting !== undefined) {
           waiting.push(settlement);
@@ -160,7 +164,7 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
       // Whatever goes wrong, even a defect: a settlement without an answer would hold its job for ever.
       Effect.matchCause({
         onSuccess: (reply) => {
-          settlements.forEach(({ args: [, jobId], resume, state }, i) => {
+          settlements.forEach(({ jobId, resume, state }, i) => {
             const outcome = reply[i];
             resume(
               outcome === 0
@@ -268,8 +272,9 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
           ).pipe(Effect.asVoid),
       })),
 
-    complete: (queue, { id, result, retention, token }) =>
-      settle(queue, 'complete a job', JobState.COMPLETED, [
+    complete: (queue, { id, note, result, retention, token }) =>
+      settle(queue, 'complete a job', JobState.COMPLETED, id, [
+        ...noteArgs(note),
         'complete',
         id,
         token,
@@ -278,8 +283,9 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
         '',
       ]),
 
-    retry: (queue, { delayMs, id, isAttempt, rateLimitMs = 0, reason, token }) =>
-      settle(queue, 'retry a job', whole(delayMs) > 0 ? JobState.DELAYED : JobState.WAITING, [
+    retry: (queue, { delayMs, id, isAttempt, note, rateLimitMs = 0, reason, token }) =>
+      settle(queue, 'retry a job', whole(delayMs) > 0 ? JobState.DELAYED : JobState.WAITING, id, [
+        ...noteArgs(note),
         'retry',
         id,
         token,
@@ -290,8 +296,16 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
         '',
       ]),
 
-    fail: (queue, { error = '', id, reason, retention, token }) =>
-      settle(queue, 'fail a job', JobState.FAILED, ['fail', id, token, reason, ...retentionArgs(retention), error]),
+    fail: (queue, { error = '', id, note, reason, retention, token }) =>
+      settle(queue, 'fail a job', JobState.FAILED, id, [
+        ...noteArgs(note),
+        'fail',
+        id,
+        token,
+        reason,
+        ...retentionArgs(retention),
+        error,
+      ]),
 
     extendLocks: (queue, locks, lockMs) =>
       locks.length === 0
@@ -504,6 +518,8 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
     ...wakeOperations(internals),
     ...scheduleOperations(internals),
 
+    ...historyOperations(internals),
+
     // In batches, so that a big queue never holds up the server's other clients for long.
     obliterate: (queue) =>
       run(obliterateScript(prefixOf(queue), OBLITERATE_BATCH), 'obliterate the queue').pipe(
@@ -558,6 +574,7 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
 /** A settlement on its way to the server. */
 type Settlement = {
   readonly args: SettlementArgs;
+  readonly jobId: string;
   /** Where it takes the job, unless the script answers something else. */
   readonly state: JobState;
   readonly action: string;
@@ -573,6 +590,11 @@ type PendingClaim = {
   readonly args: ClaimArgs;
   readonly resume: (result: Effect.Effect<ClaimResult, QueueBackendError>) => void;
 };
+
+/** What goes before the arguments of a settlement. A plain completion has no note, and sends nothing for it. */
+function noteArgs(note: AttemptNote | undefined): readonly [] | readonly ['note', string] {
+  return note === undefined ? [] : ['note', packNote(note)];
+}
 
 /** Twelve script arguments per job, in the order the `addFlow` script reads them. */
 function flowArgs({ childCount, job, parent, queue }: FlowEntry): ReadonlyArray<string | number> {

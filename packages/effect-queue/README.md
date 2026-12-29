@@ -660,7 +660,7 @@ const day = new Date(job.schedule?.dueAt ?? Date.now()).toISOString().slice(0, 1
 - **`upsert` can be called on every start.** If nothing changed it does nothing (`'unchanged'`), so an interval keeps its
   phase. A new `cron` or `every` counts from now on, but a run that is due already still happens. A schedule that has
   ended stays ended, unless its new `endAt` or `limit` leaves it a run.
-- **Paused queue, rate limit, every worker busy:** schedules go on adding jobs, which wait. To keep only one, give the
+- **Paused queue or worker, rate limit, every worker busy:** schedules go on adding jobs, which wait. To keep only one, give the
   schedule `options: { deduplication: { id: 'nightly-report' } }`: a run then adds nothing while the last one is not
   finished.
 - **How late:** a run is added a few milliseconds after it is due, by a worker that slept until then. Only a schedule

@@ -578,6 +578,26 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
           expect(runs).toHaveLength(1);
         }),
       );
+
+      test(
+        'add their jobs while the only worker is paused itself, which are run once it resumes',
+        Effect.gen(function* () {
+          const queue = makeQueue();
+          const runs: Array<string> = [];
+          const worker = yield* JobWorker.make(queue, ({ id }) => Effect.sync(() => void runs.push(id)), {
+            ...FAST,
+            startPaused: true,
+          });
+          yield* JobScheduler.upsert(queue, { id: 'tick', every: 50, payload });
+          yield* eventually(queue.getCounts(), ({ waiting }) => waiting >= 3);
+          expect(runs).toEqual([]);
+          yield* worker.resume;
+          yield* awaitLength(runs, 3);
+          yield* worker.pause;
+          const { waiting } = yield* queue.getCounts();
+          yield* eventually(queue.getCounts(), (counts) => counts.waiting >= waiting + 3);
+        }),
+      );
     });
 
     test(

@@ -19,9 +19,9 @@ import {
   answerWaiters,
   applyRetention,
   cancelIfAsked,
+  claimStored,
   emit,
   failJob,
-  heldKey,
   insertDelayed,
   insertReady,
   isLockHeld,
@@ -42,6 +42,7 @@ import {
 } from './memory/internal.memory.ts';
 import type { EventListener, MemoryQueue } from './memory/internal.memory.ts';
 import { limitOperations } from './memory/limits.memory.ts';
+import { linkOperations } from './memory/link.memory.ts';
 import { overviewOperations } from './memory/overview.memory.ts';
 import { resultOperations } from './memory/results.memory.ts';
 import { nextScheduleInMs, scheduleOperations } from './memory/schedule.memory.ts';
@@ -126,17 +127,7 @@ function makeMemoryBackend(observe: ((queue: MemoryQueue) => void) | undefined):
           state.rate = { ...state.rate, startedAt: window.startedAt, count: window.count + granted };
         }
         const claimed = state.ready.splice(0, granted).map((job) => {
-          job.state = JobState.ACTIVE;
-          job.attemptsStarted += 1;
-          job.processedAt = now;
-          job.lockToken = token;
-          job.lockExpiresAt = now + lockMs;
-          state.active.add(job.id);
-          const held = heldKey(state, job);
-          if (held?.key.mode === 'debounce') {
-            state.keys.delete(held.id);
-          }
-          emit(state, QueueEventType.ACTIVE, job.id, undefined, now);
+          claimStored(state, job, { token, lockMs }, now);
           return toRecord(job);
         });
         // Work is left that no idle worker knows of: a ready job, or a delayed one that none was told to wait for.
@@ -390,6 +381,7 @@ function makeMemoryBackend(observe: ((queue: MemoryQueue) => void) | undefined):
     ...searchOperations(internals),
     ...limitOperations(internals),
     ...copyOperations(internals),
+    ...linkOperations(internals),
     ...countOperations(internals),
     ...workerOperations(internals),
     ...overviewOperations(internals),

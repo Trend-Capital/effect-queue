@@ -9,6 +9,7 @@ import { cancelledReason, childFailedReason, delayFrom, dueCode, REMOVED_REASON 
 import type { FinishedState, RemoveResult } from '../contract/control.type.ts';
 import type { JobEnd } from '../contract/results.type.ts';
 import { isEnd } from '../counts.util.ts';
+import { isStandInQueue } from '../link.util.ts';
 import { QueueBackendError } from '../queue-backend.service.ts';
 import type { AddResult, NewDeduplication, NewJob } from '../queue-backend.service.ts';
 import { makeCounting } from './counts.postgres.ts';
@@ -1021,6 +1022,23 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     );
   }
 
+  /** Which of these jobs are stand-ins whose child may be in the other store by now, as `pairKey`s. They are locked. */
+  function findCarriedOver(
+    jobs: ReadonlyArray<Pick<TreeJob, 'queue' | 'id'>>,
+  ): Effect.Effect<ReadonlySet<string>, SqlError.SqlError> {
+    const standIns = jobs.filter((job) => isStandInQueue(job.queue)).map(({ id, queue }) => ({ queue, id }));
+    return standIns.length === 0
+      ? Effect.succeed(new Set())
+      : Effect.map(
+          sql<{ readonly queue: string; readonly id: string }>`
+            SELECT j.queue, j.id FROM json_to_recordset(${JSON.stringify(standIns)}::json) AS i(queue text, id text)
+            JOIN ${jobTable} AS j ON j.queue = i.queue AND j.id = i.id
+            WHERE j.attempts_started > 0 AND j.finished_at IS NULL
+          `,
+          (rows) => new Set(rows.map((row) => pairKey(row.queue, row.id))),
+        );
+  }
+
   /** Removes a job that is locked. */
   function removeLocked(job: LockedJob, at: number): Effect.Effect<void, SqlError.SqlError> {
     const { id, queue } = job;
@@ -1364,6 +1382,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     lockTree,
     lockAll,
     lockJob,
+    findCarriedOver,
     removeLocked,
     removeAllLocked,
     removeJob,

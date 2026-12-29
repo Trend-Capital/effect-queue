@@ -21,6 +21,7 @@ import { historyOperations } from './redis/history.redis.ts';
 import { jobArgs, makeRedisInternals, parseJob, retentionArgs, toFieldMap, whole } from './redis/internal.redis.ts';
 import type { RedisInternals } from './redis/internal.redis.ts';
 import { limitOperations } from './redis/limits.redis.ts';
+import { linkOperations } from './redis/link.redis.ts';
 import { overviewOperations } from './redis/overview.redis.ts';
 import { registerQueues } from './redis/register.redis.ts';
 import { resultOperations } from './redis/results.redis.ts';
@@ -505,6 +506,7 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
     ...cancelOperations(internals),
     ...limitOperations(internals),
     ...copyOperations(internals),
+    ...linkOperations(internals),
     ...countOperations(internals),
     ...workerOperations(internals),
     ...overviewOperations(internals),

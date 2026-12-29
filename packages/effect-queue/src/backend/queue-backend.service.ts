@@ -19,6 +19,7 @@ import type { CountOperations } from './contract/counts.type.ts';
 import type { FlowOperations } from './contract/flow.type.ts';
 import type { AttemptNote, HistoryOperations } from './contract/history.type.ts';
 import type { LimitOperations } from './contract/limits.type.ts';
+import type { LinkOperations } from './contract/link.type.ts';
 import type { OverviewOperations } from './contract/overview.type.ts';
 import type { ResultOperations } from './contract/results.type.ts';
 import type { ScheduleOperations } from './contract/schedule.type.ts';
@@ -219,6 +220,7 @@ export type QueueBackendShape = CoreOperations &
   OverviewOperations &
   WorkerOperations &
   LimitOperations &
+  LinkOperations &
   SearchOperations &
   WakeOperations &
   ScheduleOperations &

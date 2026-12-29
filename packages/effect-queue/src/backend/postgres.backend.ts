@@ -52,6 +52,7 @@ import { makeListen } from './postgres/listen.postgres.ts';
 import type { Listen } from './postgres/listen.postgres.ts';
 import { findSchemaProblem, migrateSchema, schemaScript } from './postgres/migration.postgres.ts';
 import type { PostgresSchema } from './postgres/migration.postgres.ts';
+import { linkOperations } from './postgres/link.postgres.ts';
 import { overviewOperations } from './postgres/overview.postgres.ts';
 import { resultOperations } from './postgres/results.postgres.ts';
 import type { AddJobs } from './postgres/results.postgres.ts';
@@ -1320,6 +1321,7 @@ function makePostgresBackend(
     ...searchOperations(internals),
     ...limitOperations(internals),
     ...copyOperations(internals, addJobs),
+    ...linkOperations(internals),
     ...countOperations(internals),
     ...workerOperations(internals),
     ...overviewOperations(internals),

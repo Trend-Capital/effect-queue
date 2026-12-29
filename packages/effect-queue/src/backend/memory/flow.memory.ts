@@ -1,10 +1,12 @@
 import { Effect } from 'effect';
 import { AttemptOutcome } from '../../job/job-history.type.ts';
-import { JobState, QueueEventType } from '../../job/job.type.ts';
-import { flattenChildren, flattenFlow } from '../backend.util.ts';
+import { QueueEventType } from '../../job/job.type.ts';
+import type { JobState } from '../../job/job.type.ts';
+import { flattenChildren, flattenFlow, LATE_REASON } from '../backend.util.ts';
 import type { FlowEntry } from '../backend.util.ts';
 import type { AddFlowsResult, FlowOperations, SuspendResult } from '../contract/flow.type.ts';
 import type { AttemptNote } from '../contract/history.type.ts';
+import { QueueBackendError } from '../queue-backend.service.ts';
 import {
   answerWaiters,
   cancelIfAsked,
@@ -15,6 +17,7 @@ import {
   forgetChild,
   isFailure,
   isPending,
+  isRunning,
   recordAttempt,
   release,
   settleKey,
@@ -56,23 +59,27 @@ export function flowOperations({ queueState, queues, withLock, withQueue }: Memo
   };
 
   return {
-    addFlows: (flows) => {
+    addFlows: (flows, { notAfter = Infinity } = {}) => {
       const entries = flows.map(flattenFlow);
+      const add = (now: number): Effect.Effect<AddFlowsResult, QueueBackendError> => {
+        if (now > notAfter) {
+          return Effect.fail(new QueueBackendError({ message: `Memory backend: ${LATE_REASON}` }));
+        }
+        const existing = entries.map(findExisting);
+        const conflict = existing.find((entry) => entry?.parent !== undefined);
+        if (conflict !== undefined) {
+          return Effect.succeed({ _tag: 'Conflict', queue: conflict.queue, id: conflict.job.id });
+        }
+        entries.forEach((flow, i) => {
+          if (existing[i] === undefined) {
+            storeEntries(queues, flow, now);
+          }
+        });
+        return Effect.succeed({ _tag: 'Added', isDuplicate: existing.map((entry) => entry !== undefined) });
+      };
       return Effect.andThen(
         Effect.forEach(entries, openQueues, { discard: true }),
-        withQueue(flows[0]?.queue ?? '', (_, now): AddFlowsResult => {
-          const existing = entries.map(findExisting);
-          const conflict = existing.find((entry) => entry?.parent !== undefined);
-          if (conflict !== undefined) {
-            return { _tag: 'Conflict', queue: conflict.queue, id: conflict.job.id };
-          }
-          entries.forEach((flow, i) => {
-            if (existing[i] === undefined) {
-              storeEntries(queues, flow, now);
-            }
-          });
-          return { _tag: 'Added', isDuplicate: existing.map((entry) => entry !== undefined) };
-        }),
+        Effect.flatten(withQueue(flows[0]?.queue ?? '', (_, now) => add(now))),
       );
     },
 
@@ -132,7 +139,7 @@ export function flowOperations({ queueState, queues, withLock, withQueue }: Memo
         const parent = parentState.jobs.get(id);
         const trees = (parent === undefined ? [] : childrenOf(parentState, parent))
           .map((child) => [child, ...descendantsOf(child.state, child.job)])
-          .filter((jobs) => jobs.every(({ job }) => job.state !== JobState.ACTIVE));
+          .filter((jobs) => !jobs.some(({ job, state }) => isRunning(state, job)));
         detachJobs(trees.flat());
         for (const jobs of trees) {
           // From the top, so that nothing is settled for the jobs that go away with it.

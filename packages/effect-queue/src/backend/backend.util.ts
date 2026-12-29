@@ -9,6 +9,9 @@ export function stalledReason(maxStalledCount: number): string {
   return `job stalled more than ${maxStalledCount} time(s)`;
 }
 
+/** Why flows were not added that came after their `notAfter`. */
+export const LATE_REASON = 'the flows came too late to be added';
+
 /** Why a parent failed. The Redis scripts build the same text. */
 export function childFailedReason(queue: string, id: string, reason: string): string {
   return `child job ${id} on ${queue} failed: ${reason}`;

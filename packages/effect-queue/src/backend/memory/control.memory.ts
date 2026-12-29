@@ -3,6 +3,7 @@ import { indexedValues } from '../../job/job-metadata.util.ts';
 import { JobState, QueueEventType } from '../../job/job.type.ts';
 import { sumBatches } from '../backend.util.ts';
 import type { ControlOperations, EditResult, RemoveResult, RetryResult } from '../contract/control.type.ts';
+import { isReporterQueue } from '../link.util.ts';
 import {
   answerWaiters,
   descendantsOf,
@@ -18,6 +19,7 @@ import {
   insertSorted,
   isFailure,
   isPending,
+  isRunning,
   PENDING,
   placeDue,
   REMOVED,
@@ -184,7 +186,7 @@ export function controlOperations({ queueState, withQueue }: MemoryInternals): C
           return 'not-found';
         }
         const jobs = [{ state, job }, ...(children ? descendantsOf(state, job) : [])];
-        if (jobs.some((each) => each.job.state === JobState.ACTIVE)) {
+        if (job.state === JobState.ACTIVE || (children && jobs.some((each) => isRunning(each.state, each.job)))) {
           return 'active';
         }
         detachJobs(jobs);
@@ -377,7 +379,10 @@ function reopenParent(state: MemoryQueue, job: StoredJob, now: number): void {
   parent.childCounts.failed -= child.state === 'failed' ? 1 : 0;
   parent.childCounts.fatal -= isCause ? 1 : 0;
   Object.assign(child, PENDING);
-  if (isCause && parent.state === JobState.FAILED && parent.childCounts.fatal === 0) {
+  const isReopened = isReporterQueue(parentState.name)
+    ? parent.finishedAt !== undefined
+    : isCause && parent.state === JobState.FAILED && parent.childCounts.fatal === 0;
+  if (isReopened) {
     detach(parentState, parent);
     reset(parent);
     waitForChildren(parentState, parent, now);

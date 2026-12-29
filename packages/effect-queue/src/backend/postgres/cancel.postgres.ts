@@ -2,11 +2,13 @@ import { Effect, Option } from 'effect';
 import type { SqlError } from 'effect/sql';
 import { JobState } from '../../job/job.type.ts';
 import type { CancelOperations, CancelResult } from '../contract/cancel.type.ts';
-import { retryGrown, run, storable } from './internal.postgres.ts';
+import { packCancel } from '../link.util.ts';
+import { pairKey, retryGrown, run, storable } from './internal.postgres.ts';
 import type { LockedJob, PostgresInternals } from './internal.postgres.ts';
 
 export function cancelOperations(internals: PostgresInternals): CancelOperations {
-  const { begin, cancelIfAsked, jobTable, keyTable, lockJob, lockTree, sql } = internals;
+  const { begin, cancelIfAsked, findCarriedOver, jobTable, keyTable, lockJob, lockTree, placeDue, sql, wake } =
+    internals;
 
   const lockOne = (queue: string, id: string) =>
     Effect.map(lockJob({ queue, id }), (job) => (job === undefined ? [] : [job]));
@@ -18,10 +20,18 @@ export function cancelOperations(internals: PostgresInternals): CancelOperations
     at: number,
   ): Effect.Effect<CancelResult, SqlError.SqlError> {
     return Effect.gen(function* () {
+      const isCarriedOver = yield* findCarriedOver(jobs);
       // From the top, so that a parent is not failed by the children that are cancelled with it.
       const results = yield* Effect.forEach(jobs, (job): Effect.Effect<CancelResult, SqlError.SqlError> => {
         if (job.finished_at !== null) {
           return Effect.succeed('finished');
+        }
+        if (isCarriedOver.has(pairKey(job.queue, job.id))) {
+          return sql`
+            UPDATE ${jobTable} SET progress = ${packCancel(reason)}, ${placeDue(at, 0)}, lock_token = NULL,
+              lock_expires_at = NULL
+            WHERE queue = ${job.queue} AND id = ${job.id}
+          `.pipe(Effect.andThen(wake(job.queue)), Effect.as('requested'));
         }
         const request = sql`
           UPDATE ${jobTable} SET cancel_reason = COALESCE(cancel_reason, ${reason})

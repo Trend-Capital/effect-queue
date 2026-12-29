@@ -12,6 +12,7 @@ import type { JobEnd } from '../contract/results.type.ts';
 import type { ScheduleRecord } from '../contract/schedule.type.ts';
 import { isEnd } from '../counts.util.ts';
 import type { RateState } from '../limits.util.ts';
+import { isStandInQueue } from '../link.util.ts';
 import { LockLostError } from '../queue-backend.service.ts';
 import type {
   AddFlowResult,
@@ -353,6 +354,16 @@ export const REMOVED: ChildOutcome = {
   failedReason: REMOVED_REASON,
   error: undefined,
 };
+
+/** Whether a job is a stand-in whose child may be in the other store by now. */
+export function isCarriedOver(state: MemoryQueue, job: StoredJob): boolean {
+  return isStandInQueue(state.name) && job.attemptsStarted > 0 && job.finishedAt === undefined;
+}
+
+/** Whether a job is left alone by those who remove its flow. */
+export function isRunning(state: MemoryQueue, job: StoredJob): boolean {
+  return job.state === JobState.ACTIVE || isCarriedOver(state, job);
+}
 
 export function isPending(child: ChildRecord): boolean {
   return child.state === 'pending';
@@ -745,6 +756,26 @@ export function toRecord(job: StoredJob): JobRecord {
 
 export function isLockHeld(job: StoredJob, token: string, now: number): boolean {
   return job.state === JobState.ACTIVE && job.lockToken === token && job.lockExpiresAt > now;
+}
+
+/** Gives a job that is in no list to whoever claims it. */
+export function claimStored(
+  state: MemoryQueue,
+  job: StoredJob,
+  { lockMs, token }: { readonly token: string; readonly lockMs: number },
+  now: number,
+): void {
+  job.state = JobState.ACTIVE;
+  job.attemptsStarted += 1;
+  job.processedAt = now;
+  job.lockToken = token;
+  job.lockExpiresAt = now + lockMs;
+  state.active.add(job.id);
+  const held = heldKey(state, job);
+  if (held?.key.mode === 'debounce') {
+    state.keys.delete(held.id);
+  }
+  emit(state, QueueEventType.ACTIVE, job.id, undefined, now);
 }
 
 /** Takes a job from whoever claimed it. It is in no list then. */

@@ -1,12 +1,13 @@
 import { Effect } from 'effect';
 import { Redis } from 'effect/persistence';
 import type { CancelOperations, CancelResult } from '../contract/cancel.type.ts';
-import { PRELUDE, TREE } from '../redis.lua.ts';
+import { packCancel } from '../link.util.ts';
+import { PLACE_DUE, PRELUDE, TREE } from '../redis.lua.ts';
 import type { RedisInternals } from './internal.redis.ts';
 
 /**
  * ARGV: prefix, a job's id or a deduplication key, '1' if it is a key, the reason (or empty), '1' to cancel the jobs
- * below it too. Returns a `CancelResult`.
+ * below it too, `packCancel` of the reason. Returns a `CancelResult`.
  */
 const cancelScript = Redis.script(
   (prefix: string, id: string, isKey: boolean, reason: string, hasChildren: boolean) => [
@@ -16,10 +17,11 @@ const cancelScript = Redis.script(
     isKey ? '1' : '0',
     reason,
     hasChildren ? '1' : '0',
+    packCancel(reason),
   ],
   {
     numberOfKeys: 1,
-    lua: `${PRELUDE}${TREE}
+    lua: `${PRELUDE}${TREE}${PLACE_DUE}
 local id, reason = ARGV[2], ARGV[4]
 if ARGV[3] == '1' then
   id = holderOf(ARGV[2])
@@ -36,6 +38,13 @@ local function cancel(id)
     return 'not-found'
   elseif job[3] then
     return 'finished'
+  elseif isCarriedOver(id) then
+    redis.call('SREM', key('active'), id)
+    redis.call('HSET', jobKey(id), 'progress', ARGV[6])
+    redis.call('DEL', lockKey(id))
+    placeDue(id, 0)
+    wake()
+    return 'requested'
   elseif state == 'active' then
     requestCancel(id, reason)
     return 'requested'

@@ -21,6 +21,8 @@ describe('invalidQueueName', () => {
     ['a name with a DEL character', 'a\u007fb', /control characters/],
     ['a name with an opening brace', 'a{b', /\{ or \}/],
     ['a name that closes the Redis hash tag early', 'a}:job:{x', /\{ or \}/],
+    ['a name for stand-ins', '~to/emails', /must not begin with ~to\//],
+    ['a name for reporters', '~for/me', /must not begin with ~for\//],
     ['a name that is not a string', 42 as never, /non-empty string/],
   ])('rejects %s', (_, name, reason) => {
     expect(invalidQueueName(name)).toMatch(reason);

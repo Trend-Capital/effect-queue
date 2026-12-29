@@ -1,6 +1,16 @@
 import { JobState } from '../../job/job.type.ts';
 import type { CancelOperations, CancelResult } from '../contract/cancel.type.ts';
-import { cancelJob, descendantsOf, detach, detachJobs, liveKey } from './internal.memory.ts';
+import { packCancel } from '../link.util.ts';
+import {
+  cancelJob,
+  descendantsOf,
+  detach,
+  detachJobs,
+  isCarriedOver,
+  liveKey,
+  placeDue,
+  release,
+} from './internal.memory.ts';
 import type { MemoryInternals, MemoryQueue, StoredJob } from './internal.memory.ts';
 
 export function cancelOperations({ withQueue }: MemoryInternals): CancelOperations {
@@ -46,6 +56,13 @@ function isIdle(job: StoredJob): boolean {
 function cancel(state: MemoryQueue, job: StoredJob, reason: string | undefined, now: number): CancelResult {
   if (job.finishedAt !== undefined) {
     return 'finished';
+  }
+  if (isCarriedOver(state, job)) {
+    release(state, job);
+    detach(state, job);
+    job.progress = packCancel(reason ?? '');
+    placeDue(state, job, 0, now);
+    return 'requested';
   }
   if (job.state === JobState.ACTIVE) {
     job.cancelReason ??= reason ?? '';

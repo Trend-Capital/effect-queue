@@ -9,6 +9,7 @@ import type {
   RemoveResult,
   RetryResult,
 } from '../contract/control.type.ts';
+import { isReporterQueue } from '../link.util.ts';
 import type { QueueBackendError } from '../queue-backend.service.ts';
 import { parseNext, retryGrown, run, tagColumns, whole } from './internal.postgres.ts';
 import type {
@@ -62,6 +63,7 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
     deleteJobs,
     dropKept,
     emit,
+    findCarriedOver,
     indexJobs,
     inIds,
     jobTable,
@@ -151,12 +153,15 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
           sql`UPDATE ${childTable} SET state = 'pending', value = NULL, error = NULL WHERE ${isRecord}`,
         ],
       });
-      if (
-        parent?.child_state === 'failed' &&
-        parent.on_failure === 'fail' &&
-        parent.state === JobState.FAILED &&
-        Number(parent.failed_children) === 0
-      ) {
+      const isReopened = isReporterQueue(parent?.queue ?? '')
+        ? parent?.state === JobState.COMPLETED ||
+          parent?.state === JobState.FAILED ||
+          parent?.state === JobState.CANCELLED
+        : parent?.child_state === 'failed' &&
+          parent.on_failure === 'fail' &&
+          parent.state === JobState.FAILED &&
+          Number(parent.failed_children) === 0;
+      if (parent !== undefined && isReopened) {
         yield* reopen(parent.queue, parent, at);
       }
     });
@@ -413,7 +418,7 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
                   if (root === undefined) {
                     return 'not-found';
                   }
-                  if (jobs.some((job) => job.state === JobState.ACTIVE)) {
+                  if (jobs.some((job) => job.state === JobState.ACTIVE) || (yield* findCarriedOver(jobs)).size > 0) {
                     yield* Effect.forEach(jobs, wakeAfter, { discard: true });
                     return 'active';
                   }

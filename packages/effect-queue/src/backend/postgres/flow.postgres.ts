@@ -2,11 +2,11 @@ import { Data, Effect } from 'effect';
 import type { SqlError } from 'effect/sql';
 import { AttemptOutcome } from '../../job/job-history.type.ts';
 import { JobState, QueueEventType } from '../../job/job.type.ts';
-import { delayFrom, dueCode, flattenChildren, flattenFlow, sumBatches } from '../backend.util.ts';
+import { delayFrom, dueCode, flattenChildren, flattenFlow, LATE_REASON, sumBatches } from '../backend.util.ts';
 import type { FlowEntry } from '../backend.util.ts';
 import type { AddFlowsResult, ChildPage, DetachResult, FlowOperations, SuspendResult } from '../contract/flow.type.ts';
 import { packNote } from '../history.util.ts';
-import { LockLostError } from '../queue-backend.service.ts';
+import { LockLostError, QueueBackendError } from '../queue-backend.service.ts';
 import type { AddFlowResult, ChildRecord, NewFlow, NewJob, QueueBackendShape } from '../queue-backend.service.ts';
 import { pairKey, parseWaits, retryGrown, run, tagColumns, toRecord, TreeGrownError } from './internal.postgres.ts';
 import type {
@@ -24,6 +24,8 @@ import type {
 /** Children removed by one transaction. */
 const REMOVE_BATCH = 100;
 
+const late = new QueueBackendError({ message: LATE_REASON });
+
 /** Rolls back flows of which a job's id exists. */
 class FlowConflictError extends Data.TaggedError('FlowConflictError')<{ readonly entry: FlowEntry }> {}
 
@@ -39,6 +41,7 @@ export function flowOperations(
     dropLink,
     emit,
     failByChild,
+    findCarriedOver,
     held,
     indexJobs,
     jobTable,
@@ -165,7 +168,10 @@ export function flowOperations(
     );
   }
 
-  const addFlows = (flows: ReadonlyArray<NewFlow>): Effect.Effect<AddFlowsResult, SqlError.SqlError> => {
+  const addFlows = (
+    flows: ReadonlyArray<NewFlow>,
+    notAfter = Infinity,
+  ): Effect.Effect<AddFlowsResult, SqlError.SqlError | QueueBackendError> => {
     const isIn = (roots: ReadonlySet<string>) => (flow: NewFlow) => roots.has(pairKey(flow.queue, flow.job.id));
     const add = Effect.gen(function* () {
       // With one flow, which is the usual case, the insert finds out.
@@ -173,11 +179,15 @@ export function flowOperations(
       const isDuplicate = flows.map(isIn(existing));
       const added = flows.filter((_, i) => isDuplicate[i] === false);
       if (added.length > 0) {
-        yield* sql.withTransaction(Effect.flatMap(begin, (at) => insertEntries(added.flatMap(flattenFlow), at)));
+        yield* sql.withTransaction(
+          Effect.flatMap(begin, (at): Effect.Effect<void, SqlError.SqlError | FlowConflictError | QueueBackendError> =>
+            at > notAfter ? Effect.fail(late) : insertEntries(added.flatMap(flattenFlow), at),
+          ),
+        );
       }
       return { _tag: 'Added', isDuplicate } as const;
     });
-    const attempt: Effect.Effect<AddFlowsResult, SqlError.SqlError> = Effect.catchTag(
+    const attempt: Effect.Effect<AddFlowsResult, SqlError.SqlError | QueueBackendError> = Effect.catchTag(
       add,
       'FlowConflictError',
       ({ entry }) => {
@@ -291,6 +301,7 @@ export function flowOperations(
       const locked = new Map(
         (yield* lockAll(before.map(({ job }) => job))).map((job) => [pairKey(job.queue, job.id), job]),
       );
+      const isCarriedOver = yield* findCarriedOver([...locked.values()]);
       // A job may have been detached meanwhile, so what counts is what is below the children now.
       const isKept = new Set<string>();
       const below = new Map<string, Array<LockedJob>>();
@@ -299,7 +310,7 @@ export function flowOperations(
         if (found === undefined) {
           return yield* new TreeGrownError();
         }
-        if (found.state === JobState.ACTIVE) {
+        if (found.state === JobState.ACTIVE || isCarriedOver.has(pairKey(job.queue, job.id))) {
           isKept.add(child);
         }
         below.set(child, [...(below.get(child) ?? []), found]);
@@ -328,7 +339,7 @@ export function flowOperations(
   }
 
   return {
-    addFlows: (flows) => run(addFlows(flows), 'add flows'),
+    addFlows: (flows, options) => run(addFlows(flows, options?.notAfter), 'add flows'),
 
     addFlow: (flow) =>
       run(addFlows([flow]), 'add a flow').pipe(

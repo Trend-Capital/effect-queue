@@ -112,21 +112,27 @@ end
 type Values = ReadonlyArray<string | number>;
 
 /**
- * ARGV: prefix, then the jobs. Adds the flows whose root is new. Returns the number (from 0) of the first job below a new
- * root whose id exists, in which case nothing is added, or -1, then the numbers of the roots that exist.
+ * ARGV: prefix, the time after which nothing is to be added (or empty), then the jobs. Adds the flows whose root is new. Returns
+ * the number (from 0) of the first job below a new root whose id exists, in which case nothing is added, or -1, then the
+ * numbers of the roots that exist. -3 alone if it is too late.
  */
-export const addFlows = Redis.script((prefix: string, jobs: Values) => [prefix, prefix, ...jobs], {
-  numberOfKeys: 1,
-  lua: `${PRELUDE}${FLOWS}
-local conflict, roots = checkFlows(ARGV, 2, false)
+export const addFlows = Redis.script(
+  (prefix: string, notAfter: number | '', jobs: Values) => [prefix, prefix, notAfter, ...jobs],
+  {
+    numberOfKeys: 1,
+    lua: `${PRELUDE}${FLOWS}
+if ARGV[2] ~= '' and now > tonumber(ARGV[2]) then
+  return { -3 }
+end
+local conflict, roots = checkFlows(ARGV, 3, false)
 if conflict >= 0 then
   return { conflict }
 end
 local at = 1
 local isSkipped = false
-for i = 2, #ARGV, PARTS do
+for i = 3, #ARGV, PARTS do
   if ARGV[i + 8] == '' then
-    isSkipped = roots[at] == (i - 2) / PARTS
+    isSkipped = roots[at] == (i - 3) / PARTS
     at = isSkipped and at + 1 or at
   end
   if not isSkipped then
@@ -136,7 +142,8 @@ end
 wakeAll()
 return { -1, unpack(roots) }
 `,
-}).withReturnType<ReadonlyArray<number>>();
+  },
+).withReturnType<ReadonlyArray<number>>();
 
 /**
  * ARGV: prefix, a new spawn, for how long its list is kept unless it is added (ms), how long the list is by now, '1' if
@@ -189,17 +196,27 @@ return { -1, unpack(roots) }
   },
 ).withReturnType<ReadonlyArray<number>>();
 
-/** ARGV: prefix, a spawn. Adds what was staged. Returns 0 if that is gone. */
-export const commitSpawn = Redis.script((prefix: string, spawn: string) => [prefix, prefix, spawn], {
-  numberOfKeys: 1,
-  lua: `${PRELUDE}
+/**
+ * ARGV: prefix, a spawn, the time after which it is not to be added (or empty). Adds what was staged. Returns 0 if that is
+ * gone, and -3 if it is too late.
+ */
+export const commitSpawn = Redis.script(
+  (prefix: string, spawn: string, notAfter: number | '') => [prefix, prefix, spawn, notAfter],
+  {
+    numberOfKeys: 1,
+    lua: `${PRELUDE}
+if ARGV[3] ~= '' and now > tonumber(ARGV[3]) then
+  redis.call('UNLINK', key('spawn:' .. ARGV[2]))
+  return -3
+end
 if redis.call('PERSIST', key('spawn:' .. ARGV[2])) == 0 then
   return 0
 end
 redis.call('SADD', key('spawns'), ARGV[2])
 return 1
 `,
-}).withReturnType<number>();
+  },
+).withReturnType<number>();
 
 /**
  * ARGV: prefix, a spawn, how many jobs. Puts the next jobs of a spawn in place. Returns 1 if there are no more, then the
@@ -495,8 +512,8 @@ for place = from, math.min(count, from + limit) - 1 do
     for _, job in ipairs(jobs) do
       within(job[1], function()
         job.state = stateOf(job[2])
+        isLeft = isLeft or isRunning(job[2], job.state)
       end)
-      isLeft = isLeft or job.state == 'active'
     end
     if not isLeft then
       dropUnplaced(jobs)

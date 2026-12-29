@@ -1,7 +1,7 @@
 import { Effect, Schedule } from 'effect';
 import { generateJobId } from '../../job/job-id.util.ts';
 import type { JobState } from '../../job/job.type.ts';
-import { dueCode, flattenChildren, flattenFlow, sumBatches } from '../backend.util.ts';
+import { dueCode, flattenChildren, flattenFlow, LATE_REASON, sumBatches } from '../backend.util.ts';
 import type { FlowEntry } from '../backend.util.ts';
 import type { AddFlowsResult, ChildEntry, ChildPage, DetachResult, FlowOperations } from '../contract/flow.type.ts';
 import { packNote } from '../history.util.ts';
@@ -19,6 +19,8 @@ const STAGE_BATCH = 500;
 const STAGED_TTL_MS = 600_000;
 /** What the script that stages jobs answers if those from before are gone. */
 const EXPIRED = -2;
+/** What a script answers that was to add flows if it came after their `notAfter`. */
+const LATE = -3;
 /** Stands for a spawn that could not be staged, because the id of one of its jobs exists. */
 const STAGE_FAILED = '?';
 /** Children removed by one script, which is more work for each. */
@@ -32,6 +34,8 @@ type Spawn = { readonly home: string; readonly id: string };
 type Conflict = { readonly _tag: 'Conflict'; readonly queue: string; readonly id: string };
 
 const lost = new QueueBackendError({ message: 'Redis backend lost the jobs of a flow before they were added' });
+
+const late = new QueueBackendError({ message: `Redis backend: ${LATE_REASON}` });
 
 type Staged = { readonly _tag: 'Staged'; readonly spawn: Spawn; readonly duplicates: ReadonlySet<FlowEntry> };
 
@@ -103,7 +107,10 @@ export function makeRedisFlows({ checkTogether, prefixOf, redis, run }: RedisInt
       ),
     );
 
-  const addMany = (flows: ReadonlyArray<NewFlow>): Effect.Effect<AddFlowsResult, QueueBackendError> =>
+  const addMany = (
+    flows: ReadonlyArray<NewFlow>,
+    { notAfter }: { readonly notAfter?: number | undefined } = {},
+  ): Effect.Effect<AddFlowsResult, QueueBackendError> =>
     Effect.gen(function* () {
       const home = flows[0]?.queue;
       const entries = flows.flatMap(flattenFlow);
@@ -114,9 +121,12 @@ export function makeRedisFlows({ checkTogether, prefixOf, redis, run }: RedisInt
       const roots = entries.filter((entry) => entry.parent === undefined);
       if (entries.length <= PLACE_BATCH) {
         const [conflict = -1, ...existing] = yield* run(
-          addFlowsScript(prefixOf(home), entries.flatMap(flowArgs)),
+          addFlowsScript(prefixOf(home), notAfter ?? '', entries.flatMap(flowArgs)),
           'add flows',
         );
+        if (conflict === LATE) {
+          return yield* late;
+        }
         const entry = entries[conflict];
         const duplicates = new Set(existing.map((i) => entries[i]));
         return entry === undefined
@@ -131,11 +141,12 @@ export function makeRedisFlows({ checkTogether, prefixOf, redis, run }: RedisInt
       if (roots.every(isDuplicate)) {
         return { _tag: 'Added', isDuplicate: roots.map(isDuplicate) };
       }
-      const late = new Set(
+      const taken = new Set(
         yield* Effect.uninterruptible(
           Effect.gen(function* () {
-            if ((yield* run(commitSpawn(prefixOf(home), staged.spawn.id), 'add flows')) === 0) {
-              return yield* lost;
+            const outcome = yield* run(commitSpawn(prefixOf(home), staged.spawn.id, notAfter ?? ''), 'add flows');
+            if (outcome !== 1) {
+              return yield* outcome === LATE ? late : lost;
             }
             return yield* placeOrLeave(staged.spawn);
           }),
@@ -143,7 +154,7 @@ export function makeRedisFlows({ checkTogether, prefixOf, redis, run }: RedisInt
       );
       return {
         _tag: 'Added',
-        isDuplicate: roots.map((root) => isDuplicate(root) || late.has(rootKey(root.queue, root.job.id))),
+        isDuplicate: roots.map((root) => isDuplicate(root) || taken.has(rootKey(root.queue, root.job.id))),
       };
     });
 

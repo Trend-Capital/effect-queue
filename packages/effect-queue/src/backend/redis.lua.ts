@@ -793,9 +793,24 @@ end
 /**
  * `treeOf(id)` returns a job and the ones below it in its flow as { queue, id } pairs, each after its parent. Read it before
  * anything changes: ending a job may delete it, and what it knows of its children. `dropUnplaced(jobs)` keeps the jobs below
- * these from being put in place, for those that are yet to be (see `flow.lua.ts`).
+ * these from being put in place, for those that are yet to be (see `flow.lua.ts`). `isCarriedOver` and `isRunning` are about
+ * stand-ins, see `contract/link.type.ts`.
  */
 export const TREE = `
+-- Whether a job is a stand-in whose child may be in the other store by now.
+local function isCarriedOver(id)
+  if not string.find(prefix, '{~to/', 1, true) then
+    return false
+  end
+  local job = redis.call('HMGET', jobKey(id), 'started', 'finishedAt')
+  return job[1] and not job[2]
+end
+
+-- Whether a job in this state is left alone by those who remove its flow.
+local function isRunning(id, state)
+  return state == 'active' or isCarriedOver(id)
+end
+
 local function treeOf(id)
   local _, own = splitPrefix()
   local jobs = { { own, id } }
@@ -1023,12 +1038,44 @@ return 1
 ).withReturnType<number>();
 
 /**
+ * `startJob(id, token, lockMs)` locks a job that is in no list any more, and returns its fields and values as `claimJobs` does. The
+ * caller adds it to the active ones.
+ */
+export const START_JOB = `
+local claimedAt = int(now)
+local function startJob(id, token, lockMs)
+  redis.call('SET', lockKey(id), token, 'PX', lockMs)
+  local job = redis.call('HGETALL', jobKey(id))
+  local started, dedup = 0, nil
+  for field = 1, #job, 2 do
+    if job[field] == 'started' then
+      started = tonumber(job[field + 1])
+    elseif job[field] == 'dedup' then
+      dedup = job[field + 1]
+    end
+  end
+  redis.call('HSET', jobKey(id), 'state', 'active', 'processedAt', claimedAt, 'started', started + 1)
+  if dedup then
+    local entry = redis.call('HMGET', dedupKey(dedup), 'job', 'mode')
+    if entry[1] == id and entry[2] == 'debounce' then
+      freeKey(dedup)
+    end
+  end
+  emit('active', id, nil)
+  for _, value in ipairs({ 'id', id, 'state', 'active', 'processedAt', claimedAt, 'started', int(started + 1) }) do
+    job[#job + 1] = value
+  end
+  return job
+end
+`;
+
+/**
  * `claimJobs` returns {'paused'}, {'empty', msUntilNextDelayed or -1}, {'full', msUntilNextDelayed or -1},
  * {'limited', retryInMs, 1 if by the queue's own rate or 0 if by the limiter} or {'claimed', job, ...}: the fields and
  * values of each claimed job, at most `count` of them, in claim order. A field can be there twice: the last one counts.
  * If the queue has schedules, `claimJobs` puts `{'schedule', ms until one is due}` after that.
  */
-const CLAIM_JOBS = `${LIMITS}
+const CLAIM_JOBS = `${LIMITS}${START_JOB}
 local function claimReady(meta, token, lockMs, limiterMax, limiterMs, count)
   if meta[1] == '1' then
     return { 'paused' }
@@ -1086,32 +1133,10 @@ local function claimReady(meta, token, lockMs, limiterMax, limiterMs, count)
   local popped = redis.call('ZPOPMIN', key('ready'), granted)
   local ids = {}
   local result = { 'claimed' }
-  local claimedAt = int(now)
   for i = 1, #popped, 2 do
     local id = popped[i]
     ids[#ids + 1] = id
-    redis.call('SET', lockKey(id), token, 'PX', lockMs)
-    local job = redis.call('HGETALL', jobKey(id))
-    local started, dedup = 0, nil
-    for field = 1, #job, 2 do
-      if job[field] == 'started' then
-        started = tonumber(job[field + 1])
-      elseif job[field] == 'dedup' then
-        dedup = job[field + 1]
-      end
-    end
-    redis.call('HSET', jobKey(id), 'state', 'active', 'processedAt', claimedAt, 'started', started + 1)
-    if dedup then
-      local entry = redis.call('HMGET', dedupKey(dedup), 'job', 'mode')
-      if entry[1] == id and entry[2] == 'debounce' then
-        freeKey(dedup)
-      end
-    end
-    emit('active', id, nil)
-    for _, value in ipairs({ 'id', id, 'state', 'active', 'processedAt', claimedAt, 'started', int(started + 1) }) do
-      job[#job + 1] = value
-    end
-    result[#result + 1] = job
+    result[#result + 1] = startJob(id, token, lockMs)
   end
   callMany('SADD', key('active'), ids)
   -- Work is left that no idle worker knows of: a ready job, or a delayed one that none was told to wait for. If the queue is

@@ -90,10 +90,12 @@ local function reopenParent(id)
     if record == 'failed' then
       countFailures(children, -1)
     end
-    if isCause
-      and redis.call('HINCRBY', children, 'failed', -1) == 0
-      and parentState == 'failed' then
-      reset(parentId, 'failed')
+    local isReopened = isCause and redis.call('HINCRBY', children, 'failed', -1) == 0 and parentState == 'failed'
+    if string.find(prefix, '{~for/', 1, true) then
+      isReopened = parentState == 'completed' or parentState == 'failed' or parentState == 'cancelled'
+    end
+    if isReopened then
+      reset(parentId, parentState)
       waitForChildren(parentId)
       reopenParent(parentId)
     end
@@ -231,10 +233,12 @@ end
 local _, own = splitPrefix()
 local jobs = ARGV[3] == '1' and treeOf(id) or { { own, id } }
 for _, job in ipairs(jobs) do
+  local isKept
   within(job[1], function()
     job.state = stateOf(job[2])
+    isKept = job.state == 'active' or (ARGV[3] == '1' and isCarriedOver(job[2]))
   end)
-  if job.state == 'active' then
+  if isKept then
     return 'active'
   end
 end

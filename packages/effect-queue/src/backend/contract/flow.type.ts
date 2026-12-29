@@ -52,8 +52,14 @@ export type FlowOperations = {
    * `addFlow` for many flows: all of them, or none. No two jobs of one call may have the same id, here and in `suspend`. The jobs of a big flow may be put in place in several steps after the
    * one that decides, in which case a crash in between is made good by the next stalled sweep of the first root's queue. No
    * parent runs before its children have, whichever of them are there yet.
+   *
+   * With `notAfter`, a point in time by the store's clock, it adds nothing later than that and fails, however long the call was
+   * under way. So a caller that stops for an hour cannot add what was dealt with meanwhile.
    */
-  readonly addFlows: (flows: ReadonlyArray<NewFlow>) => Effect.Effect<AddFlowsResult, QueueBackendError>;
+  readonly addFlows: (
+    flows: ReadonlyArray<NewFlow>,
+    options?: { readonly notAfter?: number | undefined },
+  ) => Effect.Effect<AddFlowsResult, QueueBackendError>;
 
   /**
    * Ends the claim of an active job without counting an attempt, and adds `children` to it, in one atomic step. The job is

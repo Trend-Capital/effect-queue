@@ -1,14 +1,17 @@
 import { NodeRedis } from '@effect/platform-node';
 import { afterEach, describe, expect, it, vi } from '@effect/vitest';
-import { Injectable } from '@nestjs/common';
+import { Global, Injectable } from '@nestjs/common';
 import type { INestApplicationContext } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import { Test } from '@nestjs/testing';
 import { Effect, Layer, Schema } from 'effect';
 import { JobQueue, JobType, MemoryBackend, QueueBackend } from 'effect-queue';
+import type { QueueEvent } from 'effect-queue';
 import { RedisBackend } from 'effect-queue/redis';
 import { fileURLToPath } from 'node:url';
-import { EffectQueueModule, OnQueueEvent, Processor, QueueHealthService } from '../src/index.ts';
-import type { JobProcessor, ProcessorJob } from '../src/index.ts';
+import { EffectQueueModule, InjectQueue, OnQueueEvent, Processor, QueueHealthService } from '../src/index.ts';
+import type { JobProcessor, ProcessorJob, PromiseQueue } from '../src/index.ts';
+import type { WorkerSandbox } from '../src/worker-sandbox.type.ts';
 import {
   closeApps,
   FAST,
@@ -29,6 +32,25 @@ class TaskProcessor implements JobProcessor<typeof Task> {
   public async process({ payload }: ProcessorJob<typeof Task>): Promise<string> {
     return `did ${payload}`;
   }
+}
+
+/** A memory store that apps can share, or have one after the other. */
+function sharedStore() {
+  const claim = vi.fn<() => void>();
+  const layer = Layer.effect(
+    QueueBackend,
+    Effect.map(QueueBackend, (backend) =>
+      QueueBackend.of({
+        ...backend,
+        claim: (queue, options) =>
+          Effect.suspend(() => {
+            claim();
+            return backend.claim(queue, options);
+          }),
+      }),
+    ),
+  ).pipe(Layer.provide(MemoryBackend.layer));
+  return { claim, layer: Layer.succeedContext(Effect.runSync(Effect.scoped(Layer.build(layer)))) };
 }
 
 afterEach(closeApps);
@@ -119,7 +141,105 @@ describe('the lifecycle of an app', () => {
     expect(await queueOf(app, tasks).getCounts()).toMatchObject({ waiting: 1, active: 0, completed: 1 });
   });
 
-  it('can be closed while it starts, and twice', async () => {
+  it('has the store until every other module is done, also those that are global', async () => {
+    const tasks = makeTasks();
+    const { layer } = sharedStore();
+    @Injectable()
+    class Audit {
+      constructor(@InjectQueue(tasks) private readonly queue: PromiseQueue<typeof tasks>) {}
+      public async onApplicationShutdown(): Promise<void> {
+        await this.queue.dispatch(Task, 'closed');
+      }
+    }
+    const audit = makeModule({ imports: [EffectQueueModule.forFeature([tasks])], providers: [Audit] });
+    Global()(audit);
+    const root = makeModule({ imports: [audit, EffectQueueModule.forRoot({ backend: layer })] });
+    const app = await NestFactory.createApplicationContext(root, { logger: false });
+    await app.close();
+    const other = await startApp({ imports: [EffectQueueModule.forFeature([tasks])] }, layer);
+    expect((await queueOf(other, tasks).getCounts()).waiting).toBe(1);
+  });
+
+  it('does no job if one of its workers cannot start', async () => {
+    const [tasks, others] = [makeTasks(), makeTasks()];
+    const { layer } = sharedStore();
+    const first = await startApp({ imports: [EffectQueueModule.forFeature([tasks])] }, layer);
+    await queueOf(first, tasks).dispatch(Task, 'one');
+    const process = vi.fn<(payload: string) => void>();
+    @Injectable()
+    @Processor(Task)
+    class Eager implements JobProcessor<typeof Task> {
+      public async process({ payload }: ProcessorJob<typeof Task>): Promise<string> {
+        process(payload);
+        return await Promise.resolve(payload);
+      }
+    }
+    const broken: WorkerSandbox = {
+      size: 1,
+      types: undefined,
+      start: () => Effect.andThen(Effect.sleep('100 millis'), Effect.fail(new Error('no threads left'))),
+    };
+    const starting = startApp(
+      {
+        imports: [EffectQueueModule.worker(tasks, FAST), EffectQueueModule.worker(others, { sandbox: broken })],
+        providers: [Eager],
+      },
+      layer,
+    );
+    await expect(starting).rejects.toThrow('no threads left');
+    expect(process).not.toHaveBeenCalled();
+  });
+
+  it('starts no more once it is being closed', async () => {
+    const tasks = makeTasks();
+    const { claim, layer } = sharedStore();
+    const [isStarting, mayStart] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const slow: WorkerSandbox = {
+      size: 1,
+      types: undefined,
+      start: () =>
+        Effect.promise(async () => {
+          isStarting.resolve();
+          await mayStart.promise;
+          return { task: { handler: () => Effect.succeed('done') } };
+        }),
+    };
+    const root = makeModule({
+      imports: [
+        EffectQueueModule.forRoot({ backend: layer }),
+        EffectQueueModule.worker(makeTasks(), { sandbox: slow }),
+        EffectQueueModule.worker(tasks, FAST),
+      ],
+      providers: [TaskProcessor],
+    });
+    const app = await Test.createTestingModule({ imports: [root] }).compile();
+    const initialised = app.init();
+    await isStarting.promise;
+    const closed = app.close();
+    mayStart.resolve();
+    await Promise.all([initialised, closed]);
+    expect(claim).not.toHaveBeenCalled();
+  });
+
+  it('hears of the jobs that its workers find when it starts', async () => {
+    const tasks = makeTasks();
+    const parts = { imports: [EffectQueueModule.forFeature([tasks])] };
+    const first = await startApp(parts, RedisStore);
+    const { id } = await queueOf(first, tasks).dispatch(Task, 'one');
+    const heard = vi.fn<(id: string | undefined) => void>();
+    @Injectable()
+    class Audit {
+      @OnQueueEvent(tasks, 'completed')
+      public onEnd({ jobId }: QueueEvent): void {
+        heard(jobId);
+      }
+    }
+    await startApp({ imports: [EffectQueueModule.worker(tasks, FAST)], providers: [TaskProcessor, Audit] }, RedisStore);
+    await vi.waitFor(() => expect(heard).toHaveBeenCalledWith(id), 5_000);
+    await queueOf(first, tasks).obliterate();
+  });
+
+  it('can be closed at once, and twice', async () => {
     const tasks = makeTasks();
     const app = await NestFactory.createApplicationContext(
       makeModule({

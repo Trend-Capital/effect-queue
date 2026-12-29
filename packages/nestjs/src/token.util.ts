@@ -17,7 +17,7 @@ export function getQueueToken(group: QueueReference): string {
 
 /** The injection token of a worker's `PromiseWorker`. `name` is that of its options. */
 export function getWorkerToken(group: QueueReference, name?: string): string {
-  return `EffectQueueModule.worker(${placeOf(group)}${name === undefined ? '' : `, { name: '${name}' }`})`;
+  return `EffectQueueModule.worker(${placeOf(group)}${name === undefined ? '' : `, { name: ${JSON.stringify(name)} }`})`;
 }
 
 /** The name of the store that a queue is in. */
@@ -33,5 +33,7 @@ export function getOptionsToken(store?: QueueStore.QueueStore<unknown>): string 
 /** Names a queue. Two stores can have queues of one name. */
 function placeOf(group: QueueReference): string {
   const store = storeNameOf(group);
-  return store === 'default' ? group.name : `${group.name} in ${store}`;
+  // Quoted, as a name can have anything in it.
+  const [queue, place] = [JSON.stringify(group.name), JSON.stringify(store)];
+  return store === 'default' ? queue : `${queue} in ${place}`;
 }

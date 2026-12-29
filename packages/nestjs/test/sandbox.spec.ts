@@ -104,6 +104,15 @@ describe('sandbox', () => {
     expect(workers).toMatchObject([{ concurrency: 3, status: 'running' }]);
   });
 
+  it('has no processor in a thread with what only works next to the worker', { timeout: 20_000 }, async () => {
+    const images = makeImages(uniqueName());
+    const threadOptions = { env: { ...process.env, WITH_BACKOFF: 'yes' }, stderr: true };
+    const starting = startApp({
+      imports: [EffectQueueModule.worker(images, { sandbox: sandbox({ entry, size: 1, threadOptions }) })],
+    });
+    await expect(starting).rejects.toThrow(/LogAround\.onFailed, ResizeProcessor\.backoff would never be called/);
+  });
+
   it('stops the app from starting, and says why, when a thread does not start', { timeout: 20_000 }, async () => {
     const images = makeImages(uniqueName());
     const nowhere = new URL('support/nowhere.entry.ts', import.meta.url);

@@ -21,7 +21,7 @@ function provide<Args extends ReadonlyArray<unknown>, T>(
   };
 }
 
-/** What there is one of in an app: the connections. Global, so Nest destroys it after every other module. */
+/** What there is one of in an app: the connections. Global, and Nest destroys it after every other module: see below. */
 class QueueRuntimeModule {}
 Module({ providers: [provide(QueueRuntime, [])], exports: [QueueRuntime] })(QueueRuntimeModule);
 Global()(QueueRuntimeModule);
@@ -50,8 +50,12 @@ Module({
           if (module.metatype === QueueLifecycleModule) {
             module.distance = 0;
           }
+          // Further away than the global modules of the app, which can still dispatch when they are destroyed.
+          if (module.metatype === QueueRuntimeModule) {
+            module.distance = Number.POSITIVE_INFINITY;
+          }
         }
-        const lifecycle = new QueueLifecycle(runtime, servesSandbox);
+        const lifecycle = new QueueLifecycle(runtime, providers, servesSandbox);
         lifecycle.addSources(() => queueSources(providers, runtime));
         return lifecycle;
       },

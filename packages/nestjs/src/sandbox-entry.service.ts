@@ -54,6 +54,12 @@ export async function serveProcessors<T extends AnyJobType, Store>(
   try {
     const host = { runtime: app.get(QueueRuntime), providers: app.get(ProviderLookup) };
     const processors = new ProcessorHandlers(`serveProcessors(${group.name})`, types, choice, host);
+    const { workerMethods } = processors;
+    if (workerMethods.length > 0) {
+      throw new Error(
+        `serveProcessors(${group.name}): ${workerMethods.join(', ')} would never be called, as the worker is not in this thread. Use the \`backoff\` of the job type and @OnQueueEvent in the app`,
+      );
+    }
     const handlers = Object.fromEntries(
       group.jobs.map((type): [string, Pick<AnyHandler, 'handler'>] => [
         type.name,

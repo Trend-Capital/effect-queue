@@ -42,7 +42,10 @@ export class RelayModule {
         lifecycle: QueueLifecycle,
         { store, ...options }: RelayModuleOptions,
       ) => {
-        await runtime.provide('RelayModule.forRoot()', Layer.provide(Relay.layer(options), store));
+        // `layer` throws for an invalid option.
+        await runtime.startUp(async () => {
+          await runtime.provide('RelayModule.forRoot()', Layer.provide(Relay.layer(options), store));
+        });
         lifecycle.addSources(() => relaySources(providers));
         return new RelayService(runtime);
       },

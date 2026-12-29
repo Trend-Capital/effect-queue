@@ -73,10 +73,14 @@ export class EffectQueueModule {
     const connection: Provider = {
       provide: describeStore(storeNameOf({ store })),
       inject: [QueueRuntime, optionsToken],
-      useFactory: async (runtime: QueueRuntime, options: EffectQueueOptions) => {
-        await runtime.connect(store, options.backend);
-        return options;
-      },
+      useFactory: async (runtime: QueueRuntime, options: Partial<EffectQueueOptions> | undefined) =>
+        await runtime.startUp(async () => {
+          if (options?.backend === undefined) {
+            throw new TypeError(`${describeStore(storeNameOf({ store }))}: the options have no \`backend\``);
+          }
+          await runtime.connect(store, options.backend);
+          return options;
+        }),
     };
     return {
       module: EffectQueueModule,

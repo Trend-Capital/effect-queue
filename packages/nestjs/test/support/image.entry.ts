@@ -3,7 +3,7 @@
 import { Inject, Injectable, Module, Scope } from '@nestjs/common';
 import { REQUEST } from '@nestjs/core';
 import { MemoryBackend, UnrecoverableError } from 'effect-queue';
-import { EffectQueueModule, Processor } from '../../src/index.ts';
+import { EffectQueueModule, OnWorkerEvent, Processor } from '../../src/index.ts';
 import type { AnyJobType, JobWrapper, ProcessorJob } from '../../src/index.ts';
 import { serveProcessors } from '../../src/sandbox.ts';
 import { ImageResize, makeImages, place } from './image.queue.ts';
@@ -51,6 +51,15 @@ class LogAround implements JobWrapper {
   }
 }
 Injectable()(LogAround);
+
+// For the test that these are refused.
+if (process.env['WITH_BACKOFF'] !== undefined) {
+  Object.assign(ResizeProcessor.prototype, { backoff: () => 1 });
+  Object.assign(LogAround.prototype, { onFailed: () => {} });
+  OnWorkerEvent('failed')(LogAround.prototype as never, 'onFailed', {
+    value: Reflect.get(LogAround.prototype, 'onFailed') as never,
+  });
+}
 
 /** As much of an app as there may be: with a store, and a worker that must not start here. */
 class ImageModule {}

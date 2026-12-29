@@ -60,8 +60,10 @@ export class RelayService {
     topic: Topic.Topic<Params, P, Open>,
     { signal, ...options }: SubscribeOptions & WithSignal = {},
   ): Promise<RelaySubscription<Params, P['Type']>> {
-    signal?.throwIfAborted();
-    const { close, value: stream } = await this.runtime.open(Relay.use((relay) => relay.subscribe(topic, options)));
+    const { close, value: stream } = await this.runtime.open(
+      Relay.use((relay) => relay.subscribe(topic, options)),
+      signal,
+    );
     const ended = Promise.withResolvers<void>();
     const end = async () => {
       signal?.removeEventListener('abort', onAbort);
@@ -90,23 +92,22 @@ export class RelayService {
     options: SubscribeOptions = {},
   ): Observable<RelayEvent<Params, P['Type']>> {
     return new Observable((subscriber) => {
-      const controller = new AbortController();
+      const events = this.runtime
+        .iterate(Stream.unwrap(Relay.use((relay) => relay.subscribe(topic, options))))
+        [Symbol.asyncIterator]();
       const pump = async () => {
-        const events = Stream.unwrap(Relay.use((relay) => relay.subscribe(topic, options)));
-        await this.runtime.run(
-          Stream.runForEach(events, (event) => Effect.sync(() => subscriber.next(event))),
-          controller.signal,
-        );
+        for (let next = await events.next(); next.done !== true; next = await events.next()) {
+          subscriber.next(next.value);
+        }
       };
+      // Nothing is heard by a subscriber that has left.
       pump().then(
         () => subscriber.complete(),
-        (error: unknown) => {
-          if (!controller.signal.aborted) {
-            subscriber.error(error);
-          }
-        },
+        (error: unknown) => subscriber.error(error),
       );
-      return () => controller.abort();
+      return () => {
+        Effect.runFork(Effect.promise(async () => await events.return?.()));
+      };
     });
   }
 

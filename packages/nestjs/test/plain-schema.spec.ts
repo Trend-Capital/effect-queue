@@ -54,7 +54,14 @@ describe('json', () => {
     expect(json<{ readonly at: Date }>()).toBeDefined();
     // @ts-expect-error -- undefined is not JSON
     expect(json<Lead | undefined>()).toBeDefined();
-    expect([json<unknown>(), json<Record<string, number>>(), json<readonly [number, string]>()]).toHaveLength(3);
+    // @ts-expect-error -- [undefined] comes back as [null]
+    expect(json<ReadonlyArray<string | undefined>>()).toBeDefined();
+    expect([
+      json<unknown>(),
+      json<ReadonlyArray<unknown>>(),
+      json<Record<string, number>>(),
+      json<readonly [number, string]>(),
+    ]).toHaveLength(4);
   });
 });
 
@@ -69,9 +76,24 @@ describe('fromStandardSchema', () => {
     expect(await queue.execute(Remind, { to: 'ada@example.com', at: new Date(5) })).toBe(5);
     await expect(queue.dispatch(Remind, { to: 'ada', at: new Date(5) })).rejects.toThrow(/to: Invalid email/);
     // A plain date would never be read again, so it is refused at once.
-    const Plain = JobType.define({ name: 'plain', payload: fromStandardSchema(z.object({ at: z.date() })) });
+    // @ts-expect-error -- says so too
+    const plainDate = fromStandardSchema(z.object({ at: z.date() }));
+    const Plain = JobType.define({ name: 'plain', payload: plainDate });
     const plain = await appWith(Plain, () => undefined);
     await expect(plain.dispatch(Plain, { at: new Date(5) })).rejects.toThrow(/at: Invalid input: expected date/);
+  });
+
+  it('takes the schemas that take what they make', () => {
+    // @ts-expect-error -- makes a number of a string
+    expect(fromStandardSchema(z.string().transform(Number))).toBeDefined();
+    const Order = z.object({
+      id: z.uuid().brand<'OrderId'>(),
+      lines: z.array(z.object({ sku: z.string(), count: z.number().default(1) })).readonly(),
+      state: z.union([z.literal('new'), z.object({ paidAt: z.coerce.date() })]),
+      extra: z.record(z.string(), z.unknown()).optional(),
+      note: z.string().nullish(),
+    });
+    expect([fromStandardSchema(Order), fromStandardSchema(z.any()), fromStandardSchema(z.unknown())]).toHaveLength(3);
   });
 
   it('works with valibot, and with checks that are async', async () => {

@@ -12,6 +12,8 @@ export type JobScope = ReturnType<typeof ContextIdFactory.create>;
 /** A provider that is found by its class, and how to get its instance. */
 export type Supplier<T> = {
   readonly className: string;
+  /** What its instances have in common, to look for methods. */
+  readonly prototype: object;
   /** The one instance. Undefined for a class that is request-scoped, or depends on one that is, and for a transient one. */
   readonly instance: T | undefined;
   /** The instance for a job. */
@@ -64,12 +66,8 @@ export class ProviderLookup {
     return scope;
   }
 
-  /** The methods of an instance that are marked under `key`. */
-  public methodsOf<Mark>(key: string, instance: object): ReadonlyArray<MarkedMethod<Mark>> {
-    const prototype: unknown = Object.getPrototypeOf(instance);
-    if (typeof prototype !== 'object' || prototype === null) {
-      return [];
-    }
+  /** The methods of a class that are marked under `key`. */
+  public methodsOf<Mark>(key: string, prototype: object): ReadonlyArray<MarkedMethod<Mark>> {
     return this.scanner.getAllMethodNames(prototype).flatMap((name) => {
       const method: unknown = Reflect.get(prototype, name);
       return typeof method === 'function'
@@ -89,7 +87,7 @@ export class ProviderLookup {
       if (typeof instance !== 'object' || instance === null || instances.has(instance)) {
         continue;
       }
-      if (this.methodsOf(key, instance).length > 0) {
+      if (this.methodsOf(key, prototypeOf(instance)).length > 0) {
         if (!isSingle(wrapper)) {
           throw new Error(
             `${describeClass(instance.constructor)} listens to events, so it must be a singleton: it is request-scoped or transient, or depends on what is`,
@@ -99,7 +97,7 @@ export class ProviderLookup {
       }
     }
     return [...instances].flatMap((instance) =>
-      this.methodsOf<Mark>(key, instance).map(({ mark, method, name }) => ({
+      this.methodsOf<Mark>(key, prototypeOf(instance)).map(({ mark, method, name }) => ({
         mark,
         name: `${describeClass(instance.constructor)}.${name}`,
         call: (event) => Reflect.apply(method, instance, [event]) as unknown,
@@ -111,10 +109,15 @@ export class ProviderLookup {
     const { token } = wrapper;
     return {
       className: describeClass(target),
+      prototype: target.prototype as object,
       instance: isSingle(wrapper) ? (wrapper.instance as T) : undefined,
       forJob: async (scope) => await this.moduleRef.resolve<T>(token as Type<T>, scope, { strict: false }),
     };
   }
+}
+
+export function prototypeOf(instance: object): object {
+  return (Object.getPrototypeOf(instance) as object | null) ?? {};
 }
 
 function isSingle(wrapper: Wrapper): boolean {

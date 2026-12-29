@@ -74,8 +74,11 @@ export class DashboardModule {
     store,
     useFactory,
   }: Omit<DashboardRoute, 'imports'> & Factory<DashboardModuleOptions<NativeRequest>>): DynamicModule {
+    // Copied: these are the ones that decide, whatever becomes of the array.
+    const decidingGuards = [...guards];
+    requireNames(decidingGuards);
     const optionsToken = `DashboardModule.forRoot({ path: '${path}' }) options`;
-    const controller = makeController(path, guards);
+    const controller = makeController(path, decidingGuards);
     const host: Provider = {
       provide: DashboardHost,
       inject: [QueueRuntime, optionsToken, HttpAdapterHost, describeStore(storeNameOf({ store }))],
@@ -83,30 +86,31 @@ export class DashboardModule {
         runtime: QueueRuntime,
         options: DashboardModuleOptions<object>,
         { httpAdapter }: HttpAdapterHost,
-      ) => {
-        routeAll(controller, httpAdapter);
-        requireDecision(guards, options.authorize);
-        const requests = new WeakMap<Request, object>();
-        const { authorize = () => true } = options;
-        const made = Dashboard.make({
-          ...options,
-          authorize:
-            authorize === 'allow-anyone'
-              ? authorize
-              : async (request) => {
-                  const native = requests.get(request);
-                  return native !== undefined && (await authorize(native));
-                },
-        });
-        const { value: dashboard } = await runtime.open(
-          Effect.provideServiceEffect(
-            made,
-            QueueBackend,
-            Effect.service(QueueStore.storeOf<QueueBackend>({ store: store as never })),
-          ),
-        );
-        return new DashboardHost(dashboard, requests);
-      },
+      ) =>
+        await runtime.startUp(async () => {
+          routeAll(controller, httpAdapter);
+          requireDecision(decidingGuards, options.authorize);
+          const requests = new WeakMap<Request, object>();
+          const { authorize = () => true } = options;
+          const made = Dashboard.make({
+            ...options,
+            authorize:
+              authorize === 'allow-anyone'
+                ? authorize
+                : async (request) => {
+                    const native = requests.get(request);
+                    return native !== undefined && (await authorize(native));
+                  },
+          });
+          const { value: dashboard } = await runtime.open(
+            Effect.provideServiceEffect(
+              made,
+              QueueBackend,
+              Effect.service(QueueStore.storeOf<QueueBackend>({ store: store as never })),
+            ),
+          );
+          return new DashboardHost(dashboard, requests);
+        }),
     };
     return {
       module: DashboardModule,
@@ -177,6 +181,13 @@ function routeAll({ prototype }: Type, adapter: AbstractHttpAdapter | undefined)
   const everything = adapter?.getType() === 'fastify' ? '*' : '{*path}';
   const method: PropertyDescriptor = Object.getOwnPropertyDescriptor(prototype, 'handle') ?? {};
   All(['', everything])(prototype as object, 'handle', method);
+}
+
+/** Early versions of Nest 11 and 12 leave out a guard whose class has no name, as in `guards: [class { ... }]`, without a word. */
+function requireNames(guards: NonNullable<DashboardRoute['guards']>): void {
+  if (guards.some((guard) => typeof guard === 'function' && guard.name === '')) {
+    throw new TypeError('DashboardModule: give the class of the guard a name, as Nest does not use it otherwise');
+  }
 }
 
 function requireDecision(guards: DashboardRoute['guards'] = [], authorize: unknown): void {

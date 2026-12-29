@@ -1,13 +1,18 @@
 import { afterEach, describe, expect, it, vi } from '@effect/vitest';
-import { Injectable, Logger } from '@nestjs/common';
+import { Controller, Inject, Injectable, Logger, Sse } from '@nestjs/common';
+import type { MessageEvent } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { ExpressAdapter } from '@nestjs/platform-express';
+import { FastifyAdapter } from '@nestjs/platform-fastify';
 import { Effect, Layer, Schema } from 'effect';
 import { LeaseHeldError, MemoryRelay, Topic } from 'effect-queue/relay';
 import type { RelayMessage } from 'effect-queue/relay';
-import { firstValueFrom, take, toArray } from 'rxjs';
+import { firstValueFrom, map, take, toArray } from 'rxjs';
+import type { Observable } from 'rxjs';
 import { postgresRelay } from '../src/postgres.ts';
 import { redisRelay } from '../src/redis.ts';
 import { OnTopic, OnTopicGap, RelayModule, RelayService } from '../src/relay.ts';
-import { closeApps, makeModule, POSTGRES_URL, REDIS_URL, startModule } from './support/nest-app.util.ts';
+import { closeApps, closeLater, makeModule, POSTGRES_URL, REDIS_URL, startModule } from './support/nest-app.util.ts';
 
 const Progress = Topic.make('jobs.{id}.progress', { payload: Schema.Number, retain: '1 minute' });
 const Changed = Topic.make('cache.changed', { payload: Schema.String });
@@ -79,6 +84,11 @@ for (const [storeName, store] of Object.entries(STORES)) {
       expect(await open.ended).toEqual(['a', 'b']);
       await expect(relay.publish(Changed, 'c')).rejects.toThrow(/closed its connection/);
       await expect(relay.subscribe(Changed, { signal: AbortSignal.abort() })).rejects.toThrow(/abort/i);
+      const other = (await start()).get(RelayService);
+      const early = new AbortController();
+      const subscribing = other.subscribe(Changed, { signal: early.signal });
+      early.abort();
+      await expect(subscribing).rejects.toThrow(/abort/i);
     });
 
     it('is an Observable, for server-sent events, that lets go of the topic when nobody looks', async () => {
@@ -95,6 +105,35 @@ for (const [storeName, store] of Object.entries(STORES)) {
         async () => expect((await relay.getNodes()).flatMap(({ patterns }) => patterns)).toEqual([]),
         5_000,
       );
+    });
+
+    it('ends the responses that go on for ever before the server closes, which waits for them', async () => {
+      for (const adapter of [new ExpressAdapter(), new FastifyAdapter()]) {
+        const own = Progress.with({ id: 1 });
+        @Controller()
+        class Events {
+          constructor(@Inject(RelayService) private readonly relay: RelayService) {}
+          @Sse('progress')
+          public progress(): Observable<MessageEvent> {
+            return this.relay.observe(own).pipe(map((event) => ({ data: event })));
+          }
+        }
+        const root = makeModule({
+          imports: [RelayModule.forRoot({ store, namespace: makeNamespace() })],
+          controllers: [Events],
+        });
+        const app = closeLater(await NestFactory.create(root, adapter, { logger: false }));
+        await app.listen(0, '127.0.0.1');
+        await app.get(RelayService).publish(own, 1);
+        const response = await fetch(`${await app.getUrl()}/progress`);
+        const reader = response.body?.pipeThrough(new TextDecoderStream()).getReader();
+        let received = '';
+        while (!received.includes('"payload":1')) {
+          received += (await reader?.read())?.value ?? '';
+        }
+        await app.close();
+        expect((await reader?.read())?.done).toBe(true);
+      }
     });
 
     it('calls the methods with @OnTopic in every app, once they can use the rest of it', async () => {

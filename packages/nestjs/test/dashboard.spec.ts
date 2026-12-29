@@ -149,6 +149,15 @@ describe('DashboardModule', () => {
   it('is not open by mistake', async () => {
     expect(() => DashboardModule.forRoot({})).toThrow(/say who may see it/);
     expect(() => DashboardModule.forRoot({ guards: [] })).toThrow(/say who may see it/);
+    // Nest 11.0 leaves out such a guard.
+    const nameless = [
+      class {
+        public canActivate(): boolean {
+          return false;
+        }
+      },
+    ];
+    expect(() => DashboardModule.forRoot({ guards: nameless })).toThrow(/give the class of the guard a name/);
     const root = makeModule({
       imports: [
         EffectQueueModule.forRoot({ backend: MemoryBackend.layer }),

@@ -6,6 +6,8 @@ export type EventSource<Event> = {
   readonly name: string;
   /** Once this ends, no event is missed. Of services it can need the stores of the app, and a scope. */
   readonly open: Effect.Effect<Stream.Stream<Event, unknown, unknown>, unknown, unknown>;
+  /** What `open` leaves to do once the stream runs, for no event to be missed. */
+  readonly settle?: Effect.Effect<unknown, unknown, unknown>;
   readonly listeners: ReadonlyArray<{
     /** For the log. */
     readonly description: string;

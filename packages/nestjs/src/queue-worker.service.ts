@@ -7,6 +7,7 @@ import { ProcessorHandlers } from './processor-handler.util.ts';
 import type { AnyHandler, ProcessorChoice, Run } from './processor-handler.util.ts';
 import { makePromiseWorker } from './promise-worker.service.ts';
 import type { PromiseWorker } from './promise-worker.service.ts';
+import { prototypeOf } from './provider-lookup.service.ts';
 import type { MarkedMethod, ProviderLookup } from './provider-lookup.service.ts';
 import type { QueueLifecycle } from './queue-lifecycle.service.ts';
 import type { QueueRuntime } from './queue-runtime.service.ts';
@@ -60,6 +61,8 @@ export class QueueWorker<T extends AnyJobType, Store> {
     host.lifecycle.addWorker({
       queue: group.name,
       name,
+      types: group.jobs,
+      startsPaused: config.startPaused ?? false,
       prepare: () => {
         this.worker = this.make();
       },
@@ -84,6 +87,8 @@ export class QueueWorker<T extends AnyJobType, Store> {
       JobWorker.makeGroup<T, GroupHandlers<T, Store>, Store>(this.group, Object.fromEntries(all) as never, {
         ...options,
         name: this.name,
+        // The lifecycle lets it go on, unless it is to stay so.
+        startPaused: true,
         concurrency: options.concurrency ?? size,
         onSettled: (job, state, cause) => {
           const run = own.runOf(job.record);
@@ -140,9 +145,9 @@ export class QueueWorker<T extends AnyJobType, Store> {
 
   /** Looked up once for each class. */
   private listenersOf(instance: object): ReadonlyArray<MarkedMethod<WorkerEvent>> {
-    const prototype = Object.getPrototypeOf(instance) as object;
+    const prototype = prototypeOf(instance);
     const known =
-      this.listeners.get(prototype) ?? this.host.providers.methodsOf<WorkerEvent>(WORKER_EVENT_KEY, instance);
+      this.listeners.get(prototype) ?? this.host.providers.methodsOf<WorkerEvent>(WORKER_EVENT_KEY, prototype);
     this.listeners.set(prototype, known);
     return known;
   }

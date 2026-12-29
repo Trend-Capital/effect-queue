@@ -4,6 +4,8 @@ import { ConditionalModule, ConfigModule, ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { Effect, Layer, Schema } from 'effect';
 import { JobFlow, JobQueue, JobState, JobType, MemoryBackend, QueueBackend, QueueStore } from 'effect-queue';
+import { MemoryRelay } from 'effect-queue/relay';
+import { DashboardModule } from '../src/dashboard.ts';
 import {
   EffectQueueModule,
   FlowService,
@@ -23,6 +25,7 @@ import type {
   PromiseQueue,
   PromiseWorker,
 } from '../src/index.ts';
+import { RelayModule } from '../src/relay.ts';
 import {
   closeApps,
   closeLater,
@@ -193,6 +196,21 @@ describe('EffectQueueModule with several stores', () => {
     expect((await flows.getChildrenPage(emails, id, emails)).counts).toMatchObject({ completed: 2 });
   });
 
+  it('does not take a queue in one store for one in another, whatever their names', async () => {
+    const archive = QueueStore.named('archive');
+    const odd = makeOrders('orders in archive');
+    const ordinary = JobQueue.group({ name: 'orders', jobs: [OrderShip], store: archive });
+    const app = await startApp({
+      imports: [
+        EffectQueueModule.forRoot({ store: archive, backend: MemoryBackend.layer }),
+        EffectQueueModule.forFeature([odd, ordinary]),
+      ],
+    });
+    await queueOf(app, odd).dispatch(OrderShip, 1);
+    expect((await queueOf(app, odd).getCounts()).waiting).toBe(1);
+    expect((await queueOf(app, ordinary).getCounts()).waiting).toBe(0);
+  });
+
   it('says which store is missing, and which one is there twice', async () => {
     const emails = makeEmails();
     const orders = makeOrders();
@@ -211,6 +229,21 @@ describe('EffectQueueModule with several stores', () => {
     const flow = JobFlow.job(emails.producer(EmailSend), 'hello');
     await expect(app.get(FlowService).dispatch(flow)).rejects.toThrow(/has no EffectQueueModule\.forRoot\(\{ store/);
     await expect(app.get(MonitorService).in(Emails).getQueues()).rejects.toThrow(/has no EffectQueueModule\.forRoot/);
+  });
+
+  it('lets go of the stores that did connect when something else of ours cannot start', async () => {
+    for (const [broken, message] of [
+      [RelayModule.forRoot({ store: MemoryRelay.layer, namespace: 'not a namespace' }), /namespace must be/],
+      [DashboardModule.forRootAsync({ useFactory: () => ({}) }), /say who may see it/],
+      [
+        EffectQueueModule.forRootAsync({ store: Emails, useFactory: () => ({}) as EffectQueueOptions }),
+        /store: emails \}\): the options have no `backend`/,
+      ],
+    ] as const) {
+      const { layer, state } = watchedStore();
+      await expect(startApp({ imports: [broken] }, layer)).rejects.toThrow(message);
+      expect(state.isOpen).toBe(false);
+    }
   });
 
   it('lets go of the stores that did connect when one does not', async () => {
@@ -233,9 +266,9 @@ describe('EffectQueueModule.forFeature', () => {
     class Operator {
       constructor(@InjectWorker(orders, 'night') public readonly worker: PromiseWorker) {}
     }
-    await expect(startApp({ providers: [Shop] })).rejects.toThrow(`EffectQueueModule.forFeature([${orders.name}])`);
+    await expect(startApp({ providers: [Shop] })).rejects.toThrow(`EffectQueueModule.forFeature(["${orders.name}"])`);
     await expect(startApp({ providers: [Operator] })).rejects.toThrow(
-      `EffectQueueModule.worker(${orders.name}, { name: 'night' })`,
+      `EffectQueueModule.worker("${orders.name}", { name: "night" })`,
     );
   });
 

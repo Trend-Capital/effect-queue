@@ -6,6 +6,7 @@ import { processedType } from './processor.decorator.ts';
 import { describeClass } from './provider-lookup.service.ts';
 import type { JobScope, ProviderLookup, Supplier } from './provider-lookup.service.ts';
 import type { QueueRuntime } from './queue-runtime.service.ts';
+import { WORKER_EVENT_KEY } from './worker-event.decorator.ts';
 
 /** Which providers of an app process jobs. */
 export type ProcessorChoice = {
@@ -90,6 +91,18 @@ export class ProcessorHandlers {
         return own?.backoff?.(run?.job ?? this.toProcessorJob(context, AbortSignal.abort()), error);
       },
     };
+  }
+
+  /** What the processors and the wrapper have that only works where the worker is, for a message: `Resizer.backoff`. */
+  public get workerMethods(): ReadonlyArray<string> {
+    return [this.wrapper, ...this.found.values()].flatMap((supplier) => {
+      if (supplier === undefined) {
+        return [];
+      }
+      const { className, prototype } = supplier;
+      const marked = this.host.providers.methodsOf(WORKER_EVENT_KEY, prototype).map(({ name }) => name);
+      return ['backoff' in prototype ? 'backoff' : [], marked].flat().map((name) => `${className}.${name}`);
+    });
   }
 
   /** The processors that the app provides for the types, by the name of the type. */

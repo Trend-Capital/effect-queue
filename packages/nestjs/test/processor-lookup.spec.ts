@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it } from '@effect/vitest';
-import { Inject, Injectable, Scope } from '@nestjs/common';
+import { afterEach, describe, expect, it, vi } from '@effect/vitest';
+import { Inject, Injectable, Logger, Scope } from '@nestjs/common';
 import { REQUEST } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import { Schema } from 'effect';
@@ -56,6 +56,21 @@ describe('a worker of an app', () => {
     expect(await queueOf(app, people).execute(Greet, 'ann')).toBe('hello ann');
     expect(await queueOf(app, parts).execute(Greet, 'bob')).toBe('hello bob');
     expect(await queueOf(app, parts).execute(Part, 'bob')).toBe('bye bob');
+  });
+
+  it('says of which processors no worker runs the jobs', async () => {
+    const debug = vi.spyOn(Logger.prototype, 'debug').mockReturnValue();
+    @Injectable()
+    @Processor(Part)
+    class Parter implements JobProcessor<typeof Part> {
+      public async process(): Promise<string> {
+        return 'bye';
+      }
+    }
+    await startApp({ imports: [EffectQueueModule.worker(makePeople(), FAST)], providers: [Greeter, Parter] });
+    const told = debug.mock.calls.map(([line]: ReadonlyArray<unknown>) => line);
+    debug.mockRestore();
+    expect(told).toEqual([expect.stringMatching(/^Parter gets no jobs: no EffectQueueModule\.worker\(\)/)]);
   });
 
   it('asks which of two processors to use for a type, and takes the one that is chosen', async () => {

@@ -49,7 +49,7 @@ all of them the types of the payload and the result. These are the ways to say w
   compile.
 - `fromStandardSchema(schema)` takes a schema of zod, valibot, arktype or whatever has a [Standard Schema](https://standardschema.dev).
   It checks a payload when it is dispatched, and again before a processor gets it. What is checked is JSON, so a date is
-  `z.coerce.date()`.
+  `z.coerce.date()`. A schema has to take what it makes: `z.string().transform(Number)` does not compile.
 - `Schema` of `effect` can also store what JSON cannot: `Schema.Struct({ leadId: Schema.Number, dueAt: Schema.Date })`.
 
 A constant with the name of its queue (`Work`) and a parameter with another (`queue`) keep TypeScript from mistaking one for the other in
@@ -245,10 +245,10 @@ EffectQueueModule.worker(Images, {
   small: it needs what the processors need, and its connections are opened once for each thread. If it imports workers of the queue, they do not start there.
 - `useProcesses: true` makes them processes. They take longer to start, and survive what would end the app, such as a crash in native code.
 - `types: [ImageResize]`, on both sides, has only these types done there. The others keep their processors in the app.
-- `concurrency` is the `size` unless you set it. `maxJobsPerThread`, `minSize` and the other options are in the library's README, under
+- `concurrency` is the `size` unless you set it, or some types stay in the app. `maxJobsPerThread`, `minSize` and the other options are in the library's README, under
   [Sandboxed handlers](../effect-queue/README.md#sandboxed-handlers).
-- `job.log`, `updateProgress`, `signal` and the errors work as they do in the app. `around` and `@OnWorkerEvent` belong to the side that
-  has the class: give `serveProcessors(module, group, { around })` for the threads.
+- `job.log`, `updateProgress`, `signal`, `around` and the errors work there as in the app. A `backoff` method and `@OnWorkerEvent` do not, since the
+  worker is in the app, and are refused: use the `backoff` of the job type, and `@OnQueueEvent` in the app.
 - A job whose thread dies is retried like one that threw. If no thread can start, the app does not either.
 
 ### Control a running worker
@@ -397,7 +397,7 @@ DashboardModule.forRoot({
   path: 'admin/queues',
   guards: [AdminGuard], // and `imports` for the modules with what they inject
   // Optional: what whoever got past the guards may do. The request is that of Express or Fastify.
-  authorize: ({ user }: AdminRequest) => ({ user: user.email, actions: user.isAdmin ? 'all' : [] }),
+  authorize: ({ user }: AdminRequest) => (user.isAdmin ? { user: user.email } : { user: user.email, actions: [] }),
 }),
 ```
 
@@ -462,8 +462,9 @@ is 30 s too.
 A promise cannot be stopped from outside. When `shutdownTimeout` or `timeout` runs out, the job is cancelled
 (`queue.cancel(id)`), or its lock is lost, the job is put back, retried or cancelled and `signal` is aborted, but code that ignores the signal runs on.
 
-The connection closes last: services can dispatch in their own shutdown hooks. Loops over `queue.events()` end then, and
-later calls to a queue are rejected.
+Loops over `queue.events()`, relay subscriptions and responses with `relay.observe()` end after the workers, in `beforeApplicationShutdown`, since
+the server waits for its responses before it closes. The connection closes last: services can dispatch in their own shutdown hooks. Later calls
+to a queue are rejected.
 
 ## Test
 
@@ -486,6 +487,7 @@ await app.close();
 - `awaitIdle` runs all there is to run, `advance('1 hour')` moves the clock on, and `fastForward(() => service.report())` does so until a call
   that waits for a job is done.
 - `failNext('add')` and `whileDown(call)` show what the app does without its store.
+- The options of `forRoot` are not used and factories not called, so neither are the `defaultWorkerOptions` there.
 - Name the stores that the app has besides the default: `useTestStore(builder, Emails)`.
 - A processor alone is a class: `await processor.process(makeTestJob(LeadProcess, { leadId: 1 }, { attempt: 2 }))`. The job that
   `makeTestJob` returns has what it was told in `logs` and `progress`.
@@ -573,7 +575,7 @@ Jobs in BullMQ's Redis keys are not read: let the old workers finish them while 
 - **Unknown jobs.** A queue takes only jobs of its types. Two apps that share a queue share its definition, or each has a queue of its own.
 - **Invalid payloads.** With a schema, a dispatch rejects with a `SchemaError`, and a stored job that no longer fits fails with one.
 - **Nothing is there until it is imported.** `forFeature` makes a queue injectable, and `worker` runs its jobs. A module that has a processor but
-  not the worker runs nothing, so an API and its workers can have one module of processors.
+  not the worker runs nothing, so an API and its workers can have one module of processors. The log says so, at the level `debug`.
 - **Shutdown.** Workers stop before the first `onModuleDestroy`, and the store closes after the last hook. A job that takes longer than
   `shutdownTimeout` is put back at once, and does not wait to be found stalled.
 - **The start.** The app connects when it starts, and does not start without its store. With BullMQ it starts, and the first `add` waits. After

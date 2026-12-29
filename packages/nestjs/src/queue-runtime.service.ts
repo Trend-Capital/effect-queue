@@ -1,5 +1,5 @@
 import { Logger as NestLogger } from '@nestjs/common';
-import type { OnApplicationShutdown } from '@nestjs/common';
+import type { BeforeApplicationShutdown, OnApplicationShutdown } from '@nestjs/common';
 import { Cause, Context, Effect, Exit, Fiber, Layer, Logger, References, Scope, Stream } from 'effect';
 import { QueueBackend, QueueBackendError, QueueStore } from 'effect-queue';
 import { describeStore } from './token.util.ts';
@@ -52,7 +52,7 @@ function closedError(): QueueBackendError {
  * The stores of an app, each connected once and shared by its queues and workers. It is the way from promises to Effect: `run`
  * takes any Effect of the library that needs no more than the stores.
  */
-export class QueueRuntime implements OnApplicationShutdown {
+export class QueueRuntime implements BeforeApplicationShutdown, OnApplicationShutdown {
   /** The backends of the stores that are connected, and whatever else their layers provide. */
   private context: Context.Context<never> = Context.empty();
   /** So that a client that two layers are given is one client. */
@@ -67,6 +67,8 @@ export class QueueRuntime implements OnApplicationShutdown {
   private readonly iterators = new Set<AsyncIterator<unknown>>();
   private closing: Promise<void> | undefined;
   private isClosed = false;
+  /** Whether the streams have been ended. */
+  private isEnding = false;
 
   /** Connects to a store. Rejects, which stops the app from starting, if it cannot. */
   public async connect<Id>(
@@ -92,7 +94,7 @@ export class QueueRuntime implements OnApplicationShutdown {
    * name already.
    */
   public async provide(name: string, layer: Layer.Layer<never, unknown>, hint = 'Once is enough'): Promise<void> {
-    try {
+    await this.startUp(async () => {
       if (this.isClosed) {
         throw closedError();
       }
@@ -109,8 +111,16 @@ export class QueueRuntime implements OnApplicationShutdown {
         throw new QueueBackendError({ message: `${name} cannot connect: ${reasonOf(cause)}`, cause });
       }
       this.context = Context.merge(this.context, exit.value);
+    });
+  }
+
+  /**
+   * Does a part of the app's start. If it fails nobody gets an app that they could close, so what did connect is let go here.
+   */
+  public async startUp<Value>(part: () => Value | Promise<Value>): Promise<Value> {
+    try {
+      return await part();
     } catch (error) {
-      // Nobody gets an app that they could close, so what did connect is let go here.
       await this.close();
       throw error;
     }
@@ -133,10 +143,10 @@ export class QueueRuntime implements OnApplicationShutdown {
    * rejects with the signal's reason.
    */
   public async run<A, E, R>(effect: Effect.Effect<A, E, R>, signal?: AbortSignal): Promise<A> {
+    signal?.throwIfAborted();
     if (this.isClosed) {
       throw closedError();
     }
-    signal?.throwIfAborted();
     const exit = await this.exitOf(effect, signal);
     if (Exit.isSuccess(exit)) {
       return exit.value;
@@ -149,11 +159,11 @@ export class QueueRuntime implements OnApplicationShutdown {
     throw isClosed && Cause.hasInterruptsOnly(exit.cause) ? closedError() : Cause.squash(exit.cause);
   }
 
-  /** `stream` as an async iterable, which ends when the app closes. */
+  /** `stream` as an async iterable, which ends when the app closes: before its server does, which waits for the responses. */
   public iterate<A, E, R>(stream: Stream.Stream<A, E, R>): AsyncIterable<A> {
     return {
       [Symbol.asyncIterator]: () => {
-        const tracked: Stream.Stream<A, E | QueueBackendError, R> = this.isClosed
+        const tracked: Stream.Stream<A, E | QueueBackendError, R> = this.isEnding
           ? Stream.fail(closedError())
           : Stream.ensuring(
               stream,
@@ -173,23 +183,23 @@ export class QueueRuntime implements OnApplicationShutdown {
     effect: Effect.Effect<A, E, R>,
     signal?: AbortSignal,
   ): Promise<{ readonly value: A; readonly close: () => Promise<void> }> {
+    signal?.throwIfAborted();
     if (this.isClosed) {
       throw closedError();
     }
-    signal?.throwIfAborted();
     const scope = Scope.makeUnsafe();
     const close = async () => {
       this.scopes.delete(scope);
       await closeScope(scope);
     };
     const exit = await this.exitOf(Effect.provideService(effect, Scope.Scope, scope), signal);
-    if (Exit.isSuccess(exit)) {
+    if (Exit.isSuccess(exit) && signal?.aborted !== true) {
       this.scopes.add(scope);
       return { value: exit.value, close };
     }
     await close();
-    if (signal?.aborted === true && Cause.hasInterruptsOnly(exit.cause)) {
-      throw signal.reason;
+    if (Exit.isSuccess(exit) || (signal?.aborted === true && Cause.hasInterruptsOnly(exit.cause))) {
+      throw signal?.reason;
     }
     throw Cause.hasInterruptsOnly(exit.cause) ? closedError() : Cause.squash(exit.cause);
   }
@@ -198,13 +208,23 @@ export class QueueRuntime implements OnApplicationShutdown {
   public async close(): Promise<void> {
     this.closing ??= (async () => {
       this.isClosed = true;
-      await Promise.allSettled([...this.iterators].map(async (iterator) => await iterator.return?.()));
+      await this.endStreams();
       await Effect.runPromise(Fiber.interruptAll(this.fibers));
       // Jobs that were taken by hand and not settled go back.
       await Promise.all([...this.scopes].map(closeScope));
       await Promise.all([...this.layers.values()].map(closeScope));
     })();
     await this.closing;
+  }
+
+  /** The hook between the ones that stop the workers and the end of the server. */
+  public async beforeApplicationShutdown(): Promise<void> {
+    await this.endStreams();
+  }
+
+  private async endStreams(): Promise<void> {
+    this.isEnding = true;
+    await Promise.allSettled([...this.iterators].map(async (iterator) => await iterator.return?.()));
   }
 
   /** The last of Nest's shutdown hooks: until then, services that are being destroyed can still dispatch. */

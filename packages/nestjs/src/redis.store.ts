@@ -42,8 +42,13 @@ export type RedisRelayStoreOptions = RedisConnectionOptions & RedisRelay.RedisRe
 const MAX_CONNECTIONS = 100;
 
 /** Queues in Redis: `EffectQueueModule.forRoot({ backend: redis({ url: 'redis://localhost:6379' }) })`. */
-export function redis({ hashTag, prefix, ...options }: RedisStoreOptions): Layer.Layer<QueueBackend, unknown> {
-  return Layer.provide(RedisBackend.layer({ hashTag, prefix }), client(options));
+export function redis({
+  hashTag,
+  isCluster,
+  prefix,
+  ...options
+}: RedisStoreOptions): Layer.Layer<QueueBackend, unknown> {
+  return Layer.provide(RedisBackend.layer({ hashTag, isCluster, prefix }), client(options));
 }
 
 /** A relay over Redis 7 or later: `RelayModule.forRoot({ store: redisRelay({ url: 'redis://localhost:6379' }) })`. */

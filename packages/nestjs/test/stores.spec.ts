@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from '@effect/vitest';
 import { Injectable } from '@nestjs/common';
 import { Schema } from 'effect';
-import { JobQueue, JobType } from 'effect-queue';
-import { EffectQueueModule, OnQueueEvent, Processor, QueueHealthService } from '../src/index.ts';
+import { JobFlow, JobQueue, JobType } from 'effect-queue';
+import type { JobQueueGroup } from 'effect-queue';
+import { EffectQueueModule, FlowService, OnQueueEvent, Processor, QueueHealthService } from '../src/index.ts';
 import type { JobProcessor, ProcessorJob } from '../src/index.ts';
 import { postgres } from '../src/postgres.ts';
 import { redis } from '../src/redis.ts';
@@ -71,6 +72,16 @@ for (const [name, store] of Object.entries(STORES)) {
 
 describe('redis()', () => {
   const node = redisUrl.host;
+
+  it('passes on what is for the backend', async () => {
+    const [first, second] = [0, 1].map(() => JobQueue.group({ name: uniqueName(), jobs: [Task] })) as [
+      JobQueueGroup<typeof Task>,
+      JobQueueGroup<typeof Task>,
+    ];
+    const app = await startApp({}, redis({ url: REDIS_URL, isCluster: true }));
+    const flow = JobFlow.job(first.producer(Task), 'a', { children: [JobFlow.job(second.producer(Task), 'b')] });
+    await expect(app.get(FlowService).dispatch(flow)).rejects.toThrow(/slot/);
+  });
 
   it('asks the servers it is given for the cluster, or for the primary', async () => {
     // One server alone, which is neither.

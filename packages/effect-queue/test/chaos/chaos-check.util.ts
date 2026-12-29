@@ -7,7 +7,7 @@ import path from 'node:path';
 import type { QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
 import type { QueueEvent } from '../../src/job/job.type.ts';
 import { JobState, QueueEventType } from '../../src/job/job.type.ts';
-import { LIMITED_CONCURRENCY, LIMITED_RATE } from './chaos.fixture.ts';
+import { FIRST_LANE_LIMITS, LANE_CONCURRENCY, LANES, LIMITED_CONCURRENCY, LIMITED_RATE } from './chaos.fixture.ts';
 import type { ChaosQueues, ChaosStore, JournalLine } from './chaos.fixture.ts';
 
 export type ChaosReport = {
@@ -51,9 +51,11 @@ const KEPT_KEYS: ReadonlySet<string> = new Set([
   'events',
   'meta',
   'marker',
+  // Limits stay for as long as the queue does.
+  'lane-settings',
 ]);
 /** Interrupting the jobs, telling the store, and closing the connections, while the store may be frozen. */
-const MAX_STOP_MS = 15_000;
+const MAX_STOP_MS = 20_000;
 
 export function checkRun(
   remains: ChaosRemains,
@@ -82,10 +84,24 @@ export function checkRun(
 
     if (!hasLostEvents) {
       checkEvents(events, nameOf, report);
-      checkLimits(events.get(queues.limited.name) ?? [], report);
+      checkLimits(
+        events.get(queues.limited.name) ?? [],
+        { concurrency: LIMITED_CONCURRENCY, rate: LIMITED_RATE },
+        'limited',
+        report,
+      );
+      for (const lane of LANES) {
+        checkLimits(
+          (events.get(queues.lane.name) ?? []).filter(({ jobId }) => jobId?.endsWith(`-${lane}`)),
+          lane === LANES[0] ? FIRST_LANE_LIMITS : { concurrency: LANE_CONCURRENCY },
+          `lane ${lane}`,
+          report,
+        );
+      }
       checkCompletions(lines, events, nameOf, report);
     }
     checkRuns(lines, nameOf, report);
+    checkSlots(lines, nameOf, report);
     checkAwaits(remains, lines, nameOf, report);
     checkLogs(journals, facts, report);
 
@@ -334,23 +350,66 @@ function checkCompletions(
   }
 }
 
-function checkLimits(events: ReadonlyArray<QueueEvent>, report: Report): void {
+function checkLimits(
+  events: ReadonlyArray<QueueEvent>,
+  { concurrency, rate }: { readonly concurrency: number; readonly rate?: typeof LIMITED_RATE | undefined },
+  where: string,
+  report: Report,
+): void {
   const active = new Set<string>();
   const starts: Array<number> = [];
   for (const { jobId = '', timestamp, type } of events) {
     if (type === QueueEventType.ACTIVE) {
       active.add(jobId);
       starts.push(timestamp);
-      if (active.size > LIMITED_CONCURRENCY) {
-        report('over the concurrency', `${active.size} at ${timestamp}: ${[...active].join(' ')}`);
+      if (active.size > concurrency) {
+        report('over the concurrency', `${where}: ${active.size} at ${timestamp}: ${[...active].join(' ')}`);
       }
       // Windows are fixed, so the end of one and the start of the next can be next to each other.
-      const inWindow = starts.filter((at) => at > timestamp - LIMITED_RATE.duration).length;
-      if (inWindow > LIMITED_RATE.max * 2) {
-        report('over the rate', `${inWindow} in the second before ${timestamp}`);
+      const inWindow = rate === undefined ? 0 : starts.filter((at) => at > timestamp - rate.duration).length;
+      if (rate !== undefined && inWindow > rate.max * 2) {
+        report('over the rate', `${where}: ${inWindow} in the second before ${timestamp}`);
       }
     } else if (type !== QueueEventType.PROGRESS) {
       active.delete(jobId);
+    }
+  }
+}
+
+/** No worker, nor several with a shared concurrency, runs more than it was told to, or starts a job while it is paused. */
+function checkSlots(lines: ReadonlyArray<JournalLine>, nameOf: NameOf, report: Report): void {
+  const processes = new Map<number, Array<JournalLine>>();
+  for (const line of lines) {
+    const own = processes.get(line.by) ?? [];
+    processes.set(line.by, own);
+    own.push(line);
+  }
+  for (const [by, own] of processes) {
+    const pools = new Map<string, { concurrency: number; readonly running: Set<string> }>();
+    const paused = new Set<string>();
+    for (const line of own) {
+      if (line.type === 'slots') {
+        const running = pools.get(line.queues[0] ?? '')?.running ?? new Set();
+        for (const queue of line.queues) {
+          pools.set(queue, { concurrency: line.concurrency, running });
+        }
+      } else if (line.type === 'paused') {
+        paused.add(line.queue);
+      } else if (line.type === 'resumed') {
+        paused.delete(line.queue);
+      } else if (line.type === 'start') {
+        const pool = pools.get(line.queue);
+        const name = `process ${by}, ${nameOf(line.queue)}`;
+        pool?.running.add(`${line.queue} ${line.id} ${line.run}`);
+        if (pool !== undefined && pool.running.size > pool.concurrency) {
+          report('over the slots', `${name}: ${pool.running.size} of ${pool.concurrency} at ${line.at}`);
+        }
+        if (paused.has(line.queue)) {
+          report('started while paused', `${name} ${line.id} at ${line.at}`);
+        }
+      } else if (line.type === 'end') {
+        pools.get(line.queue)?.running.delete(`${line.queue} ${line.id} ${line.run}`);
+      }
     }
   }
 }

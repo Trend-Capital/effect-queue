@@ -74,6 +74,10 @@ export type JournalLine = { readonly at: number; readonly by: number } & (
       readonly answer: string;
       readonly echo?: string | undefined;
     }
+  /** What one process allows its workers of these queues to run at once, from then on. */
+  | { readonly type: 'slots'; readonly queues: ReadonlyArray<string>; readonly concurrency: number }
+  /** Its worker of the queue claims no more, or may again. */
+  | { readonly type: 'paused' | 'resumed'; readonly queue: string }
   | { readonly type: 'phase'; readonly name: 'up' | 'stopped' | 'unhandled'; readonly detail?: string }
 );
 
@@ -107,6 +111,12 @@ export const ChaosResult = Schema.Struct({
   children: Schema.Array(Schema.String),
 });
 
+/** The lanes of the queue `lane`. The id of each of its jobs ends with its lane. */
+export const LANES = ['a', 'b', 'c', 'd', 'e'] as const;
+/** What each lane has running at once, except for the first, which has a limit of its own. */
+export const LANE_CONCURRENCY = 2;
+export const FIRST_LANE_LIMITS = { concurrency: 1, rate: { max: 10, duration: 1_000 } };
+
 export const LIMITED_CONCURRENCY = 3;
 export const LIMITED_RATE = { max: 20, duration: 1_000 };
 
@@ -130,6 +140,7 @@ export function chaosQueues(run: string) {
   return {
     task: define('task', true),
     limited: define('limited', true),
+    lane: define('lane', true),
     parent: define('parent', true),
     child: define('child', true),
     box: define('box', true),

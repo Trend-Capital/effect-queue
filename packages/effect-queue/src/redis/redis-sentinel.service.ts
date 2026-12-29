@@ -38,7 +38,10 @@ export function layer({
             const node = yield* nodes.get(address);
             const reply = yield* node.redis
               .send<readonly [host: string, port: string] | null>('SENTINEL', 'GET-MASTER-ADDR-BY-NAME', name)
-              .pipe(Effect.tapError(() => nodes.drop(node)));
+              .pipe(
+                // Also if it is too long without an answer, which ends this from outside: the connection may be dead.
+                Effect.onError(() => nodes.drop(node)),
+              );
             if (reply === null) {
               return yield* redisError(`The sentinel at ${nameOf(address)} knows no primary named "${name}"`);
             }

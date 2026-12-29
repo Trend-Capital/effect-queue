@@ -433,7 +433,10 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           expect(yield* stateOf(parent, 'p')).toBe('waiting-children');
           yield* fail(child, 'b');
           expect(yield* child.remove('b')).toBe('removed');
-          expect(yield* parent.retryJob('p')).toBe('failed-by-child');
+          expect(yield* stateOf(parent, 'p')).toBe('failed');
+          // There is no child left to retry instead.
+          expect(yield* parent.retryJob('p')).toBe('retried');
+          expect(yield* stateOf(parent, 'p')).toBe('waiting');
         }));
 
       test('a waiting parent leaves its children to run, and fails its own parent', (parent, child) =>

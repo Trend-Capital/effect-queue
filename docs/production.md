@@ -13,9 +13,9 @@
 
 **Connections**
 
-- [ ] **Redis:** each worker that is idle, each event stream and each process with relay subscriptions keeps one connection for itself. The
-      pool of the client (`maxConnections`, 10) has to be larger than all of them together, **or what comes last waits for ever**, with a
-      warning in the log.
+- [ ] **Redis:** each event stream and each process with relay subscriptions keeps one connection for itself, and all idle workers of a
+      client share up to four. The pool of the client (`maxConnections`, 10) has to be larger than all of them together. A stream **that finds
+      none left waits for ever**, and workers look for jobs once a second, both with a warning in the log.
       A [link between stores](several-stores.md#flows-over-several-stores) takes two more for each other store.
 - [ ] **BunRedis:** `maxRetries: 2 ** 32 - 1`. By default it gives up for good about 30 seconds after Redis has gone.
 - [ ] **Postgres:** at least 2 (`maxConnections`, 10). All workers of a client share one connection to listen on. Beyond that, one for each
@@ -35,6 +35,17 @@
 - [ ] The program ends its layers on `SIGTERM`: `BunRuntime.runMain` and `NodeRuntime.runMain` do.
 - [ ] `shutdownTimeout` (30 s) is less than what the platform gives a process. Kubernetes gives 30 s too, so raise
       `terminationGracePeriodSeconds` or lower the other.
+
+- [ ] A worker shuts down in about 15 seconds at most even if the store never answers again. Your own calls may take longer: `PgClient`
+      cannot be interrupted while it waits for a `COMMIT`, so on a connection that went silent at that moment, the program ends when
+      the operating system gives the connection up. Have the platform kill a process that does not stop, as Kubernetes does.
+
+**Start**
+
+- [ ] When a program starts while the store is down, `BunRedis.layer` waits for it, but `NodeRedis.layer` and `PostgresBackend.layer`,
+      which creates its tables, fail. To wait there too: `Layer.launch(Live).pipe(Effect.retry(Schedule.spaced('2 seconds')))`.
+- [ ] **A connection that went silent**, because a firewall or a network lost it without telling either side: on Redis only
+      [`RedisEndpoint`, `RedisSentinel` and `RedisCluster`](redis.md#clusters-failover-and-other-systems) notice it.
 
 **Watch**
 

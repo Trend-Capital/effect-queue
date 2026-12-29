@@ -71,7 +71,7 @@ export function makeWaiter(
     // On a cluster, a call can only wait for keys of one slot.
     const group = isCluster ? String(slotOf(key)) : '';
     return Effect.as(
-      Effect.acquireRelease(hub.enter, () => hub.leave),
+      Effect.acquireRelease(hub.enter(group), () => hub.leave(group)),
       { await: (timeoutMs) => hub.await(group, key, wake(queue), Math.max(timeoutMs, 10)) },
     );
   };
@@ -80,7 +80,8 @@ export function makeWaiter(
 function makeHub(redis: RedisClient) {
   const nudge = redis.eval(nudgeScript);
   const lanes = new Set<Lane>();
-  let users = 0;
+  /** How many waiters there are for each group. */
+  const users = new Map<string, number>();
   let warnedAt = -Infinity;
 
   /** Ends a lane, with whatever still waits on it. */
@@ -132,12 +133,16 @@ function makeHub(redis: RedisClient) {
     Effect.gen(function* () {
       const clock = yield* Clock.Clock;
       while (lane.waits.size > 0) {
-        const waits = new Map([...lane.waits].map((wait) => [wait.key, wait]));
-        const [firstKey = ''] = waits.keys();
-        lane.connection ??= yield* open(lane, firstKey);
         if (lane.connection === undefined) {
-          return yield* doWithout(lane);
+          const [first] = lane.waits;
+          lane.connection = yield* open(lane, first?.key ?? '');
+          if (lane.connection === undefined) {
+            return yield* doWithout(lane);
+          }
+          // Others may have joined meanwhile, or all have left.
+          continue;
         }
+        const waits = new Map([...lane.waits].map((wait) => [wait.key, wait]));
         const until = Math.min(...[...lane.waits].map(({ deadline }) => deadline));
         const timeoutMs = Math.max(until - monotonicMillis(clock), 10);
         lane.blocked = { waits, until };
@@ -223,14 +228,25 @@ function makeHub(redis: RedisClient) {
   }
 
   return {
-    enter: Effect.sync(() => {
-      users++;
-    }),
+    enter: (group: string) =>
+      Effect.sync(() => {
+        users.set(group, (users.get(group) ?? 0) + 1);
+      }),
 
-    leave: Effect.suspend(() => {
-      users--;
-      return users > 0 ? Effect.void : Effect.forEach([...lanes], abandon, { discard: true });
-    }),
+    leave: (group: string) =>
+      Effect.suspend(() => {
+        const left = (users.get(group) ?? 1) - 1;
+        if (left > 0) {
+          users.set(group, left);
+          return Effect.void;
+        }
+        users.delete(group);
+        return Effect.forEach(
+          [...lanes].filter((lane) => lane.group === group),
+          abandon,
+          { discard: true },
+        );
+      }),
 
     await: (group: string, key: string, passOn: Wait['passOn'], timeoutMs: number) =>
       Effect.withFiber<void, QueueBackendError>((caller) =>

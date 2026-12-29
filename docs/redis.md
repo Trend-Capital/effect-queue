@@ -21,8 +21,9 @@
 
 ## Connections
 
-- Each worker's idle wait and each `events()` stream uses one connection from `Redis.reserve`, so it never blocks other
-  commands. Size the client's `maxConnections` (default 10) to cover your workers and event streams.
+- Idle workers wait on connections from `Redis.reserve`, so that they never block other commands: up to four, which the
+  workers of a client share. Each `events()` stream has one of its own. Size the client's `maxConnections` (default 10) to
+  cover them. Workers that get no connection say so in the log, and look for jobs once a second.
 - A process that waits for results has one more connection, for `SUBSCRIBE`, which `maxConnections` does not count.
 - With `BunRedis`, set `maxRetries: 2 ** 32 - 1`. By default Bun's client gives up after 20 attempts to
   reconnect, about 30 seconds, and from then on every command fails until the process restarts, even with Redis back.
@@ -79,6 +80,10 @@ have been carried out: `dispatch` fails then, and is safe to repeat with the sam
 `READONLY` for instance, is sent again for up to ten seconds. Without `RedisEndpoint`, a client can stay connected to the
 former primary, and every job fails with `READONLY` until the process restarts.
 
+These three also notice a connection that has gone silent, when a firewall or a network has lost it without telling either
+side, and connect anew after 40 seconds at most. The plain clients don't: they wait until the operating system gives the
+connection up, which can take a quarter of an hour, and the worker does nothing all that time.
+
 **On a cluster, a flow needs its queues in one hash slot.** A queue has all its keys in one slot, so it is on one server, and
 different queues are spread over the servers. A flow over queues in different slots fails with a `QueueBackendError` that names
 two of them, before anything is written. Give queues that belong together the same tag, in every process:
@@ -115,7 +120,8 @@ does, with an error that says so.
 
 - While a slot is moved key by key, its queue stands still, for up to ten seconds. After that its commands fail until the slot
   has moved, and workers go on then. No job is lost. Redis 8.4 and Valkey 9 have a way to move a slot at once, which we have not tried.
-- `maxConnections` is per server. Size it for all workers and event streams whose queues may be on one.
+- `maxConnections` is per server. Queues in different slots cannot share a connection to wait on, so size it for all queues with
+  a worker, and all event streams, that may be on one.
 - Time comes from the server that has the queue. If the clocks of two servers differ, delays and locks shift by that much when
   one takes over from the other. Run NTP on them.
 

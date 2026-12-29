@@ -42,7 +42,9 @@ const handleReport = (job: JobContext<Report>) =>
   | `remove`         | the parent forgets the child: it runs once the others have finished, and does not find this one |
 
 - **To retry a flow, retry the child that failed** (`ExportQueue.retryJob(id)`): the parents that failed because of it wait
-  again. `retryJob` on such a parent answers `'failed-by-child'`.
+  again. `retryJob` on such a parent answers `'failed-by-child'`. If the child is gone, removed by hand or by its
+  retention, it retries the parent, which then finds the failure among its children, as with `ignore`. `retryJobs` leaves such a
+  parent out.
 - A completed child can be retried too. A parent that still waits, or has finished, gets the new outcome in place of the
   old one. A parent that is in line or runs keeps the result it was given.
 - The children's results are stored with the parent, so they are there even if the children themselves are deleted.

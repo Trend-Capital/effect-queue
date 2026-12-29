@@ -115,6 +115,12 @@ For another exporter, such as OTLP, `QueueMonitor.record()` sets the gauges of t
 one process: `QueueMonitor.record().pipe(Effect.repeat(Schedule.spaced('15 seconds')))`. That process should not add
 `prometheus()` to Effect's text as well, or the gauges are there twice.
 
+## When the store is down
+
+Workers, schedulers and streams go on by themselves once it is back. In the log that is one error when it
+begins, `Failed to claim a job` for instance, another every minute, and `The store answers again` with the number of failures
+and how long it took. For every single failure set `References.MinimumLogLevel` to `Debug`.
+
 ## Errors
 
 When a job fails for good (attempts used up, `UnrecoverableError`, an invalid payload or result,

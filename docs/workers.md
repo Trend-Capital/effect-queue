@@ -57,7 +57,7 @@ scope and returns a [handle](#control-a-running-worker). Whichever it is, shutdo
 | `backoff`                          |          | see [Custom retry delays](#custom-retry-delays)                                                                                                       |
 | `onSettled`                        |          | called with the job, its new state and the cause of a failure after each run, for logs and alerts                                                     |
 | `limiter`                          | none     | `{ max, duration }`: claims per window, across the queue's workers                                                                                    |
-| `maxAttemptsStarted`               | none     | fail a job that was started more often, also if it never failed: releases and stalls count here                                                       |
+| `maxAttemptsStarted`               | none     | fail a job that was started more often, also if it never failed: releases and stalls count here, runs before a `retryJob` do not                      |
 | `removeOnComplete`, `removeOnFail` | by job   | what to keep, for jobs whose dispatch and definition do not say (or say the library's [default](../packages/effect-queue/README.md#options-of-a-job)) |
 | `lockDuration`                     | 30 s     | how long a job stays locked if its worker is gone                                                                                                     |
 | `lockRenewInterval`                | a third  | how often the locks are renewed                                                                                                                       |

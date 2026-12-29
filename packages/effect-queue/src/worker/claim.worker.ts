@@ -2,7 +2,7 @@ import { Cause, Duration, Effect, Exit, Fiber, Option } from 'effect';
 import type { ClaimResult, QueueBackendError } from '../backend/queue-backend.service.ts';
 import type { JobRecord } from '../job/job.type.ts';
 import { storeCaller } from '../outage.util.ts';
-import { BACKEND_RETRY_DELAY, toInFlight, WITHIN_PROGRAM } from './internal.worker.ts';
+import { BACKEND_RETRY_DELAY, STORE_GRACE_MS, toInFlight, WITHIN_PROGRAM } from './internal.worker.ts';
 import type { InFlight, WorkerInternals } from './internal.worker.ts';
 import { awaitRateLimit } from './limits.worker.ts';
 import type { SlotPool } from './slot.worker.ts';
@@ -30,25 +30,22 @@ export function sendClaim(
   return Effect.suspend(() => {
     const sentAt = monotonicMillis();
     const claim = backend.claim(queue, { token, lockMs: config.lockMs, limiter: config.limiter, count });
-    // Its locks may have lapsed by then, or not, if it was only the store that got it late.
-    const putBack = (result: ClaimResult) =>
-      result._tag === 'Claimed'
-        ? Effect.forEach(
-            result.jobs,
-            ({ id }) =>
-              Effect.ignore(
-                backend.retry(queue, {
-                  id,
-                  token,
-                  delayMs: 0,
-                  reason: 'the answer to its claim came too late',
-                  isAttempt: false,
-                }),
-              ),
-            { concurrency: 'unbounded', discard: true },
-          )
-        : Effect.void;
-    return Effect.flatMap(callStore(token, claim, { onLate: putBack }), (answer) => {
+    // Their locks may have lapsed by then, or not, if it was only the store that got the claim late.
+    const putBack = (jobs: ReadonlyArray<JobRecord>) =>
+      Effect.forEach(
+        jobs,
+        ({ id }) =>
+          backend.retry(queue, {
+            id,
+            token,
+            delayMs: 0,
+            reason: 'the answer to its claim came too late',
+            isAttempt: false,
+          }),
+        { concurrency: 'unbounded', discard: true },
+      ).pipe(Effect.timeoutOption(STORE_GRACE_MS), Effect.ignore);
+    const onLate = (result: ClaimResult) => (result._tag === 'Claimed' ? putBack(result.jobs) : Effect.void);
+    return Effect.flatMap(callStore(token, claim, { onLate }), (answer) => {
       if (Option.isNone(answer)) {
         return Effect.succeedNone;
       }
@@ -62,19 +59,27 @@ export function sendClaim(
       // After a slow claim the locks may lapse very soon, or seem past when the claim only reached the store late. So
       // they are renewed before the jobs start.
       const locks = jobs.map(({ id }) => ({ id, token }));
-      return callStore(token, backend.extendLocks(queue, locks, config.lockMs)).pipe(
-        Effect.map(
+      // Without an answer, a job whose lock may have lapsed does not start: another worker may have it by now.
+      const withoutAnswer = Effect.suspend(() => {
+        if (monotonicMillis() < prompt.lapsesAt) {
+          return Effect.succeed(prompt);
+        }
+        return Effect.as(Effect.forkDetach(putBack(jobs)), { ...prompt, jobs: [] });
+      });
+      return callStore(token, backend.extendLocks(queue, locks, config.lockMs), { onLate: () => Effect.void }).pipe(
+        Effect.flatMap(
           Option.match({
-            onNone: () => prompt,
-            onSome: (lostIds): ClaimAnswer => ({
-              result,
-              jobs: jobs.filter(({ id }) => !lostIds.includes(id)),
-              lapsesAt: answeredAt + config.lockMs,
-            }),
+            onNone: () => withoutAnswer,
+            onSome: (lostIds) =>
+              Effect.succeed({
+                result,
+                jobs: jobs.filter(({ id }) => !lostIds.includes(id)),
+                lapsesAt: answeredAt + config.lockMs,
+              }),
           }),
         ),
         Effect.catchTag('QueueBackendError', (error) =>
-          Effect.as(Effect.logError('Failed to renew locks', error), prompt),
+          Effect.andThen(Effect.logError('Failed to renew locks', error), withoutAnswer),
         ),
         Effect.asSome,
       );
@@ -285,7 +290,7 @@ export function makeClaimer(
     return passWakeOn(backend, queue);
   });
 
-  return Effect.map(makeResilientWaiter(backend, queue), (waiter) => {
+  return Effect.map(makeResilientWaiter(backend, queue, noted), (waiter) => {
     const waitForWork = (timeoutMs: number) =>
       Effect.withFiber<void>((caller) =>
         Effect.callback((resume) => {
@@ -339,10 +344,9 @@ export function makeClaimer(
         Effect.sync(() => {
           isStopped = true;
           slots.line.delete(claimExtra);
-          noted.forget();
           // It may have been called for a slot that it no longer takes.
           slots.callNext();
-        }).pipe(Effect.andThen(until(() => extras === 0))),
+        }).pipe(Effect.andThen(until(() => extras === 0)), Effect.andThen(Effect.sync(noted.forget))),
       ),
     );
 

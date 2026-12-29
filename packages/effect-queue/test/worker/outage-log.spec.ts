@@ -22,7 +22,7 @@ const makeQueue = () => JobQueue.define({ name: uniqueQueueName('outage'), paylo
 function unreliable(backend: QueueBackendShape, isDown: (operation: string) => boolean): QueueBackendShape {
   const calls = Object.entries(backend).map(([operation, call]) => [
     operation,
-    operation === 'events'
+    operation === 'subscribe'
       ? call
       : (...args: ReadonlyArray<never>) =>
           Effect.suspend(() =>
@@ -103,6 +103,64 @@ describe('what a process logs of an outage', () => {
           Effect.provide(logging),
           Effect.provideService(References.MinimumLogLevel, 'Debug'),
         );
+      }),
+    );
+  });
+
+  it.live('is told again after a worker stopped with claims that failed only then', () => {
+    const { layer: logging, lines } = collect();
+    let claims = 0;
+    let isStopping = false;
+    let isDown = false;
+    return runTest(
+      MemoryBackend.layer,
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const queue = makeQueue();
+        const flaky: QueueBackendShape = {
+          ...unreliable(backend, () => isDown),
+          claim: (name, options) =>
+            Effect.suspend(() => {
+              const isExtra = ++claims === 4;
+              return isDown
+                ? Effect.fail(new QueueBackendError({ message: 'the store is down' }))
+                : isExtra
+                  ? Effect.andThen(
+                      eventually(
+                        Effect.sync(() => isStopping),
+                        (is) => is,
+                      ).pipe(Effect.orDie, Effect.andThen(Effect.sleep('100 millis'))),
+                      Effect.fail(new QueueBackendError({ message: 'too late' })),
+                    )
+                  : Effect.andThen(Effect.sleep('10 millis'), backend.claim(name, options));
+            }),
+        };
+        yield* Effect.gen(function* () {
+          yield* queue.dispatchMany(Array.from({ length: 100 }, (_, i) => ({ payload: String(i) })));
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              yield* JobWorker.make(queue, ({ payload }) => Effect.sleep(5 + (Number(payload) % 5) * 5), {
+                ...FAST,
+                concurrency: 4,
+              });
+              yield* eventually(
+                Effect.sync(() => claims),
+                (made) => made >= 6,
+              );
+              isStopping = true;
+            }),
+          );
+          lines.length = 0;
+          yield* JobWorker.make(queue, () => Effect.sleep('10 millis'), { ...FAST, blockTimeout: '50 millis' });
+          isDown = true;
+          yield* Effect.sleep('300 millis');
+          isDown = false;
+          yield* eventually(
+            Effect.sync(() => lines.map(({ message }) => message)),
+            (messages) => messages.includes('The store answers again'),
+          );
+          expect(lines.filter(({ level }) => level === 'Error')).toHaveLength(1);
+        }).pipe(Effect.scoped, Effect.provideService(QueueBackend, flaky), Effect.provide(logging));
       }),
     );
   });

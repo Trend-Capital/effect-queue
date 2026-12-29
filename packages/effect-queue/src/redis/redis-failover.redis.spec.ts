@@ -44,6 +44,36 @@ describe('RedisSentinel', () => {
     }).pipe(Effect.provide(layer('main')));
   });
 
+  it.effect('replaces a connection to a sentinel that has gone silent', () => {
+    const state = { primary: 1, opened: 0, isSilent: false };
+    const fake = fakeRedis({
+      's:1': () => (state.isSilent && state.opened === 1 ? 'never' : ['a', String(state.primary)]),
+      'a:1': () => (state.primary === 1 ? 'from 1' : new Error('READONLY You are talking to a replica')),
+      'a:2': () => 'from 2',
+    });
+    const layer = RedisSentinel.layer({
+      sentinels: ['s:1'],
+      name: 'main',
+      connect: fake.connect,
+      connectSentinel: (address) =>
+        Layer.unwrap(
+          Effect.sync(() => {
+            state.opened++;
+            return fake.connect(address);
+          }),
+        ),
+    });
+    return Effect.gen(function* () {
+      const redis = yield* Redis.Redis;
+      state.isSilent = true;
+      yield* TestClock.adjust('10 seconds');
+      state.primary = 2;
+      const write = yield* Effect.forkChild(redis.send('SET', 'x', '1'));
+      yield* TestClock.adjust('5 seconds');
+      expect(yield* Fiber.join(write)).toBe('from 2');
+    }).pipe(Effect.provide(layer));
+  });
+
   it.effect('fails to start if no sentinel knows the primary', () =>
     Effect.gen(function* () {
       const error = yield* Effect.flip(Effect.provide(Redis.Redis, makeSentinels().layer('other')));

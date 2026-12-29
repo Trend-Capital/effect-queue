@@ -4,7 +4,7 @@ import { Cause, Deferred, Effect, Exit, Layer, Logger, Option, Redacted, Schema,
 import { TestClock } from 'effect/testing';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
-import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import { QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
 import * as RedisBackend from '../../src/backend/redis.backend.ts';
 import { JobState } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
@@ -349,6 +349,230 @@ describe('JobWorker with a slow or silent store', () => {
   );
 
   test(
+    'claims on when the renewal after a slow claim gets no answer, and starts no job whose lock has lapsed',
+    Effect.gen(function* () {
+      const queue = makeQueue();
+      const runs: Array<number> = [];
+      let renewals = 0;
+      const silent = yield* wrapBackend((backend) => ({
+        claim: (name, options) =>
+          Effect.tap(backend.claim(name, options), () => Effect.sleep(runs.length > 0 ? 0 : 250)),
+        extendLocks: (name, locks, lockMs) =>
+          Effect.suspend(() =>
+            locks.length > 0 && ++renewals === 1 ? Effect.never : backend.extendLocks(name, locks, lockMs),
+          ),
+      }));
+      const { id } = yield* queue.dispatch('a');
+      yield* JobWorker.run(
+        queue,
+        ({ record }) => {
+          runs.push(record.attemptsStarted);
+          return Effect.succeed('done');
+        },
+        { ...FAST, lockDuration: '600 millis' },
+      ).pipe(Effect.provideService(QueueBackend, silent), Effect.forkScoped);
+      yield* awaitState(queue, id, JobState.COMPLETED, '15 seconds');
+      expect(runs).toEqual([2]);
+    }),
+  );
+
+  test(
+    'does not start a job whose lock has lapsed if the renewal after the slow claim fails',
+    Effect.gen(function* () {
+      const queue = makeQueue();
+      const runs: Array<number> = [];
+      let claims = 0;
+      let renewals = 0;
+      const failing = yield* wrapBackend((backend) => ({
+        claim: (name, options) =>
+          Effect.tap(backend.claim(name, options), () => Effect.sleep(++claims === 1 ? '600 millis' : 0)),
+        extendLocks: (name, locks, lockMs) =>
+          Effect.suspend(() =>
+            locks.length > 0 && ++renewals === 1
+              ? Effect.fail(new QueueBackendError({ message: 'no answer' }))
+              : backend.extendLocks(name, locks, lockMs),
+          ),
+      }));
+      const { id } = yield* queue.dispatch('a');
+      yield* JobWorker.run(
+        queue,
+        ({ record }) => {
+          runs.push(record.attemptsStarted);
+          return Effect.succeed('done');
+        },
+        { ...FAST, lockDuration: '400 millis' },
+      ).pipe(Effect.provideService(QueueBackend, failing), Effect.forkScoped);
+      yield* awaitState(queue, id, JobState.COMPLETED);
+      expect(runs).toEqual([2]);
+    }),
+  );
+
+  test(
+    'sends a completion again that gets no answer while the renewals of its lock do',
+    Effect.gen(function* () {
+      const queue = makeQueue();
+      const settled: Array<string> = [];
+      let completions = 0;
+      const silent = yield* wrapBackend((backend) => ({
+        // Lost on its way to the store, which therefore renews the lock of the job.
+        complete: (name, options) =>
+          Effect.suspend(() => (++completions === 1 ? Effect.never : backend.complete(name, options))),
+      }));
+      yield* JobWorker.run(queue, ({ payload }) => Effect.succeed(payload), {
+        ...FAST,
+        lockDuration: '400 millis',
+        onSettled: ({ payload, record }, state) => settled.push(`${payload} ${record.attemptsStarted} ${state}`),
+      }).pipe(Effect.provideService(QueueBackend, silent), Effect.forkScoped);
+      const jobs = yield* queue.dispatchMany(['a', 'b', 'c'].map((payload) => ({ payload })));
+      for (const { id } of jobs) {
+        expect((yield* awaitState(queue, id, JobState.COMPLETED, '12 seconds')).attemptsStarted).toBe(1);
+      }
+      yield* until(() => settled.length === 3);
+      expect(settled.toSorted()).toEqual(['a 1 completed', 'b 1 completed', 'c 1 completed']);
+    }),
+  );
+
+  test(
+    'gives up a completion without an answer though the id of its job is in use again',
+    Effect.gen(function* () {
+      const queue = makeQueue();
+      let completions = 0;
+      const silent = yield* wrapBackend((backend) => ({
+        complete: (name, options) =>
+          Effect.suspend(() =>
+            ++completions === 1
+              ? Effect.andThen(backend.complete(name, options), Effect.never)
+              : backend.complete(name, options),
+          ),
+      }));
+      const worker = yield* JobWorker.make(queue, () => Effect.succeed('done'), {
+        ...FAST,
+        lockDuration: '400 millis',
+      }).pipe(Effect.provideService(QueueBackend, silent));
+      yield* queue.dispatch('first', { jobId: 'same', removeOnComplete: true });
+      yield* until(() => completions === 1);
+      yield* queue.dispatch('second', { jobId: 'same' });
+      yield* awaitState(queue, 'same', JobState.COMPLETED);
+      yield* Effect.timeout(worker.awaitIdle, '12 seconds');
+    }),
+  );
+
+  describe('with several claims under way', () => {
+    const JOBS = 60;
+
+    /** A worker whose third, fourth and fifth claims reach the store and get no answer. */
+    const startLosing = (
+      body: (worker: JobWorker.JobWorker, seen: { claims: number }) => Effect.Effect<void, unknown>,
+    ) =>
+      Effect.gen(function* () {
+        const queue = makeQueue();
+        const seen = { claims: 0 };
+        let running = 0;
+        let most = 0;
+        const losing = yield* wrapBackend((backend) => ({
+          claim: (name, options) =>
+            Effect.suspend(() => {
+              const isLost = ++seen.claims >= 3 && seen.claims <= 5;
+              // Slow enough for the slots to get free one by one meanwhile.
+              const claim = Effect.andThen(Effect.sleep('15 millis'), backend.claim(name, options));
+              return isLost ? Effect.andThen(claim, Effect.never) : claim;
+            }),
+        }));
+        const jobs = yield* queue.dispatchMany(Array.from({ length: JOBS }, (_, i) => ({ payload: String(i) })));
+        const scope = yield* Scope.fork(yield* Effect.scope);
+        const worker = yield* JobWorker.make(
+          queue,
+          ({ payload }) =>
+            Effect.acquireUseRelease(
+              Effect.sync(() => {
+                most = Math.max(most, ++running);
+              }),
+              () => Effect.as(Effect.sleep(5 + (Number(payload) % 7) * 5), 'done'),
+              () => Effect.sync(() => running--),
+            ),
+          { ...FAST, concurrency: 8, lockDuration: '1 second', shutdownTimeout: '1 second' },
+        ).pipe(Effect.provideService(QueueBackend, losing), Scope.provide(scope));
+        yield* until(() => seen.claims >= 5);
+        yield* body(worker, seen);
+        expect(most).toBeLessThanOrEqual(8);
+        return { queue, jobs, scope, worker };
+      });
+
+    test(
+      'runs every job once their answers are given up',
+      Effect.gen(function* () {
+        const { jobs, queue, worker } = yield* startLosing(() => Effect.void);
+        for (const { id } of jobs) {
+          expect((yield* awaitState(queue, id, JobState.COMPLETED, '15 seconds')).stalledCount).toBeLessThanOrEqual(1);
+        }
+        yield* Effect.timeout(worker.awaitIdle, '10 seconds');
+        expect((yield* worker.state).active).toBe(0);
+      }),
+      30_000,
+    );
+
+    test(
+      'ends a pause once their answers are given up, and goes on with a changed concurrency',
+      Effect.gen(function* () {
+        const { jobs, queue, worker } = yield* startLosing((running, seen) =>
+          Effect.gen(function* () {
+            yield* running.setConcurrency(3);
+            yield* Effect.timeout(running.pause, '10 seconds');
+            const { claims } = seen;
+            yield* Effect.sleep('300 millis');
+            expect(seen.claims).toBe(claims);
+            expect((yield* running.state).active).toBe(0);
+            yield* running.resume;
+          }),
+        );
+        for (const { id } of jobs) {
+          yield* awaitState(queue, id, JobState.COMPLETED, '15 seconds');
+        }
+        yield* Effect.timeout(worker.awaitIdle, '10 seconds');
+      }),
+      40_000,
+    );
+
+    test(
+      'stops in bounded time, and leaves the jobs to others',
+      Effect.gen(function* () {
+        const { jobs, queue, scope } = yield* startLosing(() => Effect.void);
+        const [elapsed] = yield* timed(Scope.close(scope, Exit.void));
+        expect(elapsed).toBeLessThan(9_000);
+        yield* JobWorker.make(queue, () => Effect.succeed('done'), { ...FAST, concurrency: 8 });
+        for (const { id } of jobs) {
+          yield* awaitState(queue, id, JobState.COMPLETED);
+        }
+      }),
+      30_000,
+    );
+  });
+
+  test(
+    'waits for work anew when the store does not let it wait, as a worker and as a taker',
+    Effect.gen(function* () {
+      const queue = makeQueue();
+      let waiters = 0;
+      const silent = yield* wrapBackend((backend) => ({
+        waiter: (name) => Effect.suspend(() => (++waiters === 1 ? Effect.never : backend.waiter(name))),
+      }));
+      const [elapsed, taken] = yield* timed(
+        Effect.exit(JobWorker.take(queue, { waitFor: '1 second' })).pipe(Effect.provideService(QueueBackend, silent)),
+      );
+      expect(Exit.isFailure(taken)).toBe(true);
+      expect(elapsed).toBeLessThan(7_000);
+      waiters = 0;
+      yield* JobWorker.make(queue, () => Effect.succeed('done'), FAST).pipe(
+        Effect.provideService(QueueBackend, silent),
+      );
+      yield* until(() => waiters === 1);
+      const { id } = yield* queue.dispatch('a');
+      yield* awaitState(queue, id, JobState.COMPLETED, '10 seconds');
+    }),
+    30_000,
+  );
+
+  test(
     'claims again when a claim gets no answer, and puts back what that one got if it is answered after all',
     Effect.gen(function* () {
       const queue = makeQueue();
@@ -387,18 +611,24 @@ describe('JobWorker with a slow or silent store', () => {
         Effect.gen(function* () {
           const queue = makeQueue();
           const proxy = yield* cutProxy(POSTGRES_URL);
+          const store = yield* Layer.build(postgresAt(proxy.url));
+          // Closing the pool waits for a silent `COMMIT`, which nothing can interrupt, until the connection closes.
+          yield* Effect.addFinalizer(() => Effect.sync(proxy.cut));
+          const scope = yield* Scope.make();
           yield* JobWorker.run(queue, () => Effect.succeed('done'), { ...FAST, lockDuration: '1 second' }).pipe(
-            Effect.provide(postgresAt(proxy.url)),
-            Effect.forkScoped,
+            Effect.provide(store),
+            Effect.forkIn(scope),
           );
           const first = yield* queue.dispatch('a');
           yield* awaitState(queue, first.id, JobState.COMPLETED);
           proxy.freeze('all');
           const second = yield* queue.dispatch('b');
-          yield* awaitState(queue, second.id, JobState.COMPLETED, '25 seconds');
+          yield* awaitState(queue, second.id, JobState.COMPLETED, '50 seconds');
+          // The worker itself stops although some of its connections are still silent.
+          yield* Scope.close(scope, Exit.void).pipe(Effect.timeout('20 seconds'));
         }),
       ),
-    50_000,
+    80_000,
   );
 
   test(

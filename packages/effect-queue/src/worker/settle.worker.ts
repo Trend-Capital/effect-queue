@@ -17,6 +17,7 @@ import { toNewChildren } from '../link/stand-in.util.ts';
 import { InvalidJobOptionsError } from '../queue/invalid-job-options.error.ts';
 import type { JobQueue } from '../queue/job-queue.definition.ts';
 import { MAX_RATE_LIMIT_MS } from '../queue/limits.queue.ts';
+import { SilentStoreError } from './internal.worker.ts';
 import type { InFlight, WorkerInternals } from './internal.worker.ts';
 import type { SettledJobContext, JobNaming, JobWorkerOptions } from './job-worker.type.ts';
 
@@ -352,7 +353,14 @@ export function makeSettlement<
       const attempts = job.isAnswerMissing ? tryAgain() : Effect.catchTag(attempt, 'QueueBackendError', tryAgain);
       // The last lines of its log first, while its lock is still held.
       const call = job.log === undefined || job.log.isStored() ? attempts : Effect.andThen(job.log.flush, attempts);
-      return Effect.flatMap(callStore(job, call, onSent === undefined ? {} : { onSent }), (answer) => {
+      // Its lock may be renewed over other connections for as long as this one is silent.
+      const onLate = () => Effect.void;
+      const sent = Effect.catchIf(
+        callStore(job, call, { onSent, onLate }),
+        (error) => error instanceof SilentStoreError && !job.isLockLost,
+        () => callStore(job, Effect.suspend(tryAgain), { onLate }),
+      );
+      return Effect.flatMap(sent, (answer) => {
         if (Option.isSome(answer)) {
           const state = answer.value;
           if (state !== undefined) {

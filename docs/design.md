@@ -695,6 +695,8 @@ do cannot wait for each other.
   and the worker stops waiting for it: a settlement when its lock lapses, and in a shutdown either of them after 5
   seconds. What the store did with it is then unknown, and the stalled sweep recovers the job if need be. A renewal
   without an answer does not delay the next one, and an idle wait that the store does not end gets a new connection.
+  A settlement is sent a second time if there is no answer after `lockDuration` although its lock is still renewed, over other
+  connections. A job does not start if its claim was so slow that its lock may have lapsed and the renewal has no answer.
   A worker that runs on gives a claim up after `lockDuration` (at least 5 seconds) and sends another. Whatever the lost one
   claimed has lapsed by then, so it takes nothing from anybody. If its answer comes after all, the jobs go back in line.
   After twice that time the call is interrupted, for clients that then replace the connection: `PgClient` does, the Redis
@@ -1107,7 +1109,7 @@ do cannot wait for each other.
   cannot be compared then. So it asks that no call fails, a deadlock above all, and that jobs, flows, lanes and counts agree in
   the end.
 - **Chaos runs look at what no single test sets up.** `test/chaos` starts processes on Bun and Node that dispatch, work, take
-  leases, run flows with dynamic children, schedules and sandboxes, cancel, retry and wait for results on the same queues, all at once.
+  leases, run flows with dynamic children, lanes, limits, schedules and sandboxes, cancel, retry and wait for results on the same queues, all at once.
   Meanwhile they are killed, stopped for longer than their locks last, asked to stop, cut off from the store or left with
   silent connections, and their clocks are off by up to an hour. Each writes a journal of what it is about to do and what came of
   it. The check goes by the journals, the events and the store: each job ended once, no two runs of one settled, no limit was

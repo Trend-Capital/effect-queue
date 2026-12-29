@@ -4,6 +4,7 @@ import { reporterQueue } from '../backend/link.util.ts';
 import type { ClaimResult, QueueBackendShape } from '../backend/queue-backend.service.ts';
 import { QueueBackendError } from '../backend/queue-backend.service.ts';
 import { generateJobId } from '../job/job-id.util.ts';
+import { storeCaller } from '../outage.util.ts';
 import { abandonable } from '../worker/internal.worker.ts';
 import { makeResilientWaiter, passWakeOn } from '../worker/waiter.worker.ts';
 
@@ -143,7 +144,9 @@ export function handleBatches(
   handleBatch: Effect.Effect<number | typeof END, QueueBackendError>,
 ): Effect.Effect<void, never, Scope.Scope> {
   return Effect.gen(function* () {
-    const waiter = yield* makeResilientWaiter(store.backend, queue);
+    const caller = storeCaller(store.backend, { isSteady: true });
+    yield* Effect.addFinalizer(() => Effect.sync(caller.forget));
+    const waiter = yield* makeResilientWaiter(store.backend, queue, caller);
     let failures = 0;
     const turn = Effect.gen(function* () {
       const waitMs = yield* Effect.uninterruptible(handleBatch);

@@ -156,6 +156,9 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - On Postgres, `events()` could deliver the events of a job in the wrong order, such as `active` before `added`.
 - A claim that never got an answer, on a connection that had gone silent without closing, held its worker up for good. The
   worker now claims again after `lockDuration`, and puts back what the lost claim got if its answer comes after all.
+- So did a worker that began to wait for work on such a connection, one whose renewal after a slow claim got no answer, and a
+  completion without an answer while the renewals of its lock had one.
+- A job could start although its lock had lapsed while the answer to its claim was on the way.
 - `RedisEndpoint`, `RedisSentinel` and `RedisCluster` replace a connection that has gone silent.
 - A parent that a child had failed could never be retried once that child was removed. `retryJob` retries it then.
 - On Postgres, idle workers held one pooled connection each. As many of them as the pool has connections, ten by default, and
@@ -201,5 +204,5 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - Reading or changing a job by an id that Postgres cannot store, one with a NUL character, failed. It finds nothing, as elsewhere.
 - A delay or a lock of more milliseconds than Postgres or Redis can count made the call fail.
 - A job type that was defined inside `JobQueue.group({ jobs: [...] })` lost the types of its result and errors: they were `unknown`.
-- On Redis, a worker that found no free connection in the pool waited for one without a word, and never ran a job. It now logs a
+- On Redis, an event stream or a relay that found no free connection in the pool waited for one without a word. It now logs a
   warning after five seconds that says to raise `maxConnections`.

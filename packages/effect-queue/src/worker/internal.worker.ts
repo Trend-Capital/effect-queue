@@ -81,6 +81,9 @@ export function toInFlight(record: JobRecord, token: string, lapsesAt: number): 
   };
 }
 
+/** The store never answered a call, and the wait for it was ended to try again. It may still be answered. */
+export class SilentStoreError extends QueueBackendError {}
+
 /** A call to the store that is not interrupted, only given up. */
 type StoreCall = {
   readonly startedAt: number;
@@ -147,7 +150,10 @@ export function makeWorkerInternals(
   function callStore<A, E>(
     key: string | InFlight,
     call: Effect.Effect<A, E>,
-    { onLate, onSent }: { readonly onSent?: () => void; readonly onLate?: (answer: A) => Effect.Effect<void> } = {},
+    {
+      onLate,
+      onSent,
+    }: { readonly onSent?: (() => void) | undefined; readonly onLate?: (answer: A) => Effect.Effect<void> } = {},
   ): Effect.Effect<Option.Option<A>, E | QueueBackendError> {
     return Effect.withFiber((caller) =>
       Effect.callback<Option.Option<A>, E | QueueBackendError>((resume) => {
@@ -168,7 +174,7 @@ export function makeWorkerInternals(
                   isLate = true;
                   storeCalls.delete(key);
                   lateCalls.add(storeCall);
-                  resume(Effect.fail(new QueueBackendError({ message: 'The store did not answer in time' })));
+                  resume(Effect.fail(new SilentStoreError({ message: 'The store did not answer in time' })));
                 },
           interrupt: () => fiber.interruptUnsafe(),
         };

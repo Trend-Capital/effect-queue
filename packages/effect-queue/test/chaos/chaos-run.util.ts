@@ -16,7 +16,15 @@ import { cutProxy } from '../support/cut-proxy.util.ts';
 import { silentProxy } from '../support/silent-proxy.util.ts';
 import { checkRun } from './chaos-check.util.ts';
 import type { ChaosReport } from './chaos-check.util.ts';
-import { chaosQueues, LIMITED_CONCURRENCY, LIMITED_RATE, seeded } from './chaos.fixture.ts';
+import {
+  chaosQueues,
+  FIRST_LANE_LIMITS,
+  LANE_CONCURRENCY,
+  LANES,
+  LIMITED_CONCURRENCY,
+  LIMITED_RATE,
+  seeded,
+} from './chaos.fixture.ts';
 import type { ChaosConfig, ChaosStore } from './chaos.fixture.ts';
 
 export type ChaosRuntime = 'bun' | 'node';
@@ -44,6 +52,9 @@ const DRAIN = '60 seconds';
 
 /** What `RedisEndpoint` takes at most to notice that its connection is dead, and some time to connect. */
 const ENDPOINT_NOTICES_MS = 45_000;
+
+/** After how long the operating system gives up the silent connections of a process that is to stop. In life it is minutes. */
+const SILENCE = '10 seconds';
 
 /** The first `node` that is one: `bun run --bun` puts Bun itself before it, by that name. */
 const NODE = (process.env['PATH'] ?? '')
@@ -90,6 +101,8 @@ export function runChaos(options: ChaosOptions): Effect.Effect<ChaosReport, unkn
 
   return Effect.gen(function* () {
     yield* queues.limited.setLimits({ concurrency: LIMITED_CONCURRENCY, rate: LIMITED_RATE });
+    yield* queues.lane.setLimits({ perLane: { concurrency: LANE_CONCURRENCY } });
+    yield* queues.lane.setLimits(FIRST_LANE_LIMITS, { lane: LANES[0] });
     const payload = { kind: 'work', millis: 10, times: 1, children: [] } as const;
     yield* JobScheduler.upsert(queues.tick, { id: 'half', every: 500, payload: { ...payload, label: 'half' } });
     yield* JobScheduler.upsert(queues.tick, {
@@ -189,6 +202,12 @@ export function runChaos(options: ChaosOptions): Effect.Effect<ChaosReport, unkn
       Effect.gen(function* () {
         const asked = Date.now();
         target.signal('SIGTERM');
+        // `PgClient` waits for a COMMIT for as long as the connection is there, also on one that has gone silent.
+        const giveUp = Effect.sync(() => {
+          target.proxy.cut();
+          target.proxy.restore();
+        });
+        yield* Effect.forkScoped(Effect.delay(giveUp, SILENCE));
         const how = yield* Effect.timeoutOrElse(target.exited, {
           duration: '25 seconds',
           orElse: () => Effect.succeed('did not stop'),
@@ -306,6 +325,7 @@ export function runChaos(options: ChaosOptions): Effect.Effect<ChaosReport, unkn
     say('no more faults');
     const extra = yield* start(true);
     yield* Effect.forEach(Object.values(queues), (queue) => queue.resume(), { discard: true });
+    yield* Effect.forEach(LANES, (lane) => queues.lane.resume({ lane }), { discard: true });
     // The schedules go on for as long as there is a worker, so what they add last is not waited for.
     yield* JobScheduler.remove(queues.tick, 'half');
     yield* JobScheduler.remove(queues.tick, 'cron');

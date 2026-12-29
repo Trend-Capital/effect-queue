@@ -1,8 +1,24 @@
 import { Effect, Exit, Scope } from 'effect';
 import { QueueBackendError } from '../backend/queue-backend.service.ts';
 import type { QueueBackendShape, Waiter } from '../backend/queue-backend.service.ts';
-import { storeCaller } from '../outage.util.ts';
+import type { StoreCaller } from '../outage.util.ts';
 import { abandonable, BACKEND_RETRY_DELAY, STORE_GRACE_MS } from './internal.worker.ts';
+
+/** Makes a waiter that lives in `scope`, which is closed if that fails or the store does not answer. */
+export function openWaiter(
+  backend: QueueBackendShape,
+  queue: string,
+  scope: Scope.Closeable,
+): Effect.Effect<Waiter, QueueBackendError> {
+  return abandonable(Scope.provide(backend.waiter(queue), scope)).pipe(
+    Effect.timeoutOrElse({
+      duration: STORE_GRACE_MS,
+      orElse: () => Effect.fail(new QueueBackendError({ message: 'The store did not let the worker wait in time' })),
+    }),
+    // Not waited for, as it may take until the connection is given up.
+    Effect.onError(() => Effect.forkDetach(Scope.close(scope, Exit.void))),
+  );
+}
 
 /** Waits for work with a waiter of the store, and fails if the store does not end the wait in time. */
 export function awaitWork(waiter: Waiter, timeoutMs: number): Effect.Effect<void, QueueBackendError> {
@@ -27,16 +43,18 @@ export type ResilientWaiter = {
   readonly release: Effect.Effect<void>;
 };
 
-/** A waiter that reconnects: a dropped blocking connection is replaced instead of stopping the worker. */
+/**
+ * A waiter that reconnects: a dropped blocking connection is replaced instead of stopping the worker. `caller` is that of
+ * the loop it belongs to, which may not wait again for a long time after a wait has failed.
+ */
 export function makeResilientWaiter(
   backend: QueueBackendShape,
   queue: string,
+  caller: StoreCaller,
 ): Effect.Effect<ResilientWaiter, never, Scope.Scope> {
   return Effect.gen(function* () {
     // Its own scope closes at its place among the worker's finalizers, and not before the wait is over.
     const parent = yield* Scope.fork(yield* Effect.scope);
-    const caller = storeCaller(backend, { isSteady: true });
-    yield* Effect.addFinalizer(() => Effect.sync(caller.forget));
     let current: { readonly waiter: Waiter; readonly scope: Scope.Closeable } | undefined;
 
     const acquire = Effect.gen(function* () {
@@ -44,10 +62,7 @@ export function makeResilientWaiter(
         return current.waiter;
       }
       const scope = yield* Scope.fork(parent);
-      const waiter = yield* backend.waiter(queue).pipe(
-        Scope.provide(scope),
-        Effect.onError(() => Scope.close(scope, Exit.void)),
-      );
+      const waiter = yield* openWaiter(backend, queue, scope);
       current = { waiter, scope };
       return waiter;
     });

@@ -5,7 +5,7 @@
 import { BunRedis } from '@effect/platform-bun';
 import { NodeRedis, NodeRuntime, NodeWorker } from '@effect/platform-node';
 import { PgClient } from '@effect/sql-pg';
-import { Effect, Exit, Layer, Option, Redacted, Schedule } from 'effect';
+import { Effect, Exit, Layer, Option, Redacted, Schedule, Semaphore } from 'effect';
 import type { Redis } from 'effect/persistence';
 import ChildProcess from 'node:child_process';
 import WorkerThreads from 'node:worker_threads';
@@ -18,7 +18,7 @@ import * as RedisEndpoint from '../../src/redis/redis-endpoint.service.ts';
 import * as Sandbox from '../../src/sandbox/job.sandbox.ts';
 import * as JobScheduler from '../../src/scheduler/job.scheduler.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
-import { chaosQueues, handleTask, LIMITED_CONCURRENCY, makeJournal, realNow, seeded } from './chaos.fixture.ts';
+import { chaosQueues, handleTask, LANES, LIMITED_CONCURRENCY, makeJournal, realNow, seeded } from './chaos.fixture.ts';
 import type { ChaosConfig, ChaosQueueName, ChaosTask } from './chaos.fixture.ts';
 
 const config = JSON.parse(process.env['CHAOS'] ?? '') as ChaosConfig;
@@ -78,8 +78,24 @@ function dispatching<E, R>(name: ChaosQueueName, id: string, dispatch: Effect.Ef
 }
 
 const produce = Effect.suspend(() => {
-  const id = newId();
-  const name = oneOf(['task', 'task', 'task', 'task', 'task', 'limited', 'box', 'lease', 'parent', 'parent'] as const);
+  const name = oneOf([
+    'task',
+    'task',
+    'task',
+    'task',
+    'task',
+    'lane',
+    'lane',
+    'lane',
+    'limited',
+    'box',
+    'lease',
+    'parent',
+    'parent',
+  ] as const);
+  // Half of the jobs are for one lane, which is what lanes are for.
+  const lane = name === 'lane' ? (random() < 0.5 ? LANES[1] : oneOf(LANES)) : undefined;
+  const id = lane === undefined ? newId() : `${newId()}-${lane}`;
   if (name !== 'parent') {
     const kind =
       name === 'box' || name === 'limited' ? oneOf(['work', 'work', 'work', 'flaky', 'fatal'] as const) : newKind();
@@ -88,6 +104,7 @@ const produce = Effect.suspend(() => {
       id,
       queues[name].dispatch(newTask(kind, id), {
         jobId: id,
+        ...(lane === undefined ? {} : { lane }),
         ...(kind === 'hang' ? { attempts: 1 } : {}),
         ...(random() < 0.2 ? { delay: between(1, 1_500) } : {}),
         ...(random() < 0.2 ? { priority: between(1, 5) } : {}),
@@ -132,6 +149,7 @@ const control = Effect.suspend(() => {
     'delay',
     'remove',
     'pause',
+    'pause-lane',
   ] as const);
   journal({ type: 'control', number, what, queue: queue.name, id });
   const actions = {
@@ -141,6 +159,14 @@ const control = Effect.suspend(() => {
     promote: () => queue.promote(id),
     delay: () => queue.changeDelay(id, between(0, 500)),
     remove: () => queue.remove(id),
+    'pause-lane': () => {
+      const lane = { lane: oneOf(LANES) };
+      return Effect.andThen(queues.lane.pause(lane), Effect.sleep(between(50, 600))).pipe(
+        Effect.ensuring(Effect.ignore(Effect.retry(queues.lane.resume(lane), Schedule.spaced('500 millis')))),
+        Effect.as('paused'),
+        Effect.catchTag('InvalidLimitsError', Effect.die),
+      );
+    },
     pause: () =>
       Effect.andThen(queue.pause(), Effect.sleep(between(50, 300))).pipe(
         Effect.ensuring(Effect.ignore(Effect.retry(queue.resume(), Schedule.spaced('500 millis')))),
@@ -219,16 +245,72 @@ const settled =
     journal({ type: 'settled', queue, id, run: record.attemptsStarted, state });
   };
 
-const workerOf = (name: ChaosQueueName) =>
-  JobWorker.layer(queues[name], handle, {
-    ...options,
-    concurrency: name === 'limited' ? LIMITED_CONCURRENCY : config.isDraining ? 20 : between(1, 6),
-    onSettled: settled(queues[name].name),
+/** Some workers share one, as those of a program with many small queues do. */
+const shared = JobWorker.sharedConcurrency(config.isDraining ? 20 : between(2, 8));
+const SHARING = ['child', 'tick', 'call'] as const satisfies ReadonlyArray<ChaosQueueName>;
+
+const slotsOf = (names: ReadonlyArray<ChaosQueueName>, concurrency: number) =>
+  Effect.sync(() => {
+    journal({ type: 'slots', queues: names.map((name) => queues[name].name), concurrency });
   });
+
+type ChaosWorker = Effect.Success<ReturnType<typeof JobWorker.make>>;
+/** The workers that run, each with the turn that one who pauses it takes. */
+const running = new Map<ChaosQueueName, { readonly worker: ChaosWorker; readonly turn: Semaphore.Semaphore }>();
+
+/** A worker that is paused and given another concurrency now and then. */
+const workerOf = (name: ChaosQueueName) => {
+  const isSharing = SHARING.some((other) => other === name);
+  const group = isSharing ? SHARING : [name];
+  return Layer.effectDiscard(
+    Effect.gen(function* () {
+      const initial = name === 'limited' ? LIMITED_CONCURRENCY : config.isDraining ? 20 : between(1, 12);
+      yield* slotsOf(group, isSharing ? shared.slots.concurrency() : initial);
+      const worker = yield* JobWorker.make(queues[name], handle, {
+        ...options,
+        concurrency: isSharing ? shared : initial,
+        onSettled: settled(queues[name].name),
+      });
+      const turn = yield* Semaphore.make(1);
+      running.set(name, { worker, turn });
+      if (config.isDraining) {
+        return;
+      }
+      const queue = queues[name].name;
+      const change = Effect.gen(function* () {
+        yield* Effect.sleep(between(300, 3_000));
+        if ((!isSharing || name === SHARING[0]) && random() < 0.5) {
+          const concurrency = between(1, 12);
+          // For the check a job may use whichever is higher until the change is over.
+          yield* slotsOf(group, 12);
+          yield* worker.setConcurrency(concurrency);
+          // Jobs over a lower one run to their end, those of a claim that is under way included. A pause waits for it.
+          for (const other of group.flatMap((member) => running.get(member) ?? [])) {
+            yield* other.worker.pause.pipe(Effect.andThen(other.worker.resume), other.turn.withPermits(1));
+          }
+          yield* Effect.sleep('2 seconds');
+          yield* slotsOf(group, concurrency);
+        } else {
+          yield* Effect.gen(function* () {
+            yield* worker.pause;
+            // The jobs of the last claim begin in this turn of the event loop.
+            yield* Effect.sleep(20);
+            yield* Effect.sync(() => journal({ type: 'paused', queue }));
+            yield* Effect.sleep(between(0, 800));
+            yield* Effect.sync(() => journal({ type: 'resumed', queue }));
+            yield* worker.resume;
+          }).pipe(turn.withPermits(1));
+        }
+      });
+      yield* Effect.forkScoped(Effect.forever(change));
+    }),
+  );
+};
 
 const workers = Layer.mergeAll(
   workerOf('task'),
   workerOf('limited'),
+  workerOf('lane'),
   workerOf('parent'),
   workerOf('child'),
   workerOf('tick'),

@@ -20,7 +20,7 @@ import { makeOpenJob } from './process.worker.ts';
 import { logUnsettled, makeSettlement } from './settle.worker.ts';
 import type { Settlement } from './settle.worker.ts';
 import { sweepStalled } from './stalled.worker.ts';
-import { awaitWork, passWakeOn } from './waiter.worker.ts';
+import { awaitWork, openWaiter, passWakeOn } from './waiter.worker.ts';
 import { millisOption, resolveOptions, WorkerTuning } from './worker-options.util.ts';
 
 export type TakeOptions<Payload = unknown> = Pick<
@@ -228,7 +228,7 @@ function makeSingleClaimer(
 
     const listen = (millis: number) =>
       Effect.gen(function* () {
-        waiter ??= yield* Scope.provide(backend.waiter(queue), waiting);
+        waiter ??= yield* openWaiter(backend, queue, waiting);
         yield* awaitWork(waiter, Math.ceil(millis));
       });
 

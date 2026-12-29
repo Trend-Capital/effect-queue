@@ -4,6 +4,7 @@ import { Redis } from 'effect/persistence';
 import type { QueueEvent, QueueEventType } from '../job/job.type.ts';
 import { JobState } from '../job/job.type.ts';
 import { IsRedisCluster } from '../redis/cluster-mode.service.ts';
+import { reserveConnection } from '../redis/reserve.util.ts';
 import { splitBatch, stalledReason, whole } from './backend.util.ts';
 import type { AttemptNote } from './contract/history.type.ts';
 import type { ResultOperations } from './contract/results.type.ts';
@@ -242,7 +243,7 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
       }),
 
     waiter: (queue) =>
-      Effect.map(run(redis.reserve, 'reserve a connection'), (connection) => ({
+      Effect.map(run(reserveConnection(redis), 'reserve a connection'), (connection) => ({
         await: (timeoutMs) =>
           run(
             connection.send('BLPOP', `${prefixOf(queue)}marker`, (Math.max(timeoutMs, 10) / 1000).toFixed(3)),
@@ -546,7 +547,7 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
           }
           return Effect.gen(function* () {
             const scope = yield* Scope.fork(parent);
-            const connection = yield* run(redis.reserve, 'reserve a connection').pipe(
+            const connection = yield* run(reserveConnection(redis), 'reserve a connection').pipe(
               Scope.provide(scope),
               Effect.onError(() => Scope.close(scope, Exit.void)),
             );

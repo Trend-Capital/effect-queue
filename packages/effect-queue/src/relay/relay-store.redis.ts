@@ -1,5 +1,6 @@
 import { Clock, Effect, Layer } from 'effect';
 import { Redis } from 'effect/persistence';
+import { reserveConnection } from '../redis/reserve.util.ts';
 import { logFailedBeat, makeSessions, timeoutAtOnce } from './relay-session.util.ts';
 import { RelayError, RelayStore } from './relay-store.service.ts';
 import type {
@@ -123,7 +124,7 @@ function makeRedisStore(redis: Redis.Redis['Service'], rootPrefix: string): Rela
           retained.clear();
           onEvent({ _tag: 'Lost' });
         }
-        const connection = yield* run(redis.reserve, 'reserve a connection');
+        const connection = yield* run(reserveConnection(redis), 'reserve a connection');
         const inbox = `${prefix}inbox:${node}`;
         while (true) {
           readingSince = yield* Clock.currentTimeMillis;

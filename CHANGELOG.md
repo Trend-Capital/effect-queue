@@ -181,3 +181,6 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   now and then.
 - Reading or changing a job by an id that Postgres cannot store, one with a NUL character, failed. It finds nothing, as elsewhere.
 - A delay or a lock of more milliseconds than Postgres or Redis can count made the call fail.
+- A job type that was defined inside `JobQueue.group({ jobs: [...] })` lost the types of its result and errors: they were `unknown`.
+- On Redis, a worker that found no free connection in the pool waited for one without a word, and never ran a job. It now logs a
+  warning after five seconds that says to raise `maxConnections`.

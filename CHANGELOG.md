@@ -1,1 +1,52 @@
 # Changelog
+
+What changes for those who use `effect-queue` and `@effect-queue/nestjs`. Both have the same version. How versions are
+numbered and how a release is made is in [`docs/release.md`](docs/release.md).
+
+## Unreleased
+
+Nothing has been published yet. This lists what changed since commit `7e11945`, for those who run that.
+
+### Before you upgrade
+
+- Jobs in Redis and Postgres stay as they are and are read as before. A Postgres database gets its new tables and columns on
+  the next start.
+- Upgrade every process of a queue before you use what its older ones do not know: `cancel`, `setLimits` and `rateLimit`, an
+  `index`, `at` and `order: 'lifo'`. The README says for each what goes wrong otherwise. Without them, what is stored
+  is what the older version reads and writes. Old and new processes side by side have not been tested.
+
+### Breaking
+
+- `retryJob` answers with a word (`'retried'`, `'unfinished'`, `'failed-by-child'`, `'not-found'`) and no longer with a
+  boolean. `if (yield* queue.retryJob(id))` is now always true.
+- `retryJob` also takes completed and cancelled jobs, which it used to leave alone.
+- There is a new job state and event, `cancelled`. `getCounts` includes it, and a `switch` over all states needs a case for it.
+- An implementation of `QueueBackend` of your own has more operations to provide.
+
+### Added
+
+- **Cancel jobs**, also while they run: `cancel`, `cancelByDeduplication`, and `children: true` for a whole flow. The request
+  is stored with the job, so it holds even if the worker crashes. `removeOnCancel` says how long they are kept.
+- **Limits for a queue**, over all its workers and changeable while they run: `setLimits({ concurrency, rate })`. `rateLimit`
+  stops a queue for a time, and so does a handler that fails with `RateLimitedError`.
+- **Change jobs that are stored**: `promote`, `changeDelay`, `changePriority`, `updatePayload`. In bulk: `promoteAll`,
+  `retryJobs`, `removeMany`, `drain`, `clean`, `trimEvents`. `remove(id, { children: true })` removes a flow.
+- **Dispatch options**: `at` for a date, `order: 'lifo'`, `timeout` for each attempt, `metadata`, and a `debounce` that keeps the
+  first payload.
+- **Search** jobs by state, name, creation time and indexed metadata, with stable pages. `getCountsByPriority`, and `order` for
+  `getJobs`.
+- **Typed errors**: an `error` schema on a queue or a job type stores what a handler failed with and gives it back decoded.
+  `retryable` decides which of them are worth another attempt.
+- **`idempotencyKey`** on the definition: the same payload is the same job. **`maxPayloadBytes`** refuses payloads over a size.
+- **A handle on a running worker**: `JobWorker.make` returns one to `pause`, `resume`, `setConcurrency`, `cancel`, `awaitIdle`
+  and see its jobs. `JobWorker.sharedConcurrency` is one limit for several workers of a process.
+- **Jobs by hand**: `JobWorker.take` gives one job as a lease, for a loop of your own.
+- **Worker options** `name`, `startPaused`, `maxAttemptsStarted`, `removeOnComplete` and `removeOnFail`.
+- **NestJS**: `@InjectWorker` for the worker's handle, and `queue.take` for jobs by hand.
+- **Compiled packages**: ESM JavaScript with declarations and source maps, for Node 22.19 and later and for Bun.
+
+### Changed
+
+- Importing `effect-queue` no longer loads Effect's HTTP modules: 47 modules fewer to load at every start.
+- An idle worker no longer asks the store once a second about jobs that it does not have.
+- A worker that stops for good, for example because its options are invalid, says so once in the log.

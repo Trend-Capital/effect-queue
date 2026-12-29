@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import './build.ts';
-import { publishedManifest, publishedReadme, readPackages, ROOT } from './package.util.ts';
+import { publishedManifest, publishedDocument, readPackages, ROOT } from './package.util.ts';
 
 const OUT = path.join(ROOT, 'out');
 const packages = await readPackages();
@@ -22,9 +22,14 @@ for (const { dir, manifest } of packages) {
       filter: (file) => !file.endsWith('.spec.ts'),
     });
     await fs.copyFile(path.join(ROOT, 'LICENSE'), path.join(stage, 'LICENSE'));
-    await fs.copyFile(path.join(ROOT, 'CHANGELOG.md'), path.join(stage, 'CHANGELOG.md'));
-    const readme = await fs.readFile(path.join(dir, 'README.md'), 'utf8');
-    await fs.writeFile(path.join(stage, 'README.md'), publishedReadme(readme, manifest));
+    for (const file of [path.join(dir, 'README.md'), path.join(ROOT, 'CHANGELOG.md')]) {
+      const text = publishedDocument(
+        await fs.readFile(file, 'utf8'),
+        manifest,
+        path.relative(ROOT, path.dirname(file)),
+      );
+      await fs.writeFile(path.join(stage, path.basename(file)), text);
+    }
     const published = publishedManifest(manifest, versions);
     await fs.writeFile(path.join(stage, 'package.json'), `${JSON.stringify(published, null, 2)}\n`);
     await $`bun pm pack --quiet --ignore-scripts --destination ${OUT}`.cwd(stage).quiet();

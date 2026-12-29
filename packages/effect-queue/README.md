@@ -14,8 +14,14 @@ The library itself only imports `effect`. You pick the platform packages (`@effe
 `@effect/platform-node`).
 
 ```sh
-bun add effect-queue effect @effect/platform-bun
+bun add effect-queue effect @effect/platform-bun          # Redis on Bun
+npm install effect-queue effect @effect/platform-node redis # Redis on Node
+npm install effect-queue effect @effect/sql-pg            # Postgres on either; 4.2.2 or later
 ```
+
+It runs on Node 22.19 and later and on Bun (tested on 1.3 and 1.5), with `effect` 4.2 or later in version 4. The packages are ES modules with
+type declarations, for TypeScript 5.8 or later with `moduleResolution` `bundler` or `nodenext`. A CommonJS app can
+`require` them on these versions of Node.
 
 ### Entry points
 
@@ -1078,22 +1084,7 @@ yield* sql.withTransaction(
   (`test/backend/backend.conformance.ts`, and the `cancel`, `control`, `limits` and `search` specs next to it) are the
   contract it has to meet.
 
-## Development
+## More
 
-```sh
-bun install
-bun run services:up   # Redis 7 on localhost:56390 and Postgres 17 on localhost:56391 for the e2e tests
-bun run test       # Vitest on Bun, about 6 minutes: unit, backend conformance (memory, BunRedis, NodeRedis, Postgres),
-                   # worker, scheduler, sandbox (one file at a time), workflow (files in parallel), and Effect's
-                   # own engine tests
-bun run --bun vitest run --project workflow   # only the workflow tests
-bun run test:upstream           # only Effect's engine tests, on this engine
-bun run test:upstream:baseline  # the same tests on Effect's in-memory engine
-bun run lint && bun run typecheck && bun run format:check
-bun run bench:workflow          # the workflow engine across hosts (containers), with faults and under load
-bun packages/effect-queue/examples/email/main.ts [--sandbox]
-bun packages/effect-queue/examples/report/main.ts          # a flow: a job that waits for others
-bun packages/effect-queue/examples/order/main.ts           # a durable workflow; stop it mid-way and start it again
-```
-
-Design notes: [`docs/design.md`](../../docs/design.md). Background research: [`research/README.md`](../../research/README.md).
+[Changelog](../../CHANGELOG.md) · [Versions and releases](../../docs/release.md) · [Design](../../docs/design.md) ·
+[NestJS adapter](../nestjs/README.md) · [Examples](examples)

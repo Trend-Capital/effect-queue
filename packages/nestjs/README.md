@@ -3,6 +3,13 @@
 [effect-queue](../effect-queue/README.md) in a NestJS app: injectable queues with promises, a class per job type, and
 workers that start and stop with the app. For Nest 11 and 12, with Effect 4.
 
+```sh
+npm install @effect-queue/nestjs effect-queue effect @effect/platform-node redis
+```
+
+It is an ES module with type declarations, for Node 22.19 and later and for Bun. A CommonJS app can `require` it on these versions
+of Node.
+
 ## Define the jobs
 
 ```ts
@@ -216,3 +223,5 @@ Use the memory backend, or replace a queue: `overrideProvider(getQueueToken(Work
 - To keep jobs with the same subject from piling up, dispatch with `deduplication: { id, mode }`. The library's README
   describes the modes.
 - `queue.obliterate()` deletes the schedules too.
+
+[Changelog](../../CHANGELOG.md) · [Versions and releases](../../docs/release.md)

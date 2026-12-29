@@ -274,10 +274,20 @@ do cannot wait for each other.
 - **Optional parts are subpath exports.** The root `effect-queue` is the core (queue, worker, scheduler, metrics, the
   memory backend, the `QueueBackend` contract, errors and types) and never imports the rest. `effect-queue/redis`,
   `effect-queue/postgres` and `effect-queue/sandbox` each pull in one area of `effect` (`persistence`, `sql`, `rpc` and
-  `workers`), so an app only loads and type checks what it uses. The package ships `.ts` source, so a consumer's type
-  checker checks every file it reaches; with one entry, a memory-only app type checked the Postgres backend against its
-  own `effect` and TypeScript. `packages/effect-queue/test/queue/public-api.spec.ts` walks the root's import graph to
+  `workers`), so an app only loads and type checks what it uses. A type checker reads every declaration file it reaches; with
+  one entry, a memory-only app would check the Postgres backend's against its own `effect` and TypeScript. `packages/effect-queue/test/queue/public-api.spec.ts` walks the root's import graph to
   keep it that way.
+- **The repo runs the TypeScript source, and npm gets a build.** `exports` lead to `src` here and to `dist` in the tarball, whose
+  `package.json` is written when it is packed. effect-mq does the same, but swaps the file in place and back, so a failed
+  pack leaves the wrong one behind; ours is written in a copy. The alternatives: `publishConfig.exports`, which Effect uses, is a
+  feature of pnpm that npm and Bun ignore. A `bun` condition that leads to the source would give Bun users another program than
+  the one that was checked. A condition of our own would have to be set for every tool that runs in the repo.
+- **The compiled build is as fast as the source** (Redis, 30,000 jobs, 6 runs each, medians): 13.9 µs of CPU per job against 14.1 on
+  Node and 15.1 against 14.9 on Bun, within the spread of the runs. On Node it takes 276 MB against 391, as Node does not have to compile TypeScript.
+- **What a tarball does is checked where it is used**: installed, outside the repo, by an app (`consumer/`) that is compiled as
+  a user's is. The same app is type checked against the source with the other packages, so it cannot fall behind.
+- **`effect` is imported by module where its barrel is much bigger than the need.** `effect/http` for two small functions made every
+  app load 47 more modules.
 - **Time comes from the store.** Redis scripts read `TIME`, never the client clock. Effect's PersistedQueue scores
   delays with the client clock, so clock skew between hosts shifts delivery.
 - **Every claim gets a fresh lock token.** Complete, retry, fail, progress and lock extension all check it, so a
@@ -681,4 +691,4 @@ Not measured: hosts on different machines, and runs of more than half a minute.
 
 ## Next
 
-Packaging. The packages ship `.ts` source and are not published.
+A first release. The packages are compiled and checked, and not published: [`release.md`](release.md).

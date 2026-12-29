@@ -79,13 +79,16 @@ export function publishedManifest(manifest: Manifest, versions: ReadonlyMap<stri
   };
 }
 
-/** Points the README's links to files of the repo at the repo, for the version's tag, as npm has only the README. */
-export function publishedReadme(readme: string, manifest: Manifest): string {
-  const { directory = '', url = '' } = manifest.repository ?? {};
-  const base = `${url.replace(/^git\+|\.git$/g, '')}/blob/v${manifest.version}/`;
-  return readme.replace(/\]\((?!https?:|#)([^)]+)\)/g, (_, target: string) => {
-    return `](${base}${path.posix.join(directory, target)})`;
-  });
+/**
+ * Points links to files of the repo at the repo, for the version's tag, as npm has only the text. `directory` is where the
+ * document lies in the repo.
+ */
+export function publishedDocument(text: string, manifest: Manifest, directory: string): string {
+  const url = (manifest.repository?.url ?? '').replace(/^git\+|\.git$/g, '');
+  return text.replace(
+    /\]\((?!https?:|#)([^)]+)\)/g,
+    (_, target: string) => `](${url}/blob/v${manifest.version}/${path.posix.join(directory, target)})`,
+  );
 }
 
 /** Imports, exports and type imports at the start of a line, and dynamic imports. */

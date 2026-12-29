@@ -1,7 +1,7 @@
 import { describe, expect, it } from '@effect/vitest';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { packageImports, packageOf, publishedManifest, publishedReadme, readPackages } from './package.util.ts';
+import { packageImports, packageOf, publishedManifest, publishedDocument, readPackages } from './package.util.ts';
 import type { Manifest } from './package.util.ts';
 
 const MANIFEST: Manifest = {
@@ -33,8 +33,14 @@ describe('publishing a package', () => {
     expect(() => publishedManifest(MANIFEST, new Map())).toThrow('library, which is not a published package');
   });
 
-  it("links the README's relative links to the repo", () => {
-    expect(publishedReadme('[a](../../docs/a.md) [b](test/b.ts) [c](#c) [d](https://example.com/d)', MANIFEST)).toBe(
+  it("points a document's relative links at the repo", () => {
+    expect(
+      publishedDocument(
+        '[a](../../docs/a.md) [b](test/b.ts) [c](#c) [d](https://example.com/d)',
+        MANIFEST,
+        'packages/adapter',
+      ),
+    ).toBe(
       '[a](https://example.com/repo/blob/v1.2.0/docs/a.md) ' +
         '[b](https://example.com/repo/blob/v1.2.0/packages/adapter/test/b.ts) [c](#c) [d](https://example.com/d)',
     );

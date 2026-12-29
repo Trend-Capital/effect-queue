@@ -1,0 +1,100 @@
+# Checks only: nothing here publishes, and nothing needs a secret.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BUN_VERSION: 1.5.0
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  static:
+    name: Types, lint and format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run lint
+      - run: bun run format:check
+
+  test:
+    name: Test ${{ matrix.suite }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The queue's files run one at a time, as some measure short intervals, so they are spread over machines.
+        include:
+          - { suite: queue 1/6, args: --project effect-queue --shard 1/6 }
+          - { suite: queue 2/6, args: --project effect-queue --shard 2/6 }
+          - { suite: queue 3/6, args: --project effect-queue --shard 3/6 }
+          - { suite: queue 4/6, args: --project effect-queue --shard 4/6 }
+          - { suite: queue 5/6, args: --project effect-queue --shard 5/6 }
+          - { suite: queue 6/6, args: --project effect-queue --shard 6/6 }
+          - { suite: workflow, args: --project workflow }
+          # Every project but these two, so that one added later runs without a change here.
+          - { suite: the rest, args: "--project '!effect-queue' --project '!workflow'" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      # The images are pulled while the packages install.
+      - run: |
+          bun run services:up & services=$!
+          bun install --frozen-lockfile
+          wait "$services"
+      - run: bun run test ${{ matrix.args }}
+
+  package:
+    name: Package on Node ${{ matrix.node }}, ${{ matrix.peers }} peers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The lowest version in `engines`, with the lowest peers.
+          - { node: 22.19.0, peers: lowest }
+          - { node: 22.19.0, peers: newest }
+          - { node: 24, peers: newest }
+          - { node: 26, peers: newest }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+      - run: |
+          bun run services:up & services=$!
+          bun install --frozen-lockfile
+          wait "$services"
+      # Installs the tarballs outside the repo, and runs an app on them with this Node and with Bun.
+      - run: bun run check:package --peers ${{ matrix.peers }}

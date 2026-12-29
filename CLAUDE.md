@@ -22,6 +22,10 @@ bun run typecheck
 bun run format:check
 ```
 
+After a change to `exports`, dependencies, `tsconfig*.json` or `scripts/`, also run `bun run check:package`: it packs the
+packages and tries them in an app outside the repo. A change that users notice gets a line in `CHANGELOG.md`
+(`docs/release.md` says how).
+
 The type checker and linter are TypeScript 7 and Oxlint with Effect's own diagnostics added by `effect-tsgo`, which
 patches both in `node_modules`. `bun install` does that through the `prepare` script.
 

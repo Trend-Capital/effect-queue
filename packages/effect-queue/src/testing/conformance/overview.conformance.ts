@@ -237,5 +237,17 @@ export function overviewConformance({ describe, it, name }: Suite): void {
           ['paused', undefined, undefined],
         ]);
       }));
+
+    test('publishes any text, though a store may not keep a NUL character or half an emoji', (queue) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const events = yield* collectEvents(queue, 2);
+        yield* backend.publishEvent(queue, { detail: 'a\u0000b', jobId: 'c\u0000d' });
+        yield* backend.publishEvent(queue, { detail: 'a\ud83db' });
+        const [nul, half] = yield* events;
+        expect(nul?.detail).toMatch(/^a.b$/u);
+        expect(nul?.jobId).toMatch(/^c.d$/u);
+        expect(half?.detail).toMatch(/^a.b$/u);
+      }));
   });
 }

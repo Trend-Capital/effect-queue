@@ -10,6 +10,7 @@ import type { Int, PostgresInternals } from './internal.postgres.ts';
 import type { LaneQueueRow } from './lanes.postgres.ts';
 import { allLimitsOf } from './limits.postgres.ts';
 import type { LimitRow } from './limits.postgres.ts';
+import { storable } from './sql-text.util.ts';
 
 /** Jobs of a priority, and priorities, that are looked at for the job that has waited the longest. */
 const LOOKED_AT = 1_000;
@@ -148,7 +149,9 @@ export function overviewOperations(internals: PostgresInternals): OverviewOperat
 
     publishEvent: (queue, { detail, jobId }) =>
       run(
-        Effect.flatMap(readNow, (at) => emit(queue, at, [{ type: QueueEventType.CUSTOM, jobId, detail }])),
+        Effect.flatMap(readNow, (at) =>
+          emit(queue, at, [{ type: QueueEventType.CUSTOM, jobId: jobId && storable(jobId), detail: storable(detail) }]),
+        ),
         'publish an event',
       ),
   };

@@ -1463,8 +1463,17 @@ function makePostgresBackend(
               yield* sql`DELETE FROM ${stateTable} WHERE queue = ${queue}`;
               yield* sql`DELETE FROM ${eventTable} WHERE queue = ${queue}`;
               yield* sql`DELETE FROM ${queueTable} WHERE name = ${queue}`;
-              yield* sql`DELETE FROM ${laneTable} WHERE queue = ${queue}`;
-              yield* sql`DELETE FROM ${laneChangeTable} WHERE queue = ${queue}`;
+              // Not what a job needs to be found by that another transaction has added meanwhile.
+              for (const [table, name] of [
+                [laneTable, sql.literal('name')],
+                [laneChangeTable, sql.literal('lane')],
+              ] as const) {
+                yield* sql`
+                  DELETE FROM ${table} AS l WHERE l.queue = ${queue} AND NOT EXISTS (
+                    SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND state = ${LANED} AND lane = l.${name}
+                  )
+                `;
+              }
               yield* answerWhere(sql`queue = ${queue}`, { state: 'removed' });
             }),
           );

@@ -1,8 +1,10 @@
-import { Effect, Fiber, Stream } from 'effect';
+import { expect } from '@effect/vitest';
+import { Effect, Fiber, Option, Stream } from 'effect';
 import type { Scope } from 'effect';
 import type { ScheduleRecord } from '../../src/backend/contract/schedule.type.ts';
 import { MINUTE_MS } from '../../src/backend/counts.util.ts';
 import { compareCodePoints } from '../../src/backend/schedule.util.ts';
+import { JobState } from '../../src/job/job.type.ts';
 import type { JobRecord, QueueEvent } from '../../src/job/job.type.ts';
 import {
   answerOf,
@@ -57,6 +59,17 @@ function readQueue({ backend }: StoreRun, queue: string, loose: ReadonlySet<numb
     const workers = yield* backend.getWorkers([queue]);
     const schedules = yield* backend.listSchedules(queue, { limit: 100 });
     const ids = (records: ReadonlyArray<{ readonly id: string }>) => records.map((job) => job.id);
+    const lanes = yield* Effect.forEach(LANES, (lane) => backend.getLane(queue, lane));
+    const laneList = yield* backend.listLanes(queue, { limit: 100 });
+    // The memory backend keeps such books as well, so that both are the same does not make them right.
+    const scanned = LANES.map((lane) => {
+      const count = (state: JobState) => jobs.filter((job) => job.state === state && job.options.lane === lane).length;
+      return { lane, waiting: count(JobState.WAITING), active: count(JobState.ACTIVE) };
+    });
+    expect(lanes.map(({ active, lane, waiting }) => ({ lane, waiting, active }))).toEqual(scanned);
+    expect(laneList.map(({ lane }) => lane)).toEqual(
+      scanned.filter(({ waiting }) => waiting > 0).map(({ lane }) => lane),
+    );
     /** The jobs that ended together, at a time in `loose`, by id. */
     const listOf = (records: ReadonlyArray<JobRecord>) => {
       const placeOf = ({ finishedAt }: JobRecord, i: number) =>
@@ -86,8 +99,9 @@ function readQueue({ backend }: StoreRun, queue: string, loose: ReadonlySet<numb
       named: ids((yield* backend.search(queue, { name: 'x', order: 'desc', limit: 100 })).jobs),
       keys: yield* Effect.forEach(KEYS, (key) => backend.getDeduplicationJob(queue, key)),
       isPaused: yield* backend.isPaused(queue),
-      lanes: yield* Effect.forEach(LANES, (lane) => backend.getLane(queue, lane)),
-      laneList: yield* backend.listLanes(queue, { after: 'l1', limit: 1 }),
+      lanes,
+      laneList,
+      lanePage: yield* backend.listLanes(queue, { after: 'l1', limit: 1 }),
       ended: yield* backend.getMinuteCounts(queue, 120_000).pipe(
         Effect.map(
           (stored) =>

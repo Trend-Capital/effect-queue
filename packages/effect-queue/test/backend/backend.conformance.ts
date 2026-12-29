@@ -374,6 +374,31 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expect(readable(retried.failedReason)).toBe(reason);
         }));
 
+      test('stores the typed error of a failure, also in a batch, until the job is retried', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(
+            queue,
+            ['a', 'b', 'c', 'd'].map((id) => newJob(id)),
+          );
+          expectClaimedMany(yield* claimMany(queue, 't', 4));
+          yield* Effect.all(
+            [
+              backend.fail(queue, { id: 'a', token: 't', reason: 'boom', error: '{"a":"\\u0000"}', retention: false }),
+              backend.fail(queue, { id: 'b', token: 't', reason: 'boom', retention: false }),
+              backend.complete(queue, { id: 'c', token: 't', result: '1', retention: false }),
+              backend.fail(queue, { id: 'd', token: 't', reason: 'boom', error: '4', retention: false }),
+            ],
+            { concurrency: 'unbounded' },
+          );
+          const errors = Effect.forEach(['a', 'b', 'c', 'd'], (id) =>
+            Effect.map(getJobOrFail(queue, id), (job) => job.error),
+          );
+          expect(yield* errors).toEqual(['{"a":"\\u0000"}', undefined, undefined, '4']);
+          yield* backend.retryJob(queue, 'a');
+          expect(yield* errors).toEqual([undefined, undefined, undefined, '4']);
+        }));
+
       test('fails a job and retries it on request with attempts reset', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;

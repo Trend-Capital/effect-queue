@@ -1,8 +1,28 @@
 import { Duration, Formatter, Option } from 'effect';
 import { invalidJobId } from './job-id.util.ts';
-import type { Backoff, Deduplication, DeduplicationMode, Retention, StoredJobOptions } from './job.type.ts';
+import type {
+  Backoff,
+  Deduplication,
+  DeduplicationMode,
+  JobDefaults,
+  Retention,
+  StoredJobOptions,
+} from './job.type.ts';
 
 const DEDUPLICATION_MODES: ReadonlyArray<DeduplicationMode> = ['until-finished', 'throttle', 'debounce', 'keep-last'];
+
+/** `options` over `defaults`, as they are stored. Check the result with `invalidJobOptions`. */
+export function toStoredOptions(defaults: StoredJobOptions, options: JobDefaults): StoredJobOptions {
+  return {
+    attempts: options.attempts ?? defaults.attempts,
+    backoff: options.backoff ?? defaults.backoff,
+    removeOnComplete: options.removeOnComplete ?? defaults.removeOnComplete,
+    removeOnFail: options.removeOnFail ?? defaults.removeOnFail,
+    removeOnCancel: options.removeOnCancel ?? defaults.removeOnCancel,
+    // An invalid duration becomes a number that is refused.
+    timeoutMs: options.timeout === undefined ? defaults.timeoutMs : (toMillis(options.timeout) ?? Number.NaN),
+  };
+}
 
 /**
  * Why `options` cannot be stored, or undefined when they can. Backends receive these values as Redis arguments that
@@ -11,6 +31,9 @@ const DEDUPLICATION_MODES: ReadonlyArray<DeduplicationMode> = ['until-finished',
 export function invalidJobOptions(options: StoredJobOptions): string | undefined {
   if (!isCount(options.attempts) || options.attempts < 1) {
     return `attempts must be an integer of at least 1, got ${options.attempts}`;
+  }
+  if (options.timeoutMs !== undefined && (!isCount(options.timeoutMs) || options.timeoutMs < 1)) {
+    return 'timeout must be a valid, finite duration of at least 1 millisecond';
   }
   return (
     invalidBackoff(options.backoff) ??

@@ -1,4 +1,4 @@
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import type { Schema } from 'effect';
 import { flattenFlow } from '../backend/backend.util.ts';
 import { QueueBackend } from '../backend/queue-backend.service.ts';
@@ -25,14 +25,14 @@ export type JobFlow<out R = never> = {
 type ServicesOf<Flow> = Flow extends JobFlow<infer R> ? R : never;
 
 /** What a parent knows of one of its children. */
-export type FlowChild<Result> = {
+export type FlowChild<Result, E = never> = {
   readonly id: string;
   readonly onFailure: ChildFailurePolicy;
 } & (
   | { readonly state: 'pending' }
   | { readonly state: 'completed'; readonly result: Result }
-  /** It failed for good, or was removed before it finished. */
-  | { readonly state: 'failed'; readonly failedReason: string }
+  /** It failed for good, was cancelled, or was removed before it finished. `error` is set if the `error` schema fits. */
+  | { readonly state: 'failed'; readonly failedReason: string; readonly error: E | undefined }
 );
 
 /**
@@ -110,29 +110,39 @@ export function dispatch<R>(
  * it with its own job's id to read what it waited for. For a group, pass `Work.queue`: a result carries its type's
  * name. The outcomes are stored with the parent, so they are there even if the children have been deleted.
  */
-export function getChildren<R extends Schema.Constraint>(
+export function getChildren<R extends Schema.Constraint, E extends Schema.Constraint>(
   parent: { readonly name: string },
   parentId: string,
-  child: Pick<JobQueue<Schema.Constraint, R>, 'name' | 'result' | 'decodeResult'>,
+  child: Pick<JobQueue<Schema.Constraint, R, E>, 'name' | 'result' | 'error' | 'decodeResult' | 'decodeError'>,
 ): Effect.Effect<
-  ReadonlyArray<FlowChild<R['Type']>>,
+  ReadonlyArray<FlowChild<R['Type'], E['Type']>>,
   QueueBackendError | Schema.SchemaError,
-  QueueBackend | R['DecodingServices']
+  QueueBackend | R['DecodingServices'] | E['DecodingServices']
 > {
   return Effect.gen(function* () {
     const backend = yield* QueueBackend;
     const records = yield* backend.getChildren(parent.name, parentId);
     return yield* Effect.forEach(
       records.filter((record) => record.queue === child.name),
-      ({ failedReason, id, onFailure, result, state }) =>
-        Effect.gen(function* (): Effect.fn.Return<FlowChild<R['Type']>, Schema.SchemaError, R['DecodingServices']> {
+      ({ error, failedReason, id, onFailure, result, state }) =>
+        Effect.gen(function* (): Effect.fn.Return<
+          FlowChild<R['Type'], E['Type']>,
+          Schema.SchemaError,
+          R['DecodingServices'] | E['DecodingServices']
+        > {
           switch (state) {
             case 'pending':
               return { id, onFailure, state };
             case 'completed':
               return { id, onFailure, state, result: yield* child.decodeResult(result ?? 'null') };
             case 'failed':
-              return { id, onFailure, state, failedReason: failedReason ?? '' };
+              return {
+                id,
+                onFailure,
+                state,
+                failedReason: failedReason ?? '',
+                error: error === undefined ? undefined : Option.getOrUndefined(yield* child.decodeError(error)),
+              };
           }
         }),
     );

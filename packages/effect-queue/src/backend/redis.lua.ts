@@ -19,6 +19,7 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *                      `packJobOptions` writes them, all separated by semicolons. The rest is added when there is
  *                      something to say: no `state` means waiting, and no `made`, `started` (attempts) or `stalls`
  *                      means none. `cancel` is there once a running job is to be cancelled, and holds the reason.
+ *                      `error` is the failure of a failed job as JSON, if it is typed.
  *   lock:<id>  string  the lock token, with a PX expiry
  *   ready      zset    waiting jobs, scored priority * 2^32 + sequence
  *   delayed    zset    delayed jobs, scored by due time (ms)
@@ -35,8 +36,8 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *   stalled-check string  throttles the stalled sweep across workers
  *   events     stream  lifecycle events, capped
  *   children:<id> hash the children of a job. For the one at place <n>: q:<n> its queue, j:<n> its id, p:<n> its
- *                      failure policy, s:<n> its state, v:<n> its result or failure reason. Then `count`, `pending`,
- *                      and `failed`, the number of failures that fail the parent
+ *                      failure policy, s:<n> its state, v:<n> its result or failure reason, and e:<n> its error, if it
+ *                      is typed. Then `count`, `pending`, and `failed`, the number of failures that fail the parent
  *   state:<group> hash  a state group: `d:<key>` holds a value and `v:<key>` its version
  *   dedup:<id> hash    a deduplication key: `job`, `mode`, `expiresAt` (throttle), and for keep-last the kept dispatch
  *                      in `nextId`, `nextData`, `nextOptions`, `nextPriority`, `nextDelay` and `nextTrace`
@@ -350,10 +351,13 @@ end
 local endJob
 
 -- Records how a child ended with its parent, and fails the parent or puts it in line if that decides it.
-local function settleParent(id, link, state, value)
+local function settleParent(id, link, state, value, err)
   withParent(id, link, 'pending', function(parentId, place, queue)
     local children = childrenKey(parentId)
     redis.call('HSET', children, 's:' .. place, state, 'v:' .. place, value)
+    if err then
+      redis.call('HSET', children, 'e:' .. place, err)
+    end
     local pending = redis.call('HINCRBY', children, 'pending', -1)
     local isFailure = state == 'failed' and redis.call('HGET', children, 'p:' .. place) == 'fail'
     if isFailure then
@@ -380,7 +384,7 @@ end
 -- Takes a job out of the failed ones, as if it had never run.
 local function reopen(id)
   redis.call('ZREM', key('failed'), id)
-  redis.call('HDEL', jobKey(id), 'made', 'stalls', 'finishedAt', 'cancel')
+  redis.call('HDEL', jobKey(id), 'made', 'stalls', 'finishedAt', 'cancel', 'error')
 end
 
 -- Makes the parent of a failed job that is retried wait for it again.
@@ -388,7 +392,7 @@ local function reopenWithParent(id)
   withParent(id, parentOf(id), 'failed', function(parentId, place)
     local children = childrenKey(parentId)
     redis.call('HSET', children, 's:' .. place, 'pending')
-    redis.call('HDEL', children, 'v:' .. place)
+    redis.call('HDEL', children, 'v:' .. place, 'e:' .. place)
     redis.call('HINCRBY', children, 'pending', 1)
     if redis.call('HGET', children, 'p:' .. place) == 'fail'
       and redis.call('HINCRBY', children, 'failed', -1) == 0
@@ -400,14 +404,18 @@ local function reopenWithParent(id)
   end)
 end
 
--- Ends a job that is in no list as 'failed' or 'cancelled'. Only a cancelled one can have no reason.
-endJob = function(state, id, reason, mode, count, age)
+-- Ends a job that is in no list as 'failed' or 'cancelled'. Only a cancelled one can have no reason, and only a failed one
+-- an error.
+endJob = function(state, id, reason, mode, count, age, err)
   local link = parentOf(id)
   if reason then
     redis.call('HSET', jobKey(id), 'state', state, 'failedReason', reason, 'finishedAt', int(now))
   else
     redis.call('HSET', jobKey(id), 'state', state, 'finishedAt', int(now))
     redis.call('HDEL', jobKey(id), 'failedReason')
+  end
+  if err then
+    redis.call('HSET', jobKey(id), 'error', err)
   end
   redis.call('ZADD', key(state), finishScore(), id)
   emit(state, id, reason)
@@ -416,13 +424,13 @@ endJob = function(state, id, reason, mode, count, age)
   if state == 'cancelled' then
     reason = reason and 'cancelled: ' .. reason or 'cancelled'
   end
-  settleParent(id, link, 'failed', reason)
+  settleParent(id, link, 'failed', reason, err)
 end
 
 -- Fails a job that was claimed, and that nobody holds any more.
-local function failJob(id, reason, mode, count, age)
+local function failJob(id, reason, mode, count, age, err)
   redis.call('HINCRBY', jobKey(id), 'made', 1)
-  endJob('failed', id, reason, mode, count, age)
+  endJob('failed', id, reason, mode, count, age, err)
 end
 
 -- Cancels a job that is in no list. An empty reason is none.
@@ -609,15 +617,15 @@ return 0
 `,
 }).withReturnType<number>();
 
-/** ARGV: prefix, id. Returns five values per child: queue, id, failure policy, state, and its result or reason. */
+/** ARGV: prefix, id. Returns six values per child: queue, id, failure policy, state, its result or reason, its error. */
 export const getChildren = Redis.script((prefix: string, id: string) => [prefix, id], {
   numberOfKeys: 0,
   lua: `${PRELUDE}
 local result = {}
 local children = childrenKey(ARGV[2])
 for n = 0, tonumber(redis.call('HGET', children, 'count') or '0') - 1 do
-  local entry = redis.call('HMGET', children, 'q:' .. n, 'j:' .. n, 'p:' .. n, 's:' .. n, 'v:' .. n)
-  for part = 1, 5 do
+  local entry = redis.call('HMGET', children, 'q:' .. n, 'j:' .. n, 'p:' .. n, 's:' .. n, 'v:' .. n, 'e:' .. n)
+  for part = 1, 6 do
     table.insert(result, entry[part] or '')
   end
 end
@@ -737,15 +745,15 @@ local function claimJobs(token, lockMs, limiterMax, limiterMs, count)
 end
 `;
 
-/** Script arguments that settle one job: `complete`, `retry` or `fail`, the job's id, its token, then four more. */
+/** Script arguments that settle one job: `complete`, `retry` or `fail`, the job's id, its token, then five more. */
 export type SettlementArgs = readonly [
   kind: 'complete' | 'retry' | 'fail',
   id: string,
   token: string,
   ...(
-    | readonly [result: string, ...retention: RetentionArgs]
-    | readonly [reason: string, delayMs: number, isAttempt: 0 | 1, unused: 0]
-    | readonly [reason: string, ...retention: RetentionArgs]
+    | readonly [result: string, ...retention: RetentionArgs, unused: '']
+    | readonly [reason: string, delayMs: number, isAttempt: 0 | 1, unused: 0, unused: '']
+    | readonly [reason: string, ...retention: RetentionArgs, error: string]
   ),
 ];
 
@@ -816,13 +824,13 @@ local function retryJob(id, reason, delay, isAttempt)
 end
 
 local result = {}
-local last = 2 + tonumber(ARGV[2]) * 7
+local last = 2 + tonumber(ARGV[2]) * 8
 local canBeCancelled = false
 if last > 2 then
   local meta = redis.call('HMGET', key('meta'), 'finishScore', 'hasCancels')
   lastScore, canBeCancelled = tonumber(meta[1] or '0'), meta[2] == '1'
 end
-for i = 3, last, 7 do
+for i = 3, last, 8 do
   local kind, id = ARGV[i], ARGV[i + 1]
   if holds(id, ARGV[i + 2]) then
     redis.call('DEL', lockKey(id))
@@ -833,7 +841,8 @@ for i = 3, last, 7 do
     elseif kind == 'complete' then
       completeJob(id, ARGV[i + 3], ARGV[i + 4], tonumber(ARGV[i + 5]), tonumber(ARGV[i + 6]))
     elseif kind == 'fail' then
-      failJob(id, ARGV[i + 3], ARGV[i + 4], tonumber(ARGV[i + 5]), tonumber(ARGV[i + 6]))
+      local err = ARGV[i + 7] ~= '' and ARGV[i + 7] or nil
+      failJob(id, ARGV[i + 3], ARGV[i + 4], tonumber(ARGV[i + 5]), tonumber(ARGV[i + 6]), err)
     else
       retryJob(id, ARGV[i + 3], tonumber(ARGV[i + 4]), ARGV[i + 5] == '1')
     end

@@ -250,7 +250,14 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
       })),
 
     complete: (queue, { id, result, retention, token }) =>
-      settle(queue, 'complete a job', JobState.COMPLETED, ['complete', id, token, result, ...retentionArgs(retention)]),
+      settle(queue, 'complete a job', JobState.COMPLETED, [
+        'complete',
+        id,
+        token,
+        result,
+        ...retentionArgs(retention),
+        '',
+      ]),
 
     retry: (queue, { delayMs, id, isAttempt, reason, token }) =>
       settle(queue, 'retry a job', whole(delayMs) > 0 ? JobState.DELAYED : JobState.WAITING, [
@@ -261,10 +268,11 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
         whole(delayMs),
         isAttempt ? 1 : 0,
         0,
+        '',
       ]),
 
-    fail: (queue, { id, reason, retention, token }) =>
-      settle(queue, 'fail a job', JobState.FAILED, ['fail', id, token, reason, ...retentionArgs(retention)]),
+    fail: (queue, { error = '', id, reason, retention, token }) =>
+      settle(queue, 'fail a job', JobState.FAILED, ['fail', id, token, reason, ...retentionArgs(retention), error]),
 
     extendLocks: (queue, locks, lockMs) =>
       locks.length === 0
@@ -556,8 +564,8 @@ function flowArgs({ childCount, job, parent, queue }: FlowEntry): ReadonlyArray<
 }
 
 function parseChildren(reply: ReadonlyArray<string>): ReadonlyArray<ChildRecord> {
-  return Array.from({ length: reply.length / 5 }, (_, i) => {
-    const [queue = '', id = '', onFailure, state, value] = reply.slice(i * 5, i * 5 + 5).map(String);
+  return Array.from({ length: reply.length / 6 }, (_, i) => {
+    const [queue = '', id = '', onFailure, state, value, error] = reply.slice(i * 6, i * 6 + 6).map(String);
     return {
       queue,
       id,
@@ -565,6 +573,7 @@ function parseChildren(reply: ReadonlyArray<string>): ReadonlyArray<ChildRecord>
       state: state as ChildRecord['state'],
       result: state === 'completed' ? value : undefined,
       failedReason: state === 'failed' ? value : undefined,
+      error: error === '' ? undefined : error,
     };
   });
 }

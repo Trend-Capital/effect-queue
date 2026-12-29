@@ -30,11 +30,19 @@ export const TaskResult = Schema.Struct({
   cleanups: Schema.optional(Schema.Number),
 });
 
+/** A failure whose stored form differs from its type. */
+export class RejectedError extends Schema.TaggedError<RejectedError>()('RejectedError', { at: Schema.Date }) {}
+
 /** The environment variable the `env` task reads back. */
 export const GREETING_VARIABLE = 'EQ_SANDBOX_GREETING';
 
 /** The schemas are what matter to a sandbox; the name is only used by the parent's worker. */
-export const SANDBOX_QUEUE = JobQueue.define({ name: 'sandbox-task', payload: Task, result: TaskResult });
+export const SANDBOX_QUEUE = JobQueue.define({
+  name: 'sandbox-task',
+  payload: Task,
+  result: TaskResult,
+  error: RejectedError,
+});
 
 let cleanups = 0;
 
@@ -51,6 +59,10 @@ export function handleTask({ payload, record, updateProgress }: JobContext<typeo
     switch (payload.kind) {
       case 'fail':
         return yield* Effect.fail(new Error('task failed in the sandbox'));
+      case 'rejected':
+        return yield* new RejectedError({ at: new Date(5) });
+      case 'rejected-for-good':
+        return yield* new UnrecoverableError({ message: 'no use', cause: new RejectedError({ at: new Date(6) }) });
       case 'unrecoverable':
         return yield* new UnrecoverableError({ message: 'cannot ever work' });
       case 'later':

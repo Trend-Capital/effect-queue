@@ -35,6 +35,7 @@ const JOB_COLUMNS = [
   'finished_at',
   'result',
   'failed_reason',
+  'error',
   'progress',
   'trace_context',
   'deduplication_id',
@@ -60,6 +61,7 @@ export type JobRow = {
   readonly finished_at: Int | null;
   readonly result: string | null;
   readonly failed_reason: string | null;
+  readonly error: string | null;
   readonly progress: string | null;
   readonly trace_context: string | null;
   readonly deduplication_id: string | null;
@@ -90,11 +92,16 @@ export type ChildRow = {
   readonly on_failure: string;
   readonly state: string;
   readonly value: string | null;
+  readonly error: string | null;
 };
 
 type FinishedState = JobState.COMPLETED | JobState.FAILED | JobState.CANCELLED;
 
-export type ChildOutcome = { readonly state: 'completed' | 'failed'; readonly value: string };
+export type ChildOutcome = {
+  readonly state: 'completed' | 'failed';
+  readonly value: string;
+  readonly error?: string | null;
+};
 
 /** A deduplication key. `job_id` is empty in a row that was only added to lock the key. */
 export type KeyRow = {
@@ -325,8 +332,14 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
    * A flow's rows are always locked from child to parent. Every job has one parent, so transactions that each start
    * from one job cannot wait for each other in a circle.
    */
-  function changeRecord(queue: string, job: LinkedRow, from: ChildRow['state'], to: ChildRow['state'], value?: string) {
+  function changeRecord(
+    queue: string,
+    job: LinkedRow,
+    from: ChildRow['state'],
+    outcome: ChildOutcome | { readonly state: 'pending'; readonly value?: undefined; readonly error?: undefined },
+  ) {
     return Effect.gen(function* () {
+      const to = outcome.state;
       const { parent_id: parentId, parent_queue: parentQueue } = job;
       if (parentQueue === null || parentId === null) {
         return undefined;
@@ -337,7 +350,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
         FROM ${jobTable} WHERE queue = ${parentQueue} AND id = ${parentId} FOR UPDATE
       `;
       const [record] = yield* sql<{ readonly on_failure: string }>`
-        UPDATE ${childTable} SET state = ${to}, value = ${value ?? null}
+        UPDATE ${childTable} SET state = ${to}, value = ${outcome.value ?? null}, error = ${outcome.error ?? null}
         WHERE parent_queue = ${parentQueue} AND parent_id = ${parentId} AND position = ${Number(job.child_position)}
         AND queue = ${queue} AND id = ${job.id} AND state = ${from}
         RETURNING on_failure
@@ -360,17 +373,17 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
   function settleParent(
     queue: string,
     job: LinkedRow,
-    { state, value }: ChildOutcome,
+    outcome: ChildOutcome,
     at: number,
   ): Effect.Effect<void, SqlError.SqlError> {
     return Effect.gen(function* () {
-      const change = yield* changeRecord(queue, job, 'pending', state, value);
+      const change = yield* changeRecord(queue, job, 'pending', outcome);
       if (change?.parent.state !== JobState.WAITING_CHILDREN) {
         return;
       }
       const { isFailure, parent, parentQueue, pending } = change;
       if (isFailure) {
-        const reason = childFailedReason(queue, job.id, value);
+        const reason = childFailedReason(queue, job.id, outcome.value);
         yield* sql`
           UPDATE ${jobTable} SET state = 'failed', failed_reason = ${reason}, finished_at = ${at},
             finish_sequence = nextval(${sequence}::regclass)
@@ -450,7 +463,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
       yield* sql`
         UPDATE ${jobTable}
         SET state = ${isParent ? 'waiting-children' : 'waiting'}, attempts_made = 0, stalled_count = 0,
-          finished_at = NULL, finish_sequence = NULL, cancel_reason = NULL
+          finished_at = NULL, finish_sequence = NULL, cancel_reason = NULL, error = NULL
         WHERE queue = ${queue} AND id = ${job.id}
       `;
       yield* emit(queue, at, [
@@ -459,7 +472,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
       if (!isParent) {
         yield* wake(queue);
       }
-      const change = yield* changeRecord(queue, job, 'failed', 'pending');
+      const change = yield* changeRecord(queue, job, 'failed', { state: 'pending' });
       if (change?.isFailure === true && change.parent.state === JobState.FAILED && change.failed === 0) {
         yield* reopen(change.parentQueue, change.parent, change.pending, at);
       }
@@ -732,6 +745,7 @@ export function toRecord(row: JobRow): JobRecord {
     finishedAt: optionalNumber(row.finished_at),
     result: row.result ?? undefined,
     failedReason: row.failed_reason ?? undefined,
+    error: row.error ?? undefined,
     progress: row.progress ?? undefined,
     traceContext: row.trace_context ?? undefined,
     deduplicationId: row.deduplication_id ?? undefined,

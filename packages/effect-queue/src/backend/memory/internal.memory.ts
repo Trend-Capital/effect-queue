@@ -242,6 +242,7 @@ export function addFlow(
         state: 'pending',
         result: undefined,
         failedReason: undefined,
+        error: undefined,
       });
     }
     if (childCount > 0) {
@@ -255,9 +256,14 @@ export function addFlow(
   return { _tag: 'Added' };
 }
 
-export type ChildOutcome = Pick<ChildRecord, 'state' | 'result' | 'failedReason'>;
+export type ChildOutcome = Pick<ChildRecord, 'state' | 'result' | 'failedReason' | 'error'>;
 
-export const REMOVED: ChildOutcome = { state: 'failed', result: undefined, failedReason: REMOVED_REASON };
+export const REMOVED: ChildOutcome = {
+  state: 'failed',
+  result: undefined,
+  failedReason: REMOVED_REASON,
+  error: undefined,
+};
 
 export function isPending(child: ChildRecord): boolean {
   return child.state === 'pending';
@@ -314,6 +320,7 @@ export function reopen(state: MemoryQueue, job: StoredJob): void {
   job.attemptsMade = 0;
   job.stalledCount = 0;
   job.finishedAt = undefined;
+  job.error = undefined;
   job.cancelReason = undefined;
 }
 
@@ -327,6 +334,7 @@ export function reopenWithParent(state: MemoryQueue, job: StoredJob, now: number
   const isCause = isFailure(child);
   child.state = 'pending';
   child.failedReason = undefined;
+  child.error = undefined;
   if (isCause && parent.state === JobState.FAILED && !parent.children.some(isFailure)) {
     reopen(parentState, parent);
     waitForChildren(parentState, parent, now);
@@ -471,6 +479,7 @@ export function createJob(state: MemoryQueue, newJob: NewJob, now: number): Stor
     finishedAt: undefined,
     result: undefined,
     failedReason: undefined,
+    error: undefined,
     progress: undefined,
     traceContext: newJob.traceContext,
     deduplicationId: newJob.deduplication?.id,
@@ -511,8 +520,16 @@ export function release(state: MemoryQueue, job: StoredJob): void {
 }
 
 /** Fails a job that was claimed, and that nobody holds any more. */
-export function failJob(state: MemoryQueue, job: StoredJob, reason: string, retention: Retention, now: number): void {
+export function failJob(
+  state: MemoryQueue,
+  job: StoredJob,
+  reason: string,
+  retention: Retention,
+  now: number,
+  error?: string,
+): void {
   job.attemptsMade += 1;
+  job.error = error;
   endJob(state, job, JobState.FAILED, reason, retention, now);
 }
 
@@ -551,7 +568,7 @@ function endJob(
   // Before the parent: `removeOnFail: true` removes the newest failed job, which the parent may be next.
   applyRetention(state, end, retention, now);
   const failedReason = end === JobState.FAILED ? (reason ?? '') : cancelledReason(reason);
-  settleParent(state, job, { state: 'failed', result: undefined, failedReason }, now);
+  settleParent(state, job, { state: 'failed', result: undefined, failedReason, error: job.error }, now);
 }
 
 /** Inserts `job` after every job that does not sort after it. */

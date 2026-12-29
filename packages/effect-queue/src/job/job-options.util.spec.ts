@@ -17,6 +17,9 @@ describe('invalidJobOptions', () => {
 
   it.each([
     ['fractional attempts', { ...VALID, attempts: 1.5 }, 'attempts'],
+    ['a zero timeout', { ...VALID, timeoutMs: 0 }, 'timeout'],
+    ['a fractional timeout', { ...VALID, timeoutMs: 1.5 }, 'timeout'],
+    ['a NaN timeout', { ...VALID, timeoutMs: Number.NaN }, 'timeout'],
     ['zero attempts', { ...VALID, attempts: 0 }, 'attempts'],
     ['a NaN backoff delay', { ...VALID, backoff: { type: 'fixed', delay: Number.NaN } }, 'backoff.delay'],
     ['a negative max delay', { ...VALID, backoff: { type: 'fixed', delay: 1, maxDelay: -1 } }, 'backoff.maxDelay'],

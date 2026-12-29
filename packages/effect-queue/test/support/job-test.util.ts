@@ -39,8 +39,8 @@ export function eventually<A, E, R>(
 }
 
 /** Waits for a job to reach `state` and returns it, decoded. Fails after `timeout`, or if the job is gone. */
-export function awaitState<P extends Schema.Constraint, R extends Schema.Constraint>(
-  queue: JobQueue<P, R>,
+export function awaitState<P extends Schema.Constraint, R extends Schema.Constraint, E extends Schema.Constraint>(
+  queue: JobQueue<P, R, E>,
   id: string,
   state: JobState,
   timeout: Duration.Input = '5 seconds',

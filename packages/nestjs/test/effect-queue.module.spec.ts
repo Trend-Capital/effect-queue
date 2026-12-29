@@ -20,10 +20,15 @@ import { RedisBackend } from 'effect-queue/redis';
 import { EffectQueueModule, FlowService, getQueueToken, InjectQueue, Processor } from '../src/index.ts';
 import type { AnyJobType, JobProcessor, JobWrapper, ProcessorJob, PromiseQueue } from '../src/index.ts';
 
+class LeadRejectedError extends Schema.TaggedError<LeadRejectedError>()('LeadRejectedError', {
+  buyer: Schema.String,
+}) {}
+
 const LeadProcess = JobType.define({
   name: 'lead-process',
   payload: Schema.Struct({ leadId: Schema.Number, kind: Schema.optional(Schema.String) }),
   result: Schema.String,
+  error: LeadRejectedError,
   defaults: { attempts: 3, backoff: { type: 'fixed', delay: 10 } },
 });
 const ClickCheck = JobType.define({ name: 'click-check', payload: Schema.Struct({ clickId: Schema.String }) });
@@ -57,6 +62,8 @@ class LeadProcessor implements JobProcessor<typeof LeadProcess> {
         break;
       case 'broken':
         throw new UnrecoverableError({ message: 'broken for good' });
+      case 'rejected':
+        throw new LeadRejectedError({ buyer: 'acme' });
       case 'later':
         if (this.log.filter((line) => line.startsWith('lead')).length === 1) {
           throw new RetryLaterError({ delay: 10 });
@@ -189,6 +196,13 @@ for (const [backendName, backend] of Object.entries(BACKENDS)) {
       const broken = await settled(queue, (await queue.dispatch(LeadProcess, { leadId: 2, kind: 'broken' })).id);
       expect(broken).toMatchObject({ state: JobState.FAILED, attemptsMade: 1 });
       expect(broken?.failedReason).toContain('broken for good');
+    });
+
+    it('gives a rejection that fits the error schema back typed', async () => {
+      const { queue } = await start();
+      const { id } = await queue.dispatch(LeadProcess, { leadId: 1, kind: 'rejected' });
+      const job = await settled(queue, id);
+      expect(job?.name === 'lead-process' ? job.error : undefined).toEqual(new LeadRejectedError({ buyer: 'acme' }));
     });
 
     it('puts a job back without counting an attempt on RetryLaterError', async () => {

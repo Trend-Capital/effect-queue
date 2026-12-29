@@ -148,6 +148,7 @@ Use the memory backend, or replace a queue: `overrideProvider(getQueueToken(Work
 
 - `getJobs` resolves to `{ jobs, unreadable }`: jobs whose payload or result no longer matches its schema are in
   `unreadable`, with their stored record and the error. `getJob` rejects for such a job.
+- What a processor throws is stored as the job's `error` if it fits the `error` schema of its type.
 - The library's own logs go to Nest's `Logger`, under the context `EffectQueue`.
 - Dispatches are not linked to spans made with OpenTelemetry outside Effect.
 - To keep jobs with the same subject from piling up, dispatch with `deduplication: { id, mode }`. The library's README

@@ -40,6 +40,10 @@ export const EmailQueue = JobQueue.define({
   name: 'email-send',
   payload: Schema.Struct({ to: Schema.String, subject: Schema.String }),
   result: Schema.Struct({ messageId: Schema.String }), // optional, defaults to Schema.Void
+  error: Schema.Union([MailboxFullError, AddressUnknownError]), // optional: see "Typed errors"
+  retryable: (error) => error._tag !== 'AddressUnknownError', // optional: which of them are worth another attempt
+  idempotencyKey: ({ to, subject }) => `${to}/${subject}`, // optional: see "One job per key"
+  maxPayloadBytes: 64 * 1024, // optional: a dispatch over it fails with InvalidJobOptionsError
   defaults: { attempts: 5 }, // optional, see "Defaults"
 });
 ```
@@ -49,6 +53,8 @@ workers and dashboards share one definition.
 
 A name is 1 to 255 characters and may not contain a control character, `{` or `}`; `define` throws a `RangeError`
 otherwise. A custom `jobId` is 1 to 512 characters and may not contain a NUL character.
+
+`maxPayloadBytes` counts what is stored: the payload as JSON in UTF-8, in a group with the job type's name around it.
 
 ## Dispatch
 
@@ -64,11 +70,41 @@ const { id, isDuplicate } = yield* EmailQueue.dispatch(
     removeOnComplete: { count: 1_000 },
     removeOnFail: { age: 7 * 24 * 3_600_000 },
     removeOnCancel: true, // without it, cancelled jobs are kept as removeOnFail says
+    timeout: '1 minute', // of one attempt; if the worker has a `timeout` too, the shorter one applies
   },
 );
 
 yield* EmailQueue.dispatchMany(users.map((user) => ({ payload: { to: user.email, subject: 'Hi' } }))); // atomic
 ```
+
+### One job per key
+
+With an `idempotencyKey` the payload says which job it is, so dispatching it again is a no-op with `isDuplicate: true`:
+
+```ts
+const InvoiceQueue = JobQueue.define({
+  name: 'invoice-create',
+  payload: Schema.Struct({ orderId: Schema.String }),
+  idempotencyKey: ({ orderId }) => orderId,
+});
+```
+
+The key becomes the job's id, as if each dispatch passed it as `jobId` (which wins if a dispatch does). Any string but an
+empty one will do: a key that cannot be an id, because it is too long for example, is replaced by its SHA-256. In a group
+each job type has its own keys, and the id is `<type>/<key>`.
+
+It is not [deduplication](#deduplication):
+
+|                           | `idempotencyKey`                                             | `deduplication`                                  |
+| ------------------------- | ------------------------------------------------------------ | ------------------------------------------------ |
+| is for                    | one job per thing, however often it is asked for             | fewer jobs while one is already on its way       |
+| holds                     | as long as the job is stored, also once it has finished      | until the job finishes or starts, or for a `ttl` |
+| a dispatch meanwhile      | is dropped                                                   | is dropped, replaces the job, or runs after it   |
+| the job's id              | is the key                                                   | has nothing to do with the key                   |
+| to run it again on demand | `retryJob` if it failed, else `remove` it and dispatch again | dispatch again once the key is free              |
+
+So how long a key holds is up to `removeOnComplete`, `removeOnFail` and `removeOnCancel`: once the job has been deleted,
+the same payload makes a new job.
 
 ### Deduplication
 
@@ -130,6 +166,7 @@ What the handler's outcome does to the job:
 | ------------------------------------------ | -------------------------------------------------------------------------------------------- |
 | success                                    | completed; the result is encoded with the result schema and stored                           |
 | `UnrecoverableError`                       | failed at once                                                                               |
+| a failure that `retryable` turns down      | failed at once                                                                               |
 | `RetryLaterError({ delay })`               | put back after `delay` **without counting the attempt** (rate limits, open circuit breakers) |
 | interrupted (shutdown, `Effect.interrupt`) | put back at once without counting the attempt                                                |
 | anything, after `cancel`                   | cancelled                                                                                    |
@@ -142,6 +179,31 @@ What the handler's outcome does to the job:
 2. In-flight jobs get `shutdownTimeout` (30 s) to finish, with their locks still renewed.
 3. Anything still running is then interrupted and put back. If the store does not answer within 5 seconds, the worker
    stops anyway, with a warning, and the stalled sweep recovers the jobs it left.
+
+### Typed errors
+
+A failed job always has its `failedReason`, as text. With an `error` schema on the queue or the job type it also has the
+error itself:
+
+```ts
+class CardDeclinedError extends Schema.TaggedError<CardDeclinedError>()('CardDeclinedError', { code: Schema.String }) {}
+
+const ChargeQueue = JobQueue.define({
+  name: 'charge',
+  payload: Charge,
+  error: CardDeclinedError, // a Schema.Union for several
+  retryable: () => false, // asked about each failure that fits the schema; without it they are all retried
+});
+
+const job = yield* ChargeQueue.getJob(id); // job.error: CardDeclinedError | undefined
+```
+
+- The handler may still fail with anything. A failure that does not fit the schema leaves `error` undefined and is
+  retried like any other.
+- Of an `UnrecoverableError`, the `cause` is stored if it fits: `new UnrecoverableError({ message, cause: declined })`.
+- `error` is that of the last attempt, and is gone once the job is retried by hand. An error stored under an older schema
+  that no longer fits reads as undefined.
+- In a [flow](#flows-a-job-that-waits-for-other-jobs), `getChildren` gives the parent its failed children's errors.
 
 ### With a circuit breaker
 
@@ -171,8 +233,8 @@ JobWorker.layer(EmailQueue, handler, {
 
 Return `undefined` to use the job's own `backoff`. That is also what happens, with an error logged, if the function
 throws or returns an invalid delay. It is only asked about attempts that will be retried, so not after the last one, nor
-for `UnrecoverableError` or `RetryLaterError`. With sandboxed handlers `error` is a `SandboxError`: the original error
-stays in its thread.
+for `UnrecoverableError` or `RetryLaterError`. With sandboxed handlers `error` is a `SandboxError`, unless it fits the
+queue's `error` schema: other errors stay in their thread.
 
 ## Several job types in one queue
 
@@ -205,7 +267,9 @@ const Worker = JobWorker.layerGroup(
 
 - Every type needs a handler: a missing or misspelled one is a type error, and a `RangeError` before the worker starts.
 - Options come from the dispatch, then the type's `defaults`, then the group's.
-- `getJob` and `getJobs` return jobs with a `name` that narrows `payload` and `result`. Counts, pausing, removing and
+- A type can have its own `error`, `retryable`, `idempotencyKey` and `maxPayloadBytes`, as a queue can. `maxPayloadBytes`
+  can also be set for the whole group.
+- `getJob` and `getJobs` return jobs with a `name` that narrows `payload`, `result` and `error`. Counts, pausing, removing and
   events work on the whole group.
 - `Work.producer(LeadProcess)` dispatches one type only. Pass it to `JobScheduler` to schedule that type.
 - Metrics carry the type's name as `job`, except the counts of stalled jobs and of jobs cancelled before they ran; logs and spans carry it as `jobName`.
@@ -240,7 +304,7 @@ yield* JobFlow.dispatch(
 const handleReport = (job: JobContext<Report>) =>
   Effect.gen(function* () {
     const exports = yield* JobFlow.getChildren(ReportQueue, job.id, ExportQueue);
-    // [{ id, state: 'completed', result }, { id, state: 'failed', failedReason }], in the order of `children`
+    // [{ id, state: 'completed', result }, { id, state: 'failed', failedReason, error }], in the order of `children`
   });
 ```
 
@@ -282,7 +346,7 @@ const Worker = Sandbox.layer(EmailQueue, { size: 4, timeout: '1 minute' }).pipe(
 
 The sandbox behaves like an inline handler:
 
-- progress, `RetryLaterError` and `UnrecoverableError` cross the boundary;
+- progress, `RetryLaterError`, `UnrecoverableError` and failures that fit the `error` schema cross the boundary;
 - a handler that dies fails only its own job;
 - a thread that crashes or exits (`process.exit`) fails its job's attempt and is replaced, on Bun and Node alike;
 - an interrupted handler (worker `timeout`, `cancel`, lost lock, shutdown) runs its finalizers and keeps its thread. If it has not
@@ -648,6 +712,7 @@ undefined; a page before that can be short or empty.
 | `stalledInterval` / `maxStalledCount` | 30 s / 1                                           |
 | `blockTimeout`                        | 5 s (longest idle wait before polling again)       |
 | `shutdownTimeout`                     | 30 s                                               |
+| `timeout`, `maxPayloadBytes`          | none                                               |
 
 ## Redis notes
 

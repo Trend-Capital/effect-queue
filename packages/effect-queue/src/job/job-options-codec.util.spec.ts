@@ -32,6 +32,7 @@ describe('packJobOptions', () => {
       'limits left out',
       { attempts: 2, backoff: { type: 'fixed', delay: 10 }, removeOnComplete: {}, removeOnFail: { count: 1 } },
     ],
+    ['a timeout', { ...DEFAULT_JOB_OPTIONS, timeoutMs: 1_500 }],
     ['an option that few jobs have', { ...DEFAULT_JOB_OPTIONS, removeOnCancel: { count: 0, age: 5 } }],
   ])('gives back %s', (_, options) => {
     expect(unpackJobOptions(packJobOptions(options))).toEqual(options);

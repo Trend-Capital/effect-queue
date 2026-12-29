@@ -13,7 +13,6 @@ import {
   claimMany,
   complete,
   expectClaimedMany,
-  fail,
   getJobOrFail,
   idsIn,
   OPTIONS,
@@ -121,7 +120,12 @@ function checkJobs(queue: string) {
     expect(yield* complete(queue, 'active', 'order-0')).toBe(JobState.COMPLETED);
     const rest = expectClaimedMany(yield* claimMany(queue, 't', 10)).map((job) => job.id);
     expect(rest).toEqual(['delayed', 'child', 'next']);
-    yield* fail(queue, 'child', 't');
+    yield* backend.fail(queue, { id: 'child', token: 't', reason: 'boom', error: '"typed"', retention: false });
+    expect((yield* getJobOrFail(queue, 'child')).error).toBe('"typed"');
+    expect(yield* backend.getChildren(queue, 'parent')).toMatchObject([
+      { id: 'child', error: '"typed"' },
+      { id: 'optional', error: undefined },
+    ]);
     expect((yield* getJobOrFail(queue, 'parent')).failedReason).toBe(`child job child on ${queue} failed: boom`);
     expect(yield* backend.retryJob(queue, 'failed')).toBe(true);
   });

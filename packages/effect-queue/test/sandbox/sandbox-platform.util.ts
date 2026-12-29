@@ -10,7 +10,7 @@ import type { JobState } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as Sandbox from '../../src/sandbox/job.sandbox.ts';
 import type { JobWorkerOptions } from '../../src/worker/job.worker.ts';
-import { Task, TaskResult } from '../fixture/sandbox.fixture.ts';
+import { RejectedError, Task, TaskResult } from '../fixture/sandbox.fixture.ts';
 import { uniqueQueueName } from '../support/effect-test.util.ts';
 
 export const BUN_ENTRY = new URL('../fixture/bun-sandbox.entry.ts', import.meta.url);
@@ -51,6 +51,7 @@ export function makeQueue() {
     name: uniqueQueueName('sandbox-task'),
     payload: Task,
     result: TaskResult,
+    error: RejectedError,
     defaults: { attempts: 2, backoff: { type: 'fixed', delay: 20 } },
   });
 }

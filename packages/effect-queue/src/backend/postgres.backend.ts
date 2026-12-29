@@ -60,7 +60,11 @@ const ADDED_JOB_COLUMNS = {
   failed_children: 'integer NOT NULL DEFAULT 0',
   release_delay: 'bigint NOT NULL DEFAULT 0',
   cancel_reason: 'text',
+  error: 'text',
 } as const;
+
+/** The same for what a parent records of its children. */
+const ADDED_CHILD_COLUMNS = { error: 'text' } as const;
 
 /** The same for the state table. Groups written before it was added are listed last. */
 const ADDED_STATE_COLUMNS = { sequence: 'bigint NOT NULL DEFAULT 0' } as const;
@@ -351,10 +355,11 @@ function makePostgresBackend(
       readonly state: JobState.COMPLETED | JobState.FAILED;
       readonly result: string | null;
       readonly reason: string | null;
+      readonly error: string | null;
       readonly retention: Retention;
     },
   ): Effect.Effect<JobState | undefined, SqlError.SqlError> {
-    const { id, reason, result, retention, state, token } = options;
+    const { error, id, reason, result, retention, state, token } = options;
     return Effect.gen(function* () {
       const isCompleted = state === JobState.COMPLETED;
       // One statement, because every job pays for each round trip that settling it takes.
@@ -365,7 +370,7 @@ function makePostgresBackend(
         finished AS (
           UPDATE ${jobTable}
           SET state = ${state}, result = COALESCE(${result}, result), failed_reason = COALESCE(${reason}, failed_reason),
-            lock_token = NULL, lock_expires_at = NULL, attempts_made = attempts_made + 1, finished_at = clock.now,
+            error = ${error}, lock_token = NULL, lock_expires_at = NULL, attempts_made = attempts_made + 1, finished_at = clock.now,
             finish_sequence = nextval(${sequence}::regclass)
           FROM clock
           WHERE queue = ${queue} AND id = ${id} AND cancel_reason IS NULL AND ${held(token, sql`clock.now`)}
@@ -389,7 +394,7 @@ function makePostgresBackend(
       yield* settleParent(
         queue,
         job,
-        isCompleted ? { state: 'completed', value: result ?? 'null' } : { state: 'failed', value: reason ?? '' },
+        isCompleted ? { state: 'completed', value: result ?? 'null' } : { state: 'failed', value: reason ?? '', error },
         at,
       );
       return state;
@@ -651,7 +656,7 @@ function makePostgresBackend(
     getChildren: (queue, id) =>
       run(
         sql<ChildRow>`
-          SELECT queue, id, on_failure, state, value FROM ${childTable}
+          SELECT queue, id, on_failure, state, value, error FROM ${childTable}
           WHERE parent_queue = ${queue} AND parent_id = ${id} ORDER BY position
         `,
         'read the children of a job',
@@ -804,7 +809,7 @@ function makePostgresBackend(
         queue,
         { id, token },
         'complete a job',
-        finishJob(queue, { id, token, state: JobState.COMPLETED, result, reason: null, retention }),
+        finishJob(queue, { id, token, state: JobState.COMPLETED, result, reason: null, error: null, retention }),
       ),
 
     retry: (queue, { delayMs, id, isAttempt, reason: rawReason, token }) =>
@@ -833,12 +838,20 @@ function makePostgresBackend(
         }),
       ),
 
-    fail: (queue, { id, reason, retention, token }) =>
+    fail: (queue, { error = null, id, reason, retention, token }) =>
       settle(
         queue,
         { id, token },
         'fail a job',
-        finishJob(queue, { id, token, state: JobState.FAILED, result: null, reason: storable(reason), retention }),
+        finishJob(queue, {
+          id,
+          token,
+          state: JobState.FAILED,
+          result: null,
+          reason: storable(reason),
+          error,
+          retention,
+        }),
       ),
 
     extendLocks: (queue, locks, lockMs) => {
@@ -1332,6 +1345,12 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
         WHERE attrelid = to_regclass(quote_ident(${names.state})) AND attname = value AND NOT attisdropped
       )
       UNION ALL
+      SELECT value AS name FROM json_array_elements_text(${JSON.stringify(Object.keys(ADDED_CHILD_COLUMNS))}::json)
+      WHERE NOT EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = to_regclass(quote_ident(${names.child})) AND attname = value AND NOT attisdropped
+      )
+      UNION ALL
       ${checkConstraints}
     `;
     if (missing.length === 0) {
@@ -1428,6 +1447,11 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
             PRIMARY KEY (parent_queue, parent_id, position)
           )
         `.unprepared;
+        for (const [column, type] of Object.entries(ADDED_CHILD_COLUMNS)) {
+          yield* sql`
+            ALTER TABLE ${sql(names.child)} ADD COLUMN IF NOT EXISTS ${sql(column)} ${sql.literal(type)}
+          `.unprepared;
+        }
         yield* sql`
           CREATE INDEX IF NOT EXISTS ${sql(index.jobWaitingChildren)} ON ${job} (queue, priority, sequence)
           WHERE state = 'waiting-children'
@@ -1520,7 +1544,7 @@ function parseCursor(after: string): Effect.Effect<EventCursor, QueueBackendErro
   return Effect.succeed({ xid: match[1], id: match[2] });
 }
 
-function toChildRecord({ id, on_failure, queue, state, value }: ChildRow): ChildRecord {
+function toChildRecord({ error, id, on_failure, queue, state, value }: ChildRow): ChildRecord {
   return {
     queue,
     id,
@@ -1528,6 +1552,7 @@ function toChildRecord({ id, on_failure, queue, state, value }: ChildRow): Child
     state: state as ChildRecord['state'],
     result: state === 'completed' ? (value ?? undefined) : undefined,
     failedReason: state === 'failed' ? (value ?? undefined) : undefined,
+    error: error ?? undefined,
   };
 }
 

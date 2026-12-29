@@ -102,6 +102,7 @@ export function parseJob(fields: ReadonlyArray<unknown>): JobRecord {
     finishedAt: optionalNumber('finishedAt'),
     result: text('result'),
     failedReason: text('failedReason'),
+    error: text('error'),
     progress: text('progress'),
     traceContext: text('trace'),
     deduplicationId: text('dedup'),

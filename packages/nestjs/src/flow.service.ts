@@ -20,7 +20,9 @@ export class FlowService {
     parent: { readonly name: string },
     parentId: string,
     child: JobQueueGroup<T>,
-  ): Promise<ReadonlyArray<FlowChild<JobQueueGroup<T>['queue']['result']['Type']>>> {
+  ): Promise<
+    ReadonlyArray<FlowChild<JobQueueGroup<T>['queue']['result']['Type'], JobQueueGroup<T>['queue']['error']['Type']>>
+  > {
     return await this.runtime.run(JobFlow.getChildren(parent, parentId, child.queue));
   }
 }

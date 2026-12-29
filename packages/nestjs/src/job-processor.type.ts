@@ -5,7 +5,11 @@ import type { GroupJobContext, JobType, JobWorkerOptions } from 'effect-queue';
 type SelfContained = Schema.Constraint & { readonly DecodingServices: never; readonly EncodingServices: never };
 
 /** A job type this adapter can run: any whose schemas need no Effect services. */
-export type AnyJobType = JobType.JobType<string, SelfContained, SelfContained>;
+export type AnyJobType = JobType.Any & {
+  readonly payload: SelfContained;
+  readonly result: SelfContained;
+  readonly error: SelfContained;
+};
 
 /** What a processor sees: the job of type `T`, with promises where the library has Effects. */
 export type ProcessorJob<T extends AnyJobType> = Omit<GroupJobContext<T>, 'updateProgress'> & {

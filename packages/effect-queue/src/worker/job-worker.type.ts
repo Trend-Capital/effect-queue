@@ -36,7 +36,8 @@ export type JobWorkerOptions<Payload = unknown> = {
   readonly shutdownTimeout?: Duration.Input | undefined;
   /**
    * Longest a single attempt may run. A handler that overruns is interrupted and the attempt fails with
-   * `JobTimeoutError`, which is retried like any other failure. No limit by default.
+   * `JobTimeoutError`, which is retried like any other failure. No limit by default. A job can have a `timeout` of its
+   * own: the shorter one applies.
    */
   readonly timeout?: Duration.Input | undefined;
   /**
@@ -90,4 +91,6 @@ export type JobNaming<Payload> = {
   readonly storedNameOf: (data: string) => string | undefined;
   /** Whether this worker has a handler for the job type. */
   readonly isKnown: (name: string) => boolean;
+  /** A handler's failure as the group's `error` schema takes it. */
+  readonly toError: (name: string, error: unknown) => unknown;
 };

@@ -8,7 +8,7 @@ import { fromTraceContext } from '../../src/job/trace-context.util.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as Sandbox from '../../src/sandbox/job.sandbox.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
-import { TaskResult } from '../fixture/sandbox.fixture.ts';
+import { RejectedError, TaskResult } from '../fixture/sandbox.fixture.ts';
 import { runTest, tracerLayer, uniqueQueueName } from '../support/effect-test.util.ts';
 import { awaitState, makeQueue, PLATFORMS, sandboxLayer } from './sandbox-platform.util.ts';
 import type { TaskQueue } from './sandbox-platform.util.ts';
@@ -83,6 +83,18 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
         const job = yield* awaitState(queue, id, JobState.FAILED);
         expect(job.attemptsMade).toBe(1);
         expect(job.failedReason).toContain('cannot ever work');
+      }));
+
+    test('carries a failure that fits the error schema across the boundary', (queue) =>
+      Effect.gen(function* () {
+        const { id } = yield* queue.dispatch({ kind: 'rejected' });
+        const job = yield* awaitState(queue, id, JobState.FAILED);
+        expect(job.error).toEqual(new RejectedError({ at: new Date(5) }));
+        expect(job.attemptsMade).toBe(2);
+        const { id: hopeless } = yield* queue.dispatch({ kind: 'rejected-for-good' });
+        const failed = yield* awaitState(queue, hopeless, JobState.FAILED);
+        expect(failed.error).toEqual(new RejectedError({ at: new Date(6) }));
+        expect(failed).toMatchObject({ attemptsMade: 1, failedReason: 'UnrecoverableError: no use' });
       }));
 
     test('carries RetryLaterError across the boundary without spending an attempt', (queue) =>

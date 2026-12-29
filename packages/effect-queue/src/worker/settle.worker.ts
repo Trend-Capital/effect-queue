@@ -10,7 +10,7 @@ import { JobState } from '../job/job.type.ts';
 import type { JobRecord } from '../job/job.type.ts';
 import type { JobQueue } from '../queue/job-queue.definition.ts';
 import type { InFlight, WorkerInternals } from './internal.worker.ts';
-import type { JobContext, JobWorkerOptions } from './job-worker.type.ts';
+import type { JobContext, JobNaming, JobWorkerOptions } from './job-worker.type.ts';
 import type { Slots } from './slot.worker.ts';
 
 /** How long a job of a type this worker does not know is put back for, so that a worker that knows it can take it. */
@@ -33,11 +33,16 @@ const FINISHED_OUTCOMES: Partial<Record<JobState, JobOutcome>> = {
 };
 
 /** How a worker tells the store what became of a job. All of it is for uninterruptible regions. */
-export function makeSettlement<P extends Schema.Constraint, Res extends Schema.Constraint>(
+export function makeSettlement<
+  P extends Schema.Constraint,
+  Res extends Schema.Constraint,
+  Err extends Schema.Constraint,
+>(
   internals: WorkerInternals,
   slots: Slots,
-  queue: JobQueue<P, Res>,
+  queue: JobQueue<P, Res, Err>,
   backoff: JobWorkerOptions<P['Type']>['backoff'],
+  naming: JobNaming<P['Type']> | undefined,
 ) {
   const { backend, callStore, metricsOf } = internals;
 
@@ -47,7 +52,7 @@ export function makeSettlement<P extends Schema.Constraint, Res extends Schema.C
     job: InFlight,
     exit: Exit.Exit<unknown, unknown>,
     context: JobContext<P['Type']> | undefined,
-  ): Effect.Effect<void, never, Res['EncodingServices']> =>
+  ): Effect.Effect<void, never, Res['EncodingServices'] | Err['EncodingServices']> =>
     Effect.gen(function* () {
       if (job.isLockLost) {
         return;
@@ -82,8 +87,16 @@ export function makeSettlement<P extends Schema.Constraint, Res extends Schema.C
       }
       const reason = describeCause(exit.cause);
       const attempt = record.attemptsMade + 1;
-      if (error instanceof UnrecoverableError || attempt >= record.options.attempts) {
-        return yield* settleFailure(record, job, reason, exit.cause);
+      const isLast = error instanceof UnrecoverableError || attempt >= record.options.attempts;
+      const cause = error instanceof UnrecoverableError ? error.cause : error;
+      const failure = job.name === undefined || cause === undefined ? cause : naming?.toError(job.name, cause);
+      // Only looked at where it matters: on the last attempt it is stored, and before that it may end the job.
+      const typed =
+        failure !== undefined && (isLast || queue.retryable !== undefined)
+          ? yield* queue.encodeError(failure)
+          : Option.none();
+      if (isLast || (Option.isSome(typed) && !(yield* isRetryable(failure)))) {
+        return yield* settleFailure(record, job, reason, exit.cause, Option.getOrUndefined(typed));
       }
       const customMs = context === undefined ? undefined : yield* customBackoff(context, exit.cause);
       const delayMs = customMs ?? backoffDelay(record.options.backoff, attempt, yield* Random.next);
@@ -91,6 +104,13 @@ export function makeSettlement<P extends Schema.Constraint, Res extends Schema.C
         backend.retry(queue.name, { ...lock, delayMs, reason, isAttempt: true }),
       );
     });
+
+  /** Asks the definition about a failure that fits its `error` schema. */
+  const isRetryable = (failure: unknown) =>
+    Effect.sync(() => queue.retryable?.(failure) !== false).pipe(
+      // A bug in it must not leave the job unsettled, nor fail one that may still succeed.
+      Effect.catchDefect((defect) => Effect.as(Effect.logError('The retryable function threw', defect), true)),
+    );
 
   /** Milliseconds from the worker's `backoff` option, or undefined when the job's own backoff applies. */
   const customBackoff = (context: JobContext<P['Type']>, cause: Cause.Cause<unknown>) =>
@@ -197,9 +217,21 @@ export function makeSettlement<P extends Schema.Constraint, Res extends Schema.C
    * Fails the job for good. Only once the store has it as failed is the cause reported: it may be cancelled instead,
    * and a lost lock means it is not ours.
    */
-  const settleFailure = (record: JobRecord, job: InFlight, reason: string, cause: Cause.Cause<unknown>) =>
+  const settleFailure = (
+    record: JobRecord,
+    job: InFlight,
+    reason: string,
+    cause: Cause.Cause<unknown>,
+    error?: string,
+  ) =>
     settleAs(JobOutcome.FAILED, record, job, () =>
-      backend.fail(queue.name, { id: record.id, token: job.token, reason, retention: record.options.removeOnFail }),
+      backend.fail(queue.name, {
+        id: record.id,
+        token: job.token,
+        reason,
+        error,
+        retention: record.options.removeOnFail,
+      }),
     ).pipe(Effect.flatMap((stored) => (stored === JobOutcome.FAILED ? ErrorReporter.report(cause) : Effect.void)));
 
   /** Puts back a job of a type that is not in the group, for a worker that has its handler. */

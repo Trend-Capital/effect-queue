@@ -10,25 +10,31 @@ import type { JobContext, JobHandler, JobNaming, JobWorkerOptions } from './job-
 import { makeSettlement } from './settle.worker.ts';
 import type { Slots } from './slot.worker.ts';
 
-/** The handler ran longer than the worker's `timeout`. */
+/** The handler ran longer than the `timeout` of the job or the worker. */
 export class JobTimeoutError extends Data.TaggedError('JobTimeoutError')<{
   readonly message: string;
 }> {}
 
 /** Makes what runs one claimed job: its handler, and then the settlement that the handler's outcome asks for. */
-export function makeProcessJob<P extends Schema.Constraint, Res extends Schema.Constraint, E, R>(
+export function makeProcessJob<
+  P extends Schema.Constraint,
+  Res extends Schema.Constraint,
+  Err extends Schema.Constraint,
+  E,
+  R,
+>(
   internals: WorkerInternals,
   slots: Slots,
-  queue: JobQueue<P, Res>,
+  queue: JobQueue<P, Res, Err>,
   handler: JobHandler<P['Type'], Res['Type'], E, R>,
   backoff: JobWorkerOptions<P['Type']>['backoff'],
   naming: JobNaming<P['Type']> | undefined,
 ): (
   record: JobRecord,
   job: InFlight,
-) => Effect.Effect<void, never, R | P['DecodingServices'] | Res['EncodingServices']> {
+) => Effect.Effect<void, never, R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']> {
   const { backend, config, currentTimeMillis, metricsOf } = internals;
-  const { releaseUnknown, settle, settleFailure } = makeSettlement(internals, slots, queue, backoff);
+  const { releaseUnknown, settle, settleFailure } = makeSettlement(internals, slots, queue, backoff, naming);
 
   const processSpanOptions = (record: JobRecord, attempt: number, jobName: string | undefined) => {
     const dispatcher = Option.getOrUndefined(fromTraceContext(record.traceContext));
@@ -85,7 +91,7 @@ export function makeProcessJob<P extends Schema.Constraint, Res extends Schema.C
             // Suspended, so a handler that throws before returning its Effect fails the attempt like any defect.
             withTimeout(
               Effect.suspend(() => handler(jobContext)),
-              config.timeout,
+              attemptTimeout(config.timeout, record.options.timeoutMs),
             ).pipe(
               Effect.withSpan('effect-queue.process', processSpanOptions(record, jobContext.attempt, job.name)),
               annotateJobName(job),
@@ -96,6 +102,18 @@ export function makeProcessJob<P extends Schema.Constraint, Res extends Schema.C
         yield* settle(record, job, exit, jobContext).pipe(annotateJobName(job));
       }),
     ).pipe(Effect.annotateLogs({ jobId: record.id }));
+}
+
+/** The shorter of the worker's timeout and the job's own. */
+function attemptTimeout(
+  worker: Duration.Duration | undefined,
+  jobMs: number | undefined,
+): Duration.Duration | undefined {
+  if (jobMs === undefined) {
+    return worker;
+  }
+  const own = Duration.millis(jobMs);
+  return worker === undefined ? own : Duration.min(worker, own);
 }
 
 function withTimeout<A, E, R>(

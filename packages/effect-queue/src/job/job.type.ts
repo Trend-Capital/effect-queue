@@ -38,6 +38,8 @@ export type StoredJobOptions = {
   readonly removeOnFail: Retention;
   /** `removeOnFail` applies to cancelled jobs as well when this is not set. */
   readonly removeOnCancel?: Retention | undefined;
+  /** Longest a single attempt may run. The worker's own `timeout` applies as well: the shorter one wins. */
+  readonly timeoutMs?: number | undefined;
 };
 
 export const DEFAULT_JOB_OPTIONS: StoredJobOptions = {
@@ -47,7 +49,15 @@ export const DEFAULT_JOB_OPTIONS: StoredJobOptions = {
   removeOnFail: { count: 5_000 },
 };
 
-export type JobDefaults = { readonly [K in keyof StoredJobOptions]?: StoredJobOptions[K] | undefined };
+export type JobDefaults = {
+  readonly [K in Exclude<keyof StoredJobOptions, 'timeoutMs'>]?: StoredJobOptions[K] | undefined;
+} & {
+  /**
+   * Longest a single attempt may run. One that overruns is interrupted and fails with `JobTimeoutError`, which is retried
+   * like any other failure. If the worker has a `timeout` too, the shorter one applies.
+   */
+  readonly timeout?: Duration.Input | undefined;
+};
 
 /**
  * Keeps jobs that share a key from piling up. While a job holds `id`, dispatching another with it adds nothing. The
@@ -76,7 +86,10 @@ export type Deduplication =
 export type DeduplicationMode = NonNullable<Deduplication['mode']>;
 
 export type DispatchOptions = JobDefaults & {
-  /** Custom id. Dispatching an id that already exists is a no-op that returns the existing job's id. */
+  /**
+   * Custom id. Dispatching an id that already exists is a no-op that returns the existing job's id. It takes the place of
+   * the definition's `idempotencyKey`.
+   */
   readonly jobId?: string | undefined;
   readonly delay?: Duration.Input | undefined;
   /** Integer in `[0, 2^21 - 1]`. Lower runs first. Defaults to `0`. */
@@ -92,7 +105,7 @@ export type ChildFailurePolicy = 'fail' | 'ignore';
 
 export type JobReference = { readonly queue: string; readonly id: string };
 
-/** A job as the backend stores it. `data`, `result` and `progress` are JSON strings. */
+/** A job as the backend stores it. `data`, `result`, `error` and `progress` are JSON strings. */
 export type JobRecord = {
   readonly id: string;
   readonly data: string;
@@ -113,6 +126,8 @@ export type JobRecord = {
    * cancelled job it is the reason given to `cancel`, if any.
    */
   readonly failedReason: string | undefined;
+  /** What a failed job's handler failed with, if the queue has an `error` schema and it fits. */
+  readonly error: string | undefined;
   readonly progress: string | undefined;
   /** W3C `traceparent` of the span that dispatched the job, if it was dispatched inside one. */
   readonly traceContext: string | undefined;
@@ -122,10 +137,12 @@ export type JobRecord = {
   readonly parent: JobReference | undefined;
 };
 
-/** A job as application code sees it: payload and result decoded. */
-export type Job<Payload, Result> = Omit<JobRecord, 'data' | 'result' | 'progress'> & {
+/** A job as application code sees it: payload, result and error decoded. */
+export type Job<Payload, Result, E = never> = Omit<JobRecord, 'data' | 'result' | 'error' | 'progress'> & {
   readonly payload: Payload;
   readonly result: Result | undefined;
+  /** What the handler of a failed job failed with. Undefined if the `error` schema does not fit it: see `failedReason`. */
+  readonly error: E | undefined;
   readonly progress: unknown;
 };
 

@@ -173,6 +173,19 @@ do cannot wait for each other.
   change, and then `name=value` for each option that is set. Nothing depends on how many there are, a version that does
   not know one leaves it out, and a job without any takes the same bytes as before.
 
+- **A typed error is stored next to the reason, not in place of it.** `failedReason` is what every job has, whoever
+  failed it: a sweep and a failed child have no error to encode. `error` is a second, optional string, encoded with the
+  definition's schema where the handler ran. A failure that does not fit is not a mistake of the handler, and a stored
+  one that no longer fits does not make the job unreadable, because the text is still there. The backends do not look
+  into it, and a job without one stores nothing.
+- **The `error` schema does not limit what a handler may fail with.** Making its error channel the schema's type would
+  turn every library error into a conversion at the end of each handler, and defects and timeouts come through anyway.
+- **An idempotency key is a job id.** Both promise one job while it is stored, so a second record would only be another
+  thing to keep in step with the job. What a key may be and an id may not is hashed, and a group puts the type's name
+  before it, since two types may well use the same order number.
+- **`retryable`, `idempotencyKey` and `maxPayloadBytes` belong to the definition**, not to the job: they are functions or
+  rules of the code. Only a job's `timeout` is stored, because the dispatch may choose it.
+
 - **Optional parts are subpath exports.** The root `effect-queue` is the core (queue, worker, scheduler, metrics, the
   memory backend, the `QueueBackend` contract, errors and types) and never imports the rest. `effect-queue/redis`,
   `effect-queue/postgres` and `effect-queue/sandbox` each pull in one area of `effect` (`persistence`, `sql`, `rpc` and

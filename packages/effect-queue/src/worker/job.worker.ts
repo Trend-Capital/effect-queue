@@ -41,7 +41,8 @@ export { JobStalledError } from './stalled.worker.ts';
  *
  * The handler's outcome decides what happens to the job:
  * - success: completed, with the result encoded by the queue's result schema;
- * - `UnrecoverableError`, or a payload or result that its schema rejects: failed at once;
+ * - `UnrecoverableError`, a failure that the definition's `retryable` turns down, or a payload or result that its schema
+ *   rejects: failed at once;
  * - `RetryLaterError`: released after its delay, without counting the attempt;
  * - interruption: released at once, without counting the attempt;
  * - any other failure or defect: retried with backoff until the job's attempts run out, then failed.
@@ -52,11 +53,15 @@ export { JobStalledError } from './stalled.worker.ts';
  * settlements and handler times are recorded as metrics (`JobMetric`), and the cause of every job that fails for
  * good is passed to `ErrorReporter.report`, with `queue`, `workerId` and `jobId` in the fiber's log annotations.
  */
-export function run<P extends Schema.Constraint, Res extends Schema.Constraint, E, R>(
-  queue: JobQueue<P, Res>,
+export function run<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R>(
+  queue: JobQueue<P, Res, Err>,
   handler: JobHandler<P['Type'], Res['Type'], E, R>,
   options: JobWorkerOptions<P['Type']> = {},
-): Effect.Effect<never, never, QueueBackend | R | P['DecodingServices'] | Res['EncodingServices']> {
+): Effect.Effect<
+  never,
+  never,
+  QueueBackend | R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
+> {
   return processQueue(queue, handler, options, undefined);
 }
 
@@ -76,7 +81,11 @@ export function runGroup<T extends AnyJobType, Handlers extends GroupHandlers<T>
 ): Effect.Effect<
   never,
   never,
-  QueueBackend | HandlerServices<Handlers> | T['payload']['DecodingServices'] | T['result']['EncodingServices']
+  | QueueBackend
+  | HandlerServices<Handlers>
+  | T['payload']['DecodingServices']
+  | T['result']['EncodingServices']
+  | T['error']['EncodingServices']
 > {
   type Services = HandlerServices<Handlers>;
   const byName = new Map(Object.entries(handlers) as ReadonlyArray<[string, GroupHandler<T, unknown, Services>]>);
@@ -90,7 +99,11 @@ export function runGroup<T extends AnyJobType, Handlers extends GroupHandlers<T>
     ];
     throw new RangeError(`JobWorker.runGroup(${group.name}): ${problems.join(', ')}`);
   }
-  const queue: JobQueue<(typeof group.queue)['payload'], (typeof group.queue)['result']> = group.queue;
+  const queue: JobQueue<
+    (typeof group.queue)['payload'],
+    (typeof group.queue)['result'],
+    (typeof group.queue)['error']
+  > = group.queue;
   type Payload = (typeof group.queue)['payload']['Type'];
   type Result = (typeof group.queue)['result']['Type'];
   const toGroupContext = (job: JobContext<Payload>): GroupJobContext<T> => ({
@@ -113,16 +126,21 @@ export function runGroup<T extends AnyJobType, Handlers extends GroupHandlers<T>
       nameOf: (payload) => payload.name,
       storedNameOf: envelopeName,
       isKnown: (name) => names.has(name),
+      toError: (name, error) => ({ name, error }),
     },
   );
 }
 
-function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint, E, R>(
-  queue: JobQueue<P, Res>,
+function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R>(
+  queue: JobQueue<P, Res, Err>,
   handler: JobHandler<P['Type'], Res['Type'], E, R>,
   options: JobWorkerOptions<P['Type']>,
   naming: JobNaming<P['Type']> | undefined,
-): Effect.Effect<never, never, QueueBackend | R | P['DecodingServices'] | Res['EncodingServices']> {
+): Effect.Effect<
+  never,
+  never,
+  QueueBackend | R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
+> {
   const config = resolveOptions(options);
   return Effect.scoped(
     Effect.gen(function* () {
@@ -139,7 +157,9 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
       const annotations = { queue: queue.name, workerId: internals.workerId };
       // For every log line and error report of this fiber and the ones it forks, but not of the scope's finalizers.
       yield* Effect.annotateLogsScoped(annotations);
-      const fork = yield* FiberSet.runtime(jobFibers)<R | P['DecodingServices'] | Res['EncodingServices']>();
+      const fork = yield* FiberSet.runtime(jobFibers)<
+        R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
+      >();
 
       yield* holdLocks(internals);
       yield* abandonable(sweepStalled(internals)).pipe(
@@ -203,11 +223,15 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
 }
 
 /** `run` as a layer: the worker starts when the layer is built and shuts down gracefully when it is released. */
-export function layer<P extends Schema.Constraint, Res extends Schema.Constraint, E, R>(
-  queue: JobQueue<P, Res>,
+export function layer<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R>(
+  queue: JobQueue<P, Res, Err>,
   handler: JobHandler<P['Type'], Res['Type'], E, R>,
   options: JobWorkerOptions<P['Type']> = {},
-): Layer.Layer<never, never, QueueBackend | R | P['DecodingServices'] | Res['EncodingServices']> {
+): Layer.Layer<
+  never,
+  never,
+  QueueBackend | R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
+> {
   return Layer.effectDiscard(Effect.forkScoped(run(queue, handler, options)));
 }
 
@@ -219,7 +243,11 @@ export function layerGroup<T extends AnyJobType, Handlers extends GroupHandlers<
 ): Layer.Layer<
   never,
   never,
-  QueueBackend | HandlerServices<Handlers> | T['payload']['DecodingServices'] | T['result']['EncodingServices']
+  | QueueBackend
+  | HandlerServices<Handlers>
+  | T['payload']['DecodingServices']
+  | T['result']['EncodingServices']
+  | T['error']['EncodingServices']
 > {
   return Layer.effectDiscard(Effect.forkScoped(runGroup(group, handlers, options)));
 }

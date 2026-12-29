@@ -131,7 +131,8 @@ function makeMemoryBackend(): QueueBackendShape {
         emit(state, QueueEventType.COMPLETED, job.id, undefined, now);
         settleKey(state, job, now);
         applyRetention(state, 'completed', lock.retention, now);
-        settleParent(state, job, { state: 'completed', result: lock.result, failedReason: undefined }, now);
+        const outcome = { state: 'completed', result: lock.result, failedReason: undefined, error: undefined } as const;
+        settleParent(state, job, outcome, now);
         return JobState.COMPLETED;
       }),
 
@@ -158,7 +159,7 @@ function makeMemoryBackend(): QueueBackendShape {
 
     fail: (name, lock) =>
       settle(name, lock, (state, job, now) => {
-        failJob(state, job, lock.reason, lock.retention, now);
+        failJob(state, job, lock.reason, lock.retention, now, lock.error);
         return JobState.FAILED;
       }),
 

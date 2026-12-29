@@ -7,9 +7,11 @@ import type {
   QueueBackendError,
   RemoveResult,
 } from '../backend/queue-backend.service.ts';
+import { bytesOver, idOfKey, invalidJobTraits, keyOfType } from '../job/job-definition.util.ts';
+import type { JobTraits } from '../job/job-definition.util.ts';
 import { generateJobId, invalidJobId } from '../job/job-id.util.ts';
 import { count } from '../job/job-metric.util.ts';
-import { invalidDeduplication, invalidJobOptions, toMillis } from '../job/job-options.util.ts';
+import { invalidDeduplication, invalidJobOptions, toMillis, toStoredOptions } from '../job/job-options.util.ts';
 import { invalidPriority } from '../job/job-priority.util.ts';
 import { invalidJobTypeDefaults, withDefaults } from '../job/job-type.definition.ts';
 import type { Any as AnyJobType, JobTypeDefaults } from '../job/job-type.definition.ts';
@@ -56,10 +58,16 @@ export type PreparedJob = {
  * A typed queue. It holds no state: every method reads or writes through the `QueueBackend` in context, so the same
  * definition serves producers, workers and dashboards in any process.
  */
-export type JobQueue<P extends Schema.Constraint, R extends Schema.Constraint> = CancelMethods & {
+export type JobQueue<
+  P extends Schema.Constraint,
+  R extends Schema.Constraint,
+  E extends Schema.Constraint = typeof Schema.Never,
+> = CancelMethods & {
   readonly name: string;
   readonly payload: P;
   readonly result: R;
+  /** `Schema.Never` for a queue without an `error` schema. */
+  readonly error: E;
   readonly defaults: StoredJobOptions;
 
   /**
@@ -94,9 +102,9 @@ export type JobQueue<P extends Schema.Constraint, R extends Schema.Constraint> =
   readonly getJob: (
     id: string,
   ) => Effect.Effect<
-    Option.Option<Job<P['Type'], R['Type']>>,
+    Option.Option<Job<P['Type'], R['Type'], E['Type']>>,
     QueueBackendError | Schema.SchemaError,
-    QueueBackend | P['DecodingServices'] | R['DecodingServices']
+    QueueBackend | P['DecodingServices'] | R['DecodingServices'] | E['DecodingServices']
   >;
 
   /**
@@ -107,9 +115,9 @@ export type JobQueue<P extends Schema.Constraint, R extends Schema.Constraint> =
     state: JobState,
     page?: { readonly offset?: number; readonly limit?: number },
   ) => Effect.Effect<
-    JobPage<Job<P['Type'], R['Type']>>,
+    JobPage<Job<P['Type'], R['Type'], E['Type']>>,
     QueueBackendError,
-    QueueBackend | P['DecodingServices'] | R['DecodingServices']
+    QueueBackend | P['DecodingServices'] | R['DecodingServices'] | E['DecodingServices']
   >;
 
   readonly getCounts: () => Effect.Effect<JobCounts, QueueBackendError, QueueBackend>;
@@ -141,41 +149,71 @@ export type JobQueue<P extends Schema.Constraint, R extends Schema.Constraint> =
   readonly decodePayload: (data: string) => Effect.Effect<P['Type'], Schema.SchemaError, P['DecodingServices']>;
   readonly encodeResult: (result: R['Type']) => Effect.Effect<string, Schema.SchemaError, R['EncodingServices']>;
   readonly decodeResult: (data: string) => Effect.Effect<R['Type'], Schema.SchemaError, R['DecodingServices']>;
+  /** A handler's failure as it is stored, or none if the `error` schema does not fit it, or there is none. */
+  readonly encodeError: (error: unknown) => Effect.Effect<Option.Option<string>, never, E['EncodingServices']>;
+  /** None if the schema does not fit what is stored, as after a change of it. */
+  readonly decodeError: (data: string) => Effect.Effect<Option.Option<E['Type']>, never, E['DecodingServices']>;
+  readonly retryable: ((error: E['Type']) => boolean) | undefined;
 };
 
 /**
  * Defines a queue. `name` identifies it in the store, so producers and workers must agree on it; queue names are
  * noun-first by convention (`email-send`).
  *
- * Throws a RangeError for invalid defaults, or for a name that is empty, longer than 255 characters, or contains a
- * control character, `{` or `}`.
+ * `error` is the schema of the failures that a handler is expected to have. One that fits is stored with the failed job, for
+ * `awaitResult`, `getJob` and `JobFlow.getChildren` to give back typed. Handlers can still fail with anything.
+ *
+ * Throws a RangeError for invalid defaults, an invalid `maxPayloadBytes`, or a name that is empty, longer than 255
+ * characters, or contains a control character, `{` or `}`.
  */
-export function define<P extends Schema.Constraint, R extends Schema.Constraint = typeof Schema.Void>(config: {
+export function define<
+  P extends Schema.Constraint,
+  R extends Schema.Constraint = typeof Schema.Void,
+  E extends Schema.Constraint = typeof Schema.Never,
+>(config: QueueConfig<P, R, E> & JobTraits<P, E>): JobQueue<P, R, E> {
+  const { idempotencyKey, maxPayloadBytes, retryable } = config;
+  const invalidTraits = invalidJobTraits(config);
+  if (invalidTraits !== undefined) {
+    throw new RangeError(`JobQueue.define(${config.name}): ${invalidTraits}`);
+  }
+  return make(config, {
+    jobNameOf: () => undefined,
+    keyOf: (payload) => (idempotencyKey === undefined ? undefined : [idempotencyKey(payload)]),
+    maxBytesOf: () => maxPayloadBytes ?? Infinity,
+    retryable,
+  });
+}
+
+type QueueConfig<P extends Schema.Constraint, R extends Schema.Constraint, E extends Schema.Constraint> = {
   readonly name: string;
   readonly payload: P;
   readonly result?: R;
+  readonly error?: E;
   readonly defaults?: JobDefaults;
-}): JobQueue<P, R> {
-  return make(config, () => undefined);
-}
+};
 
-/** `define`, with `jobNameOf` giving the job type name that a payload's dispatch metrics and span carry, if any. */
-function make<P extends Schema.Constraint, R extends Schema.Constraint = typeof Schema.Void>(
-  config: {
-    readonly name: string;
-    readonly payload: P;
-    readonly result?: R;
-    readonly defaults?: JobDefaults;
-  },
-  jobNameOf: (payload: P['Type']) => string | undefined,
-): JobQueue<P, R> {
+/** What depends on the type of a job, on a queue that holds several. */
+type PayloadTraits<P extends Schema.Constraint, E extends Schema.Constraint> = {
+  /** The name of the job type, for the metrics and span of a dispatch. */
+  readonly jobNameOf: (payload: P['Type']) => string | undefined;
+  /** The payload's idempotency key, or undefined if its job type has none. */
+  readonly keyOf: (payload: P['Type']) => readonly [key: string] | undefined;
+  readonly maxBytesOf: (payload: P['Type']) => number;
+  readonly retryable: ((error: E['Type']) => boolean) | undefined;
+};
+
+function make<P extends Schema.Constraint, R extends Schema.Constraint, E extends Schema.Constraint>(
+  config: QueueConfig<P, R, E>,
+  { jobNameOf, keyOf, maxBytesOf, retryable }: PayloadTraits<P, E>,
+): JobQueue<P, R, E> {
   const name = config.name;
   const invalidName = invalidQueueName(name);
   if (invalidName !== undefined) {
     throw new RangeError(`JobQueue.define: ${invalidName}`);
   }
   const resultSchema = (config.result ?? Schema.Void) as R;
-  const defaults: StoredJobOptions = withDefaults(DEFAULT_JOB_OPTIONS, config.defaults);
+  const errorSchema = (config.error ?? Schema.Never) as E;
+  const defaults = toStoredOptions(DEFAULT_JOB_OPTIONS, config.defaults ?? {});
   const invalidDefaults = invalidJobOptions(defaults);
   if (invalidDefaults !== undefined) {
     throw new RangeError(`JobQueue.define(${name}): ${invalidDefaults}`);
@@ -196,12 +234,51 @@ function make<P extends Schema.Constraint, R extends Schema.Constraint = typeof 
     data: string,
   ) => Effect.Effect<R['Type'], Schema.SchemaError, R['DecodingServices']>;
 
+  const errorJson = Schema.fromJsonString(Schema.toCodecJson(errorSchema));
+  const hasErrors = config.error !== undefined;
+  const encodeFitting = Schema.encodeUnknownEffect(errorJson) as (
+    error: unknown,
+  ) => Effect.Effect<string, Schema.SchemaError, E['EncodingServices']>;
+  const decodeFitting = Schema.decodeUnknownEffect(errorJson) as (
+    data: string,
+  ) => Effect.Effect<E['Type'], Schema.SchemaError, E['DecodingServices']>;
+  // A defect in a transformation of the schema also only means that it does not fit: there is the text to fall back on.
+  const encodeError: JobQueue<P, R, E>['encodeError'] = (error) =>
+    hasErrors ? Effect.catchCause(Effect.asSome(encodeFitting(error)), () => Effect.succeedNone) : Effect.succeedNone;
+  const decodeError: JobQueue<P, R, E>['decodeError'] = (data) =>
+    hasErrors ? Effect.catchCause(Effect.asSome(decodeFitting(data)), () => Effect.succeedNone) : Effect.succeedNone;
+
+  /** The id that a payload's idempotency key gives its job, or a new one. */
+  const makeId = (payload: P['Type'], now: number): Effect.Effect<string, InvalidJobOptionsError> => {
+    const key = keyOf(payload);
+    return key === undefined
+      ? Effect.succeed(generateJobId(now))
+      : idOfKey(key[0]).pipe(
+          Effect.filterOrFail(
+            (id) => id !== undefined,
+            () => new InvalidJobOptionsError({ message: 'idempotencyKey must return a non-empty string' }),
+          ),
+        );
+  };
+
   const toNewJob = (item: DispatchItem<P['Type']>, now: number, traceContext: string | undefined) =>
     Effect.gen(function* () {
       const options = item.options ?? {};
       const resolved = yield* resolveOptions(defaults, options);
       const data = yield* encodePayload(item.payload);
-      return { ...resolved, id: options.jobId ?? generateJobId(now), data, traceContext } satisfies NewJob;
+      const maxBytes = maxBytesOf(item.payload);
+      const bytes = bytesOver(data, maxBytes);
+      if (bytes !== undefined) {
+        return yield* new InvalidJobOptionsError({
+          message: `the payload takes ${bytes} bytes, and maxPayloadBytes is ${maxBytes}`,
+        });
+      }
+      return {
+        ...resolved,
+        id: options.jobId ?? (yield* makeId(item.payload, now)),
+        data,
+        traceContext,
+      } satisfies NewJob;
     });
 
   const dispatchMany = (items: ReadonlyArray<DispatchItem<P['Type']>>) => {
@@ -230,13 +307,14 @@ function make<P extends Schema.Constraint, R extends Schema.Constraint = typeof 
 
   const decodeJob = (record: JobRecord) =>
     Effect.gen(function* () {
-      const { data, progress, result, ...rest } = record;
+      const { data, error, progress, result, ...rest } = record;
       return {
         ...rest,
         payload: yield* decodePayload(data),
         result: result === undefined ? undefined : yield* decodeResult(result),
+        error: error === undefined ? undefined : Option.getOrUndefined(yield* decodeError(error)),
         progress: progress === undefined ? undefined : safeParse(progress),
-      } satisfies Job<P['Type'], R['Type']>;
+      } satisfies Job<P['Type'], R['Type'], E['Type']>;
     });
 
   const withBackend = <A, E>(f: (backend: QueueBackend['Service']) => Effect.Effect<A, E>) =>
@@ -246,6 +324,8 @@ function make<P extends Schema.Constraint, R extends Schema.Constraint = typeof 
     name,
     payload: config.payload,
     result: resultSchema,
+    error: errorSchema,
+    retryable,
     defaults,
     dispatch: (payload, options) =>
       Effect.map(dispatchMany([{ payload, options }]), ([result]) => result ?? { id: '', isDuplicate: false }),
@@ -298,24 +378,33 @@ function make<P extends Schema.Constraint, R extends Schema.Constraint = typeof 
     decodePayload,
     encodeResult,
     decodeResult,
+    encodeError,
+    decodeError,
   };
 }
 
 /** What dispatches one kind of job: a queue, or one job type of a group (`JobQueueGroup.producer`). */
-export type JobProducer<P extends Schema.Constraint, R extends Schema.Constraint = Schema.Constraint> = {
+export type JobProducer<
+  P extends Schema.Constraint,
+  R extends Schema.Constraint = Schema.Constraint,
+  E extends Schema.Constraint = Schema.Constraint,
+> = {
   readonly name: string;
   readonly payload: P;
   readonly result: R;
+  readonly error: E;
   readonly dispatch: JobQueue<P, Schema.Constraint>['dispatch'];
   readonly dispatchMany: JobQueue<P, Schema.Constraint>['dispatchMany'];
   readonly prepare: JobQueue<P, Schema.Constraint>['prepare'];
   /** Decodes the stored result of one of its jobs. Fails for a job of another type. */
   readonly decodeResult: JobQueue<P, R>['decodeResult'];
+  /** Decodes the stored error of one of its jobs. None for a job of another type. */
+  readonly decodeError: JobQueue<P, R, E>['decodeError'];
 };
 
 /** A group's job as application code sees it: a job with its type's name, payload and result. */
 export type GroupJob<T extends AnyJobType> = T extends AnyJobType
-  ? Job<T['payload']['Type'], T['result']['Type']> & { readonly name: T['name'] }
+  ? Job<T['payload']['Type'], T['result']['Type'], T['error']['Type']> & { readonly name: T['name'] }
   : never;
 
 export type GroupDispatchItem<T extends AnyJobType> = T extends AnyJobType
@@ -331,9 +420,14 @@ export type GroupResult<T extends AnyJobType> = T extends AnyJobType
   ? { readonly name: T['name']; readonly result: T['result']['Type'] }
   : never;
 
+export type GroupError<T extends AnyJobType> = T extends AnyJobType
+  ? { readonly name: T['name']; readonly error: T['error']['Type'] }
+  : never;
+
 type GroupQueue<T extends AnyJobType> = JobQueue<
   Schema.Codec<GroupPayload<T>, unknown, T['payload']['DecodingServices'], T['payload']['EncodingServices']>,
-  Schema.Codec<GroupResult<T>, unknown, T['result']['DecodingServices'], T['result']['EncodingServices']>
+  Schema.Codec<GroupResult<T>, unknown, T['result']['DecodingServices'], T['result']['EncodingServices']>,
+  Schema.Codec<GroupError<T>, unknown, T['error']['DecodingServices'], T['error']['EncodingServices']>
 >;
 
 /**
@@ -380,14 +474,14 @@ export type JobQueueGroup<T extends AnyJobType> = Pick<
     >;
 
     /** `dispatch` and `dispatchMany` for one job type, for `JobScheduler` or anything else that needs only that type. */
-    readonly producer: <U extends T>(type: U) => JobProducer<U['payload'], U['result']>;
+    readonly producer: <U extends T>(type: U) => JobProducer<U['payload'], U['result'], U['error']>;
 
     readonly getJob: (
       id: string,
     ) => Effect.Effect<
       Option.Option<GroupJob<T>>,
       QueueBackendError | Schema.SchemaError,
-      QueueBackend | T['payload']['DecodingServices'] | T['result']['DecodingServices']
+      QueueBackend | T['payload']['DecodingServices'] | T['result']['DecodingServices'] | T['error']['DecodingServices']
     >;
 
     readonly getJobs: (
@@ -396,7 +490,7 @@ export type JobQueueGroup<T extends AnyJobType> = Pick<
     ) => Effect.Effect<
       JobPage<GroupJob<T>>,
       QueueBackendError,
-      QueueBackend | T['payload']['DecodingServices'] | T['result']['DecodingServices']
+      QueueBackend | T['payload']['DecodingServices'] | T['result']['DecodingServices'] | T['error']['DecodingServices']
     >;
   };
 
@@ -404,22 +498,26 @@ export type JobQueueGroup<T extends AnyJobType> = Pick<
  * Defines a queue that holds several job types. Each job is stored with its type's name, inside its payload, so every
  * backend stores a group like any other queue. A group and a plain queue cannot share a queue name.
  *
- * Throws a RangeError for an invalid queue name or defaults, for no job types, or for two with the same name.
+ * Throws a RangeError for an invalid queue name, defaults or `maxPayloadBytes`, for no job types, or for two with the same
+ * name.
  */
 export function group<const Jobs extends ReadonlyArray<AnyJobType>>(config: {
   readonly name: string;
   readonly jobs: Jobs;
   /** Defaults of every type in the group, below the type's own. */
   readonly defaults?: JobTypeDefaults;
+  /** The most bytes any payload may take as it is stored, with the name of its type. A type can set a lower limit. */
+  readonly maxPayloadBytes?: number | undefined;
 }): JobQueueGroup<Jobs[number]> {
   type T = Jobs[number];
   const groupDefaults = config.defaults ?? {};
-  const names = new Set(config.jobs.map((type) => type.name));
+  const types = new Map<string, AnyJobType>(config.jobs.map((type) => [type.name, type]));
   const invalid =
     invalidQueueName(config.name) ??
     (config.jobs.length === 0 ? 'jobs must list at least one job type' : undefined) ??
-    (names.size < config.jobs.length ? 'jobs must not list two job types with the same name' : undefined) ??
-    invalidJobTypeDefaults(groupDefaults);
+    (types.size < config.jobs.length ? 'jobs must not list two job types with the same name' : undefined) ??
+    invalidJobTypeDefaults(groupDefaults) ??
+    invalidJobTraits(config);
   if (invalid !== undefined) {
     throw new RangeError(`JobQueue.group(${config.name}): ${invalid}`);
   }
@@ -431,27 +529,50 @@ export function group<const Jobs extends ReadonlyArray<AnyJobType>>(config: {
   const result: Schema.Constraint = Schema.Union(
     config.jobs.map((type) => Schema.Struct({ name: Schema.Literal(type.name), result: type.result })),
   );
+  const withErrors = config.jobs.filter((type) => type.error !== Schema.Never);
+  const error: Schema.Constraint = Schema.Union(
+    withErrors.map((type) => Schema.Struct({ name: Schema.Literal(type.name), error: type.error })),
+  );
   const queue: GroupQueue<T> = make(
     {
       name: config.name,
       payload: payload as GroupQueue<T>['payload'],
       result: result as GroupQueue<T>['result'],
+      ...(withErrors.length === 0 ? {} : { error: error as GroupQueue<T>['error'] }),
       defaults: queueDefaults,
     },
-    (stored) => stored.name,
+    {
+      jobNameOf: (stored) => stored.name,
+      keyOf: (stored) => {
+        const key = types.get(stored.name)?.idempotencyKey?.(stored.payload as never);
+        return key === undefined ? undefined : [keyOfType(stored.name, key)];
+      },
+      maxBytesOf: (stored) =>
+        Math.min(config.maxPayloadBytes ?? Infinity, types.get(stored.name)?.maxPayloadBytes ?? Infinity),
+      retryable: config.jobs.some((type) => type.retryable !== undefined)
+        ? (stored) => types.get(stored.name)?.retryable?.(stored.error as never) ?? true
+        : undefined,
+    },
   );
 
   const toItem = ({ options, payload, type }: GroupDispatchItem<AnyJobType>) => ({
     payload: { name: type.name, payload } as GroupPayload<T>,
     options: withDefaults(withDefaults(groupDefaults, type.defaults), options),
   });
-  const toGroupJob = ({ payload, result, ...job }: Job<GroupPayload<T>, GroupResult<T>>) =>
-    ({ ...job, name: payload.name, payload: payload.payload, result: result?.result }) as GroupJob<T>;
+  const toGroupJob = ({ error, payload, result, ...job }: Job<GroupPayload<T>, GroupResult<T>, GroupError<T>>) =>
+    ({
+      ...job,
+      name: payload.name,
+      payload: payload.payload,
+      result: result?.result,
+      error: error?.error,
+    }) as GroupJob<T>;
 
-  const producer = <U extends T>(type: U): JobProducer<U['payload'], U['result']> => ({
+  const producer = <U extends T>(type: U): JobProducer<U['payload'], U['result'], U['error']> => ({
     name: queue.name,
     payload: type.payload,
     result: type.result,
+    error: type.error,
     dispatch: (payload, options) => {
       const item = toItem({ type, payload, options });
       return queue.dispatch(item.payload, item.options);
@@ -462,6 +583,11 @@ export function group<const Jobs extends ReadonlyArray<AnyJobType>>(config: {
       return queue.prepare(item.payload, item.options);
     },
     decodeResult: (data) => decodeResultOf(type, data),
+    decodeError: (data) =>
+      Effect.map(
+        queue.decodeError(data),
+        Option.flatMap((stored) => (stored.name === type.name ? Option.some(stored.error) : Option.none())),
+      ),
   });
 
   const { name, getCounts, isPaused, pause, resume, remove, retryJob, events, obliterate } = queue;
@@ -520,13 +646,7 @@ function resolveOptions(
   if (invalidId !== undefined) {
     return invalid(invalidId);
   }
-  const stored: StoredJobOptions = {
-    attempts: options.attempts ?? defaults.attempts,
-    backoff: options.backoff ?? defaults.backoff,
-    removeOnComplete: options.removeOnComplete ?? defaults.removeOnComplete,
-    removeOnFail: options.removeOnFail ?? defaults.removeOnFail,
-    removeOnCancel: options.removeOnCancel ?? defaults.removeOnCancel,
-  };
+  const stored = toStoredOptions(defaults, options);
   const reason = invalidJobOptions(stored);
   if (reason !== undefined) {
     return invalid(reason);

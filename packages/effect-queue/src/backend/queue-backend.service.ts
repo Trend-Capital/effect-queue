@@ -84,6 +84,8 @@ export type ChildRecord = {
   readonly result: string | undefined;
   /** Why it failed, or that it was cancelled, or removed before it finished. */
   readonly failedReason: string | undefined;
+  /** What its handler failed with as JSON, if it was a failure that the `error` schema of its queue fits. */
+  readonly error: string | undefined;
 };
 
 export type Limiter = {
@@ -232,7 +234,12 @@ type CoreOperations = {
 
   readonly fail: (
     queue: string,
-    options: Lock & { readonly reason: string; readonly retention: Retention },
+    options: Lock & {
+      readonly reason: string;
+      /** The failure as JSON, if it is typed. It is kept with the job, and with what its parent knows of it. */
+      readonly error?: string | undefined;
+      readonly retention: Retention;
+    },
   ) => Effect.Effect<JobState, QueueBackendError | LockLostError>;
 
   /** Extends every lock still held by its token. Returns the ids whose lock was lost. */

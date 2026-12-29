@@ -26,6 +26,8 @@ class SandboxJobError extends Schema.TaggedError<SandboxJobError, { readonly bra
   'SandboxJobError',
   {
     kind: Schema.Literals(['retryable', 'unrecoverable', 'retryLater', 'interrupted']),
+    /** The failure, or the cause of an `UnrecoverableError`, as JSON, if the queue's `error` schema fits it. */
+    error: Schema.optional(Schema.String),
     message: Schema.String,
     delayMs: Schema.optional(Schema.Finite),
     /** The reason of a `RetryLaterError`, if it has one. */
@@ -235,10 +237,15 @@ function isEventTarget(value: unknown): value is EventTarget {
  *
  * Progress reported in the thread reaches the job. A crashed thread fails the job's attempt and is respawned.
  */
-export function handler<P extends Schema.Constraint, Res extends Schema.Constraint>(
-  queue: JobQueue<P, Res>,
+export function handler<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint>(
+  queue: JobQueue<P, Res, Err>,
 ): Effect.Effect<
-  JobHandler<P['Type'], Res['Type'], SandboxError | UnrecoverableError | RetryLaterError, Res['DecodingServices']>,
+  JobHandler<
+    P['Type'],
+    Res['Type'],
+    Err['Type'] | SandboxError | UnrecoverableError | RetryLaterError,
+    Res['DecodingServices'] | Err['DecodingServices']
+  >,
   never,
   RpcClient.Protocol | Scope.Scope
 > {
@@ -262,13 +269,14 @@ export function handler<P extends Schema.Constraint, Res extends Schema.Constrai
                   (cause) => new UnrecoverableError({ message: `invalid result from sandbox: ${cause.message}` }),
                 ),
         ),
-        Effect.catchTags({
-          SandboxJobError: (error) => fromSandboxJobError(error),
-          RpcClientError: (error) =>
-            Effect.fail(
-              new SandboxError({ message: `sandbox thread failed: ${describeThreadFailure(error)}`, cause: error }),
-            ),
-        }),
+        // Not `catchTags`, which would also look for the tags in what `fromSandboxJobError` fails with: any typed error.
+        // oxlint-disable-next-line effecttsgo/multiple-catch-tag -- see above
+        Effect.catchTag('RpcClientError', (error) =>
+          Effect.fail(
+            new SandboxError({ message: `sandbox thread failed: ${describeThreadFailure(error)}`, cause: error }),
+          ),
+        ),
+        Effect.catchTag('SandboxJobError', (error) => fromSandboxJobError(queue, error)),
       ),
   );
 }
@@ -277,8 +285,8 @@ export function handler<P extends Schema.Constraint, Res extends Schema.Constrai
  * Runs `queue`'s jobs in a pool of `size` sandbox threads: `handler` plus `layerPool` plus `JobWorker.layer`, with the
  * worker's concurrency matched to the pool.
  */
-export function layer<P extends Schema.Constraint, Res extends Schema.Constraint>(
-  queue: JobQueue<P, Res>,
+export function layer<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint>(
+  queue: JobQueue<P, Res, Err>,
   options: SandboxOptions & JobWorkerOptions<P['Type']>,
 ): Layer.Layer<
   never,
@@ -289,6 +297,8 @@ export function layer<P extends Schema.Constraint, Res extends Schema.Constraint
   | P['DecodingServices']
   | Res['EncodingServices']
   | Res['DecodingServices']
+  | Err['EncodingServices']
+  | Err['DecodingServices']
 > {
   return Layer.unwrap(
     Effect.map(handler(queue), (sandboxed) =>
@@ -305,17 +315,19 @@ export function layer<P extends Schema.Constraint, Res extends Schema.Constraint
  * Sandbox.serve(EmailQueue, sendEmail).pipe(Layer.provide(BunWorkerRunner.layer), Layer.launch, BunRuntime.runMain)
  * ```
  */
-export function serve<P extends Schema.Constraint, Res extends Schema.Constraint, E, R>(
-  queue: JobQueue<P, Res>,
+export function serve<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R>(
+  queue: JobQueue<P, Res, Err>,
   handle: JobHandler<P['Type'], Res['Type'], E, R>,
 ): Layer.Layer<
   never,
   WorkerError.WorkerError,
-  WorkerRunner.WorkerRunnerPlatform | R | P['DecodingServices'] | Res['EncodingServices']
+  WorkerRunner.WorkerRunnerPlatform | R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
 > {
   const handlers = SandboxRpcs.toLayer(
     Effect.gen(function* () {
-      const context = yield* Effect.context<R | P['DecodingServices'] | Res['EncodingServices']>();
+      const context = yield* Effect.context<
+        R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
+      >();
       return SandboxRpcs.of({
         Process: ({ record }) =>
           Stream.callback<SandboxEvent, SandboxJobError>(
@@ -335,8 +347,14 @@ export function serve<P extends Schema.Constraint, Res extends Schema.Constraint
   );
 }
 
-function processInSandbox<P extends Schema.Constraint, Res extends Schema.Constraint, E, R>(
-  queue: JobQueue<P, Res>,
+function processInSandbox<
+  P extends Schema.Constraint,
+  Res extends Schema.Constraint,
+  Err extends Schema.Constraint,
+  E,
+  R,
+>(
+  queue: JobQueue<P, Res, Err>,
   handle: JobHandler<P['Type'], Res['Type'], E, R>,
   record: JobRecord,
   output: Queue.Queue<SandboxEvent, SandboxJobError | Cause.Done>,
@@ -366,7 +384,9 @@ function processInSandbox<P extends Schema.Constraint, Res extends Schema.Constr
     // Suspended, so a handler that throws before returning its Effect fails the attempt like any defect.
     const exit = yield* Effect.exit(Effect.suspend(() => handle(context)));
     if (exit._tag === 'Failure') {
-      Queue.failCauseUnsafe(output, Cause.fail(toSandboxJobError(exit.cause)));
+      const failure = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+      const typed = yield* queue.encodeError(failure instanceof UnrecoverableError ? failure.cause : failure);
+      Queue.failCauseUnsafe(output, Cause.fail(toSandboxJobError(exit.cause, Option.getOrUndefined(typed))));
       return;
     }
     const encoded = yield* Effect.exit(queue.encodeResult(exit.value));
@@ -395,7 +415,7 @@ function describeThreadFailure(error: { readonly message: string; readonly reaso
   return detail.length === 0 || error.message.includes(detail) ? error.message : `${error.message}: ${detail}`;
 }
 
-function toSandboxJobError(cause: Cause.Cause<unknown>): SandboxJobError {
+function toSandboxJobError(cause: Cause.Cause<unknown>, typed: string | undefined): SandboxJobError {
   if (Cause.hasInterruptsOnly(cause)) {
     return new SandboxJobError({ kind: 'interrupted', message: 'interrupted' });
   }
@@ -409,22 +429,27 @@ function toSandboxJobError(cause: Cause.Cause<unknown>): SandboxJobError {
     });
   }
   if (error instanceof UnrecoverableError) {
-    return new SandboxJobError({ kind: 'unrecoverable', message: error.message });
+    return new SandboxJobError({ kind: 'unrecoverable', message: error.message, error: typed });
   }
-  return new SandboxJobError({ kind: 'retryable', message: describeCause(cause) });
+  return new SandboxJobError({ kind: 'retryable', message: describeCause(cause), error: typed });
 }
 
-function fromSandboxJobError(
-  error: SandboxJobError,
-): Effect.Effect<never, SandboxError | UnrecoverableError | RetryLaterError> {
-  switch (error.kind) {
-    case 'interrupted':
-      return Effect.interrupt;
-    case 'retryLater':
-      return Effect.fail(new RetryLaterError({ delay: Duration.millis(error.delayMs ?? 0), reason: error.reason }));
-    case 'unrecoverable':
-      return Effect.fail(new UnrecoverableError({ message: error.message }));
-    case 'retryable':
-      return Effect.fail(new SandboxError({ message: error.message }));
+function fromSandboxJobError<Err extends Schema.Constraint>(
+  queue: Pick<JobQueue<Schema.Constraint, Schema.Constraint, Err>, 'decodeError'>,
+  { delayMs, error, kind, message, reason }: SandboxJobError,
+): Effect.Effect<never, Err['Type'] | SandboxError | UnrecoverableError | RetryLaterError, Err['DecodingServices']> {
+  if (kind === 'interrupted') {
+    return Effect.interrupt;
   }
+  if (kind === 'retryLater') {
+    return Effect.fail(new RetryLaterError({ delay: Duration.millis(delayMs ?? 0), reason }));
+  }
+  return Effect.gen(function* () {
+    const typed = error === undefined ? Option.none<Err['Type']>() : yield* queue.decodeError(error);
+    if (kind === 'unrecoverable') {
+      return yield* new UnrecoverableError({ message, cause: Option.getOrUndefined(typed) });
+    }
+    // As the handler failed with it, so that the worker stores it and asks `retryable` as for an inline handler.
+    return yield* Effect.fail(Option.getOrElse(typed, () => new SandboxError({ message })));
+  });
 }

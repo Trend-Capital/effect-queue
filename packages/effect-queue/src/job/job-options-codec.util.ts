@@ -16,6 +16,7 @@ type Part<Value> = {
  */
 const OPTIONAL_PARTS: { readonly [K in OptionalKey]: Part<NonNullable<StoredJobOptions[K]>> } = {
   removeOnCancel: { name: 'cancel', pack: packRetention, unpack: unpackRetention },
+  timeoutMs: { name: 'timeout', pack: String, unpack: Number },
 };
 
 const OPTIONAL_ENTRIES = Object.entries(OPTIONAL_PARTS) as ReadonlyArray<readonly [OptionalKey, Part<unknown>]>;

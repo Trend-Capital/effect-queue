@@ -193,6 +193,8 @@ export function runChaos(options: ChaosOptions): Effect.Effect<ChaosReport, unkn
     type Process = Effect.Success<ReturnType<typeof start>>;
 
     let running: Array<Process> = [];
+    /** When the connections of a process went silent, if nobody closes them. */
+    const silenced = new Map<number, number>();
     for (let i = 0; i < options.processes; i++) {
       running.push(yield* start(false));
     }
@@ -260,7 +262,7 @@ export function runChaos(options: ChaosOptions): Effect.Effect<ChaosReport, unkn
       [
         2,
         'freeze connections',
-        ({ hasEndpoint, proxy }) =>
+        ({ hasEndpoint, number, proxy }) =>
           Effect.gen(function* () {
             proxy.freeze(random() < 0.5 ? 'all' : 'last');
             const quietMs = between(8_000, 20_000);
@@ -269,6 +271,8 @@ export function runChaos(options: ChaosOptions): Effect.Effect<ChaosReport, unkn
               yield* Effect.sleep(Math.min(quietMs, Math.max(0, until - Date.now())));
               proxy.cut();
               proxy.restore();
+            } else if (options.store === 'postgres') {
+              silenced.set(number, Date.now());
             }
           }),
       ],
@@ -344,7 +348,11 @@ export function runChaos(options: ChaosOptions): Effect.Effect<ChaosReport, unkn
     say(`drained, ${drained} jobs left`);
     // Whoever still waits for a result gets it now. Those of jobs that never came to be give up after 40 seconds.
     yield* Effect.sleep(3_000);
-    const survivors = running.filter(({ state }) => !state.isGone).map(({ number }) => number);
+    // A call of its own that `PgClient` sent over a connection that is silent since gives up after 40 seconds too.
+    const hasWaited = (number: number) => Date.now() - (silenced.get(number) ?? 0) > 45_000;
+    const survivors = running
+      .filter(({ number, state }) => !state.isGone && hasWaited(number))
+      .map(({ number }) => number);
     yield* Effect.forEach([...running, extra], stop, { concurrency: 'unbounded', discard: true });
     say('stopped');
     // What the last events are read in.

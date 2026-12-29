@@ -1,15 +1,42 @@
 {
   "name": "@effect-queue/nestjs",
   "version": "0.0.0",
+  "private": true,
   "description": "NestJS adapter for effect-queue: injectable queues, processor classes and workers tied to the app's lifecycle",
+  "keywords": [
+    "nestjs",
+    "nest",
+    "effect",
+    "effect-queue",
+    "queue",
+    "job-queue",
+    "background-jobs",
+    "worker"
+  ],
   "type": "module",
   "license": "MIT",
+  "homepage": "https://github.com/zubendan/effect-queue/tree/master/packages/nestjs#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zubendan/effect-queue.git",
+    "directory": "packages/nestjs"
+  },
+  "bugs": "https://github.com/zubendan/effect-queue/issues",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "sideEffects": false,
   "exports": {
     ".": "./src/index.ts"
   },
   "files": [
-    "src"
+    "dist",
+    "src",
+    "CHANGELOG.md"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "typecheck": "effect-tsgo tsc --noEmit"
   },

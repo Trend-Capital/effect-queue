@@ -17,6 +17,22 @@
         "vitest": "5.1.2",
       },
     },
+    "consumer": {
+      "name": "effect-queue-consumer",
+      "dependencies": {
+        "@effect-queue/nestjs": "workspace:*",
+        "@effect/platform-bun": "4.2.2",
+        "@effect/platform-node": "4.2.2",
+        "@effect/sql-pg": "4.2.2",
+        "@nestjs/common": "^12.7.6",
+        "@nestjs/core": "^12.7.6",
+        "effect": "^4.2.2",
+        "effect-queue": "workspace:*",
+        "redis": "^6.3.1",
+        "reflect-metadata": "^0.2.2",
+        "rxjs": "^7.8.2",
+      },
+    },
     "packages/effect-queue": {
       "name": "effect-queue",
       "version": "0.0.0",
@@ -28,8 +44,12 @@
         "redis": "^6.3.1",
       },
       "peerDependencies": {
+        "@effect/sql-pg": "^4.2.2",
         "effect": "^4.2.0",
       },
+      "optionalPeers": [
+        "@effect/sql-pg",
+      ],
     },
     "packages/nestjs": {
       "name": "@effect-queue/nestjs",
@@ -311,6 +331,8 @@
     "effect": ["effect@4.2.2", "", {}, "sha512-iYBilUlMJY+NaRfUTB9XmljxG4Dm/q7NDTo6CP5qocYvB91+3XzcFtJnVxKHqU09HZ509TxPtQegXad6Uqnrpg=="],
 
     "effect-queue": ["effect-queue@workspace:packages/effect-queue"],
+
+    "effect-queue-consumer": ["effect-queue-consumer@workspace:consumer"],
 
     "es-module-lexer": ["es-module-lexer@2.3.2", "", {}, "sha512-poHGpORABojJJucnV9KbOavETW8lBVnphkW77ER5/BQ5Fz7oXSoCNek7IH3vR5nRjdsEz926ibFYX8KtLQmdyw=="],
 

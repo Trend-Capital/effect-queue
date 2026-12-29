@@ -41,7 +41,7 @@ export default defineConfig({
       },
       {
         extends: true,
-        test: { name: 'lint', include: ['lint/**/*.spec.ts'], sequence: { groupOrder: 1 } },
+        test: { name: 'lint', include: ['{lint,scripts}/**/*.spec.ts'], sequence: { groupOrder: 1 } },
       },
       {
         extends: true,

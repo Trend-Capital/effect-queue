@@ -19,13 +19,13 @@ bun add effect-queue effect @effect/platform-bun
 
 ### Entry points
 
-| Import                  | Exports                                                                                                                    | Loads                          |
-| ----------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
-| `effect-queue`          | `JobQueue`, `JobType`, `JobFlow`, `JobWorker`, `JobScheduler`, `JobMetric`, `MemoryBackend`, `QueueBackend`, errors, types | `effect`, `effect/http`        |
-| `effect-queue/redis`    | `RedisBackend`                                                                                                             | `effect/persistence`           |
-| `effect-queue/postgres` | `PostgresBackend`, `PostgresBackendOptions`                                                                                | `effect/sql`                   |
-| `effect-queue/sandbox`  | `Sandbox`, `SandboxError`                                                                                                  | `effect/rpc`, `effect/workers` |
-| `effect-queue/workflow` | `QueueWorkflowEngine`, `JobStep`, types                                                                                    | `effect/workflow`              |
+| Import                  | Exports                                                                                                                    | Loads                                                           |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `effect-queue`          | `JobQueue`, `JobType`, `JobFlow`, `JobWorker`, `JobScheduler`, `JobMetric`, `MemoryBackend`, `QueueBackend`, errors, types | `effect`, `effect/http/Headers`, `effect/http/HttpTraceContext` |
+| `effect-queue/redis`    | `RedisBackend`                                                                                                             | `effect/persistence`                                            |
+| `effect-queue/postgres` | `PostgresBackend`, `PostgresBackendOptions`                                                                                | `effect/sql`                                                    |
+| `effect-queue/sandbox`  | `Sandbox`, `SandboxError`                                                                                                  | `effect/rpc`, `effect/workers`                                  |
+| `effect-queue/workflow` | `QueueWorkflowEngine`, `JobStep`, types                                                                                    | `effect/workflow`                                               |
 
 The root never imports a subpath, so an app on `MemoryBackend` alone never loads or type checks the Redis, Postgres,
 sandbox or workflow code.

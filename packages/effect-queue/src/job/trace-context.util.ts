@@ -1,5 +1,7 @@
 import { Effect, Option, Tracer } from 'effect';
-import { Headers, HttpTraceContext } from 'effect/http';
+// From their own modules: `effect/http` would load Effect's whole HTTP client and server in every app.
+import * as Headers from 'effect/http/Headers';
+import * as HttpTraceContext from 'effect/http/HttpTraceContext';
 
 /** Encodes a span as a W3C `traceparent`, the form a job stores its dispatching span in. */
 export function toTraceContext(span: Tracer.Span): string {

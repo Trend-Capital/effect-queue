@@ -1,0 +1,18 @@
+{
+  // What every package's own `tsconfig.build.json` extends: ESM JavaScript, declarations and source maps in `dist`.
+  "compilerOptions": {
+    // Node 22 has all of ES2024 and not all of ES2025, so `lib` also keeps newer built-ins out of the library.
+    "target": "ES2024",
+    "lib": ["ES2024"],
+    "noEmit": false,
+    "noEmitOnError": true,
+    "rootDir": "${configDir}/src",
+    "outDir": "${configDir}/dist",
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "rewriteRelativeImportExtensions": true
+  },
+  "include": ["${configDir}/src"],
+  "exclude": ["${configDir}/src/**/*.spec.ts"]
+}

@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "consumer"
   ],
   "scripts": {
     "test": "bun run --bun vitest run",
@@ -12,11 +13,14 @@
     "test:upstream": "bun run --bun vitest run --project upstream",
     "test:upstream:baseline": "UPSTREAM_ENGINE=effect bun run --bun vitest run --project upstream",
     "test:watch": "bun run --bun vitest",
-    "typecheck": "effect-tsgo tsc --noEmit && bun run --filter './packages/*' typecheck",
+    "typecheck": "effect-tsgo tsc --noEmit && bun run --filter './packages/*' --filter './consumer' typecheck",
     "lint": "oxlint --type-aware",
     "lint:fix": "bun run lint --fix",
     "format": "oxfmt --write",
     "format:check": "oxfmt --check",
+    "build": "bun scripts/build.ts",
+    "pack": "bun scripts/pack.ts",
+    "check:package": "bun scripts/check-package.ts",
     "bench:stress": "bun run --cwd packages/effect-queue bench:stress",
     "bench:workflow": "bun run --cwd packages/effect-queue bench:workflow",
     "services:up": "docker compose up -d --wait",

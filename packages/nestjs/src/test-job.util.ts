@@ -1,5 +1,5 @@
+import { JobState } from '@trendcapital/effect-queue';
 import { Schema } from 'effect';
-import { JobState } from 'effect-queue';
 import type { AnyJobType, ProcessorJob } from './job-processor.type.ts';
 
 /** What the library gives a job that does not say. */

@@ -1,6 +1,6 @@
+import { JobQueue, JobScheduler, JobWorker, MemoryBackend } from '@trendcapital/effect-queue';
 // A dashboard over an app that works and sometimes fails, all in memory: `bun packages/dashboard/examples/main.ts`.
 import { Data, Effect, Layer, Random, Schedule, Schema } from 'effect';
-import { JobQueue, JobScheduler, JobWorker, MemoryBackend } from 'effect-queue';
 import { Dashboard } from '../src/index.ts';
 
 const PORT = 4000;

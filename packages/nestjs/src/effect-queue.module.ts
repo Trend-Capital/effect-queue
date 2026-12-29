@@ -1,8 +1,8 @@
 import type { DynamicModule, InjectionToken, ModuleMetadata, Provider, Type } from '@nestjs/common';
 import { Module } from '@nestjs/common';
+import { QueueStore, StoreLink } from '@trendcapital/effect-queue';
+import type { JobQueueGroup, QueueBackend } from '@trendcapital/effect-queue';
 import type { Layer } from 'effect';
-import { QueueStore, StoreLink } from 'effect-queue';
-import type { JobQueueGroup, QueueBackend } from 'effect-queue';
 import type { AnyJobType } from './job-processor.type.ts';
 import type { Factory } from './module-options.type.ts';
 import { makePromiseQueue } from './promise-queue.service.ts';
@@ -17,8 +17,8 @@ import type { QueueReference } from './token.util.ts';
 
 export type EffectQueueOptions = {
   /**
-   * Where jobs are kept: `redis({ url })` from `@effect-queue/nestjs/redis`, `postgres({ url })` from
-   * `@effect-queue/nestjs/postgres`, or any `QueueBackend` layer with its client.
+   * Where jobs are kept: `redis({ url })` from `@trendcapital/effect-queue-nestjs/redis`, `postgres({ url })` from
+   * `@trendcapital/effect-queue-nestjs/postgres`, or any `QueueBackend` layer with its client.
    */
   readonly backend: Layer.Layer<QueueBackend, unknown>;
   /** Options for every worker of this app on the store. Those of a worker win over them, one by one. */

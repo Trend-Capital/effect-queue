@@ -4,11 +4,11 @@ import { Global, Inject, Injectable } from '@nestjs/common';
 import type { INestApplicationContext } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
+import { JobQueue, JobType, MemoryBackend, QueueBackend } from '@trendcapital/effect-queue';
+import type { QueueEvent } from '@trendcapital/effect-queue';
+import { RedisBackend } from '@trendcapital/effect-queue/redis';
+import { MemoryRelay } from '@trendcapital/effect-queue/relay';
 import { Effect, Layer, Schema } from 'effect';
-import { JobQueue, JobType, MemoryBackend, QueueBackend } from 'effect-queue';
-import type { QueueEvent } from 'effect-queue';
-import { RedisBackend } from 'effect-queue/redis';
-import { MemoryRelay } from 'effect-queue/relay';
 import { fileURLToPath } from 'node:url';
 import {
   EffectQueueModule,

@@ -1,6 +1,6 @@
+import { QueueBackend, QueueMonitor } from '@trendcapital/effect-queue';
+import type { LiveWorker, MinuteCounts, QueueOverview, QueueSelection, QueueStore } from '@trendcapital/effect-queue';
 import { Effect } from 'effect';
-import { QueueBackend, QueueMonitor } from 'effect-queue';
-import type { LiveWorker, MinuteCounts, QueueOverview, QueueSelection, QueueStore } from 'effect-queue';
 import type { QueueRuntime } from './queue-runtime.service.ts';
 import { storeNameOf } from './token.util.ts';
 

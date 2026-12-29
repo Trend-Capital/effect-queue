@@ -1,12 +1,12 @@
-import { Dashboard } from '@effect-queue/dashboard';
-import type { AuthorizeResult, DashboardHandler, DashboardOptions } from '@effect-queue/dashboard';
-import { toNodeHandler } from '@effect-queue/dashboard/node';
 import { All, Controller, Inject, Module, Req, Res, SetMetadata, UseGuards, VERSION_NEUTRAL } from '@nestjs/common';
 import type { CanActivate, DynamicModule, ModuleMetadata, Provider, Type } from '@nestjs/common';
 import { HttpAdapterHost } from '@nestjs/core';
 import type { AbstractHttpAdapter } from '@nestjs/core';
+import { QueueBackend, QueueStore } from '@trendcapital/effect-queue';
+import { Dashboard } from '@trendcapital/effect-queue-dashboard';
+import type { AuthorizeResult, DashboardHandler, DashboardOptions } from '@trendcapital/effect-queue-dashboard';
+import { toNodeHandler } from '@trendcapital/effect-queue-dashboard/node';
 import { Effect } from 'effect';
-import { QueueBackend, QueueStore } from 'effect-queue';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Factory } from './module-options.type.ts';
 import { EffectQueueCoreModule } from './queue-core.module.ts';
@@ -43,7 +43,7 @@ type DashboardRoute = {
 };
 
 /**
- * The web page of `@effect-queue/dashboard` at a path of the app, on Express or Fastify. It uses the connection of the app and is
+ * The web page of `@trendcapital/effect-queue-dashboard` at a path of the app, on Express or Fastify. It uses the connection of the app and is
  * a controller like any other, so guards decide who gets there.
  */
 export class DashboardModule {

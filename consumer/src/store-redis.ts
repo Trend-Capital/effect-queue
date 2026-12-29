@@ -1,5 +1,5 @@
+import { RedisBackend } from '@trendcapital/effect-queue/redis';
 import { Layer } from 'effect';
-import { RedisBackend } from 'effect-queue/redis';
 import { env } from './env.ts';
 import { platform } from './platform.ts';
 

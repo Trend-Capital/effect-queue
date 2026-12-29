@@ -1,4 +1,4 @@
-import { QueueStore } from 'effect-queue';
+import { QueueStore } from '@trendcapital/effect-queue';
 
 /** What names a queue, and the store that it is in unless that is the default one. A `JobQueue.group` is one. */
 export type QueueReference = Pick<QueueStore.QueueAddress<unknown>, 'name' | 'store'>;

@@ -16,7 +16,7 @@ import type {
   LiveWorker,
   Retention,
   StoredQueueLimits,
-} from 'effect-queue';
+} from '@trendcapital/effect-queue';
 import type { DashboardAction } from './action.definition.ts';
 
 export type QueueRow = {

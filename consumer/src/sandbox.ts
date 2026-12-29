@@ -1,6 +1,6 @@
+import { Sandbox } from '@trendcapital/effect-queue/sandbox';
 // The same jobs with their handler in threads, and in processes on Node.
 import { Effect, Layer } from 'effect';
-import { Sandbox } from 'effect-queue/sandbox';
 import { platform } from './platform.ts';
 import { Store } from './store.ts';
 import { checkTasks } from './task.check.ts';

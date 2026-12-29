@@ -58,7 +58,9 @@ describe.each(packages)('$manifest.name', ({ dir, manifest }) => {
       expect([...peers, ...Object.keys(manifest.dependencies ?? {})]).toEqual(expect.arrayContaining(imported));
     }
     expect(
-      Object.keys(manifest.dependencies ?? {}).filter((name) => /^effect$|^@effect\/|^effect-queue$/.test(name)),
+      Object.keys(manifest.dependencies ?? {}).filter((name) =>
+        /^effect$|^@effect\/|^@trendcapital\/effect-queue$/.test(name),
+      ),
     ).toEqual([]);
   });
 
@@ -82,19 +84,21 @@ describe.each(packages)('$manifest.name', ({ dir, manifest }) => {
   });
 });
 
-describe('the entry points of effect-queue', () => {
+describe('the entry points of @trendcapital/effect-queue', () => {
   it('load what the README says, and nothing else', async () => {
-    const library = packages.find(({ manifest }) => manifest.name === 'effect-queue');
+    const library = packages.find(({ manifest }) => manifest.name === '@trendcapital/effect-queue');
     if (library === undefined) {
-      throw new Error('effect-queue is not among the packages');
+      throw new Error('@trendcapital/effect-queue is not among the packages');
     }
     const readme = await fs.readFile(path.join(library.dir, 'README.md'), 'utf8');
-    // | `effect-queue/redis` | `RedisBackend` | `effect/persistence` |
+    // | `@trendcapital/effect-queue/redis` | `RedisBackend` | `effect/persistence` |
     const table = new Map(
-      [...readme.matchAll(/^\| `effect-queue(\/[\w/-]+)?` *\|.*\|([^|]*)\|$/gm)].map(([, subpath = '', loads = '']) => [
-        `.${subpath}`,
-        [...loads.matchAll(/`([^`]+)`/g)].map(([, name]) => name ?? ''),
-      ]),
+      [...readme.matchAll(/^\| `@trendcapital\/effect-queue(\/[\w/-]+)?` *\|.*\|([^|]*)\|$/gm)].map(
+        ([, subpath = '', loads = '']) => [
+          `.${subpath}`,
+          [...loads.matchAll(/`([^`]+)`/g)].map(([, name]) => name ?? ''),
+        ],
+      ),
     );
     const loadsOfRoot = table.get('.') ?? [];
     const actual = new Map<string, ReadonlyArray<string>>();

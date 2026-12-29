@@ -1,11 +1,11 @@
 import { BunRedis } from '@effect/platform-bun';
 import { PgClient } from '@effect/sql-pg';
+import { MemoryBackend } from '@trendcapital/effect-queue';
+import type { QueueBackend } from '@trendcapital/effect-queue';
+import { PostgresBackend } from '@trendcapital/effect-queue/postgres';
+import { RedisBackend } from '@trendcapital/effect-queue/redis';
 import { Effect, Layer, Redacted, References } from 'effect';
 import type { Scope } from 'effect';
-import { MemoryBackend } from 'effect-queue';
-import type { QueueBackend } from 'effect-queue';
-import { PostgresBackend } from 'effect-queue/postgres';
-import { RedisBackend } from 'effect-queue/redis';
 import type { ActionRequest } from '../../src/action.definition.ts';
 import type { ActionResponse, ErrorResponse } from '../../src/api.type.ts';
 

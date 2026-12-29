@@ -1,4 +1,4 @@
-import type { JobAttempt, JobError, JobRecord, ScheduleRecord } from 'effect-queue';
+import type { JobAttempt, JobError, JobRecord, ScheduleRecord } from '@trendcapital/effect-queue';
 import type { AttemptView, Body, ErrorView, JobRow, ScheduleRow } from './api.type.ts';
 import type { Redact, RedactedPart } from './dashboard-options.type.ts';
 import { makeRedactor, parse } from './redaction.util.ts';

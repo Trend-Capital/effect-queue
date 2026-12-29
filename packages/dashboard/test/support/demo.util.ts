@@ -1,6 +1,6 @@
+import { QueueBackend } from '@trendcapital/effect-queue';
+import type { NewJob, StoredJobOptions } from '@trendcapital/effect-queue';
 import { Effect } from 'effect';
-import { QueueBackend } from 'effect-queue';
-import type { NewJob, StoredJobOptions } from 'effect-queue';
 
 // Stores with something to look at, written through the backend so that times and states can be anything.
 

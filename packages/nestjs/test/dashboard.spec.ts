@@ -4,8 +4,8 @@ import type { CanActivate, ExecutionContext, INestApplication } from '@nestjs/co
 import { NestFactory } from '@nestjs/core';
 import { ExpressAdapter } from '@nestjs/platform-express';
 import { FastifyAdapter } from '@nestjs/platform-fastify';
+import { JobQueue, JobType, MemoryBackend, QueueStore } from '@trendcapital/effect-queue';
 import { Schema } from 'effect';
-import { JobQueue, JobType, MemoryBackend, QueueStore } from 'effect-queue';
 import { DashboardModule } from '../src/dashboard.ts';
 import { EffectQueueModule } from '../src/index.ts';
 import { closeApps, closeLater, makeModule, queueOf, uniqueName } from './support/nest-app.util.ts';

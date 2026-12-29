@@ -10,7 +10,7 @@ const ReportQueue = JobQueue.define({
 -->
 
 ```ts
-import { JobScheduler } from 'effect-queue';
+import { JobScheduler } from '@trendcapital/effect-queue';
 
 yield* JobScheduler.upsert(ReportQueue, {
   id: 'nightly-report',

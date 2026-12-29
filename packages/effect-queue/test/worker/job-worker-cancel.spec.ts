@@ -46,7 +46,7 @@ const countersOf = (queue: string) =>
 for (const [backendName, layer] of Object.entries(ALL_BACKENDS)) {
   describe(`cancelling a job that a worker runs, on ${backendName}`, () => {
     function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | Scope.Scope>) {
-      it.live(title, () => runTest(layer, body.pipe(Effect.provideService(Metric.MetricRegistry, new Map()))), 20_000);
+      it.live(title, () => runTest(layer, body.pipe(Effect.provideService(Metric.MetricRegistry, new Map()))), 30_000);
     }
 
     test(
@@ -88,7 +88,9 @@ for (const [backendName, layer] of Object.entries(ALL_BACKENDS)) {
         yield* awaitState(queue, 'quick', JobState.COMPLETED);
         expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, active: 1, completed: 1, cancelled: 1 });
         const typesOf = Effect.sync(() => events.filter((event) => event.jobId === 'first').map((event) => event.type));
-        expect(yield* eventually(typesOf, (types) => types.length >= 3)).toEqual(['added', 'active', 'cancelled']);
+        // Postgres holds events back while any transaction is open, and other specs have some.
+        const types = yield* eventually(typesOf, (all) => all.length >= 3, '15 seconds');
+        expect(types).toEqual(['added', 'active', 'cancelled']);
         expect(reports).toEqual([]);
         expect(yield* countersOf(queue.name)).toEqual({
           dispatched: 3,

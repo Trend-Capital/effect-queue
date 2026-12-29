@@ -1,4 +1,4 @@
-# @effect-queue/nestjs
+# @trendcapital/effect-queue-nestjs
 
 [effect-queue](../effect-queue/README.md) in a NestJS app: injectable queues with promises, a class per job type, and
 workers that start and stop with the app. Also a relay for messages between processes, a dashboard, processors in threads and
@@ -9,7 +9,7 @@ promises, and an error is an exception. Coming from `@nestjs/bullmq`? There is [
 you deploy, read [In production](../../docs/production.md).
 
 ```sh
-npm install @effect-queue/nestjs effect-queue effect
+npm install @trendcapital/effect-queue-nestjs @trendcapital/effect-queue effect
 npm install @effect/platform-node redis # for queues in Redis or Valkey
 npm install @effect/sql-pg              # for queues in Postgres
 ```
@@ -17,22 +17,22 @@ npm install @effect/sql-pg              # for queues in Postgres
 It is an ES module with type declarations, for Node 22.19 and later and for Bun. A CommonJS app can `require` it on these versions
 of Node. TypeScript has to read `exports`: set `moduleResolution` to `nodenext`, `node20` or `bundler`.
 
-| Import                           | What it has                                                              | Needs                            |
-| -------------------------------- | ------------------------------------------------------------------------ | -------------------------------- |
-| `@effect-queue/nestjs`           | `EffectQueueModule`, the decorators, `FlowService`, `MonitorService`     |                                  |
-| `@effect-queue/nestjs/redis`     | `redis(...)` and `redisRelay(...)`, to connect                           | `@effect/platform-node`, `redis` |
-| `@effect-queue/nestjs/postgres`  | `postgres(...)` and `postgresRelay(...)`, to connect                     | `@effect/sql-pg`                 |
-| `@effect-queue/nestjs/relay`     | [`RelayModule`](#messages-between-processes), `RelayService`, `@OnTopic` |                                  |
-| `@effect-queue/nestjs/sandbox`   | [`sandbox(...)` and `serveProcessors(...)`](#threads-and-processes)      | `@effect/platform-node`          |
-| `@effect-queue/nestjs/dashboard` | [`DashboardModule`](#dashboard)                                          | `@effect-queue/dashboard`        |
-| `@effect-queue/nestjs/testing`   | [`useTestStore`, `getTestQueues`, `makeTestJob`](#test)                  |                                  |
+| Import                                        | What it has                                                              | Needs                                  |
+| --------------------------------------------- | ------------------------------------------------------------------------ | -------------------------------------- |
+| `@trendcapital/effect-queue-nestjs`           | `EffectQueueModule`, the decorators, `FlowService`, `MonitorService`     |                                        |
+| `@trendcapital/effect-queue-nestjs/redis`     | `redis(...)` and `redisRelay(...)`, to connect                           | `@effect/platform-node`, `redis`       |
+| `@trendcapital/effect-queue-nestjs/postgres`  | `postgres(...)` and `postgresRelay(...)`, to connect                     | `@effect/sql-pg`                       |
+| `@trendcapital/effect-queue-nestjs/relay`     | [`RelayModule`](#messages-between-processes), `RelayService`, `@OnTopic` |                                        |
+| `@trendcapital/effect-queue-nestjs/sandbox`   | [`sandbox(...)` and `serveProcessors(...)`](#threads-and-processes)      | `@effect/platform-node`                |
+| `@trendcapital/effect-queue-nestjs/dashboard` | [`DashboardModule`](#dashboard)                                          | `@trendcapital/effect-queue-dashboard` |
+| `@trendcapital/effect-queue-nestjs/testing`   | [`useTestStore`, `getTestQueues`, `makeTestJob`](#test)                  |                                        |
 
 ## Define the jobs
 
 ```ts
 // work.queue.ts
-import { json } from '@effect-queue/nestjs';
-import { JobQueue, JobType } from 'effect-queue';
+import { json } from '@trendcapital/effect-queue-nestjs';
+import { JobQueue, JobType } from '@trendcapital/effect-queue';
 
 export const LeadProcess = JobType.define({
   name: 'lead-process',
@@ -59,9 +59,9 @@ A constant with the name of its queue (`Work`) and a parameter with another (`qu
 ## Connect and dispatch
 
 ```ts
-import { EffectQueueModule, InjectQueue } from '@effect-queue/nestjs';
-import type { PromiseQueue } from '@effect-queue/nestjs';
-import { redis } from '@effect-queue/nestjs/redis';
+import { EffectQueueModule, InjectQueue } from '@trendcapital/effect-queue-nestjs';
+import type { PromiseQueue } from '@trendcapital/effect-queue-nestjs';
+import { redis } from '@trendcapital/effect-queue-nestjs/redis';
 
 @Injectable()
 export class LeadService {
@@ -157,8 +157,8 @@ itself, imports `EffectQueueModule.linkDispatchOnly(Emails)`.
 ## Process
 
 ```ts
-import { Processor } from '@effect-queue/nestjs';
-import type { AnyJobType, JobProcessor, JobWrapper, ProcessorJob } from '@effect-queue/nestjs';
+import { Processor } from '@trendcapital/effect-queue-nestjs';
+import type { AnyJobType, JobProcessor, JobWrapper, ProcessorJob } from '@trendcapital/effect-queue-nestjs';
 
 @Injectable()
 @Processor(LeadProcess)
@@ -286,13 +286,13 @@ Work that keeps the CPU busy blocks the app, and with it the worker's own timers
 ```ts
 // image.entry.ts: the file that each thread runs
 import 'reflect-metadata';
-import { serveProcessors } from '@effect-queue/nestjs/sandbox';
+import { serveProcessors } from '@trendcapital/effect-queue-nestjs/sandbox';
 
 await serveProcessors(ImageModule, Images);
 ```
 
 ```ts
-import { sandbox } from '@effect-queue/nestjs/sandbox';
+import { sandbox } from '@trendcapital/effect-queue-nestjs/sandbox';
 
 EffectQueueModule.worker(Images, {
   // In CommonJS: path.join(__dirname, 'image.entry.js')
@@ -465,9 +465,9 @@ A queue has one worker do each job. To tell every process something, such as tha
 a topic:
 
 ```ts
-import { redisRelay } from '@effect-queue/nestjs/redis';
-import { OnTopic, OnTopicGap, RelayModule, RelayService } from '@effect-queue/nestjs/relay';
-import { Topic } from 'effect-queue/relay';
+import { redisRelay } from '@trendcapital/effect-queue-nestjs/redis';
+import { OnTopic, OnTopicGap, RelayModule, RelayService } from '@trendcapital/effect-queue-nestjs/relay';
+import { Topic } from '@trendcapital/effect-queue/relay';
 
 export const PriceChanged = Topic.make('price.{sku}.changed', { payload: json<number>() });
 
@@ -519,7 +519,7 @@ export class Prices {
 ## Dashboard
 
 ```ts
-import { DashboardModule } from '@effect-queue/nestjs/dashboard';
+import { DashboardModule } from '@trendcapital/effect-queue-nestjs/dashboard';
 
 const AdminQueues = DashboardModule.forRoot({
   path: 'admin/queues',
@@ -544,7 +544,7 @@ export class MetricsController {
   constructor(private readonly monitor: MonitorService) {}
 
   @Get('metrics')
-  @Header('content-type', QueueMonitor.PROMETHEUS_CONTENT_TYPE) // from 'effect-queue'
+  @Header('content-type', QueueMonitor.PROMETHEUS_CONTENT_TYPE) // from '@trendcapital/effect-queue'
   public async metrics(): Promise<string> {
     return await this.monitor.prometheus();
   }
@@ -613,7 +613,7 @@ to a queue are rejected.
 `useTestStore` has an app use a store in memory instead of its own. Its clock moves only when the test says so:
 
 ```ts
-import { getTestQueues, makeTestJob, useTestStore } from '@effect-queue/nestjs/testing';
+import { getTestQueues, makeTestJob, useTestStore } from '@trendcapital/effect-queue-nestjs/testing';
 
 const module = await useTestStore(Test.createTestingModule({ imports: [AppModule] })).compile();
 const app = await module.init();

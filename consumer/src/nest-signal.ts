@@ -1,12 +1,18 @@
 // A NestJS app that is told to stop while it does a job, by the job itself: it has to finish that first.
 import 'reflect-metadata';
-import { EffectQueueModule, getQueueToken, InjectQueue, InjectWorker, Processor } from '@effect-queue/nestjs';
-import type { JobProcessor, PromiseQueue, PromiseWorker } from '@effect-queue/nestjs';
 import { Global, Injectable, Module } from '@nestjs/common';
 import type { OnModuleDestroy } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import { JobQueue, JobType } from '@trendcapital/effect-queue';
+import {
+  EffectQueueModule,
+  getQueueToken,
+  InjectQueue,
+  InjectWorker,
+  Processor,
+} from '@trendcapital/effect-queue-nestjs';
+import type { JobProcessor, PromiseQueue, PromiseWorker } from '@trendcapital/effect-queue-nestjs';
 import { Schema } from 'effect';
-import { JobQueue, JobType } from 'effect-queue';
 import process from 'node:process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { env } from './env.ts';

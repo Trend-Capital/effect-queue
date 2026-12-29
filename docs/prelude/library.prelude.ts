@@ -2,13 +2,13 @@
 // that runs only uses what has a value here.
 import { NodeRedis } from '@effect/platform-node';
 import { PgClient } from '@effect/sql-pg';
+import { JobQueue, JobType } from '@trendcapital/effect-queue';
+import type { JobContext, QueueBackend } from '@trendcapital/effect-queue';
+import { RedisBackend } from '@trendcapital/effect-queue/redis';
+import { MemoryRelay, Relay } from '@trendcapital/effect-queue/relay';
+import { TestQueue } from '@trendcapital/effect-queue/testing';
 import { Data, Effect, Layer, Redacted, Schema } from 'effect';
 import type { Duration, Scope } from 'effect';
-import { JobQueue, JobType } from 'effect-queue';
-import type { JobContext, QueueBackend } from 'effect-queue';
-import { RedisBackend } from 'effect-queue/redis';
-import { MemoryRelay, Relay } from 'effect-queue/relay';
-import { TestQueue } from 'effect-queue/testing';
 import type { CircuitBreaker } from 'effect/persistence';
 import type { SqlClient } from 'effect/sql';
 
@@ -30,14 +30,14 @@ export {
   RetryLaterError,
   StoreLink,
   UnrecoverableError,
-} from 'effect-queue';
-export type { JobContext, NewJob } from 'effect-queue';
-export { PostgresBackend } from 'effect-queue/postgres';
-export { RedisBackend, RedisCluster } from 'effect-queue/redis';
-export { Sandbox } from 'effect-queue/sandbox';
-export { TestQueue } from 'effect-queue/testing';
-export { Relay } from 'effect-queue/relay';
-export { JobStepError, QueueWorkflowEngine } from 'effect-queue/workflow';
+} from '@trendcapital/effect-queue';
+export type { JobContext, NewJob } from '@trendcapital/effect-queue';
+export { PostgresBackend } from '@trendcapital/effect-queue/postgres';
+export { RedisBackend, RedisCluster } from '@trendcapital/effect-queue/redis';
+export { Sandbox } from '@trendcapital/effect-queue/sandbox';
+export { TestQueue } from '@trendcapital/effect-queue/testing';
+export { Relay } from '@trendcapital/effect-queue/relay';
+export { JobStepError, QueueWorkflowEngine } from '@trendcapital/effect-queue/workflow';
 export { DurableDeferred, Workflow } from 'effect/workflow';
 export { HttpServerResponse } from 'effect/http';
 export { default as ChildProcess } from 'node:child_process';

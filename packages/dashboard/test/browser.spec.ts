@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from '@effect/vitest';
+import { JobState, MemoryBackend, QueueBackend } from '@trendcapital/effect-queue';
 import { Effect, Layer, References } from 'effect';
-import { JobState, MemoryBackend, QueueBackend } from 'effect-queue';
 import type { OverviewResponse } from '../src/api.type.ts';
 import { Dashboard } from '../src/index.ts';
 import type { DashboardOptions, OpenDashboard } from '../src/index.ts';

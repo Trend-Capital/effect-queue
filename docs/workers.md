@@ -5,7 +5,7 @@ A worker claims jobs from one queue and runs your handler for each. Start as man
 ```ts
 import { NodeRuntime } from '@effect/platform-node';
 import { Effect, Layer } from 'effect';
-import { JobWorker } from 'effect-queue';
+import { JobWorker } from '@trendcapital/effect-queue';
 
 const EmailWorker = JobWorker.layer(
   EmailQueue,

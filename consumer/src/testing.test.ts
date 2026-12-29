@@ -1,6 +1,6 @@
+import { TestQueue } from '@trendcapital/effect-queue/testing';
 // A test of an application as it would write one, on Node's test runner, which Bun has too. No store is needed.
 import { Effect } from 'effect';
-import { TestQueue } from 'effect-queue/testing';
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 

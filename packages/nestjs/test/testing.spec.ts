@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from '@effect/vitest';
 import { Injectable } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import { JobFlow, JobQueue, JobType, QueueBackend, QueueStore } from '@trendcapital/effect-queue';
 import { Effect, Layer, Schema } from 'effect';
-import { JobFlow, JobQueue, JobType, QueueBackend, QueueStore } from 'effect-queue';
 import { EffectQueueModule, FlowService, InjectQueue, Processor } from '../src/index.ts';
 import type { EffectQueueOptions, JobProcessor, ProcessorJob, PromiseQueue } from '../src/index.ts';
 import { getTestQueues, makeTestJob, useTestStore } from '../src/testing.ts';

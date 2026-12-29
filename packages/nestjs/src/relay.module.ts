@@ -1,8 +1,8 @@
 import type { DynamicModule, Provider } from '@nestjs/common';
 import { Module } from '@nestjs/common';
+import { Relay } from '@trendcapital/effect-queue/relay';
+import type { RelayOptions, RelayStore } from '@trendcapital/effect-queue/relay';
 import { Layer } from 'effect';
-import { Relay } from 'effect-queue/relay';
-import type { RelayOptions, RelayStore } from 'effect-queue/relay';
 import type { Factory } from './module-options.type.ts';
 import { ProviderLookup } from './provider-lookup.service.ts';
 import { EffectQueueCoreModule } from './queue-core.module.ts';
@@ -13,8 +13,8 @@ import { RelayService } from './relay.service.ts';
 
 export type RelayModuleOptions = RelayOptions & {
   /**
-   * What carries the messages: `redisRelay({ url })` from `@effect-queue/nestjs/redis`, `postgresRelay({ url })` from
-   * `@effect-queue/nestjs/postgres`, or any `RelayStore` layer, such as `MemoryRelay.layer` for one process.
+   * What carries the messages: `redisRelay({ url })` from `@trendcapital/effect-queue-nestjs/redis`, `postgresRelay({ url })` from
+   * `@trendcapital/effect-queue-nestjs/postgres`, or any `RelayStore` layer, such as `MemoryRelay.layer` for one process.
    */
   readonly store: Layer.Layer<RelayStore, unknown>;
 };

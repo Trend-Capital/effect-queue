@@ -87,7 +87,7 @@ an item and suspends until a worker finishes it.
 
 **Durable deployments needed `effect/cluster`** (sharding plus SQL message storage) when this was written.
 The in-memory engine isn't durable even with a SQL queue store. Since 2026-12-03 the library has an engine of
-its own, `effect-queue/workflow`, on the queue's backends: see `docs/design.md`.
+its own, `@trendcapital/effect-queue/workflow`, on the queue's backends: see `docs/design.md`.
 
 **Exhausting an item's attempts parks the workflow forever:** the deferred never
 resolves.

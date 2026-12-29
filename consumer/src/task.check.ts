@@ -1,5 +1,5 @@
+import { JobState } from '@trendcapital/effect-queue';
 import { Effect, Schedule } from 'effect';
-import { JobState } from 'effect-queue';
 import assert from 'node:assert/strict';
 import { TaskQueue } from './task.queue.ts';
 

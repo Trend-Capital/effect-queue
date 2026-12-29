@@ -1,5 +1,5 @@
 import { Inject } from '@nestjs/common';
-import type { ActiveJob, CancelOptions, CancelResult, JobWorker, JobWorkerState } from 'effect-queue';
+import type { ActiveJob, CancelOptions, CancelResult, JobWorker, JobWorkerState } from '@trendcapital/effect-queue';
 import type { QueueRuntime } from './queue-runtime.service.ts';
 import { getWorkerToken } from './token.util.ts';
 import type { QueueReference } from './token.util.ts';

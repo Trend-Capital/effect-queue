@@ -1,5 +1,5 @@
+import { QueueWorkflowEngine } from '@trendcapital/effect-queue/workflow';
 import { Effect, Layer, Schema } from 'effect';
-import { QueueWorkflowEngine } from 'effect-queue/workflow';
 import { Activity, DurableClock, Workflow } from 'effect/workflow';
 import assert from 'node:assert/strict';
 import { env } from './env.ts';

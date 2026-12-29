@@ -39,8 +39,8 @@ declare const sendMail: (to: string) => Promise<string>;
 // effect-queue
 import { NodeRedis, NodeRuntime } from '@effect/platform-node';
 import { Effect, Layer, Schema } from 'effect';
-import { JobQueue, JobType, JobWorker, UnrecoverableError } from 'effect-queue';
-import { RedisBackend } from 'effect-queue/redis';
+import { JobQueue, JobType, JobWorker, UnrecoverableError } from '@trendcapital/effect-queue';
+import { RedisBackend } from '@trendcapital/effect-queue/redis';
 
 const Welcome = JobType.define({
   name: 'welcome',
@@ -140,19 +140,19 @@ A queue whose jobs are all of one kind needs no job types: `JobQueue.define({ na
 
 ## Options of a worker
 
-| BullMQ                                | effect-queue                         | What differs                                                     |
-| ------------------------------------- | ------------------------------------ | ---------------------------------------------------------------- |
-| `concurrency`, `limiter`, `name`      | the same                             | `concurrency` can also be shared by several workers              |
-| `lockDuration`, `lockRenewTime`       | `lockDuration`, `lockRenewInterval`  | renewed at a third and not at half                               |
-| `stalledInterval`, `maxStalledCount`  | the same                             |                                                                  |
-| `maxStartedAttempts`                  | `maxAttemptsStarted`                 |                                                                  |
-| `drainDelay` in seconds               | `blockTimeout`                       |                                                                  |
-| `autorun: false`                      | `startPaused: true`                  |                                                                  |
-| `settings.backoffStrategy`            | `backoff`, a function                | returns a duration, or undefined for the job's own               |
-| `useWorkerThreads`, a file as handler | [`effect-queue/sandbox`](sandbox.md) | the entry file calls `Sandbox.serve`                             |
-| `telemetry`                           | any tracer and meter of Effect       | [names of spans and metrics](observability.md)                   |
-| `worker.close()`                      | the end of the layer or the scope    | jobs that take longer than `shutdownTimeout` (30 s) are put back |
-| none                                  | `timeout`                            | per attempt, and the handler is really stopped if it yields      |
+| BullMQ                                | effect-queue                                       | What differs                                                     |
+| ------------------------------------- | -------------------------------------------------- | ---------------------------------------------------------------- |
+| `concurrency`, `limiter`, `name`      | the same                                           | `concurrency` can also be shared by several workers              |
+| `lockDuration`, `lockRenewTime`       | `lockDuration`, `lockRenewInterval`                | renewed at a third and not at half                               |
+| `stalledInterval`, `maxStalledCount`  | the same                                           |                                                                  |
+| `maxStartedAttempts`                  | `maxAttemptsStarted`                               |                                                                  |
+| `drainDelay` in seconds               | `blockTimeout`                                     |                                                                  |
+| `autorun: false`                      | `startPaused: true`                                |                                                                  |
+| `settings.backoffStrategy`            | `backoff`, a function                              | returns a duration, or undefined for the job's own               |
+| `useWorkerThreads`, a file as handler | [`@trendcapital/effect-queue/sandbox`](sandbox.md) | the entry file calls `Sandbox.serve`                             |
+| `telemetry`                           | any tracer and meter of Effect                     | [names of spans and metrics](observability.md)                   |
+| `worker.close()`                      | the end of the layer or the scope                  | jobs that take longer than `shutdownTimeout` (30 s) are put back |
+| none                                  | `timeout`                                          | per attempt, and the handler is really stopped if it yields      |
 
 ## What behaves differently
 

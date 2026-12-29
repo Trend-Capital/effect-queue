@@ -8,7 +8,7 @@ import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { ALL_BACKENDS, eventually, NO_JOBS } from '../support/job-test.util.ts';
 import { awaitResult, countsOf, engineLayer, startProcess } from './workflow-test.util.ts';
 
-// What the engine of 7e11945 stored for the workflows below, each stopped in the middle. Every later version has to go
+// What the engine of pre-1.0 stored for the workflows below, each stopped in the middle. Every later version has to go
 // on with it, so the fixture is not to be made again with later code.
 
 type Fixture = {
@@ -55,7 +55,7 @@ const WORKFLOWS = Layer.mergeAll(
 const restore = (engine: string) =>
   Effect.gen(function* () {
     const backend = yield* QueueBackend;
-    const file = readFileSync(new URL('../fixture/workflow-7e11945.fixture.json', import.meta.url), 'utf8');
+    const file = readFileSync(new URL('../fixture/workflow-pre-1.0.fixture.json', import.meta.url), 'utf8');
     const { groups, timers } = JSON.parse(file) as Fixture;
     for (const [group, entries] of Object.entries(groups)) {
       yield* backend.putState(engine, group, {
@@ -71,7 +71,7 @@ const restore = (engine: string) =>
   });
 
 for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
-  describe(`workflows that 7e11945 left on ${backendName}`, () => {
+  describe(`workflows that pre-1.0 left on ${backendName}`, () => {
     it.live('go on where they were', () => {
       const engine = uniqueQueueName('upgrade');
       return runTest(
@@ -97,7 +97,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           }
 
           expect(yield* resultOf('waits')).toEqual(
-            Exit.succeed('reserve by 7e11945, Ada, label by 7e11945 for Ada, bill by this version'),
+            Exit.succeed('reserve by pre-1.0, Ada, label by pre-1.0 for Ada, bill by this version'),
           );
           // It was waiting inside its compensation, which has to end and must not be followed by the next step. The old
           // version did not note what the interrupt kept from the workflow, so the child's interruption is what it fails with.

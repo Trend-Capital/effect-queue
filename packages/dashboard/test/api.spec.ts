@@ -1,9 +1,9 @@
 import { describe, expect, it } from '@effect/vitest';
+import { JobState, QueueBackend } from '@trendcapital/effect-queue';
+import type { NewJob } from '@trendcapital/effect-queue';
+import { QueueWorkflowEngine } from '@trendcapital/effect-queue/workflow';
 import { Effect, Layer, Option, Schema } from 'effect';
 import type { Scope } from 'effect';
-import { JobState, QueueBackend } from 'effect-queue';
-import type { NewJob } from 'effect-queue';
-import { QueueWorkflowEngine } from 'effect-queue/workflow';
 import { Workflow } from 'effect/workflow';
 import type {
   ActivityResponse,

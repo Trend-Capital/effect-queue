@@ -1,5 +1,5 @@
+import type { QueueBackend } from '@trendcapital/effect-queue';
 import type { Layer } from 'effect';
-import type { QueueBackend } from 'effect-queue';
 import { env } from './env.ts';
 
 const stores = {

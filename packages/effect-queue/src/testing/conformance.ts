@@ -1,4 +1,4 @@
-// `effect-queue/testing/conformance`: the tests that every `QueueBackend` has to pass, for whoever writes one.
+// `@trendcapital/effect-queue/testing/conformance`: the tests that every `QueueBackend` has to pass, for whoever writes one.
 import type { Layer } from 'effect';
 import type { QueueBackend } from '../backend/queue-backend.service.ts';
 import { cancelConformance } from './conformance/cancel.conformance.ts';
@@ -105,7 +105,7 @@ export type ConformanceOptions = {
  * Registers the tests that a backend has to pass. Call it at the top of a test file:
  *
  * ```ts
- * import { testQueueBackend } from 'effect-queue/testing/conformance';
+ * import { testQueueBackend } from '@trendcapital/effect-queue/testing/conformance';
  * import { describe, expect, it } from 'vitest';
  *
  * testQueueBackend({ name: 'my store', layer: MyBackend.layer, runner: { describe, expect, it } });

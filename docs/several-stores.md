@@ -8,7 +8,7 @@ const program = Effect.void;
 -->
 
 ```ts
-import { QueueStore } from 'effect-queue';
+import { QueueStore } from '@trendcapital/effect-queue';
 
 const Emails = QueueStore.named('emails');
 
@@ -45,7 +45,7 @@ const Stores = Layer.merge(PostgresBackend.layer(), QueueStore.layer(Emails, Red
 -->
 
 ```ts
-import { JobFlow, QueueBackend, StoreLink } from 'effect-queue';
+import { JobFlow, QueueBackend, StoreLink } from '@trendcapital/effect-queue';
 
 const placeOrder = JobFlow.dispatch(
   JobFlow.job(OrderQueue, order, { children: [JobFlow.job(EmailQueue, email)] }), // EmailQueue is in Emails

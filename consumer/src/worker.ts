@@ -1,6 +1,6 @@
+import { JobWorker } from '@trendcapital/effect-queue';
 // A process that only works. It runs until it is told to stop.
 import { Effect, Layer } from 'effect';
-import { JobWorker } from 'effect-queue';
 import { platform } from './platform.ts';
 import { Store } from './store.ts';
 import { double, TaskQueue } from './task.queue.ts';

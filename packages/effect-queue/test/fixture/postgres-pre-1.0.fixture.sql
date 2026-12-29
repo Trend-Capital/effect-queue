@@ -1,4 +1,4 @@
--- The tables of 7e11945 (December 2026) with jobs in them, as pg_dump wrote them. The prefix is legacy_.
+-- The tables of pre-1.0 (December 2026) with jobs in them, as pg_dump wrote them. The prefix is legacy_.
 
 
 

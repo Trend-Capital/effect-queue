@@ -1,8 +1,8 @@
 import { layer as clientLayer } from '@effect/platform-node/NodeRedis';
+import type { QueueBackend } from '@trendcapital/effect-queue';
+import { RedisBackend, RedisCluster, RedisEndpoint, RedisRelay, RedisSentinel } from '@trendcapital/effect-queue/redis';
+import type { RelayStore } from '@trendcapital/effect-queue/relay';
 import { Layer } from 'effect';
-import type { QueueBackend } from 'effect-queue';
-import { RedisBackend, RedisCluster, RedisEndpoint, RedisRelay, RedisSentinel } from 'effect-queue/redis';
-import type { RelayStore } from 'effect-queue/relay';
 
 type ClientOptions = NonNullable<Parameters<typeof clientLayer>[0]>;
 

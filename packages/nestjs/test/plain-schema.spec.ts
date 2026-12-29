@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from '@effect/vitest';
 import { Injectable } from '@nestjs/common';
-import { JobQueue, JobType } from 'effect-queue';
+import { JobQueue, JobType } from '@trendcapital/effect-queue';
 import * as v from 'valibot';
 import * as z from 'zod';
 import { EffectQueueModule, fromStandardSchema, json, Processor } from '../src/index.ts';

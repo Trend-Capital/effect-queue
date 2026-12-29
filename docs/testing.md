@@ -8,7 +8,7 @@ const signUp = (to: string) => EmailQueue.dispatch({ to, subject: 'Welcome' }, {
 -->
 
 ```ts
-import { TestQueue } from 'effect-queue/testing';
+import { TestQueue } from '@trendcapital/effect-queue/testing';
 
 const program = Effect.gen(function* () {
   yield* signUp('ada@example.com');
@@ -89,7 +89,7 @@ const MyBackend = { layer: Backend };
 
 ```ts
 // my-store.spec.ts
-import { testQueueBackend } from 'effect-queue/testing/conformance';
+import { testQueueBackend } from '@trendcapital/effect-queue/testing/conformance';
 import { describe, expect, it } from 'vitest'; // or 'bun:test', or @jest/globals
 
 testQueueBackend({ name: 'my store', layer: MyBackend.layer, runner: { describe, expect, it } });

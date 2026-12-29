@@ -1,9 +1,9 @@
 import { PgClient } from '@effect/sql-pg';
+import type { QueueBackend } from '@trendcapital/effect-queue';
+import { PostgresBackend, PostgresRelay } from '@trendcapital/effect-queue/postgres';
+import type { PostgresBackendOptions, PostgresRelayOptions } from '@trendcapital/effect-queue/postgres';
+import type { RelayStore } from '@trendcapital/effect-queue/relay';
 import { Layer, Redacted } from 'effect';
-import type { QueueBackend } from 'effect-queue';
-import { PostgresBackend, PostgresRelay } from 'effect-queue/postgres';
-import type { PostgresBackendOptions, PostgresRelayOptions } from 'effect-queue/postgres';
-import type { RelayStore } from 'effect-queue/relay';
 
 type ClientOptions = Omit<PgClient.PgPoolConfig, 'url' | 'password'>;
 

@@ -1,13 +1,6 @@
 // A NestJS app with a server, on Express and on Fastify: the dashboard behind a guard, a health check, server-sent events, and
 // a worker with its processor in threads and in processes.
 import 'reflect-metadata';
-// oxlint-disable-next-line typescript/consistent-type-imports -- Nest injects by class, which the compiler writes down
-import { EffectQueueModule, getQueueToken, InjectQueue, QueueHealthService } from '@effect-queue/nestjs';
-import type { PromiseQueue } from '@effect-queue/nestjs';
-import { DashboardModule } from '@effect-queue/nestjs/dashboard';
-import { redisRelay } from '@effect-queue/nestjs/redis';
-import { RelayModule, RelayService } from '@effect-queue/nestjs/relay';
-import { sandbox } from '@effect-queue/nestjs/sandbox';
 import { Controller, Get, Injectable, Module, Param, Post, Sse } from '@nestjs/common';
 import type { CanActivate, ExecutionContext, INestApplication } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
@@ -15,8 +8,15 @@ import { ExpressAdapter } from '@nestjs/platform-express';
 import { FastifyAdapter } from '@nestjs/platform-fastify';
 // oxlint-disable-next-line typescript/consistent-type-imports -- Nest injects by class, which the compiler writes down
 import { HealthCheck, HealthCheckService, HealthIndicatorService, TerminusModule } from '@nestjs/terminus';
+// oxlint-disable-next-line typescript/consistent-type-imports -- Nest injects by class, which the compiler writes down
+import { EffectQueueModule, getQueueToken, InjectQueue, QueueHealthService } from '@trendcapital/effect-queue-nestjs';
+import type { PromiseQueue } from '@trendcapital/effect-queue-nestjs';
+import { DashboardModule } from '@trendcapital/effect-queue-nestjs/dashboard';
+import { redisRelay } from '@trendcapital/effect-queue-nestjs/redis';
+import { RelayModule, RelayService } from '@trendcapital/effect-queue-nestjs/relay';
+import { sandbox } from '@trendcapital/effect-queue-nestjs/sandbox';
+import { Topic } from '@trendcapital/effect-queue/relay';
 import { Schema } from 'effect';
-import { Topic } from 'effect-queue/relay';
 import assert from 'node:assert/strict';
 import process from 'node:process';
 import { map } from 'rxjs';

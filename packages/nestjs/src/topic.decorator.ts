@@ -1,4 +1,4 @@
-import type { RelayGap, RelayMessage, Topic, TopicSchema } from 'effect-queue/relay';
+import type { RelayGap, RelayMessage, Topic, TopicSchema } from '@trendcapital/effect-queue/relay';
 import { markMethod } from './method-mark.util.ts';
 import type { MethodMarker } from './method-mark.util.ts';
 

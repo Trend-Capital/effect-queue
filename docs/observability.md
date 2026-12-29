@@ -2,7 +2,7 @@
 
 Everything goes through Effect's own tracer, metrics and error reporter, so install whichever exporter you use
 (`effect/observability` has OTLP and Prometheus) and the queue shows up there. For a web page to look at queues and act on
-them there is [`@effect-queue/dashboard`](../packages/dashboard/README.md).
+them there is [`@trendcapital/effect-queue-dashboard`](../packages/dashboard/README.md).
 
 ## Traces
 

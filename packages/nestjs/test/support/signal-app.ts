@@ -1,8 +1,8 @@
 // Run by `lifecycle.spec.ts` in a process of its own, which it sends a signal.
 import { Injectable, Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import { JobQueue, JobType } from '@trendcapital/effect-queue';
 import { Schema } from 'effect';
-import { JobQueue, JobType } from 'effect-queue';
 import { EffectQueueModule, OnWorkerEvent, Processor } from '../../src/index.ts';
 import type { JobProcessor } from '../../src/index.ts';
 import { FAST, queueOf, RedisStore } from './nest-app.util.ts';

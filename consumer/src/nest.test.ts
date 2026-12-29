@@ -1,13 +1,13 @@
 // The test of a NestJS app as it would write one, on Node's test runner, which Bun has too. No store is needed.
 import 'reflect-metadata';
-import { EffectQueueModule, InjectQueue, Processor } from '@effect-queue/nestjs';
-import type { JobProcessor, ProcessorJob, PromiseQueue } from '@effect-queue/nestjs';
-import { redis } from '@effect-queue/nestjs/redis';
-import { getTestQueues, makeTestJob, useTestStore } from '@effect-queue/nestjs/testing';
 import { Injectable, Module } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import { JobQueue, JobType } from '@trendcapital/effect-queue';
+import { EffectQueueModule, InjectQueue, Processor } from '@trendcapital/effect-queue-nestjs';
+import type { JobProcessor, ProcessorJob, PromiseQueue } from '@trendcapital/effect-queue-nestjs';
+import { redis } from '@trendcapital/effect-queue-nestjs/redis';
+import { getTestQueues, makeTestJob, useTestStore } from '@trendcapital/effect-queue-nestjs/testing';
 import { Schema } from 'effect';
-import { JobQueue, JobType } from 'effect-queue';
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 

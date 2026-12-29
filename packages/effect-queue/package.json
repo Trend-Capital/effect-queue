@@ -1,6 +1,6 @@
 {
-  "name": "effect-queue",
-  "version": "0.0.0",
+  "name": "@trendcapital/effect-queue",
+  "version": "1.0.0",
   "private": true,
   "description": "Job queue and durable workflow engine for Effect, on Redis, Postgres or in memory",
   "keywords": [
@@ -18,13 +18,13 @@
   ],
   "type": "module",
   "license": "MIT",
-  "homepage": "https://github.com/zubendan/effect-queue/tree/master/packages/effect-queue#readme",
+  "homepage": "https://github.com/Trend-Capital/effect-queue/tree/master/packages/effect-queue#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/zubendan/effect-queue.git",
+    "url": "git+https://github.com/Trend-Capital/effect-queue.git",
     "directory": "packages/effect-queue"
   },
-  "bugs": "https://github.com/zubendan/effect-queue/issues",
+  "bugs": "https://github.com/Trend-Capital/effect-queue/issues",
   "engines": {
     "node": ">=22.19.0"
   },

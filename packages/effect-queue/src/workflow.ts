@@ -1,5 +1,5 @@
-// `effect-queue/workflow`: Effect's `WorkflowEngine` on a queue backend. Kept off the root entry so that importing
-// `effect-queue` never loads `effect/workflow`.
+// `@trendcapital/effect-queue/workflow`: Effect's `WorkflowEngine` on a queue backend. Kept off the root entry so that importing
+// `@trendcapital/effect-queue` never loads `effect/workflow`.
 export * as QueueWorkflowEngine from './workflow/queue-workflow.engine.ts';
 export * as JobStep from './workflow/job-step.service.ts';
 export { JobStepError } from './workflow/job-step.error.ts';

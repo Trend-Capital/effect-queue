@@ -1,9 +1,9 @@
 import { describe, expect, it } from '@effect/vitest';
 import { Injectable, Module } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import { JobQueue, JobType } from '@trendcapital/effect-queue';
+import { TestQueue } from '@trendcapital/effect-queue/testing';
 import { Effect, Layer, Schema } from 'effect';
-import { JobQueue, JobType } from 'effect-queue';
-import { TestQueue } from 'effect-queue/testing';
 import { EffectQueueModule, getQueueToken, Processor } from '../src/index.ts';
 import type { JobProcessor, ProcessorJob, PromiseQueue } from '../src/index.ts';
 

@@ -1,5 +1,5 @@
+import { JobState } from '@trendcapital/effect-queue';
 import { Schema } from 'effect';
-import { JobState } from 'effect-queue';
 
 const MAX_TEXT = 1_000;
 

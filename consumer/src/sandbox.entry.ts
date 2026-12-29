@@ -1,6 +1,6 @@
+import { Sandbox } from '@trendcapital/effect-queue/sandbox';
 // The entry file of a sandbox thread.
 import { Layer } from 'effect';
-import { Sandbox } from 'effect-queue/sandbox';
 import { platform } from './platform.ts';
 import { double, TaskQueue } from './task.queue.ts';
 

@@ -111,12 +111,12 @@ const STRICT = {
   types: ['bun'],
 };
 
-/** `effect-queue`, `effect-queue/redis` and so on: everything that can be imported. */
+/** `@trendcapital/effect-queue`, `@trendcapital/effect-queue/redis` and so on: everything that can be imported. */
 const entryPoints = packages.flatMap(({ manifest }) =>
   Object.keys(manifest.exports)
     .map((subpath) => path.posix.join(manifest.name, subpath))
-    // The adapter for NestJS makes the client itself, while `effect-queue/postgres` leaves that to the app.
-    .filter((name) => hasPostgres || name !== '@effect-queue/nestjs/postgres'),
+    // The adapter for NestJS makes the client itself, while `@trendcapital/effect-queue/postgres` leaves that to the app.
+    .filter((name) => hasPostgres || name !== '@trendcapital/effect-queue-nestjs/postgres'),
 );
 
 /** Type checks the consumer and compiles it to `build/`, for each way of resolving modules. */
@@ -142,7 +142,7 @@ async function typeCheck(project: string) {
     const errors = stdout
       .toString()
       .split('\n')
-      .filter((line) => line.includes('error TS') && !/^node_modules\/(?!(@effect-queue|effect-queue)\/)/.test(line));
+      .filter((line) => line.includes('error TS') && !/^node_modules\/(?!@trendcapital\/)/.test(line));
     if (errors.length > 0 || exitCode > 2) {
       throw new Error(`tsc -p tsconfig.${name}.json ended with ${exitCode} in ${project}\n${errors.join('\n')}`);
     }
@@ -253,12 +253,16 @@ async function checkParts(project: string) {
   const loaded = async (name: string) =>
     new Set((await run(project, ['node', path.join(project, 'build/loaded.js'), name])).trim().split('\n'));
   const effect = await loaded('effect');
-  for (const name of ['effect-queue', '@effect-queue/nestjs', '@effect-queue/dashboard']) {
+  for (const name of [
+    '@trendcapital/effect-queue',
+    '@trendcapital/effect-queue-nestjs',
+    '@trendcapital/effect-queue-dashboard',
+  ]) {
     const files = await loaded(name);
     const extra = [...files].filter(
       (file) =>
         !effect.has(file) &&
-        /\/effect\/dist\/(persistence|sql|rpc|workers|workflow)\/|\/(effect-queue|nestjs)\/dist\/(redis|postgres|relay|sandbox|testing|workflow)\b|\/dist\/backend\/(redis|postgres)\b/.test(
+        /\/effect\/dist\/(persistence|sql|rpc|workers|workflow)\/|\/effect-queue(-nestjs)?\/dist\/(redis|postgres|relay|sandbox|testing|workflow)\b|\/dist\/backend\/(redis|postgres)\b/.test(
           file,
         ),
     );
@@ -274,7 +278,7 @@ async function checkParts(project: string) {
 
   await Bun.write(
     path.join(project, 'part.js'),
-    "import { JobState } from 'effect-queue';\nconsole.log(JobState.WAITING);\n",
+    "import { JobState } from '@trendcapital/effect-queue';\nconsole.log(JobState.WAITING);\n",
   );
   await run(project, ['bun', 'build', 'part.js', '--minify', '--target', 'node', '--outfile', 'bundle/part.js']);
   const { size } = Bun.file(path.join(project, 'bundle/part.js'));
@@ -344,7 +348,7 @@ async function check(project: string, runtime: 'node' | 'bun') {
   const manifest = await consumerManifest();
   await fs.cp(path.join(ROOT, 'consumer/src'), path.join(project, 'src'), { recursive: true });
   if (!hasPostgres) {
-    const stub = "import 'effect-queue/postgres';\nexport { Store } from './store-redis.ts';\n";
+    const stub = "import '@trendcapital/effect-queue/postgres';\nexport { Store } from './store-redis.ts';\n";
     await Bun.write(path.join(project, 'src/store-postgres.ts'), stub);
     await Bun.write(
       path.join(project, 'src/nest-store-postgres.ts'),
@@ -362,7 +366,7 @@ async function check(project: string, runtime: 'node' | 'bun') {
   const version = (await run(project, [runtime, '--version'])).trim();
   const versions = await Promise.all(installed.map(async (name) => `${name} ${await versionIn(project, name)}`));
   say(`${runtime} ${version}: ${versions.join(', ')}`);
-  for (const name of ['effect', 'effect-queue']) {
+  for (const name of ['effect', '@trendcapital/effect-queue']) {
     const copies = await copiesOf(project, name);
     if (copies.length !== 1) {
       throw new Error(`There should be one copy of ${name}, not ${copies.length}: ${copies.join(', ')}`);

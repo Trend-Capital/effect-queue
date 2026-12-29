@@ -19,7 +19,7 @@ Research behind these decisions: [`research/README.md`](../research/README.md).
   | Worker entrypoint | `WorkerRunner.WorkerRunnerPlatform`                   | `BunWorkerRunner.layer` | `NodeWorkerRunner.layer`               | n/a                   |
 
   The backends are memory, Redis and Postgres. A new one implements the `QueueBackend` service and passes the conformance suite,
-  which the package exports as `effect-queue/testing/conformance`. For tests of applications there is `effect-queue/testing`.
+  which the package exports as `@trendcapital/effect-queue/testing/conformance`. For tests of applications there is `@trendcapital/effect-queue/testing`.
 
 - **Production-grade correctness core:**
   - at-least-once delivery;
@@ -441,10 +441,10 @@ do cannot wait for each other.
 - **Progress from the sandbox is acknowledged**, so that `updateProgress` fails in the thread as it does inline: with
   `LockLostError` if the job is no longer ours. BullMQ sends and forgets. Log lines wait in the thread until the last ones are
   dealt with, so that a loop that logs fills neither the channel nor the memory.
-- **Optional parts are subpath exports.** The root `effect-queue` is the core (queue, worker, scheduler, metrics, the
-  memory backend, the `QueueBackend` contract, errors and types) and never imports the rest. `effect-queue/redis`,
-  `effect-queue/postgres`, `effect-queue/sandbox` and `effect-queue/workflow` each pull in one area of `effect` (`persistence`,
-  `sql`, `workers` and `workflow`), and `effect-queue/relay` and `effect-queue/testing` are only for who uses them. So an app
+- **Optional parts are subpath exports.** The root `@trendcapital/effect-queue` is the core (queue, worker, scheduler, metrics, the
+  memory backend, the `QueueBackend` contract, errors and types) and never imports the rest. `@trendcapital/effect-queue/redis`,
+  `@trendcapital/effect-queue/postgres`, `@trendcapital/effect-queue/sandbox` and `@trendcapital/effect-queue/workflow` each pull in one area of `effect` (`persistence`,
+  `sql`, `workers` and `workflow`), and `@trendcapital/effect-queue/relay` and `@trendcapital/effect-queue/testing` are only for who uses them. So an app
   only loads and type checks what it uses. A type checker reads every declaration file it reaches; with
   one entry, a memory-only app would check the Postgres backend's against its own `effect` and TypeScript.
   `packages/effect-queue/test/queue/public-api.spec.ts` walks the root's import graph to keep it that way.
@@ -575,7 +575,7 @@ do cannot wait for each other.
   other conditions outside that lookup: inside it, a table without statistics made Postgres read every job of the state
   for each candidate (1.3 s instead of 2 ms).
 - **Adapters are packages of their own.** The repository is a workspace, so the library keeps `effect` as its only
-  dependency and `@effect-queue/nestjs` brings Nest.
+  dependency and `@trendcapital/effect-queue-nestjs` brings Nest.
 - **One module of the NestJS adapter starts and stops everything that a Nest app does with its queues.** Nest starts
   modules by their distance from the root, the furthest first, and destroys them the other way round and one after
   another. So by default the services of the root module are destroyed while jobs still use them, and one worker claims
@@ -1414,10 +1414,6 @@ stored finish score, which keeps the order when the clock is set back.
   rest of the Redis specs against the same system.
 
 ## Next
-
-A first release. The packages are compiled and checked, and not published: [`release.md`](release.md). Before it:
-
-- Checks that run by themselves on GitHub. The branch `github-actions` has the workflows; none has run yet.
 
 Left for later, as each would be a feature and nothing depends on it:
 

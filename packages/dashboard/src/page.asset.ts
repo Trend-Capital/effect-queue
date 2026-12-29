@@ -1,7 +1,7 @@
 // Made by `bun run --cwd packages/dashboard page` from `page/`. Do not edit.
 import type { PageAsset } from './response.util.ts';
 
-/** 58a449484446bbe8 */
+/** 25af98e48981dd31 */
 export const PAGE: PageAsset = {
   scriptHash: 'sha256-Ramn82ZXFudRfYH9HQ1lN7c7AQZZmzjjRtO5C1+oVuE=',
   styleHash: 'sha256-5dvhDygtInpp6Xkg2oMwz0J62c2vWpk6ec4WwFflEZA=',

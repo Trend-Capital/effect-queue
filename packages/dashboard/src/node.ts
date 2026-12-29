@@ -1,4 +1,4 @@
-// `@effect-queue/dashboard/node`: the dashboard in a server that hands out Node's requests and responses, such as
+// `@trendcapital/effect-queue-dashboard/node`: the dashboard in a server that hands out Node's requests and responses, such as
 // `node:http`, Express, Connect and NestJS.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { errorResponse } from './response.util.ts';

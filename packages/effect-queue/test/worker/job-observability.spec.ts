@@ -457,19 +457,17 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
 
         const stalled = (snapshots: ReadonlyArray<Metric.Metric.Snapshot>, outcome: string) =>
           counterValue(snapshots, 'effect_queue_jobs_stalled_total', { queue: queue.name, outcome });
+        const settled = (snapshots: ReadonlyArray<Metric.Metric.Snapshot>, outcome: string) =>
+          counterValue(snapshots, 'effect_queue_jobs_settled_total', { queue: queue.name, outcome });
         const snapshots = yield* eventually(
           Metric.snapshot,
-          (latest) =>
-            stalled(latest, 'failed') === 1 &&
-            histogramCount(latest, 'effect_queue_job_duration_seconds', queue.name) === 1,
+          (latest) => stalled(latest, 'failed') === 1 && settled(latest, 'completed') === 1,
         );
         expect(stalled(snapshots, 'requeued')).toBe(1);
         expect(stalled(snapshots, 'failed')).toBe(1);
-        const settled = (outcome: string) =>
-          counterValue(snapshots, 'effect_queue_jobs_settled_total', { queue: queue.name, outcome });
-        expect(settled('completed')).toBe(1);
+        expect(settled(snapshots, 'completed')).toBe(1);
         // The sweep failed the job; no worker settled it.
-        expect(settled('failed')).toBe(0);
+        expect(settled(snapshots, 'failed')).toBe(0);
         // Only the recovered job ran, and neither was claimed for the first time by this worker.
         expect(histogramCount(snapshots, 'effect_queue_job_duration_seconds', queue.name)).toBe(1);
         expect(histogramCount(snapshots, 'effect_queue_job_wait_seconds', queue.name)).toBe(0);

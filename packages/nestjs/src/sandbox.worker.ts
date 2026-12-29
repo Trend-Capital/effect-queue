@@ -1,6 +1,6 @@
 import { layer as spawnerLayer } from '@effect/platform-node/NodeWorker';
+import { Sandbox } from '@trendcapital/effect-queue/sandbox';
 import { Effect, Layer } from 'effect';
-import { Sandbox } from 'effect-queue/sandbox';
 import ChildProcess from 'node:child_process';
 import type { ForkOptions } from 'node:child_process';
 import WorkerThreads from 'node:worker_threads';

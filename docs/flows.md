@@ -5,7 +5,7 @@
 <!-- check run -->
 
 ```ts
-import { JobFlow } from 'effect-queue';
+import { JobFlow } from '@trendcapital/effect-queue';
 
 yield* JobFlow.dispatch(
   JobFlow.job(

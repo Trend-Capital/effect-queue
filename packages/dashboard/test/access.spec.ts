@@ -1,7 +1,7 @@
 import { describe, expect, it } from '@effect/vitest';
+import { JobState, MemoryBackend, QueueBackend, QueueBackendError } from '@trendcapital/effect-queue';
 import { Deferred, Effect, Fiber, Layer, Logger, Option, References } from 'effect';
 import type { Scope } from 'effect';
-import { JobState, MemoryBackend, QueueBackend, QueueBackendError } from 'effect-queue';
 import type {
   FlowResponse,
   ConfigResponse,

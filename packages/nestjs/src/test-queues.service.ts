@@ -1,10 +1,15 @@
 import type { INestApplicationContext } from '@nestjs/common';
+import { QueueBackend, QueueStore } from '@trendcapital/effect-queue';
+import type { GroupJob, JobQueueGroup } from '@trendcapital/effect-queue';
+import { TestQueue } from '@trendcapital/effect-queue/testing';
+import type {
+  DispatchedJob,
+  FailureOptions,
+  GroupDispatchedJob,
+  StoreOperation,
+} from '@trendcapital/effect-queue/testing';
 import { Context, Deferred, Effect, Exit, Layer, Scope } from 'effect';
 import type { Duration } from 'effect';
-import { QueueBackend, QueueStore } from 'effect-queue';
-import type { GroupJob, JobQueueGroup } from 'effect-queue';
-import { TestQueue } from 'effect-queue/testing';
-import type { DispatchedJob, FailureOptions, GroupDispatchedJob, StoreOperation } from 'effect-queue/testing';
 import type { AnyJobType } from './job-processor.type.ts';
 import { QueueRuntime } from './queue-runtime.service.ts';
 import { getOptionsToken } from './token.util.ts';

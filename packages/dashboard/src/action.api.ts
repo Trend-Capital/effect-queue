@@ -1,7 +1,7 @@
+import { JobQueue, JobScheduler, QueueBackend } from '@trendcapital/effect-queue';
+import type { LaneLimits } from '@trendcapital/effect-queue';
 import { Effect, Fiber, Semaphore, Schema } from 'effect';
 import type { Scope } from 'effect';
-import { JobQueue, JobScheduler, QueueBackend } from 'effect-queue';
-import type { LaneLimits } from 'effect-queue';
 import { ActionRequest } from './action.definition.ts';
 import type { OwnLimits } from './action.definition.ts';
 import type { ActionResponse } from './api.type.ts';

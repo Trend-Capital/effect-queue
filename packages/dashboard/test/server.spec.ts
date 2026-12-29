@@ -1,7 +1,7 @@
 import { BunHttpServer } from '@effect/platform-bun';
 import { afterAll, beforeAll, describe, expect, it } from '@effect/vitest';
+import { JobQueue, MemoryBackend } from '@trendcapital/effect-queue';
 import { Context, Effect, Layer, ManagedRuntime, References, Schema } from 'effect';
-import { JobQueue, MemoryBackend } from 'effect-queue';
 import { HttpRouter, HttpServer } from 'effect/http';
 import { Hono } from 'hono';
 import http from 'node:http';

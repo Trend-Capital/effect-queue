@@ -1,6 +1,6 @@
 import { PgClient } from '@effect/sql-pg';
+import { PostgresBackend } from '@trendcapital/effect-queue/postgres';
 import { Layer, Redacted } from 'effect';
-import { PostgresBackend } from 'effect-queue/postgres';
 import { env } from './env.ts';
 
 export const Store = PostgresBackend.layer().pipe(

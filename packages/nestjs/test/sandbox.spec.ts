@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from '@effect/vitest';
 import { Injectable } from '@nestjs/common';
-import { MemoryBackend } from 'effect-queue';
+import { MemoryBackend } from '@trendcapital/effect-queue';
 import { EffectQueueModule, getWorkerToken, Processor, QueueHealthService } from '../src/index.ts';
 import type { JobProcessor, ProcessorJob, PromiseWorker } from '../src/index.ts';
 import { sandbox } from '../src/sandbox.ts';

@@ -1,7 +1,7 @@
+import { JobWorker } from '@trendcapital/effect-queue';
+import type { JobLease, JobQueueGroup, JobState, QueueBackendError, TakeOptions } from '@trendcapital/effect-queue';
 import { Effect, Option } from 'effect';
 import type { Scope } from 'effect';
-import { JobWorker } from 'effect-queue';
-import type { JobLease, JobQueueGroup, JobState, QueueBackendError, TakeOptions } from 'effect-queue';
 import type { AnyJobType, ProcessorJob } from './job-processor.type.ts';
 import type { QueueRuntime } from './queue-runtime.service.ts';
 

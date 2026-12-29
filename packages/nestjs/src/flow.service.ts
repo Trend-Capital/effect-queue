@@ -1,6 +1,4 @@
-import { Option } from 'effect';
-import type { Effect } from 'effect';
-import { JobFlow } from 'effect-queue';
+import { JobFlow } from '@trendcapital/effect-queue';
 import type {
   AddResult,
   DetachResult,
@@ -14,7 +12,9 @@ import type {
   RunChildrenOptions,
   RunChildrenOutput,
   StoreLink,
-} from 'effect-queue';
+} from '@trendcapital/effect-queue';
+import { Option } from 'effect';
+import type { Effect } from 'effect';
 import type { AnyJobType, ProcessorJob } from './job-processor.type.ts';
 import type { QueueRuntime } from './queue-runtime.service.ts';
 import { storeNameOf } from './token.util.ts';

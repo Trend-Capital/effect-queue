@@ -1,5 +1,5 @@
+import { QueueBackend, QueueBackendError, QueueStore } from '@trendcapital/effect-queue';
 import { Duration, Effect } from 'effect';
-import { QueueBackend, QueueBackendError, QueueStore } from 'effect-queue';
 import type { QueueLifecycle, WorkerHealth } from './queue-lifecycle.service.ts';
 import type { QueueRuntime } from './queue-runtime.service.ts';
 

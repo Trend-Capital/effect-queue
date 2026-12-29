@@ -1,6 +1,6 @@
+import { QueueStore } from '@trendcapital/effect-queue';
+import type { QueueEvent } from '@trendcapital/effect-queue';
 import { Effect } from 'effect';
-import { QueueStore } from 'effect-queue';
-import type { QueueEvent } from 'effect-queue';
 import type { EventSource } from './event-source.type.ts';
 import type { ProviderLookup } from './provider-lookup.service.ts';
 import { QUEUE_EVENT_KEY } from './queue-event.decorator.ts';

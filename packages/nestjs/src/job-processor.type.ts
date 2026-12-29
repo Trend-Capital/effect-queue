@@ -1,5 +1,5 @@
+import type { GroupJobContext, JobType, JobWorkerOptions, QueueStore } from '@trendcapital/effect-queue';
 import type { Duration, Schema } from 'effect';
-import type { GroupJobContext, JobType, JobWorkerOptions, QueueStore } from 'effect-queue';
 
 /** A schema that needs no Effect services to encode or decode: Nest code has nowhere to provide them. */
 type SelfContained = Schema.Constraint & { readonly DecodingServices: never; readonly EncodingServices: never };

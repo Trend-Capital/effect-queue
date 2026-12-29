@@ -1,8 +1,8 @@
+import { JobQueue } from '@trendcapital/effect-queue';
 // The dashboard in a server of Node's, as Express and NestJS have it, asked for what its page asks for.
-import { Dashboard } from '@effect-queue/dashboard';
-import { toNodeHandler } from '@effect-queue/dashboard/node';
+import { Dashboard } from '@trendcapital/effect-queue-dashboard';
+import { toNodeHandler } from '@trendcapital/effect-queue-dashboard/node';
 import { Effect, Schema } from 'effect';
-import { JobQueue } from 'effect-queue';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import http from 'node:http';
@@ -41,7 +41,7 @@ assert.ok(page.headers.get('content-security-policy')?.includes(`script-src 'sha
 
 const jobs = (await answerOf(await ask(`/queue-api/jobs?${query}&state=waiting`))) as { jobs: ReadonlyArray<object> };
 assert.equal(jobs.jobs.length, 1);
-// Loads `effect-queue/workflow`, which nothing else here does.
+// Loads `@trendcapital/effect-queue/workflow`, which nothing else here does.
 assert.deepEqual(
   ((await answerOf(await ask(`/queue-api/workflows?${query}`))) as { executions: unknown }).executions,
   [],

@@ -2,7 +2,7 @@
 // runner does not read the settings of this package.
 import { Inject, Injectable, Module, Scope } from '@nestjs/common';
 import { REQUEST } from '@nestjs/core';
-import { MemoryBackend, UnrecoverableError } from 'effect-queue';
+import { MemoryBackend, UnrecoverableError } from '@trendcapital/effect-queue';
 import { EffectQueueModule, OnWorkerEvent, Processor } from '../../src/index.ts';
 import type { AnyJobType, JobWrapper, ProcessorJob } from '../../src/index.ts';
 import { serveProcessors } from '../../src/sandbox.ts';

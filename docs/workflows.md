@@ -15,7 +15,7 @@ const ship = (_chargeId: string, _weightGrams: number) => Effect.succeed('track-
 
 ```ts
 import { Effect, Layer, Schema } from 'effect';
-import { QueueWorkflowEngine } from 'effect-queue/workflow';
+import { QueueWorkflowEngine } from '@trendcapital/effect-queue/workflow';
 import { Activity, DurableClock, DurableDeferred, Workflow } from 'effect/workflow';
 
 const OrderWorkflow = Workflow.make('Order', {
@@ -118,7 +118,7 @@ const InvoiceWorkflow = Workflow.make('Invoice', {
 -->
 
 ```ts
-import { JobStep } from 'effect-queue/workflow';
+import { JobStep } from '@trendcapital/effect-queue/workflow';
 
 const InvoiceWorkflowLive = InvoiceWorkflow.toLayer(({ email, orderId }) =>
   Effect.gen(function* () {

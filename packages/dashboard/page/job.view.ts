@@ -1,4 +1,4 @@
-import { JobState } from 'effect-queue';
+import { JobState } from '@trendcapital/effect-queue';
 import type { AttemptView, Body, ErrorView, FlowNode, FlowResponse, JobResponse, LogsView } from '../src/api.type.ts';
 import { actionButton, confirmAction, named, perform, run } from './act.ts';
 import { url } from './api.ts';

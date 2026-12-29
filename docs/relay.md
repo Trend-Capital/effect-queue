@@ -7,8 +7,8 @@ the fleet do something at a time.
 ```ts
 import { BunRedis } from '@effect/platform-bun';
 import { Effect, Layer, Schema, Stream } from 'effect';
-import { RedisRelay } from 'effect-queue/redis';
-import { Relay, Topic } from 'effect-queue/relay';
+import { RedisRelay } from '@trendcapital/effect-queue/redis';
+import { Relay, Topic } from '@trendcapital/effect-queue/relay';
 
 const Progress = Topic.make('jobs.{id}.progress', { payload: Schema.Number });
 const Mode = Topic.make('settings.mode', { payload: Schema.Literals(['on', 'off']), retain: '30 days' });

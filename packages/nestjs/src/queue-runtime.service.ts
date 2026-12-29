@@ -1,7 +1,7 @@
 import { Logger as NestLogger } from '@nestjs/common';
 import type { BeforeApplicationShutdown, OnApplicationShutdown } from '@nestjs/common';
+import { QueueBackend, QueueBackendError, QueueStore } from '@trendcapital/effect-queue';
 import { Cause, Context, Effect, Exit, Fiber, Layer, Logger, References, Scope, Stream } from 'effect';
-import { QueueBackend, QueueBackendError, QueueStore } from 'effect-queue';
 import { describeStore } from './token.util.ts';
 
 /** The library's logs through Nest's logger, so they end up wherever the app's own do. */

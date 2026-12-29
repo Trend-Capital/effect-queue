@@ -2,7 +2,7 @@
 
 ```ts
 import { PgClient } from '@effect/sql-pg';
-import { PostgresBackend } from 'effect-queue/postgres';
+import { PostgresBackend } from '@trendcapital/effect-queue/postgres';
 
 const Backend = PostgresBackend.layer().pipe(Layer.provide(PgClient.layer({ url: Redacted.make(DATABASE_URL) })));
 ```
@@ -103,7 +103,7 @@ not change tables, take the schema as SQL and tell the layer to leave it alone:
 
 ```ts
 import { writeFileSync } from 'node:fs';
-import { PostgresBackend } from 'effect-queue/postgres';
+import { PostgresBackend } from '@trendcapital/effect-queue/postgres';
 
 const file = `migrations/0042_effect_queue_v${PostgresBackend.schemaVersion}.sql`;
 writeFileSync(file, PostgresBackend.schemaSql()); // schemaSql({ prefix }) for another prefix

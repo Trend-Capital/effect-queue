@@ -1,6 +1,6 @@
+import { JobFlow, JobQueue, JobState, QueueBackend, QueueMonitor } from '@trendcapital/effect-queue';
+import type { FlowTree, JobRecord, QueueOverview, RecordSearch } from '@trendcapital/effect-queue';
 import { Effect, Option, Schema, Stream } from 'effect';
-import { JobFlow, JobQueue, JobState, QueueBackend, QueueMonitor } from 'effect-queue';
-import type { FlowTree, JobRecord, QueueOverview, RecordSearch } from 'effect-queue';
 import { DASHBOARD_ACTIONS } from './action.definition.ts';
 import { condense, RANGES, sumSeries, toSeries } from './activity.util.ts';
 import type {
@@ -440,7 +440,9 @@ function readSchedules(context: ReadContext, queue: string): Effect.Effect<Sched
 function readWorkflows(context: ReadContext, queue: string): Effect.Effect<WorkflowsResponse, unknown> {
   return Effect.gen(function* () {
     // Loaded here because it brings Effect's workflow modules, which most stores have no use for.
-    const { QueueWorkflowEngine } = yield* Effect.promise(async () => await import('effect-queue/workflow'));
+    const { QueueWorkflowEngine } = yield* Effect.promise(
+      async () => await import('@trendcapital/effect-queue/workflow'),
+    );
     const found = yield* withBackend(
       context,
       QueueWorkflowEngine.listExecutions({ name: queue, after: context.query.text('cursor') }).pipe(

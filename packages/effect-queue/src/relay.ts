@@ -1,5 +1,5 @@
-// `effect-queue/relay`: messages and leases between processes. Its stores for Redis and Postgres are in `effect-queue/redis`
-// and `effect-queue/postgres`, so that this entry loads neither.
+// `@trendcapital/effect-queue/relay`: messages and leases between processes. Its stores for Redis and Postgres are in `@trendcapital/effect-queue/redis`
+// and `@trendcapital/effect-queue/postgres`, so that this entry loads neither.
 export { Relay } from './relay/relay.service.ts';
 export type { RelayOptions, RelayShape } from './relay/relay.service.ts';
 export type {

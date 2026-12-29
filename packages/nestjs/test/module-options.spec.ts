@@ -3,9 +3,17 @@ import { Global, Inject, Injectable } from '@nestjs/common';
 import type { DynamicModule } from '@nestjs/common';
 import { ConditionalModule, ConfigModule, ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
+import {
+  JobFlow,
+  JobQueue,
+  JobState,
+  JobType,
+  MemoryBackend,
+  QueueBackend,
+  QueueStore,
+} from '@trendcapital/effect-queue';
+import { MemoryRelay } from '@trendcapital/effect-queue/relay';
 import { Effect, Layer, Schema } from 'effect';
-import { JobFlow, JobQueue, JobState, JobType, MemoryBackend, QueueBackend, QueueStore } from 'effect-queue';
-import { MemoryRelay } from 'effect-queue/relay';
 import { DashboardModule } from '../src/dashboard.ts';
 import {
   EffectQueueModule,

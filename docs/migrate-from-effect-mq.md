@@ -33,7 +33,7 @@ declare const send: (payload: { readonly to: string }) => Effect.Effect<string>;
 ```ts
 // effect-queue
 import { Effect, Layer, Schema } from 'effect';
-import { JobQueue, JobWorker, MemoryBackend } from 'effect-queue';
+import { JobQueue, JobWorker, MemoryBackend } from '@trendcapital/effect-queue';
 
 const SendEmail = JobQueue.define({
   name: 'email',

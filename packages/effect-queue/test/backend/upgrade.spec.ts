@@ -25,7 +25,7 @@ import { POSTGRES_CLIENT, restoreFirstVersion } from '../support/postgres.util.t
 import { keyPrefix, REDIS_CLIENTS, redisBackend } from '../support/redis.util.ts';
 import { awaitingEnd } from '../support/results-test.util.ts';
 
-// What 7e11945 stored: the version before the first optional job option and cancelling. Every later version has to go on
+// What a version from before 1.0 stored: the one before the first optional job option and cancelling. Every later version has to go on
 // with a store that is in this state, so these fixtures are not to be made again with later code.
 
 type RedisFixture = Record<
@@ -44,7 +44,7 @@ function readFixture(file: string): string {
 function restoreRedis(queue: string) {
   return Effect.gen(function* () {
     const redis = yield* Redis.Redis;
-    const fixture = readFixture('redis-7e11945.fixture.json').replaceAll('"legacy"', JSON.stringify(queue));
+    const fixture = readFixture('redis-pre-1.0.fixture.json').replaceAll('"legacy"', JSON.stringify(queue));
     for (const [name, { hash, set, zset }] of Object.entries(JSON.parse(fixture) as RedisFixture)) {
       const key = `${keyPrefix(queue)}${name}`;
       if (hash !== undefined) {
@@ -254,7 +254,7 @@ function controlJobs(queue: string) {
 }
 
 for (const [client, makeClient] of Object.entries(REDIS_CLIENTS)) {
-  describe(`a Redis store of 7e11945 over ${client}`, () => {
+  describe(`a Redis store of pre-1.0 over ${client}`, () => {
     const layer = redisBackend().pipe(Layer.provideMerge(makeClient()));
     function test(title: string, body: (queue: string) => Effect.Effect<void, unknown, QueueBackend | Redis.Redis>) {
       it.live(title, () => runTest(layer, body(uniqueQueueName('upgrade'))));
@@ -282,7 +282,7 @@ for (const [client, makeClient] of Object.entries(REDIS_CLIENTS)) {
   });
 }
 
-describe('a Postgres store of 7e11945', () => {
+describe('a Postgres store of pre-1.0', () => {
   function test(title: string, body: Effect.Effect<void, unknown, SqlClient.SqlClient | Scope.Scope>) {
     it.live(title, () => runTest(POSTGRES_CLIENT, body), 30_000);
   }

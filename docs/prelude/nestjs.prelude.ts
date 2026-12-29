@@ -1,9 +1,9 @@
-// What the examples of the NestJS package's README use and do not show.
-import { InjectQueue, json } from '@effect-queue/nestjs';
-import type { JobWrapper, PromiseQueue } from '@effect-queue/nestjs';
 import { Injectable, Module } from '@nestjs/common';
 import type { CanActivate } from '@nestjs/common';
-import { JobQueue, JobType, QueueStore } from 'effect-queue';
+import { JobQueue, JobType, QueueStore } from '@trendcapital/effect-queue';
+// What the examples of the NestJS package's README use and do not show.
+import { InjectQueue, json } from '@trendcapital/effect-queue-nestjs';
+import type { JobWrapper, PromiseQueue } from '@trendcapital/effect-queue-nestjs';
 
 export {
   EffectQueueModule,
@@ -16,7 +16,7 @@ export {
   OnWorkerEvent,
   Processor,
   QueueHealthService,
-} from '@effect-queue/nestjs';
+} from '@trendcapital/effect-queue-nestjs';
 export type {
   AnyJobType,
   JobProcessor,
@@ -24,20 +24,20 @@ export type {
   ProcessorJob,
   PromiseQueue,
   PromiseWorker,
-} from '@effect-queue/nestjs';
-export { postgres } from '@effect-queue/nestjs/postgres';
-export { redis } from '@effect-queue/nestjs/redis';
-export { OnTopic, OnTopicGap, RelayModule, RelayService } from '@effect-queue/nestjs/relay';
-export type { RelayMessage } from 'effect-queue/relay';
+} from '@trendcapital/effect-queue-nestjs';
+export { postgres } from '@trendcapital/effect-queue-nestjs/postgres';
+export { redis } from '@trendcapital/effect-queue-nestjs/redis';
+export { OnTopic, OnTopicGap, RelayModule, RelayService } from '@trendcapital/effect-queue-nestjs/relay';
+export type { RelayMessage } from '@trendcapital/effect-queue/relay';
 export { Controller, Get, Header, Injectable, Logger, Module, Param, Post, Res, Sse } from '@nestjs/common';
 export type { MessageEvent, OnApplicationBootstrap } from '@nestjs/common';
 export type { Response } from 'express';
 export { ConfigModule, ConfigService } from '@nestjs/config';
 export { HealthCheck, HealthCheckService, HealthIndicatorService } from '@nestjs/terminus';
 export { Test } from '@nestjs/testing';
-export { JobFlow, JobQueue, JobType, QueueEventType, QueueMonitor, QueueStore } from 'effect-queue';
-export type { QueueEvent, QueueOverview } from 'effect-queue';
-export { Topic } from 'effect-queue/relay';
+export { JobFlow, JobQueue, JobType, QueueEventType, QueueMonitor, QueueStore } from '@trendcapital/effect-queue';
+export type { QueueEvent, QueueOverview } from '@trendcapital/effect-queue';
+export { Topic } from '@trendcapital/effect-queue/relay';
 export { map } from 'rxjs';
 export type { Observable } from 'rxjs';
 export { expect } from '@effect/vitest';

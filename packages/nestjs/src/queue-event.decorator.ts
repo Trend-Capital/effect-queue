@@ -1,4 +1,4 @@
-import type { QueueEvent, QueueEventType } from 'effect-queue';
+import type { QueueEvent, QueueEventType } from '@trendcapital/effect-queue';
 import { markMethod } from './method-mark.util.ts';
 import type { MethodMarker } from './method-mark.util.ts';
 import type { QueueReference } from './token.util.ts';

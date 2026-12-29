@@ -3,8 +3,8 @@
   "compilerOptions": {
     // Checked against the build of the library, as an installed copy is.
     "paths": {
-      "effect-queue": ["../effect-queue/dist/index.d.ts"],
-      "effect-queue/*": ["../effect-queue/dist/*.d.ts"]
+      "@trendcapital/effect-queue": ["../effect-queue/dist/index.d.ts"],
+      "@trendcapital/effect-queue/*": ["../effect-queue/dist/*.d.ts"]
     }
   }
 }

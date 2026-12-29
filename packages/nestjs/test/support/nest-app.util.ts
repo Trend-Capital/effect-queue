@@ -2,10 +2,10 @@ import { NodeRedis } from '@effect/platform-node';
 import { ConsoleLogger, Module } from '@nestjs/common';
 import type { DynamicModule, INestApplicationContext, Provider, Type } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import { MemoryBackend } from '@trendcapital/effect-queue';
+import type { QueueBackend } from '@trendcapital/effect-queue';
+import { RedisBackend } from '@trendcapital/effect-queue/redis';
 import { Layer } from 'effect';
-import { MemoryBackend } from 'effect-queue';
-import type { QueueBackend } from 'effect-queue';
-import { RedisBackend } from 'effect-queue/redis';
 import { EffectQueueModule, getQueueToken } from '../../src/index.ts';
 import type { PromiseQueue, QueueReference } from '../../src/index.ts';
 

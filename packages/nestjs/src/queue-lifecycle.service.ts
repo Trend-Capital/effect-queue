@@ -1,7 +1,7 @@
 import { Logger } from '@nestjs/common';
+import type { JobWorker, JobWorkerState } from '@trendcapital/effect-queue';
 import { Cause, Effect, Stream } from 'effect';
 import type { Scope } from 'effect';
-import type { JobWorker, JobWorkerState } from 'effect-queue';
 import type { EventSource } from './event-source.type.ts';
 import type { AnyJobType } from './job-processor.type.ts';
 import { processedType } from './processor.decorator.ts';

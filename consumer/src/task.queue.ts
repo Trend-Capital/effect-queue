@@ -1,6 +1,6 @@
+import { JobQueue, UnrecoverableError } from '@trendcapital/effect-queue';
+import type { JobContext } from '@trendcapital/effect-queue';
 import { Effect, Schema } from 'effect';
-import { JobQueue, UnrecoverableError } from 'effect-queue';
-import type { JobContext } from 'effect-queue';
 import { env } from './env.ts';
 
 const Task = Schema.Struct({ value: Schema.Finite });

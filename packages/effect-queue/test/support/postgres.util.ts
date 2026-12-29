@@ -147,11 +147,11 @@ export function dropTablesAfterwards(sql: SqlClient.SqlClient, prefix: string) {
   );
 }
 
-/** Makes the tables of 7e11945 with the jobs that it stored. See `upgrade.spec.ts`. */
+/** Makes the tables of pre-1.0 with the jobs that it stored. See `upgrade.spec.ts`. */
 export function restoreFirstVersion(sql: SqlClient.SqlClient, prefix: string) {
   return Effect.gen(function* () {
     yield* dropTablesAfterwards(sql, prefix);
-    const file = new URL('../fixture/postgres-7e11945.fixture.sql', import.meta.url);
+    const file = new URL('../fixture/postgres-pre-1.0.fixture.sql', import.meta.url);
     const script = readFileSync(file, 'utf8').replaceAll('legacy_', prefix);
     for (const statement of script.split(/;\n/).filter((text) => text.trim() !== '')) {
       yield* sql.unsafe(statement);

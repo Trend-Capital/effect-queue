@@ -6,7 +6,7 @@ order, define each as a `JobType` and put them in a group:
 <!-- check run -->
 
 ```ts
-import { JobQueue, JobType, JobWorker } from 'effect-queue';
+import { JobQueue, JobType, JobWorker } from '@trendcapital/effect-queue';
 
 const LeadProcess = JobType.define({
   name: 'lead-process',

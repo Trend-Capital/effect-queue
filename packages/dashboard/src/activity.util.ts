@@ -1,4 +1,4 @@
-import type { MinuteCounts } from 'effect-queue';
+import type { MinuteCounts } from '@trendcapital/effect-queue';
 import type { ActivitySeries, Bucket } from './api.type.ts';
 
 const MINUTE_MS = 60_000;

@@ -1,6 +1,6 @@
 {
-  "name": "@effect-queue/nestjs",
-  "version": "0.0.0",
+  "name": "@trendcapital/effect-queue-nestjs",
+  "version": "1.0.0",
   "private": true,
   "description": "NestJS adapter for effect-queue: injectable queues, processor classes and workers tied to the app's lifecycle",
   "keywords": [
@@ -15,13 +15,13 @@
   ],
   "type": "module",
   "license": "MIT",
-  "homepage": "https://github.com/zubendan/effect-queue/tree/master/packages/nestjs#readme",
+  "homepage": "https://github.com/Trend-Capital/effect-queue/tree/master/packages/nestjs#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/zubendan/effect-queue.git",
+    "url": "git+https://github.com/Trend-Capital/effect-queue.git",
     "directory": "packages/nestjs"
   },
-  "bugs": "https://github.com/zubendan/effect-queue/issues",
+  "bugs": "https://github.com/Trend-Capital/effect-queue/issues",
   "engines": {
     "node": ">=22.19.0"
   },
@@ -47,17 +47,17 @@
     "typecheck": "effect-tsgo tsc --noEmit"
   },
   "peerDependencies": {
-    "@effect-queue/dashboard": "workspace:^",
+    "@trendcapital/effect-queue-dashboard": "workspace:^",
     "@effect/platform-node": "^4.2.0",
     "@effect/sql-pg": "^4.2.2",
     "@nestjs/common": "^11.0.0 || ^12.0.0",
     "@nestjs/core": "^11.0.0 || ^12.0.0",
     "effect": "^4.2.0",
-    "effect-queue": "workspace:^",
+    "@trendcapital/effect-queue": "workspace:^",
     "rxjs": "^7.5.5"
   },
   "peerDependenciesMeta": {
-    "@effect-queue/dashboard": {
+    "@trendcapital/effect-queue-dashboard": {
       "optional": true
     },
     "@effect/platform-node": {
@@ -71,7 +71,7 @@
     }
   },
   "devDependencies": {
-    "@effect-queue/dashboard": "workspace:*",
+    "@trendcapital/effect-queue-dashboard": "workspace:*",
     "@effect/platform-node": "4.2.2",
     "@effect/sql-pg": "4.2.2",
     "@nestjs/common": "^12.8.0",
@@ -81,7 +81,7 @@
     "@nestjs/platform-fastify": "^12.8.0",
     "@nestjs/testing": "^12.8.0",
     "effect": "^4.2.2",
-    "effect-queue": "workspace:*",
+    "@trendcapital/effect-queue": "workspace:*",
     "redis": "^6.3.1",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.2",

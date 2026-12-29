@@ -1,4 +1,4 @@
-// The root entry: the core that every consumer needs. What needs more of Effect is in the subpaths `effect-queue/redis`,
+// The root entry: the core that every consumer needs. What needs more of Effect is in the subpaths `@trendcapital/effect-queue/redis`,
 // `/postgres`, `/sandbox`, `/workflow`, `/relay` and `/testing`, so a consumer only loads (and type checks)
 // `effect/persistence`, `effect/sql`, `effect/workers` or `effect/workflow` when it imports one of them.
 // Every error that the library fails with is exported by the entry itself, never from a namespace.

@@ -8,7 +8,7 @@ It takes two files. The entry file runs in each thread, and has the handler:
 // email-sandbox.entry.ts
 import { NodeRuntime, NodeWorkerRunner } from '@effect/platform-node';
 import { Layer } from 'effect';
-import { Sandbox } from 'effect-queue/sandbox';
+import { Sandbox } from '@trendcapital/effect-queue/sandbox';
 import { EmailQueue, sendEmail } from './email.queue.ts';
 
 Sandbox.serve(EmailQueue, sendEmail).pipe(Layer.provide(NodeWorkerRunner.layer), Layer.launch, NodeRuntime.runMain);

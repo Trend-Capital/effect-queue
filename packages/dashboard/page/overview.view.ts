@@ -1,4 +1,4 @@
-import { JobState } from 'effect-queue';
+import { JobState } from '@trendcapital/effect-queue';
 import type { ActivityResponse, OverviewResponse, QueueRow } from '../src/api.type.ts';
 import { url } from './api.ts';
 import { charts, sparkline } from './chart.ts';

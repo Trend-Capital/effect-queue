@@ -1,7 +1,5 @@
 import { Inject } from '@nestjs/common';
-import { Effect, Option } from 'effect';
-import type { Duration } from 'effect';
-import { JobScheduler } from 'effect-queue';
+import { JobScheduler } from '@trendcapital/effect-queue';
 import type {
   AddResult,
   AwaitResultOptions,
@@ -46,7 +44,9 @@ import type {
   StoredScheduleOptions,
   SyncResult,
   UpsertResult,
-} from 'effect-queue';
+} from '@trendcapital/effect-queue';
+import { Effect, Option } from 'effect';
+import type { Duration } from 'effect';
 import type { AnyJobType } from './job-processor.type.ts';
 import { takeJob } from './promise-lease.service.ts';
 import type { PromiseLease } from './promise-lease.service.ts';

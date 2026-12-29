@@ -8,11 +8,11 @@ An Effect-native job queue and durable workflow engine on Redis or Postgres.
 - **Relay**: typed publish and subscribe between processes, with retained values and leases.
 - **Workflows**: `effect/workflow` programs that survive restarts, with steps that can run as jobs on your queues.
 
-| Package                                                   | What it is                                                           |
-| --------------------------------------------------------- | -------------------------------------------------------------------- |
-| [`effect-queue`](packages/effect-queue/README.md)         | The library: queues, flows, workers, schedules, sandboxes, workflows |
-| [`@effect-queue/dashboard`](packages/dashboard/README.md) | Web dashboard: see and control the queues of a store, in any server  |
-| [`@effect-queue/nestjs`](packages/nestjs/README.md)       | NestJS adapter: injectable queues, processor classes and lifecycle   |
+| Package                                                                | What it is                                                           |
+| ---------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| [`@trendcapital/effect-queue`](packages/effect-queue/README.md)        | The library: queues, flows, workers, schedules, sandboxes, workflows |
+| [`@trendcapital/effect-queue-dashboard`](packages/dashboard/README.md) | Web dashboard: see and control the queues of a store, in any server  |
+| [`@trendcapital/effect-queue-nestjs`](packages/nestjs/README.md)       | NestJS adapter: injectable queues, processor classes and lifecycle   |
 
 Start with the [README of the library](packages/effect-queue/README.md). It leads to a page for each topic in [`docs/`](docs),
 among them a [checklist for production](docs/production.md), a [comparison](docs/comparison.md) with BullMQ and

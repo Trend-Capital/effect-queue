@@ -1,6 +1,6 @@
 {
-  "name": "@effect-queue/dashboard",
-  "version": "0.0.0",
+  "name": "@trendcapital/effect-queue-dashboard",
+  "version": "1.0.0",
   "private": true,
   "description": "Web dashboard for effect-queue: see and control every queue of a store, from one web handler",
   "keywords": [
@@ -15,13 +15,13 @@
   ],
   "type": "module",
   "license": "MIT",
-  "homepage": "https://github.com/zubendan/effect-queue/tree/master/packages/dashboard#readme",
+  "homepage": "https://github.com/Trend-Capital/effect-queue/tree/master/packages/dashboard#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/zubendan/effect-queue.git",
+    "url": "git+https://github.com/Trend-Capital/effect-queue.git",
     "directory": "packages/dashboard"
   },
-  "bugs": "https://github.com/zubendan/effect-queue/issues",
+  "bugs": "https://github.com/Trend-Capital/effect-queue/issues",
   "engines": {
     "node": ">=22.19.0"
   },
@@ -44,14 +44,14 @@
   },
   "peerDependencies": {
     "effect": "^4.2.0",
-    "effect-queue": "workspace:^"
+    "@trendcapital/effect-queue": "workspace:^"
   },
   "devDependencies": {
     "@effect/platform-bun": "4.2.2",
     "@effect/platform-node": "4.2.2",
     "@effect/sql-pg": "4.2.2",
     "effect": "^4.2.2",
-    "effect-queue": "workspace:*",
+    "@trendcapital/effect-queue": "workspace:*",
     "hono": "^4.10.0",
     "redis": "^6.3.1"
   }

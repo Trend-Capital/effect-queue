@@ -1,4 +1,4 @@
-# effect-queue
+# @trendcapital/effect-queue
 
 A job queue for [Effect](https://effect.website) 4 on Redis or Postgres, and a durable workflow engine on top of it.
 
@@ -9,16 +9,16 @@ them, with retries, delays, priorities, limits and schedules. A job survives a c
   [Reference](#reference)
 - [In production](../../docs/production.md) · [From BullMQ](../../docs/migrate-from-bullmq.md) ·
   [From effect-mq](../../docs/migrate-from-effect-mq.md) · [Comparison](../../docs/comparison.md)
-- For NestJS, without Effect in your code: [`@effect-queue/nestjs`](../nestjs/README.md). For a web page to look at your queues:
-  [`@effect-queue/dashboard`](../dashboard/README.md).
+- For NestJS, without Effect in your code: [`@trendcapital/effect-queue-nestjs`](../nestjs/README.md). For a web page to look at your queues:
+  [`@trendcapital/effect-queue-dashboard`](../dashboard/README.md).
 
 ## Start in five minutes
 
 You need a Redis, for example `docker run -p 6379:6379 redis`, and Node 22.19 or later, or Bun.
 
 ```sh
-npm install effect-queue effect @effect/platform-node redis # Node
-bun add effect-queue effect @effect/platform-bun            # Bun
+npm install @trendcapital/effect-queue effect @effect/platform-node redis # Node
+bun add @trendcapital/effect-queue effect @effect/platform-bun            # Bun
 ```
 
 This is a whole program: a queue, a worker and a dispatch. Save it as `main.mts` and run it with `node main.mts`:
@@ -28,8 +28,8 @@ This is a whole program: a queue, a worker and a dispatch. Save it as `main.mts`
 ```ts
 import { NodeRedis, NodeRuntime } from '@effect/platform-node';
 import { Effect, Layer, Schema } from 'effect';
-import { JobQueue, JobWorker } from 'effect-queue';
-import { RedisBackend } from 'effect-queue/redis';
+import { JobQueue, JobWorker } from '@trendcapital/effect-queue';
+import { RedisBackend } from '@trendcapital/effect-queue/redis';
 
 // What the queue holds. Producers and workers share this.
 const EmailQueue = JobQueue.define({
@@ -79,7 +79,7 @@ On **Postgres**, with `npm install @effect/sql-pg`, on either. It makes its tabl
 ```ts
 import { PgClient } from '@effect/sql-pg';
 import { Redacted } from 'effect';
-import { PostgresBackend } from 'effect-queue/postgres';
+import { PostgresBackend } from '@trendcapital/effect-queue/postgres';
 
 const Backend = PostgresBackend.layer().pipe(
   Layer.provide(PgClient.layer({ url: Redacted.make('postgres://postgres:postgres@localhost:5432/postgres') })),
@@ -216,7 +216,7 @@ Prometheus and error reports.
 // email-sandbox.entry.ts
 import { NodeRuntime, NodeWorkerRunner } from '@effect/platform-node';
 import { Layer } from 'effect';
-import { Sandbox } from 'effect-queue/sandbox';
+import { Sandbox } from '@trendcapital/effect-queue/sandbox';
 import { EmailQueue, sendEmail } from './email.queue.ts';
 
 Sandbox.serve(EmailQueue, sendEmail).pipe(Layer.provide(NodeWorkerRunner.layer), Layer.launch, NodeRuntime.runMain);
@@ -244,7 +244,7 @@ const signUp = (to: string) => EmailQueue.dispatch({ to, subject: 'Welcome' }, {
 -->
 
 ```ts
-import { TestQueue } from 'effect-queue/testing';
+import { TestQueue } from '@trendcapital/effect-queue/testing';
 
 const test = Effect.gen(function* () {
   yield* signUp('ada@example.com');
@@ -288,19 +288,19 @@ has a checklist to go through before the first deploy.
 
 ### Entry points
 
-| Import                             | Exports                                                                                                                                                               | Loads                                                           |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| `effect-queue`                     | `JobQueue`, `JobType`, `JobFlow`, `JobWorker`, `JobScheduler`, `JobMetric`, `QueueMonitor`, `QueueStore`, `StoreLink`, `MemoryBackend`, `QueueBackend`, errors, types | `effect`, `effect/http/Headers`, `effect/http/HttpTraceContext` |
-| `effect-queue/redis`               | `RedisBackend`, `RedisRelay`, `RedisCluster`, `RedisSentinel`, `RedisEndpoint`, their options                                                                         | `effect/persistence`                                            |
-| `effect-queue/postgres`            | `PostgresBackend`, `PostgresRelay`, their options                                                                                                                     | `effect/sql`                                                    |
-| `effect-queue/sandbox`             | `Sandbox`, `SandboxError`, types                                                                                                                                      | `effect/workers`                                                |
-| `effect-queue/relay`               | `Relay`, `Topic`, `MemoryRelay`, `RelayStore`, errors, types                                                                                                          | nothing more                                                    |
-| `effect-queue/testing`             | `TestQueue`, types                                                                                                                                                    | `effect/testing`                                                |
-| `effect-queue/testing/conformance` | `testQueueBackend`, `CONFORMANCE_PARTS`, types                                                                                                                        | nothing more                                                    |
-| `effect-queue/workflow`            | `QueueWorkflowEngine`, `JobStep`, `JobStepError`, types                                                                                                               | `effect/workflow`                                               |
+| Import                                           | Exports                                                                                                                                                               | Loads                                                           |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `@trendcapital/effect-queue`                     | `JobQueue`, `JobType`, `JobFlow`, `JobWorker`, `JobScheduler`, `JobMetric`, `QueueMonitor`, `QueueStore`, `StoreLink`, `MemoryBackend`, `QueueBackend`, errors, types | `effect`, `effect/http/Headers`, `effect/http/HttpTraceContext` |
+| `@trendcapital/effect-queue/redis`               | `RedisBackend`, `RedisRelay`, `RedisCluster`, `RedisSentinel`, `RedisEndpoint`, their options                                                                         | `effect/persistence`                                            |
+| `@trendcapital/effect-queue/postgres`            | `PostgresBackend`, `PostgresRelay`, their options                                                                                                                     | `effect/sql`                                                    |
+| `@trendcapital/effect-queue/sandbox`             | `Sandbox`, `SandboxError`, types                                                                                                                                      | `effect/workers`                                                |
+| `@trendcapital/effect-queue/relay`               | `Relay`, `Topic`, `MemoryRelay`, `RelayStore`, errors, types                                                                                                          | nothing more                                                    |
+| `@trendcapital/effect-queue/testing`             | `TestQueue`, types                                                                                                                                                    | `effect/testing`                                                |
+| `@trendcapital/effect-queue/testing/conformance` | `testQueueBackend`, `CONFORMANCE_PARTS`, types                                                                                                                        | nothing more                                                    |
+| `@trendcapital/effect-queue/workflow`            | `QueueWorkflowEngine`, `JobStep`, `JobStepError`, types                                                                                                               | `effect/workflow`                                               |
 
 The root never imports a subpath, so an app that uses only a part does not load or type check the rest. The library itself only imports
-`effect`, 4.2 or later. `effect-queue/postgres` needs `@effect/sql-pg` 4.2.2 or later. The packages are ES modules with type declarations, for
+`effect`, 4.2 or later. `@trendcapital/effect-queue/postgres` needs `@effect/sql-pg` 4.2.2 or later. The packages are ES modules with type declarations, for
 TypeScript 5.8 or later with `moduleResolution` `bundler` or `nodenext`. A CommonJS app can `require` them.
 
 | Service                    | Bun                         | Node                                    | Tests                              |
@@ -371,7 +371,7 @@ They are [with the workers](../../docs/workers.md#options).
 
 ### Errors
 
-Each has a `_tag` with its name, for `Effect.catchTag`, and all are exported from `effect-queue`.
+Each has a `_tag` with its name, for `Effect.catchTag`, and all are exported from `@trendcapital/effect-queue`.
 
 | From                              | Errors                                                                                                                                  |
 | --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |

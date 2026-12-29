@@ -1,6 +1,6 @@
 import type { Type } from '@nestjs/common';
+import type { GroupHandler, GroupJobContext } from '@trendcapital/effect-queue';
 import { Effect } from 'effect';
-import type { GroupHandler, GroupJobContext } from 'effect-queue';
 import type { AnyJobType, AnyProcessor, JobProcessor, JobWrapper, ProcessorJob } from './job-processor.type.ts';
 import { processedType } from './processor.decorator.ts';
 import { describeClass } from './provider-lookup.service.ts';

@@ -3,9 +3,8 @@ import { afterEach, describe, expect, it, vi } from '@effect/vitest';
 import { Inject, Injectable, Logger, Module } from '@nestjs/common';
 import type { DynamicModule, OnModuleDestroy, OnModuleInit, Provider } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { Effect, Layer, Schema } from 'effect';
-import { InvalidLimitsError } from 'effect-queue';
-import { InvalidMinuteCountsError } from 'effect-queue';
+import { InvalidLimitsError } from '@trendcapital/effect-queue';
+import { InvalidMinuteCountsError } from '@trendcapital/effect-queue';
 import {
   AttemptOutcome,
   JobFlow,
@@ -18,9 +17,10 @@ import {
   RateLimitedError,
   RetryLaterError,
   UnrecoverableError,
-} from 'effect-queue';
-import type { JobQueueGroup } from 'effect-queue';
-import { RedisBackend } from 'effect-queue/redis';
+} from '@trendcapital/effect-queue';
+import type { JobQueueGroup } from '@trendcapital/effect-queue';
+import { RedisBackend } from '@trendcapital/effect-queue/redis';
+import { Effect, Layer, Schema } from 'effect';
 import {
   EffectQueueModule,
   FlowService,

@@ -1,6 +1,6 @@
+import { Relay } from '@trendcapital/effect-queue/relay';
+import type { RelayEvent } from '@trendcapital/effect-queue/relay';
 import { Effect } from 'effect';
-import { Relay } from 'effect-queue/relay';
-import type { RelayEvent } from 'effect-queue/relay';
 import type { EventSource } from './event-source.type.ts';
 import type { ProviderLookup } from './provider-lookup.service.ts';
 import { TOPIC_KEY } from './topic.decorator.ts';

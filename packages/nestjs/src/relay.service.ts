@@ -1,6 +1,4 @@
-import { Effect, Stream } from 'effect';
-import type { Scope } from 'effect';
-import { Relay } from 'effect-queue/relay';
+import { Relay } from '@trendcapital/effect-queue/relay';
 import type {
   Lease,
   LeaseOptions,
@@ -11,7 +9,9 @@ import type {
   SubscribeOptions,
   Topic,
   TopicSchema,
-} from 'effect-queue/relay';
+} from '@trendcapital/effect-queue/relay';
+import { Effect, Stream } from 'effect';
+import type { Scope } from 'effect';
 import { Observable } from 'rxjs';
 import type { QueueRuntime, Subscription } from './queue-runtime.service.ts';
 

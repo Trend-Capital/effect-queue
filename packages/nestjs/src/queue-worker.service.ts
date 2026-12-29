@@ -1,7 +1,13 @@
+import {
+  JobState,
+  JobWorker,
+  RateLimitedError,
+  RetryLaterError,
+  WaitForChildrenError,
+} from '@trendcapital/effect-queue';
+import type { GroupHandlers, JobQueueGroup } from '@trendcapital/effect-queue';
 import { Cause, Effect } from 'effect';
 import type { Scope } from 'effect';
-import { JobState, JobWorker, RateLimitedError, RetryLaterError, WaitForChildrenError } from 'effect-queue';
-import type { GroupHandlers, JobQueueGroup } from 'effect-queue';
 import type { AnyJobType, WorkerOptions } from './job-processor.type.ts';
 import { ProcessorHandlers } from './processor-handler.util.ts';
 import type { AnyHandler, ProcessorChoice, Run } from './processor-handler.util.ts';
@@ -22,7 +28,7 @@ export type SharedWorkerOptions = Omit<WorkerOptions, 'name'> & Pick<ProcessorCh
 export type QueueWorkerConfig = SharedWorkerOptions &
   ProcessorChoice & {
     /**
-     * Runs jobs in threads or processes of their own: `sandbox({ entry, size })` from `@effect-queue/nestjs/sandbox`. Their
+     * Runs jobs in threads or processes of their own: `sandbox({ entry, size })` from `@trendcapital/effect-queue-nestjs/sandbox`. Their
      * processors, and `around`, are those of the entry file.
      */
     readonly sandbox?: WorkerSandbox | undefined;

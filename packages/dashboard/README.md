@@ -1,10 +1,10 @@
-# @effect-queue/dashboard
+# @trendcapital/effect-queue-dashboard
 
 A web dashboard for [effect-queue](../effect-queue/README.md): see what your queues do and act on it, from one web handler
 that you mount in the server you have. It needs no definitions of your queues, no database of its own and no build step.
 
 ```sh
-npm install @effect-queue/dashboard effect-queue effect
+npm install @trendcapital/effect-queue-dashboard @trendcapital/effect-queue effect
 ```
 
 It works with every backend, on Node 22.19 and later and on Bun. Try it with `bun packages/dashboard/examples/main.ts` in the
@@ -17,7 +17,7 @@ const Store = MemoryBackend.layer;
 -->
 
 ```ts
-import { Dashboard } from '@effect-queue/dashboard';
+import { Dashboard } from '@trendcapital/effect-queue-dashboard';
 
 const dashboard = await Dashboard.open(Store, {
   authorize: async (request) => (await sessionOf(request))?.isAdmin === true,
@@ -48,7 +48,7 @@ const app = express;
 -->
 
 ```ts
-import { toNodeHandler } from '@effect-queue/dashboard/node';
+import { toNodeHandler } from '@trendcapital/effect-queue-dashboard/node';
 
 // node:http
 http.createServer(toNodeHandler(dashboard.fetch)).listen(3000);

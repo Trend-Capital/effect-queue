@@ -1,9 +1,9 @@
+import type { JobQueueGroup } from '@trendcapital/effect-queue';
 import type { Effect, Scope } from 'effect';
-import type { JobQueueGroup } from 'effect-queue';
 import type { AnyJobType } from './job-processor.type.ts';
 import type { AnyHandler } from './processor-handler.util.ts';
 
-/** Threads or processes for the jobs of a worker: `sandbox({ entry, size })` from `@effect-queue/nestjs/sandbox`. */
+/** Threads or processes for the jobs of a worker: `sandbox({ entry, size })` from `@trendcapital/effect-queue-nestjs/sandbox`. */
 export type WorkerSandbox = {
   readonly size: number;
   /** The job types that run in it. Undefined means all of the group. */

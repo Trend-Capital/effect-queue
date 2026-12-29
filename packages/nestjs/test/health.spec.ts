@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from '@effect/vitest';
 import { Injectable } from '@nestjs/common';
+import { JobQueue, JobType, MemoryBackend, QueueBackend, QueueBackendError } from '@trendcapital/effect-queue';
 import { Effect, Layer, Schema } from 'effect';
-import { JobQueue, JobType, MemoryBackend, QueueBackend, QueueBackendError } from 'effect-queue';
 import { EffectQueueModule, getWorkerToken, Processor, QueueHealthService } from '../src/index.ts';
 import type { JobProcessor, ProcessorJob, PromiseWorker } from '../src/index.ts';
 import { closeApps, FAST, queueOf, RedisStore, startApp, uniqueName } from './support/nest-app.util.ts';

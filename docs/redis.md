@@ -57,7 +57,7 @@ of them, one connection pool per server. Each is an ordinary `Redis.Redis`, for 
 
 ```ts
 import { BunRedis } from '@effect/platform-bun';
-import { RedisBackend, RedisCluster, RedisEndpoint, RedisSentinel } from 'effect-queue/redis';
+import { RedisBackend, RedisCluster, RedisEndpoint, RedisSentinel } from '@trendcapital/effect-queue/redis';
 
 // The client for one server. With NodeRedis it is the same.
 const connect = ({ host, port }: { host: string; port: number }) => BunRedis.layer({ url: `redis://${host}:${port}` });

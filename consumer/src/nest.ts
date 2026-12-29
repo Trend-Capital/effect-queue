@@ -1,10 +1,10 @@
 import 'reflect-metadata';
-import { EffectQueueModule, InjectQueue, Processor } from '@effect-queue/nestjs';
-import type { JobProcessor, ProcessorJob, PromiseQueue } from '@effect-queue/nestjs';
 import { Injectable, Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import { JobQueue, JobState, JobType } from '@trendcapital/effect-queue';
+import { EffectQueueModule, InjectQueue, Processor } from '@trendcapital/effect-queue-nestjs';
+import type { JobProcessor, ProcessorJob, PromiseQueue } from '@trendcapital/effect-queue-nestjs';
 import { Schema } from 'effect';
-import { JobQueue, JobState, JobType } from 'effect-queue';
 import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { env } from './env.ts';

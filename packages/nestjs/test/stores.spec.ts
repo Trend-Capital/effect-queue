@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from '@effect/vitest';
 import { Injectable } from '@nestjs/common';
+import { JobFlow, JobQueue, JobType } from '@trendcapital/effect-queue';
+import type { JobQueueGroup } from '@trendcapital/effect-queue';
 import { Schema } from 'effect';
-import { JobFlow, JobQueue, JobType } from 'effect-queue';
-import type { JobQueueGroup } from 'effect-queue';
 import { EffectQueueModule, FlowService, OnQueueEvent, Processor, QueueHealthService } from '../src/index.ts';
 import type { JobProcessor, ProcessorJob } from '../src/index.ts';
 import { postgres } from '../src/postgres.ts';

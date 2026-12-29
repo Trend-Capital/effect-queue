@@ -1,5 +1,5 @@
+import { QueueBackend, QueueBackendError } from '@trendcapital/effect-queue';
 import { Cause, Duration, Effect, Exit, Layer, ManagedRuntime, Scope } from 'effect';
-import { QueueBackend, QueueBackendError } from 'effect-queue';
 import { HttpEffect, HttpRouter } from 'effect/http';
 import { makeAct, mistakeIn } from './action.api.ts';
 import type { Act } from './action.api.ts';

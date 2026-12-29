@@ -1,8 +1,8 @@
-// The jobs that `nest-server.ts` has done in a thread, and the module that does them there.
-import { json, Processor } from '@effect-queue/nestjs';
-import type { JobProcessor, ProcessorJob } from '@effect-queue/nestjs';
 import { Injectable, Module } from '@nestjs/common';
-import { JobQueue, JobType } from 'effect-queue';
+import { JobQueue, JobType } from '@trendcapital/effect-queue';
+// The jobs that `nest-server.ts` has done in a thread, and the module that does them there.
+import { json, Processor } from '@trendcapital/effect-queue-nestjs';
+import type { JobProcessor, ProcessorJob } from '@trendcapital/effect-queue-nestjs';
 import process from 'node:process';
 import { isMainThread } from 'node:worker_threads';
 import { env } from './env.ts';

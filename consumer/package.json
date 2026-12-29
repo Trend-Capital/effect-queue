@@ -7,8 +7,8 @@
     "typecheck": "effect-tsgo tsc --noEmit"
   },
   "dependencies": {
-    "@effect-queue/dashboard": "workspace:*",
-    "@effect-queue/nestjs": "workspace:*",
+    "@trendcapital/effect-queue-dashboard": "workspace:*",
+    "@trendcapital/effect-queue-nestjs": "workspace:*",
     "@effect/platform-bun": "4.2.2",
     "@effect/platform-node": "4.2.2",
     "@effect/sql-pg": "4.2.2",
@@ -19,7 +19,7 @@
     "@nestjs/terminus": "^12.2.1",
     "@nestjs/testing": "^12.8.0",
     "effect": "^4.2.2",
-    "effect-queue": "workspace:*",
+    "@trendcapital/effect-queue": "workspace:*",
     "expect": "^30.5.2",
     "redis": "^6.3.1",
     "reflect-metadata": "^0.2.2",

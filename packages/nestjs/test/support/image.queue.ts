@@ -1,5 +1,5 @@
+import { JobQueue, JobType } from '@trendcapital/effect-queue';
 import { Schema } from 'effect';
-import { JobQueue, JobType } from 'effect-queue';
 // What `sandbox.spec.ts` and the threads that it starts share.
 import { threadId } from 'node:worker_threads';
 

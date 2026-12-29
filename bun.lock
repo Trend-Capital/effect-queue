@@ -20,8 +20,6 @@
     "consumer": {
       "name": "effect-queue-consumer",
       "dependencies": {
-        "@effect-queue/dashboard": "workspace:*",
-        "@effect-queue/nestjs": "workspace:*",
         "@effect/platform-bun": "4.2.2",
         "@effect/platform-node": "4.2.2",
         "@effect/sql-pg": "4.2.2",
@@ -31,8 +29,10 @@
         "@nestjs/platform-fastify": "^12.8.0",
         "@nestjs/terminus": "^12.2.1",
         "@nestjs/testing": "^12.8.0",
+        "@trendcapital/effect-queue": "workspace:*",
+        "@trendcapital/effect-queue-dashboard": "workspace:*",
+        "@trendcapital/effect-queue-nestjs": "workspace:*",
         "effect": "^4.2.2",
-        "effect-queue": "workspace:*",
         "expect": "^30.5.2",
         "redis": "^6.3.1",
         "reflect-metadata": "^0.2.2",
@@ -42,8 +42,6 @@
     "docs": {
       "name": "effect-queue-docs",
       "dependencies": {
-        "@effect-queue/dashboard": "workspace:*",
-        "@effect-queue/nestjs": "workspace:*",
         "@effect/platform-bun": "4.2.2",
         "@effect/platform-node": "4.2.2",
         "@effect/sql-pg": "4.2.2",
@@ -54,9 +52,11 @@
         "@nestjs/platform-express": "^12.7.6",
         "@nestjs/terminus": "^12.2.1",
         "@nestjs/testing": "^12.7.6",
+        "@trendcapital/effect-queue": "workspace:*",
+        "@trendcapital/effect-queue-dashboard": "workspace:*",
+        "@trendcapital/effect-queue-nestjs": "workspace:*",
         "@types/express": "^5.0.0",
         "effect": "^4.2.2",
-        "effect-queue": "workspace:*",
         "hono": "^4.10.0",
         "redis": "^6.3.1",
         "reflect-metadata": "^0.2.2",
@@ -66,25 +66,25 @@
       },
     },
     "packages/dashboard": {
-      "name": "@effect-queue/dashboard",
-      "version": "0.0.0",
+      "name": "@trendcapital/effect-queue-dashboard",
+      "version": "1.0.0",
       "devDependencies": {
         "@effect/platform-bun": "4.2.2",
         "@effect/platform-node": "4.2.2",
         "@effect/sql-pg": "4.2.2",
+        "@trendcapital/effect-queue": "workspace:*",
         "effect": "^4.2.2",
-        "effect-queue": "workspace:*",
         "hono": "^4.10.0",
         "redis": "^6.3.1",
       },
       "peerDependencies": {
+        "@trendcapital/effect-queue": "workspace:^",
         "effect": "^4.2.0",
-        "effect-queue": "workspace:^",
       },
     },
     "packages/effect-queue": {
-      "name": "effect-queue",
-      "version": "0.0.0",
+      "name": "@trendcapital/effect-queue",
+      "version": "1.0.0",
       "devDependencies": {
         "@effect/platform-bun": "4.2.2",
         "@effect/platform-node": "4.2.2",
@@ -101,10 +101,9 @@
       ],
     },
     "packages/nestjs": {
-      "name": "@effect-queue/nestjs",
-      "version": "0.0.0",
+      "name": "@trendcapital/effect-queue-nestjs",
+      "version": "1.0.0",
       "devDependencies": {
-        "@effect-queue/dashboard": "workspace:*",
         "@effect/platform-node": "4.2.2",
         "@effect/sql-pg": "4.2.2",
         "@nestjs/common": "^12.8.0",
@@ -113,8 +112,9 @@
         "@nestjs/platform-express": "^12.8.0",
         "@nestjs/platform-fastify": "^12.8.0",
         "@nestjs/testing": "^12.8.0",
+        "@trendcapital/effect-queue": "workspace:*",
+        "@trendcapital/effect-queue-dashboard": "workspace:*",
         "effect": "^4.2.2",
-        "effect-queue": "workspace:*",
         "redis": "^6.3.1",
         "reflect-metadata": "^0.2.2",
         "rxjs": "^7.8.2",
@@ -122,19 +122,19 @@
         "zod": "^4.6.7",
       },
       "peerDependencies": {
-        "@effect-queue/dashboard": "workspace:^",
         "@effect/platform-node": "^4.2.0",
         "@effect/sql-pg": "^4.2.2",
         "@nestjs/common": "^11.0.0 || ^12.0.0",
         "@nestjs/core": "^11.0.0 || ^12.0.0",
+        "@trendcapital/effect-queue": "workspace:^",
+        "@trendcapital/effect-queue-dashboard": "workspace:^",
         "effect": "^4.2.0",
-        "effect-queue": "workspace:^",
         "rxjs": "^7.5.5",
       },
       "optionalPeers": [
-        "@effect-queue/dashboard",
         "@effect/platform-node",
         "@effect/sql-pg",
+        "@trendcapital/effect-queue-dashboard",
         "rxjs",
       ],
     },
@@ -145,10 +145,6 @@
     "@babel/helper-validator-identifier": ["@babel/helper-validator-identifier@7.29.20", "", {}, "sha512-k1kpe/n+l8pQW3pgxjRZQbnesfk1DSQpVV7pQ98VEe0EtK4LD79cFg576z6epzA/5WsKv5Gm866TD2tkH2+kvA=="],
 
     "@borewit/text-codec": ["@borewit/text-codec@0.2.3", "", {}, "sha512-49CycTz1aAZmvFcwkeFyhud1HUmRIB5Tabf7ALV+VA4Iu85MTfz2cUwzPagMFAdVBvrWdkCxG67I30tUwwpKsw=="],
-
-    "@effect-queue/dashboard": ["@effect-queue/dashboard@workspace:packages/dashboard"],
-
-    "@effect-queue/nestjs": ["@effect-queue/nestjs@workspace:packages/nestjs"],
 
     "@effect/platform-bun": ["@effect/platform-bun@4.2.2", "", { "dependencies": { "@effect/platform-node-shared": "4.2.2" }, "peerDependencies": { "effect": "^4.2.2" } }, "sha512-J04zPWXD/M5PnWtPervc2QJx+tNgp8Du/atRtqZoudlAi+wsmhK9NKFXfl6gUn+dZnX0bC7m3paOweBJ6Esx6g=="],
 
@@ -380,6 +376,12 @@
 
     "@tokenizer/token": ["@tokenizer/token@1.0.0", "", {}, "sha512-Tjk9lFJpKHumVDx+AnOG4JZcdIiD2gbuJxDxaaS+5RJc3uM7vlxrH8UxTMehO1wg6JARkcohRqaECQ3vyw39gw=="],
 
+    "@trendcapital/effect-queue": ["@trendcapital/effect-queue@workspace:packages/effect-queue"],
+
+    "@trendcapital/effect-queue-dashboard": ["@trendcapital/effect-queue-dashboard@workspace:packages/dashboard"],
+
+    "@trendcapital/effect-queue-nestjs": ["@trendcapital/effect-queue-nestjs@workspace:packages/nestjs"],
+
     "@types/body-parser": ["@types/body-parser@2.2.0", "", { "dependencies": { "@types/connect": "*", "@types/node": "*" } }, "sha512-2xqOfKcCjEVvPzOqRa3Db4+CzY45+urO0ib+EvtV5G8z2SRhjVsEI8C6fXZjd0gLEszk27Z3UTpSgTI5Nh5QTg=="],
 
     "@types/bun": ["@types/bun@1.4.3", "", { "dependencies": { "bun-types": "1.4.3" } }, "sha512-N67Pqy8JXbAY/j0tNraS3V5mubGvc6rrrNDmDCtZLlFzccbUJPDb0tvgUBC5q4m8ybkP93Jcn1QB+RYQ6PvBhw=="],
@@ -539,8 +541,6 @@
     "ee-first": ["ee-first@1.1.1", "", {}, "sha512-WMwm9LhRUo+WUaRN+vRuETqG89IgZphVSNkdFgeb6sS/E4OrDIN7t48CAewSHXc6C8lefD8KKfr5vY61brQlow=="],
 
     "effect": ["effect@4.2.2", "", {}, "sha512-iYBilUlMJY+NaRfUTB9XmljxG4Dm/q7NDTo6CP5qocYvB91+3XzcFtJnVxKHqU09HZ509TxPtQegXad6Uqnrpg=="],
-
-    "effect-queue": ["effect-queue@workspace:packages/effect-queue"],
 
     "effect-queue-consumer": ["effect-queue-consumer@workspace:consumer"],
 

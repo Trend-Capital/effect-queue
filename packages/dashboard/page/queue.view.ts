@@ -1,5 +1,5 @@
-import { JobState } from 'effect-queue';
-import type { LaneOverview, StoredLaneLimits } from 'effect-queue';
+import { JobState } from '@trendcapital/effect-queue';
+import type { LaneOverview, StoredLaneLimits } from '@trendcapital/effect-queue';
 import type { OwnLimits } from '../src/action.definition.ts';
 import type {
   JobRow,

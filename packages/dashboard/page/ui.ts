@@ -1,4 +1,4 @@
-import { JobState } from 'effect-queue';
+import { JobState } from '@trendcapital/effect-queue';
 import { h } from './dom.ts';
 import type { Child, Props } from './dom.ts';
 import { absolute, relative } from './format.ts';

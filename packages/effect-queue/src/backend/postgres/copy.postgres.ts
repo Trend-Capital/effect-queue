@@ -25,7 +25,11 @@ export function copyOperations({ jobTable, sql }: PostgresInternals, addJobs: Ad
           if (job === undefined) {
             return undefined;
           }
-          const { schedule: _, ...options } = JSON.parse(job.options) as StoredJobOptions;
+          const {
+            schedule: _schedule,
+            startsBefore: _startsBefore,
+            ...options
+          } = JSON.parse(job.options) as StoredJobOptions;
           const { '': name, ...fields } = JSON.parse(job.terms ?? '{}') as JobMetadata;
           const metadata = job.metadata === null ? undefined : (JSON.parse(job.metadata) as JobMetadata);
           const { data, priority } = job;

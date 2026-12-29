@@ -1659,6 +1659,7 @@ export function coreConformance({ describe, it, name }: Suite): void {
             attemptsMade: 0,
             stalledCount: 0,
             finishedAt: undefined,
+            options: { ...failed.options, startsBefore: 2 },
           });
           expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, waiting: 1 });
           expect(yield* idsIn(queue, JobState.FAILED)).toEqual([]);

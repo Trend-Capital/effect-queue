@@ -361,6 +361,9 @@ function reset(job: StoredJob): void {
   if (job.state === JobState.CANCELLED) {
     job.failedReason = undefined;
   }
+  if (job.attemptsStarted > 0) {
+    job.options = { ...job.options, startsBefore: job.attemptsStarted - (job.waits?.length ?? 0) };
+  }
   job.attemptsMade = 0;
   job.stalledCount = 0;
   job.finishedAt = undefined;

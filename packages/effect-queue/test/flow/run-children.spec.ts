@@ -107,6 +107,14 @@ for (const [backendName, layer] of Object.entries(ALL_BACKENDS)) {
         });
         expect(order).toEqual(['sum 0', 'square 1', 'square 2', 'square 3', 'sum 1', 'label 14', 'square 14', 'sum 2']);
         expect(yield* work.getCounts()).toEqual({ ...NO_JOBS, completed: 6 });
+        // The runs before a retry by hand do not count, nor do their waits a second time.
+        for (const attemptsStarted of [4, 5]) {
+          yield* work.queue.retryJob(id);
+          yield* eventually(
+            Effect.map(work.queue.getJob(id), Option.getOrThrow),
+            (job) => job.state === JobState.COMPLETED && job.attemptsStarted === attemptsStarted,
+          );
+        }
       }),
     );
 

@@ -23,6 +23,7 @@ const OPTIONAL_PARTS: { readonly [K in OptionalKey]: Part<NonNullable<StoredJobO
   schedule: { name: 'schedule', pack: packSchedule, unpack: unpackSchedule },
   // In Lua, `laneIn(meta)` unpacks it, so the keys of a lane have its name as it was given.
   lane: { name: 'lane', pack: encodeURIComponent, unpack: decodeURIComponent },
+  startsBefore: { name: 'before', pack: String, unpack: Number },
 };
 
 const OPTIONAL_ENTRIES = Object.entries(OPTIONAL_PARTS) as ReadonlyArray<readonly [OptionalKey, Part<unknown>]>;

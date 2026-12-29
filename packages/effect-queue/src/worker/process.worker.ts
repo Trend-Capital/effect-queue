@@ -89,8 +89,9 @@ export function makeOpenJob<
       onSuccess: (payload) => {
         job.name = naming?.nameOf(payload);
         countWait(job);
+        const { attemptsStarted, options, waits } = job.record;
         // Each of its waits ended a run in which the job got on.
-        if (job.record.attemptsStarted - (job.record.waits?.length ?? 0) > config.maxAttemptsStarted) {
+        if (attemptsStarted - (waits?.length ?? 0) - (options.startsBefore ?? 0) > config.maxAttemptsStarted) {
           const error = new UnrecoverableError({
             message: `job was started more than ${config.maxAttemptsStarted} time(s)`,
           });

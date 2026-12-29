@@ -1,6 +1,6 @@
 import { describe, expect, it } from '@effect/vitest';
 import { Cause, Data, Redacted } from 'effect';
-import { describeCause } from './job-failure.util.ts';
+import { describeCause, quickToRead } from './job-failure.util.ts';
 import { RetryLaterError, UnrecoverableError } from './job.error.ts';
 
 class PaymentDeclinedError extends Data.TaggedError('PaymentDeclinedError')<{ readonly message: string }> {}
@@ -90,6 +90,25 @@ describe('describeCause', () => {
   it('describes a defect with its message', () => {
     expect(describeCause(Cause.die(new Error('null pointer')))).toContain('null pointer');
     expect(describeCause(Cause.die('plain defect'))).toContain('plain defect');
+  });
+
+  // Regression: Effect writes an object once for every path to it, so these took hours and held up the whole process.
+  it('is quick with a defect whose objects are reached by very many paths', () => {
+    let node: Record<string, unknown> = { leaf: 'the leaf' };
+    for (let depth = 0; depth < 40; depth++) {
+      node = { depth, left: node, right: node };
+    }
+    const nested = new Error('outer', { cause: new Error('inner', { cause: node }) });
+    expect(describeCause(Cause.die(node))).toContain('"depth":39');
+    expect(describeCause(Cause.die(nested))).toMatch(/^Error: outer[\s\S]*Error: inner[\s\S]*"depth":39/);
+    for (const cause of [Cause.die(node), Cause.fail<unknown>(node), Cause.fail<unknown>(nested)]) {
+      expect(Cause.pretty(quickToRead(cause))).toContain('"depth":39');
+    }
+  });
+
+  it('leaves a cause that is quick to read as it is', () => {
+    const cause = Cause.combine(Cause.fail({ code: 42 }), Cause.die(new Error('defect', { cause: ['a'] })));
+    expect(quickToRead(cause)).toBe(cause);
   });
 
   it('describes an interruption without throwing', () => {

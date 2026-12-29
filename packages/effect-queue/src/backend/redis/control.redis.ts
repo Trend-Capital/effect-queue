@@ -70,6 +70,16 @@ local function reset(id, state)
   if state == 'cancelled' then
     redis.call('HDEL', jobKey(id), 'failedReason')
   end
+  local job = redis.call('HMGET', jobKey(id), 'started', 'meta', 'waits')
+  if job[1] then
+    local _, waits = string.gsub(job[3] and job[3] .. '\\n' or '', '\\n', '')
+    local options, tags = string.gsub(job[2], ';before=[^;]*', ''), ''
+    local tagsAt = string.find(options, ';tags=', 1, true)
+    if tagsAt then
+      options, tags = string.sub(options, 1, tagsAt - 1), string.sub(options, tagsAt)
+    end
+    redis.call('HSET', jobKey(id), 'meta', options .. ';before=' .. int(tonumber(job[1]) - waits) .. tags)
+  end
 end
 
 -- Makes the parent of a finished job that is retried wait for it again.

@@ -30,6 +30,7 @@ import { registerQueues } from './redis/register.redis.ts';
 import { resultOperations } from './redis/results.redis.ts';
 import { scheduleOperations } from './redis/schedule.redis.ts';
 import { searchOperations } from './redis/search.redis.ts';
+import { makeWaiter } from './redis/waiter.redis.ts';
 import { wakeOperations } from './redis/wake.redis.ts';
 import { workerOperations } from './redis/workers.redis.ts';
 import { defaultOrder } from './search.util.ts';
@@ -70,8 +71,8 @@ export type RedisBackendOptions = {
  * `QueueBackend` on Effect's portable `Redis` service. Provide `BunRedis.layer` (from `@effect/platform-bun`) or
  * `NodeRedis.layer` (from `@effect/platform-node`) to choose the client.
  *
- * Each worker's blocking wait and each event stream holds one connection from `Redis.reserve`, so size the client's
- * `maxConnections` (default 10) to cover them. All waits for results of the process share one subscription, which is a
+ * Idle workers wait on up to four connections from `Redis.reserve`, which they share, and each event stream holds one, so
+ * size the client's `maxConnections` (default 10) to cover them. All waits for results of the process share one subscription, which is a
  * connection of its own.
  */
 export function layer(options: RedisBackendOptions = {}): Layer.Layer<QueueBackend, never, Redis.Redis> {
@@ -91,6 +92,7 @@ export function layer(options: RedisBackendOptions = {}): Layer.Layer<QueueBacke
 function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, keyof ResultOperations> {
   const { prefixOf, redis, run } = internals;
   const flows = makeRedisFlows(internals);
+  const { wake } = wakeOperations(internals);
 
   /** What waits to be sent, by queue. */
   const batches = new Map<string, Array<Settlement>>();
@@ -242,14 +244,7 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
         return batch.length === 0 ? send : Effect.uninterruptible(send);
       }),
 
-    waiter: (queue) =>
-      Effect.map(run(reserveConnection(redis), 'reserve a connection'), (connection) => ({
-        await: (timeoutMs) =>
-          run(
-            connection.send('BLPOP', `${prefixOf(queue)}marker`, (Math.max(timeoutMs, 10) / 1000).toFixed(3)),
-            'wait for work',
-          ).pipe(Effect.asVoid),
-      })),
+    waiter: makeWaiter(internals, wake),
 
     complete: (queue, { id, note, result, retention, token }) =>
       settle(queue, 'complete a job', JobState.COMPLETED, id, [
@@ -503,7 +498,7 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
     ...searchOperations(internals),
     ...controlOperations(internals),
     ...flows.operations,
-    ...wakeOperations(internals),
+    wake,
     ...scheduleOperations(internals),
 
     ...historyOperations(internals),

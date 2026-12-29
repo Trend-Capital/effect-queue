@@ -17,7 +17,11 @@ export function describeCause(cause: Cause.Cause<unknown>): string {
 function describe(cause: Cause.Cause<unknown>): string {
   try {
     const error = Option.getOrUndefined(Cause.findErrorOption(cause));
-    return error instanceof Error ? describeError(error) : error !== undefined ? stringify(error) : Cause.pretty(cause);
+    return error instanceof Error
+      ? describeError(error)
+      : error !== undefined
+        ? stringify(error)
+        : Cause.pretty(quickToRead(cause));
   } catch {
     // A getter or `toString` of the failure can throw. The job still has to be settled.
     return UNREADABLE_REASON;
@@ -86,4 +90,63 @@ function readablePart(
     Reflect.set(copy, 'cause', readablePart(value.cause, { nodesLeft: state.nodesLeft, ancestors }));
   }
   return copy;
+}
+
+/**
+ * The same cause for whoever writes it out as Effect does: in full, which for an object that is reached by many paths can
+ * take longer than anybody waits. Such a one is stood in for by one with a message, which is the start of it.
+ */
+export function quickToRead<E>(cause: Cause.Cause<E>): Cause.Cause<E> {
+  try {
+    const reasons = cause.reasons.map((reason) => {
+      if (reason._tag === 'Interrupt') {
+        return reason;
+      }
+      const value = reason._tag === 'Fail' ? reason.error : reason.defect;
+      const quick = quickValue(value, []);
+      if (quick === value) {
+        return reason;
+      }
+      const stand = reason._tag === 'Fail' ? Cause.fail(quick as E) : Cause.die(quick);
+      return Cause.annotate(stand, Cause.reasonAnnotations(reason)).reasons[0] ?? reason;
+    });
+    return reasons.every((reason, i) => reason === cause.reasons[i]) ? cause : Cause.fromReasons(reasons);
+  } catch {
+    // A getter of the failure threw.
+    return cause;
+  }
+}
+
+function quickValue(value: unknown, seen: ReadonlyArray<unknown>): unknown {
+  if (typeof value !== 'object' || value === null || seen.includes(value)) {
+    return value;
+  }
+  const { cause, message } = value as { readonly cause?: unknown; readonly message?: unknown };
+  const text = typeof message !== 'string' && isLarge(value) ? stringify(value) : undefined;
+  const quickCause = quickValue(cause, [...seen, value]);
+  return text === undefined && quickCause === cause
+    ? value
+    : (Object.create(value, {
+        ...(text === undefined ? {} : { message: { value: text } }),
+        cause: { value: quickCause },
+      }) as unknown);
+}
+
+/** Whether JSON of a value would have more than `MAX_NODES` values, or no end. */
+function isLarge(value: object): boolean {
+  let left = MAX_NODES;
+  const visit = (inner: unknown): void => {
+    left--;
+    if (typeof inner !== 'object' || inner === null || typeof Reflect.get(inner, 'toJSON') === 'function') {
+      return;
+    }
+    for (const key of Object.keys(inner)) {
+      if (left < 0) {
+        return;
+      }
+      visit(Reflect.get(inner, key));
+    }
+  };
+  visit(value);
+  return left < 0;
 }

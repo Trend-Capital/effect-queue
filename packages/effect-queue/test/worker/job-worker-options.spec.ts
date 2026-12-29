@@ -58,6 +58,33 @@ for (const [backendName, layer] of Object.entries(ALL_BACKENDS)) {
     );
 
     test(
+      'counts from zero again when a job that was started too often is retried by hand',
+      Effect.gen(function* () {
+        const queue = makeQueue({ attempts: 5 });
+        let runs = 0;
+        yield* JobWorker.make(
+          queue,
+          () =>
+            Effect.suspend(() => {
+              runs++;
+              return Effect.fail(new RetryLaterError({ delay: 0 }));
+            }),
+          { ...FAST, maxAttemptsStarted: 2 },
+        );
+        const { id } = yield* queue.dispatch('a', { metadata: { tenant: 'b' } });
+        for (let round = 1; round <= 3; round++) {
+          const job = yield* awaitState(queue, id, JobState.FAILED);
+          expect([runs, job.attemptsStarted, job.metadata]).toEqual([round * 2, round * 3, { tenant: 'b' }]);
+          yield* queue.retryJob(id);
+          yield* eventually(
+            Effect.sync(() => runs),
+            (count) => count > round * 2,
+          );
+        }
+      }),
+    );
+
+    test(
       'counts the starts that ended in a shutdown',
       Effect.gen(function* () {
         const queue = makeQueue({ attempts: 5 });

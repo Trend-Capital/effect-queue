@@ -58,8 +58,8 @@ export type JobWorkerOptions<Payload = unknown> = {
   /**
    * Times a job may be started before it is failed without running its handler. Unlike the job's `attempts`, this
    * counts every start: also those that ended in a release (`RetryLaterError`, `RateLimitedError`, shutdown) or a
-   * stall, and those before a `retryJob`. Starts that ended in a wait for children (`JobFlow.runChildren`) do not
-   * count. No limit by default.
+   * stall. Starts that ended in a wait for children (`JobFlow.runChildren`) do not count, nor those before a
+   * `retryJob`. No limit by default.
    */
   readonly maxAttemptsStarted?: number | undefined;
   /**

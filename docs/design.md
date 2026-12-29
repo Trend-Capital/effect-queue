@@ -676,7 +676,11 @@ do cannot wait for each other.
   fail all its jobs in one transaction; failing jobs of one flow that way deadlocked with failures of other jobs in it,
   4 times out of 4 in a test. Jobs that have a parent now get a transaction each.
 - **Blocking wake-ups, not polling.** Producers push a token onto a marker list. Idle workers block on it with `BLPOP`
-  over a connection from `Redis.reserve`, so the shared connection is never stalled. A claim that leaves more work
+  over a connection from `Redis.reserve`, so the shared connection is never stalled. The workers of a client share four
+  such connections (`waiter.redis.ts`). With one each, ten idle workers took the whole pool, and the eleventh never heard of
+  a job. Up to four queues have a connection to themselves, and then a wait is one command. Past that a `BLPOP` is on the
+  markers of several queues, and to add one, a token on a key of the connection's own makes it start over. A token for
+  a queue whose worker has stopped waiting meanwhile goes back to the store. A claim that leaves more work
   re-arms the marker, so one wake-up chains through every idle worker. It also does when it leaves a delayed job that no
   idle worker was told to wait for: the queue remembers the due time it last gave a worker with nothing to claim. A
   reply that is 5 s overdue means the connection is dead, and it is replaced.

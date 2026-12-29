@@ -13,8 +13,8 @@ if not job[1] then
   return -1
 end
 local priority, options = string.match(job[1], '^(%d+);%-?%d+;%d+;(.*)$')
--- No value has a semicolon in it, so this is only ever the option.
-options = string.gsub(options, ';schedule=[^;]*', '')
+-- No value has a semicolon in it, so these are only ever the options.
+options = string.gsub(string.gsub(options, ';schedule=[^;]*', ''), ';before=[^;]*', '')
 local _, isDuplicate, isNew = addJob(ARGV[3], job[2] or 'null', options, tonumber(priority), 0, '', '', '', 0, false)
 if isNew then
   wake()

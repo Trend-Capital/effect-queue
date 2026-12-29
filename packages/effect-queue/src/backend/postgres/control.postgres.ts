@@ -125,6 +125,8 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
   const reset = sql`state = CASE WHEN pending_children > 0 THEN 'waiting-children' ELSE ${inLine} END, attempts_made = 0,
     stalled_count = 0, finished_at = NULL, finish_sequence = NULL, cancel_reason = NULL, result = NULL, error = NULL,
     is_awaited = NULL, lock_token = NULL, lock_expires_at = NULL,
+    options = CASE WHEN attempts_started = 0 THEN options ELSE (options::jsonb || jsonb_build_object(
+      'startsBefore', attempts_started - COALESCE(json_array_length(waits::json), 0)))::text END,
     failed_reason = CASE WHEN state = 'cancelled' THEN NULL ELSE failed_reason END`;
 
   const reopened = (id: string, pending: Int) => ({

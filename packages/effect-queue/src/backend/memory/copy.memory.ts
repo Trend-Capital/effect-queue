@@ -13,7 +13,11 @@ export function copyOperations({ withQueue }: MemoryInternals): CopyOperations {
         const { data, indexed, metadata, options, priority } = job;
         const { '': jobName, ...fields } = indexed;
         const copy = { data, metadata, priority, index: Object.keys(fields), name: jobName, delayMs: 0 };
-        return addJobs(state, [{ ...copy, id: newId, options: { ...options, schedule: undefined } }], now)[0];
+        return addJobs(
+          state,
+          [{ ...copy, id: newId, options: { ...options, schedule: undefined, startsBefore: undefined } }],
+          now,
+        )[0];
       }),
   };
 }

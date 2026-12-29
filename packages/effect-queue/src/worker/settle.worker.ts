@@ -6,13 +6,13 @@ import { nameOf } from '../backend/queue-store.definition.ts';
 import { countDispatched } from '../flow/prepared-flow.util.ts';
 import { backoffDelay } from '../job/backoff.util.ts';
 import { describeFailure, errorOf } from '../job/job-error.util.ts';
-import { describeCause } from '../job/job-failure.util.ts';
+import { describeCause, quickToRead } from '../job/job-failure.util.ts';
 import type { JobError } from '../job/job-history.type.ts';
 import { toMillis } from '../job/job-options.util.ts';
 import { RateLimitedError, RetryLaterError, UnrecoverableError, WaitForChildrenError } from '../job/job.error.ts';
 import { JobOutcome } from '../job/job.metric.ts';
 import { DEFAULT_JOB_OPTIONS, JobState } from '../job/job.type.ts';
-import type { JobRecord, JobReference, Retention } from '../job/job.type.ts';
+import type { JobReference, Retention } from '../job/job.type.ts';
 import { toNewChildren } from '../link/stand-in.util.ts';
 import { InvalidJobOptionsError } from '../queue/invalid-job-options.error.ts';
 import type { JobQueue } from '../queue/job-queue.definition.ts';
@@ -83,7 +83,7 @@ export function makeSettlement<
   Err extends Schema.Constraint,
   Store,
 >(
-  { backend, callStore, config, metricsOf, workerId }: WorkerInternals,
+  { backend, callStore, config, metricsOf, monotonicMillis, workerId }: WorkerInternals,
   queue: JobQueue<P, Res, Err, never, never, Store>,
   backoff: JobWorkerOptions<P['Type']>['backoff'],
   naming: JobNaming<P['Type']> | undefined,
@@ -196,7 +196,7 @@ export function makeSettlement<
           note,
         }),
       ),
-      (state) => (state === JobState.FAILED ? ErrorReporter.report(cause) : Effect.void),
+      (state) => (state === JobState.FAILED ? ErrorReporter.report(quickToRead(cause)) : Effect.void),
     );
   };
 
@@ -337,7 +337,7 @@ export function makeSettlement<
           // An earlier try may have settled the job, which ended the lock, with only its answer lost.
           Effect.catchTag('LockLostError', (error) =>
             Effect.flatMap(
-              settledState(outcome, job.record),
+              settledState(outcome, job),
               Option.match({ onNone: () => Effect.fail(error), onSome: Effect.succeed }),
             ),
           ),
@@ -369,22 +369,29 @@ export function makeSettlement<
     });
 
   /**
-   * The job's state, if the store has the job as this claim of it would have left it. Any other end of the claim
-   * shows: the stalled sweep and the next claim are counted on the job. None if it cannot be known, as for a deleted
-   * job.
+   * The state that an earlier try has left the job in, if that settled it. The store may have the job as this claim of it
+   * would have left it. Any other end of the claim shows: the stalled sweep and the next claim are counted on the job. One
+   * that is gone, or runs again without having stalled, was settled too, unless the lock can have lapsed.
    */
-  const settledState = (outcome: JobOutcome, claimed: JobRecord) =>
-    Effect.map(
-      backend.getJob(queue.name, claimed.id),
-      Option.flatMap((job) =>
-        (SETTLED_STATES[outcome].includes(job.state) || job.state === JobState.CANCELLED) &&
-        job.createdAt === claimed.createdAt &&
-        job.attemptsStarted === claimed.attemptsStarted &&
-        job.stalledCount === claimed.stalledCount
+  const settledState = (outcome: JobOutcome, { lapsesAt, record: claimed }: InFlight) =>
+    Effect.suspend(() => {
+      const isStillHeld = monotonicMillis() < lapsesAt;
+      return Effect.map(backend.getJob(queue.name, claimed.id), (found) => {
+        const job = Option.getOrUndefined(found);
+        const hasMovedOn =
+          job?.createdAt !== claimed.createdAt ||
+          (job.stalledCount === claimed.stalledCount && job.attemptsStarted > claimed.attemptsStarted);
+        if (hasMovedOn) {
+          const [state] = SETTLED_STATES[outcome];
+          return isStillHeld ? Option.fromUndefinedOr(state) : Option.none();
+        }
+        return (SETTLED_STATES[outcome].includes(job.state) || job.state === JobState.CANCELLED) &&
+          job.attemptsStarted === claimed.attemptsStarted &&
+          job.stalledCount === claimed.stalledCount
           ? Option.some(job.state)
-          : Option.none(),
-      ),
-    );
+          : Option.none();
+      });
+    });
 
   return { settle, complete, fail, release, releaseUnknown };
 }

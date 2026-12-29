@@ -19,6 +19,7 @@ import { QueueBackend, QueueBackendError } from '../../src/backend/queue-backend
 import * as JobFlow from '../../src/flow/job-flow.definition.ts';
 import { RetryLaterError, UnrecoverableError } from '../../src/job/job.error.ts';
 import { JobState } from '../../src/job/job.type.ts';
+import type { JobDefaults } from '../../src/job/job.type.ts';
 import { fromTraceContext, toTraceContext } from '../../src/job/trace-context.util.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
@@ -39,12 +40,12 @@ const FAST: JobWorkerOptions = { blockTimeout: '200 millis', stalledInterval: '1
 
 type Report = { readonly message: string; readonly annotations: Readonly<Record<string, unknown>> };
 
-function makeQueue() {
+function makeQueue(defaults: JobDefaults = {}) {
   return JobQueue.define({
     name: uniqueQueueName('report-build'),
     payload: Schema.Struct({ kind: Schema.String }),
     result: Schema.String,
-    defaults: { attempts: 2, backoff: { type: 'fixed', delay: 10 } },
+    defaults: { attempts: 2, backoff: { type: 'fixed', delay: 10 }, ...defaults },
   });
 }
 
@@ -567,66 +568,78 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
       }),
     );
 
-    test(
-      'counts and reports a settlement that the store applied without its answer arriving',
-      Effect.gen(function* () {
-        const reports: Array<Report> = [];
-        const reporter = ErrorReporter.make(({ error, fiber }) => {
-          reports.push({ message: error.message, annotations: fiber.getRef(References.CurrentLogAnnotations) });
-        });
-        const queue = makeQueue();
-        const unanswered = new Set<string>();
-        /** Applies the first settlement of each kind and loses its answer. */
-        const loseAnswer = <E>(kind: string, settlement: Effect.Effect<JobState, E>) =>
-          Effect.suspend(() => {
-            if (unanswered.has(kind)) {
-              return settlement;
-            }
-            unanswered.add(kind);
-            return Effect.andThen(settlement, Effect.fail(new QueueBackendError({ message: 'connection reset' })));
+    for (const [what, isRemoved] of [
+      ['keeps', false],
+      ['deletes', true],
+    ] as const) {
+      test(
+        `counts and reports a settlement whose answer did not arrive, of a job that the store then ${what}`,
+        Effect.gen(function* () {
+          const reports: Array<Report> = [];
+          const reporter = ErrorReporter.make(({ error, fiber }) => {
+            reports.push({ message: error.message, annotations: fiber.getRef(References.CurrentLogAnnotations) });
           });
-        const flaky = yield* wrapBackend((backend) => ({
-          complete: (name, options) => loseAnswer('complete', backend.complete(name, options)),
-          retry: (name, options) => loseAnswer(options.isAttempt ? 'retry' : 'release', backend.retry(name, options)),
-          fail: (name, options) => loseAnswer('fail', backend.fail(name, options)),
-        }));
-        const later = () => new RetryLaterError({ delay: '1 minute' });
-        const again = () => new Error('try again');
-        yield* JobWorker.run(
-          queue,
-          ({ payload }) => {
-            switch (payload.kind) {
-              case 'broken':
-                return Effect.fail(new UnrecoverableError({ message: 'broken for good' }));
-              case 'later':
-                return Effect.fail(later());
-              case 'again':
-                return Effect.fail(again());
-              default:
-                return Effect.succeed('ok');
-            }
-          },
-          { ...FAST, backoff: () => '1 minute' },
-        ).pipe(
-          Effect.provideService(QueueBackend, flaky),
-          Effect.provide(ErrorReporter.layer([reporter])),
-          Effect.forkScoped,
-        );
-        yield* queue.dispatchMany(['ok', 'broken', 'later', 'again'].map((kind) => ({ payload: { kind } })));
-        const settled = Effect.map(Metric.snapshot, (snapshots) =>
-          ['completed', 'failed', 'released', 'retried'].map((outcome) =>
-            counterValue(snapshots, 'effect_queue_jobs_settled_total', { queue: queue.name, outcome }),
-          ),
-        );
-        expect(yield* eventually(settled, (counts) => counts.every((count) => count > 0))).toEqual([1, 1, 1, 1]);
-        yield* eventually(
-          Effect.sync(() => reports.length),
-          (count) => count > 0,
-        );
-        expect(reports.map((report) => report.message)).toEqual(['broken for good']);
-        expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, completed: 1, failed: 1, delayed: 2 });
-      }).pipe(Effect.provideService(Metric.MetricRegistry, new Map())),
-    );
+          const queue = makeQueue({ removeOnComplete: isRemoved, removeOnFail: isRemoved });
+          const states: Array<string> = [];
+          const unanswered = new Set<string>();
+          /** Applies the first settlement of each kind and loses its answer. */
+          const loseAnswer = <E>(kind: string, settlement: Effect.Effect<JobState, E>) =>
+            Effect.suspend(() => {
+              if (unanswered.has(kind)) {
+                return settlement;
+              }
+              unanswered.add(kind);
+              return Effect.andThen(settlement, Effect.fail(new QueueBackendError({ message: 'connection reset' })));
+            });
+          const flaky = yield* wrapBackend((backend) => ({
+            complete: (name, options) => loseAnswer('complete', backend.complete(name, options)),
+            retry: (name, options) => loseAnswer(options.isAttempt ? 'retry' : 'release', backend.retry(name, options)),
+            fail: (name, options) => loseAnswer('fail', backend.fail(name, options)),
+          }));
+          const later = () => new RetryLaterError({ delay: '1 minute' });
+          const again = () => new Error('try again');
+          yield* JobWorker.run(
+            queue,
+            ({ payload }) => {
+              switch (payload.kind) {
+                case 'broken':
+                  return Effect.fail(new UnrecoverableError({ message: 'broken for good' }));
+                case 'later':
+                  return Effect.fail(later());
+                case 'again':
+                  return Effect.fail(again());
+                default:
+                  return Effect.succeed('ok');
+              }
+            },
+            {
+              ...FAST,
+              backoff: () => '1 minute',
+              onSettled: ({ payload }, state) => states.push(`${payload.kind} ${state}`),
+            },
+          ).pipe(
+            Effect.provideService(QueueBackend, flaky),
+            Effect.provide(ErrorReporter.layer([reporter])),
+            Effect.forkScoped,
+          );
+          yield* queue.dispatchMany(['ok', 'broken', 'later', 'again'].map((kind) => ({ payload: { kind } })));
+          const settled = Effect.map(Metric.snapshot, (snapshots) =>
+            ['completed', 'failed', 'released', 'retried'].map((outcome) =>
+              counterValue(snapshots, 'effect_queue_jobs_settled_total', { queue: queue.name, outcome }),
+            ),
+          );
+          expect(yield* eventually(settled, (counts) => counts.every((count) => count > 0))).toEqual([1, 1, 1, 1]);
+          yield* eventually(
+            Effect.sync(() => reports.length),
+            (count) => count > 0,
+          );
+          expect(reports.map((report) => report.message)).toEqual(['broken for good']);
+          const finished = isRemoved ? 0 : 1;
+          expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, completed: finished, failed: finished, delayed: 2 });
+          expect(states.toSorted()).toEqual(['again delayed', 'broken failed', 'later delayed', 'ok completed']);
+        }).pipe(Effect.provideService(Metric.MetricRegistry, new Map())),
+      );
+    }
 
     test(
       'counts nothing when another worker settled the job while this one could not reach the store',

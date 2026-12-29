@@ -143,6 +143,14 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 
 ### Fixed
 
+- On Redis, each idle worker held a pooled connection. From the eleventh on, workers never heard of their jobs. They now share
+  four at most, and poll, with a warning, if the client has none left.
+- A settlement whose answer was lost counted as a lost lock if the job was deleted when it ended. It was missing from the
+  metrics, `onSettled` was not called, and `lease.complete` failed with a `LockLostError`.
+- A job that `maxAttemptsStarted` had failed failed again at once when it was retried by hand. The runs before a `retryJob` no
+  longer count.
+- A handler that died with an object that very many paths lead through held up its process for good while the reason was
+  written. So did a failure of that kind with an `ErrorReporter`.
 - On Postgres, idle workers held one pooled connection each. As many of them as the pool has connections, ten by default, and
   everything in the program hung. They now share one.
 - Behind PgBouncer in transaction mode workers heard of no job for seconds. They notice, log a warning and poll.

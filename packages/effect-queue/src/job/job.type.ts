@@ -69,6 +69,11 @@ export type StoredJobOptions = {
   readonly schedule?: JobScheduleReference | undefined;
   /** The lane that the job waits in. See `DispatchOptions.lane`. */
   readonly lane?: string | undefined;
+  /**
+   * On a job that `retryJob` has put back: how often it was started before that, apart from its waits for children, for
+   * `maxAttemptsStarted` to leave out. Set by the store, not by a dispatch.
+   */
+  readonly startsBefore?: number | undefined;
 };
 
 export type JobScheduleReference = {

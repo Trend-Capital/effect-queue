@@ -1,5 +1,6 @@
 import { describe, expect, it } from '@effect/vitest';
 import { Schema } from 'effect';
+import * as JobQueue from '../queue/job-queue.definition.ts';
 import * as JobType from './job-type.definition.ts';
 
 describe('JobType.define', () => {
@@ -11,6 +12,15 @@ describe('JobType.define', () => {
     expect(type.result).toBe(Schema.Void);
     expect(type.defaults).toEqual({ attempts: 4, priority: 100 });
     expect(JobType.define({ name: 'tick', payload: Schema.Void }).defaults).toEqual({});
+  });
+
+  it('keeps its own types when it is defined inside a group', () => {
+    const tick = JobQueue.group({ name: 'clock', jobs: [JobType.define({ name: 'tick', payload: Schema.Void })] })
+      .jobs[0];
+    // Without its `result`, a job has `void` and not `unknown`, which no handler of a promise would fit.
+    const result: typeof Schema.Void | undefined = tick?.result;
+    const error: typeof Schema.Never | undefined = tick?.error;
+    expect([result, error]).toEqual([Schema.Void, Schema.Never]);
   });
 
   it('rejects an empty name and invalid defaults with a RangeError', () => {

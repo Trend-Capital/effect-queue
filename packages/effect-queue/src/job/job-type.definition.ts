@@ -40,6 +40,13 @@ export type Any = Omit<
 };
 
 /**
+ * `T`, which TypeScript does not infer from where the result goes. For a `define` inside `JobQueue.group({ jobs: [...] })`
+ * it would take the wide type of a job there, and the schema of a type without a `result` would be unknown. `NoInfer` does
+ * that too, but shows up in the type.
+ */
+type OnlyFromConfig<T extends Schema.Constraint> = [T][T extends unknown ? 0 : never];
+
+/**
  * Defines a job type. `name` is stored with every job, so producers and workers must agree on it, and it labels
  * metrics; like queue names it is noun-first by convention (`lead-process`).
  *
@@ -61,7 +68,7 @@ export function define<
     readonly error?: E;
     readonly defaults?: JobTypeDefaults;
   } & JobTraits<P, E>,
-): JobType<Name, P, R, E> {
+): JobType<Name, P, OnlyFromConfig<R>, OnlyFromConfig<E>> {
   if (typeof config.name !== 'string' || config.name.length === 0) {
     throw new RangeError('JobType.define: name must be a non-empty string');
   }

@@ -6,7 +6,7 @@ import { flowsIn } from '../flow/prepared-flow.util.ts';
 import type { PreparedFlow } from '../flow/prepared-flow.util.ts';
 import { generateJobId } from '../job/job-id.util.ts';
 import type { JobRecord, JobReference } from '../job/job.type.ts';
-import { ask, growing, handleBatches, idleMs } from './internal.link.ts';
+import { ask, END, growing, handleBatches, identityOf, idleMs } from './internal.link.ts';
 import type { Link } from './internal.link.ts';
 import { readCancelNote, readStandIn, toRefusal, toReporter } from './stand-in.util.ts';
 
@@ -17,8 +17,8 @@ const CANCEL_GRACE_MS = 10 * 60_000;
 type Sending = { readonly standIn: JobRecord; readonly child: PreparedFlow };
 
 /** Takes children from the store of their parents to their own, and the cancelling of those that are there. */
-export function sendChildren(link: Link): Effect.Effect<never, never, Scope.Scope> {
-  const { children, concurrency, parents, reporters, standIns, timing } = link;
+export function sendChildren(link: Link): Effect.Effect<void, never, Scope.Scope> {
+  const { children, concurrency, identity, parents, reporters, standIns, timing } = link;
   const token = generateJobId();
 
   /**
@@ -63,17 +63,17 @@ export function sendChildren(link: Link): Effect.Effect<never, never, Scope.Scop
       Effect.gen(function* () {
         yield* checkChildren.pipe(
           // It is down. This only saves time once it is back.
-          Effect.tapError(() =>
-            forEach(sending, ({ standIn }) =>
-              Effect.ignore(
-                ask(timing, parents, (backend) => backend.changeDelay(standIns, standIn.id, timing.pauseMs)),
-              ),
-            ),
-          ),
+          Effect.tapError(() => sendSoon(sending.map(({ standIn }) => standIn))),
         );
         yield* Effect.logDebug('Adding children in another store one by one', error);
         yield* addEach(sending, notAfter);
       }),
+    );
+
+  /** Has those that were put off come up again right away. */
+  const sendSoon = (jobs: ReadonlyArray<JobRecord>) =>
+    forEach(jobs, ({ id }) =>
+      Effect.ignore(ask(timing, parents, (backend) => backend.changeDelay(standIns, id, timing.pauseMs))),
     );
 
   /** Fails unless the store of the children answers, with its time. */
@@ -133,14 +133,24 @@ export function sendChildren(link: Link): Effect.Effect<never, never, Scope.Scop
       return idleMs(claimed);
     }
     const sending: Array<Sending> = [];
-    yield* forEach(claimed.jobs, (standIn) => {
-      const note = readCancelNote(standIn.progress);
-      return note === undefined
+    const isSame = Effect.map(identityOf(timing, parents), (now) => now === identity);
+    const prepare = forEach(claimed.jobs, (standIn) =>
+      readCancelNote(standIn.progress) === undefined
         ? putOff(standIn).pipe(
             Effect.tap(() => Effect.sync(() => sending.push({ standIn, child: readStandIn(standIn.data) }))),
             ignoreLostLock,
           )
-        : passCancelOn(standIn, note);
+        : Effect.void,
+    );
+    // Of what was claimed, not before: a store that has lost its data may have got new jobs since. Its reporters are to be
+    // where every other link looks for them.
+    if (!(yield* Effect.zipWith(isSame, prepare, (is) => is, { concurrent: true }))) {
+      yield* sendSoon(claimed.jobs);
+      return END;
+    }
+    yield* forEach(claimed.jobs, (standIn) => {
+      const note = readCancelNote(standIn.progress);
+      return note === undefined ? Effect.void : passCancelOn(standIn, note);
     });
     for (const group of withoutRepeats(sending)) {
       yield* send(group, notAfter);

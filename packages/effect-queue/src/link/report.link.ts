@@ -23,7 +23,7 @@ type Report = { readonly reporter: JobRecord; readonly to: string; readonly outc
 type Ended = Report & { readonly outcome: Outcome };
 
 /** Takes the outcomes of children back to the store of their parents. */
-export function reportChildren(link: Link): Effect.Effect<never, never, Scope.Scope> {
+export function reportChildren(link: Link): Effect.Effect<void, never, Scope.Scope> {
   const { children, concurrency, parents, reporters, standIns, timing } = link;
   const token = generateJobId();
 

@@ -1,7 +1,9 @@
 import { Cause, Effect } from 'effect';
 import type { Scope } from 'effect';
+import { reporterQueue } from '../backend/link.util.ts';
 import type { ClaimResult, QueueBackendShape } from '../backend/queue-backend.service.ts';
 import { QueueBackendError } from '../backend/queue-backend.service.ts';
+import { generateJobId } from '../job/job-id.util.ts';
 import { abandonable } from '../worker/internal.worker.ts';
 import { makeResilientWaiter, passWakeOn } from '../worker/waiter.worker.ts';
 
@@ -48,6 +50,8 @@ export type Link = {
   readonly children: LinkedStore;
   /** The queue of the children's stand-ins, in the store of the parents. */
   readonly standIns: string;
+  /** Who the store of the parents was when the link was made. */
+  readonly identity: string;
   /** The queue of the reporters, in the store of the children. */
   readonly reporters: string;
   readonly timing: LinkTiming;
@@ -70,6 +74,29 @@ export function ask<A, E>(
     duration: answerMs,
     orElse: () =>
       Effect.fail(new QueueBackendError({ message: `The store ${store.name} did not answer in ${answerMs} ms` })),
+  });
+}
+
+/** Where a store keeps who it is. No store has this identity. */
+const IDENTITY_QUEUE = reporterQueue('identity');
+export const IDENTITY = 'identity';
+
+/** Who a store is: random, and gone with its data. */
+export function identityOf(timing: LinkTiming, store: LinkedStore): Effect.Effect<string, QueueBackendError> {
+  const read = Effect.map(
+    ask(timing, store, (backend) => backend.getState(IDENTITY_QUEUE, IDENTITY, [IDENTITY])),
+    ([entry]) => entry?.value,
+  );
+  return Effect.gen(function* () {
+    const known = yield* read;
+    if (known !== undefined) {
+      return known;
+    }
+    const value = generateJobId();
+    const isWritten = yield* ask(timing, store, (backend) =>
+      backend.putState(IDENTITY_QUEUE, IDENTITY, { writes: [{ key: IDENTITY, value, ifVersion: 0 }] }),
+    );
+    return isWritten ? value : ((yield* read) ?? value);
   });
 }
 
@@ -103,21 +130,26 @@ export function idleMs(result: Exclude<ClaimResult, { _tag: 'Claimed' }>): numbe
   }
 }
 
+export const END = 'end';
+
 /**
  * Handles the jobs of a queue, batch after batch, whatever happens to the stores. `handleBatch` returns how long there is
- * nothing to do. It is not interrupted, so that a shutdown leaves no batch half done.
+ * nothing to do, or `END` for no more batches. It is not interrupted, so that a shutdown leaves no batch half done.
  */
 export function handleBatches(
   { timing }: Link,
   store: LinkedStore,
   queue: string,
-  handleBatch: Effect.Effect<number, QueueBackendError>,
-): Effect.Effect<never, never, Scope.Scope> {
+  handleBatch: Effect.Effect<number | typeof END, QueueBackendError>,
+): Effect.Effect<void, never, Scope.Scope> {
   return Effect.gen(function* () {
     const waiter = yield* makeResilientWaiter(store.backend, queue);
     let failures = 0;
     const turn = Effect.gen(function* () {
       const waitMs = yield* Effect.uninterruptible(handleBatch);
+      if (waitMs === END) {
+        return false;
+      }
       if (failures > 0) {
         failures = 0;
         yield* Effect.logInfo('The flows between two stores go on');
@@ -125,12 +157,13 @@ export function handleBatches(
       if (waitMs > 0) {
         yield* waiter.await(Math.min(timing.blockMs, waitMs));
       }
+      return true;
     }).pipe(
       orElse((cause) => {
         failures += 1;
-        return pauseAfter(timing, failures, cause);
+        return Effect.as(pauseAfter(timing, failures, cause), true);
       }),
     );
-    return yield* Effect.forever(turn);
+    yield* Effect.repeat(turn, { while: (goesOn) => goesOn });
   }).pipe(Effect.ensuring(passWakeOn(store.backend, queue)), Effect.annotateLogs({ queue }));
 }

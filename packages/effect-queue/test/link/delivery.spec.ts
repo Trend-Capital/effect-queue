@@ -152,18 +152,24 @@ for (const pair of PAIRS) {
 
     test('tells of children that ended while the store of their parents was down', (setup) =>
       Effect.gen(function* () {
-        const { link, parents, world } = setup;
+        const { children, link, parents, world } = setup;
         yield* link();
         yield* dispatchOrder(world, [
           JobFlow.job(world.parts, 'a', idOf('a')),
           JobFlow.job(world.parts, 'b', idOf('b')),
         ]);
-        yield* awaitJob(world.parts, 'b', JobState.WAITING);
+        const { parent } = yield* awaitJob(world.parts, 'b', JobState.WAITING);
         parents.takeDown();
         yield* work(world);
         yield* awaitJob(world.parts, 'a', JobState.COMPLETED);
         yield* awaitJob(world.parts, 'b', JobState.COMPLETED);
         yield* Effect.sleep('100 millis');
+        // Nobody has claimed what cannot be told, so nothing has to come round again.
+        const reporters = yield* children.backend.getJobs(parent?.queue ?? '', JobState.WAITING, {
+          offset: 0,
+          limit: 5,
+        });
+        expect(reporters.map((job) => job.attemptsStarted)).toEqual([0, 0]);
         parents.restore();
         yield* awaitJob(world.orders, 'o', JobState.COMPLETED);
         expect(world.runs).toEqual({ a: 1, b: 1, o: 1 });
@@ -191,13 +197,16 @@ for (const pair of PAIRS) {
     test('goes on for new flows when the store of the parents loses its data', (setup) =>
       Effect.gen(function* () {
         const { link, parents, world } = setup;
-        yield* link();
+        yield* link({ ...NO_RECHECK, sweepMs: 60_000 });
         yield* dispatchOrder(world, [JobFlow.job(world.parts, 'a', idOf('a'))]);
         yield* awaitJob(world.parts, 'a', JobState.WAITING);
         const [empty] = yield* buildStores(['memory', 'memory']);
         parents.become(empty);
         yield* dispatchOrder(world, [JobFlow.job(world.parts, 'b', idOf('b'))]);
-        yield* awaitJob(world.parts, 'b', JobState.WAITING);
+        const { parent } = yield* awaitJob(world.parts, 'b', JobState.WAITING);
+        // Where a link that is started now will look for it.
+        const [identity] = yield* empty.getState(reporterQueue('identity'), 'identity', ['identity']);
+        expect(parent?.queue).toBe(reporterQueue(identity?.value ?? ''));
         yield* work(world);
         yield* awaitJob(world.orders, 'o', JobState.COMPLETED);
         expect(yield* world.parts.getCounts()).toEqual({ ...NO_JOBS, completed: 2 });
@@ -242,6 +251,24 @@ for (const pair of PAIRS) {
         yield* awaitJob(world.parts, 'c', JobState.WAITING);
         children.restore();
         yield* awaitJob(world.parts, 'bad', JobState.WAITING);
+      }));
+
+    test('adds the first of two children with one id that come at once, and refuses the other', (setup) =>
+      Effect.gen(function* () {
+        const { link, world } = setup;
+        const { orders, parts } = world;
+        const dispatch = (id: string) =>
+          JobFlow.dispatch(
+            JobFlow.job(orders, 'order', { ...idOf(id), children: [JobFlow.job(parts, id, idOf('same'))] }),
+          );
+        yield* dispatch('first');
+        yield* dispatch('second');
+        yield* link();
+        yield* work(world);
+        yield* awaitJob(orders, 'first', JobState.COMPLETED);
+        const refused = yield* awaitJob(orders, 'second', JobState.FAILED);
+        expect(refused.failedReason).toContain(`a job with the id same on ${parts.name} exists already`);
+        expect(world.runs).toEqual({ same: 1, first: 1 });
       }));
 
     test('delivers each child and each outcome once with several links at it', (setup) =>

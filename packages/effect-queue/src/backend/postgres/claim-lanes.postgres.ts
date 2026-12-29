@@ -3,7 +3,7 @@ import type { SqlError } from 'effect/sql';
 import type { JobRecord } from '../../job/job.type.ts';
 import type { ClaimOutcome, Limiter } from '../queue-backend.service.ts';
 import type { PostgresInternals } from './internal.postgres.ts';
-import { hasTurn, makeLanes } from './lanes.postgres.ts';
+import { hasLeft, makeLanes } from './lanes.postgres.ts';
 import type { LaneQueueRow } from './lanes.postgres.ts';
 import { limitsOf, makeAdmission } from './limits.postgres.ts';
 import type { LimitRow } from './limits.postgres.ts';
@@ -95,7 +95,7 @@ export function makeLaneClaim(internals: PostgresInternals) {
       if (admission.capacity > taken.length) {
         yield* wake(
           queue,
-          hasTurn(open) || open.hasChanges
+          hasLeft(open)
             ? undefined
             : sql`(
                 SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND state = 'waiting' ORDER BY priority, sequence LIMIT 1

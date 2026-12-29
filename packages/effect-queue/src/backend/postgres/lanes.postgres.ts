@@ -52,8 +52,8 @@ type LoadedLaneRow = StoredLaneRow & {
 type LoadOptions = {
   readonly withChanges: boolean;
   readonly names?: ReadonlyArray<string> | undefined;
-  /** Whether to give the lanes that time let go on their place. True by default. */
-  readonly isPlacing?: boolean;
+  /** Whether it is for a claim, which gives the lanes their place that time held back until now. */
+  readonly isClaim: boolean;
 };
 
 /** What happened to a lane: see `laneTriggers`. */
@@ -64,6 +64,7 @@ type Change = readonly [
   at: number,
   statement: number,
   rank: number,
+  priority: number,
   place: number,
 ];
 
@@ -144,13 +145,13 @@ export function makeLanes(internals: PostgresInternals) {
   }
 
   /**
-   * Reads lanes: those that changed, if `withChanges`, those that time holds back no longer, the next `count` in turn, and
-   * those with a name in `names`. It is one statement, so that it counts the jobs as they are after the last change it takes.
+   * Reads lanes: those that changed, if `withChanges`, those with a name in `names`, and for a claim the next `count` in
+   * turn and those that time held back until now. It is one statement, so that it counts the jobs as they are after the last change it takes.
    */
   function load(
     open: OpenLanes,
     count: number,
-    { isPlacing = true, names = [], withChanges }: LoadOptions,
+    { isClaim, names = [], withChanges }: LoadOptions,
   ): Effect.Effect<void, SqlError.SqlError> {
     const { at, queue } = open;
     return Effect.gen(function* () {
@@ -159,11 +160,11 @@ export function makeLanes(internals: PostgresInternals) {
           DELETE FROM ${laneChangeTable} WHERE ctid = ANY(ARRAY(
             SELECT ctid FROM ${laneChangeTable} WHERE queue = ${queue} ORDER BY id LIMIT ${withChanges ? CHANGES : 0}
           ))
-          RETURNING id, lane, waiting, active, at, statement, rank, place
+          RETURNING id, lane, waiting, active, at, statement, rank, priority, place
         ),
         changed AS MATERIALIZED (
           SELECT lane AS name, count(*) AS size,
-            json_agg(json_build_array(id, waiting, active, at, statement, rank, place))::text AS changes
+            json_agg(json_build_array(id, waiting, active, at, statement, rank, priority, place))::text AS changes
           FROM taken GROUP BY lane
         ),
         next AS MATERIALIZED (
@@ -172,7 +173,7 @@ export function makeLanes(internals: PostgresInternals) {
           ORDER BY turn LIMIT ${count}
         ),
         due AS MATERIALIZED (
-          SELECT name FROM ${laneTable} WHERE queue = ${queue} AND held_until <= ${at} ORDER BY held_until, name LIMIT ${BATCH}
+          SELECT name FROM ${laneTable} WHERE queue = ${queue} AND held_until <= ${at} ORDER BY held_until, name LIMIT ${isClaim ? BATCH : 0}
         ),
         found AS MATERIALIZED (
           SELECT name FROM changed UNION SELECT name FROM next UNION SELECT name FROM due
@@ -197,7 +198,6 @@ export function makeLanes(internals: PostgresInternals) {
         open.knownTurn = turns.length < count ? Infinity : Math.max(...turns);
       }
       const changes = new Map<Lane, ReadonlyArray<Change>>();
-      const touched: Array<Lane> = [];
       for (const row of rows) {
         const known = open.byName.get(row.name);
         const lane = known ?? readLane(row);
@@ -206,7 +206,6 @@ export function makeLanes(internals: PostgresInternals) {
           lane.waiting = Number(row.waiting);
           lane.isWaiting = lane.waiting > 0;
           lane.active = Number(row.active ?? 0);
-          touched.push(lane);
         }
         if (row.changes !== null) {
           lane.isChanged = true;
@@ -216,20 +215,25 @@ export function makeLanes(internals: PostgresInternals) {
       const seen = [...changes.values()].reduce((sum, list) => sum + list.length, 0);
       open.hasChanges = withChanges ? seen >= CHANGES : open.hasChanges;
       replay(open, changes);
-      if (isPlacing) {
-        release(open, touched);
+      if (isClaim) {
+        release(open);
       }
     });
   }
 
   /** Brings the lanes up to date, and reads the next `count` in turn. Returns whether one has a job to claim. */
-  function look(open: OpenLanes, count: number, names?: ReadonlyArray<string>): Effect.Effect<boolean, SqlError.SqlError> {
+  function look(
+    open: OpenLanes,
+    count: number,
+    names?: ReadonlyArray<string>,
+  ): Effect.Effect<boolean, SqlError.SqlError> {
+    const isClaim = count > 0;
     return Effect.gen(function* () {
-      yield* load(open, count, { withChanges: true, names });
-      while (open.hasChanges && (count === 0 || !hasTurn(open))) {
-        yield* load(open, count, { withChanges: true });
+      yield* load(open, count, { isClaim, withChanges: true, names });
+      while (isClaim ? line(open).length === 0 && isMore(open) : open.hasChanges) {
+        yield* load(open, count, { isClaim, withChanges: open.hasChanges });
       }
-      return hasTurn(open);
+      return line(open).length > 0;
     });
   }
 
@@ -238,16 +242,16 @@ export function makeLanes(internals: PostgresInternals) {
     return Effect.gen(function* () {
       const taken: Array<WaitingJob> = [];
       while (taken.length < count) {
-        const line = inTurn(open);
-        const turn = line[0]?.turn ?? Infinity;
-        if (turn > open.knownTurn) {
-          yield* load(open, count, { withChanges: false });
-        } else if (line[0] === undefined) {
+        const lanes = [open.free, ...line(open)].filter((lane) => !lane.isPassed).sort(byTurn);
+        const [first] = lanes;
+        if ((first?.turn ?? Infinity) > open.knownTurn) {
+          yield* load(open, count, { isClaim: true, withChanges: false });
+        } else if (first === undefined) {
           break;
-        } else if (line[0].jobs.length === 0) {
-          yield* lockJobs(open, line.slice(0, count - taken.length), count - taken.length);
+        } else if (first.jobs.length === 0) {
+          yield* lockJobs(open, lanes.slice(0, count - taken.length), count - taken.length);
         } else {
-          serve(open, line, count, taken);
+          serve(open, lanes, count, taken);
         }
       }
       return taken;
@@ -450,7 +454,7 @@ export function makeLanes(internals: PostgresInternals) {
           ORDER BY name LIMIT ${PLACED}
         `;
         open.byName.clear();
-        yield* load(open, 0, { withChanges: false, names: rows.map(({ name }) => name), isPlacing: false });
+        yield* load(open, 0, { isClaim: false, withChanges: false, names: rows.map(({ name }) => name) });
         for (const { name } of rows) {
           const lane = open.byName.get(name);
           if (lane !== undefined) {
@@ -490,7 +494,14 @@ export function laneOperations(internals: PostgresInternals): LaneOperations {
   /** Reads what there is of the lanes that a query finds the names of. */
   const describe = (queue: string, names: Statement.Fragment) =>
     run(
-      sql<StoredLaneRow & { readonly at: Int; readonly lane_limits: string | null; readonly waiting: Int; readonly active: Int }>`
+      sql<
+        StoredLaneRow & {
+          readonly at: Int;
+          readonly lane_limits: string | null;
+          readonly waiting: Int;
+          readonly active: Int;
+        }
+      >`
         WITH found AS MATERIALIZED (${names})
         SELECT ${now} AS at, (SELECT lane_limits FROM ${queueTable} WHERE name = ${queue}) AS lane_limits, found.name,
           l.turn, l.held_until, l.rate_started_at, l.rate_count, l.stopped_until, l.is_paused, l.limits,
@@ -637,10 +648,10 @@ function replay(open: OpenLanes, changes: ReadonlyMap<Lane, ReadonlyArray<Change
     const [id, , , , statement] = change;
     firstOf.set(statement, Math.min(id, firstOf.get(statement) ?? Infinity));
   }
-  const order = ([id, , , , statement, rank, place]: Change) => [firstOf.get(statement) ?? id, rank, place, id] as const;
+  const order = ([id, , , , statement, ...place]: Change) => [firstOf.get(statement) ?? id, ...place, id];
   all.sort((a, b) => {
-    const [x, y] = [order(a.change), order(b.change)];
-    return x[0] - y[0] || x[1] - y[1] || x[2] - y[2] || x[3] - y[3];
+    const other = order(b.change);
+    return order(a.change).reduce((found, part, i) => found || part - (other[i] ?? 0), 0);
   });
   // Counted back from the last one.
   const counts = new Map<Lane, Pick<Lane, 'waiting' | 'active'>>();
@@ -651,18 +662,13 @@ function replay(open: OpenLanes, changes: ReadonlyMap<Lane, ReadonlyArray<Change
   });
   const joined = new Set<Lane>();
   for (const { active, changedAt, lane, waiting } of steps.toReversed()) {
-    const limits = limitsOf(open, lane);
     // Not before the last claim, which such a change may have come after.
     const at = Math.max(changedAt, lane.rate.startedAt);
-    const canGoOn =
-      waiting > 0 &&
-      !lane.isPaused &&
-      rateLimitDelay(limits, lane.rate, at) === 0 &&
-      roomFor(limits, lane.rate, active, at) > 0;
+    const { canGoOn, heldUntil } = standingOf(open, lane, at, { isWaiting: waiting > 0, active });
+    lane.heldUntil = heldUntil;
     if (!canGoOn) {
       lane.turn = undefined;
       joined.delete(lane);
-      lane.heldUntil = at + rateLimitDelay(limits, lane.rate, at);
     } else if (lane.turn === undefined) {
       joined.add(lane);
     }
@@ -672,53 +678,67 @@ function replay(open: OpenLanes, changes: ReadonlyMap<Lane, ReadonlyArray<Change
   });
 }
 
-/** Places lanes that have no turn as time has it now: first those that it let go on first. */
-function release(open: OpenLanes, lanes: ReadonlyArray<Lane>): void {
-  lanes
-    .filter((lane) => lane.turn === undefined)
-    .sort(
-      (a, b) => (a.heldUntil ?? 0) - (b.heldUntil ?? 0) || compareCodePoints(a.name ?? '', b.name ?? ''),
+/** Gives the lanes their place that time held back until now, those that it let go on first before the others. */
+function release(open: OpenLanes): void {
+  [...open.byName.values()]
+    .flatMap((lane) =>
+      lane.heldUntil === undefined || lane.heldUntil > open.at ? [] : [[lane.heldUntil, lane] as const],
     )
-    .forEach((lane) => {
+    .sort(([a, lane], [b, other]) => a - b || compareCodePoints(lane.name ?? '', other.name ?? ''))
+    .forEach(([, lane]) => {
       placeLane(open, lane, open.at);
     });
 }
 
 /** Puts a lane where it belongs: behind the others if a job of it can be claimed and it has no turn yet, or nowhere. */
 function placeLane(open: OpenLanes, lane: Lane, at: number): void {
-  const { heldUntil, turn } = lane;
-  const limits = limitsOf(open, lane);
-  if (limits.rate === undefined && lane.rate.count !== 0) {
+  if (lane.rate.count !== 0 && limitsOf(open, lane).rate === undefined) {
     lane.rate = { ...lane.rate, startedAt: 0, count: 0 };
-    lane.isChanged = true;
   }
-  const isWaiting = lane.isWaiting && !lane.isPaused;
+  const { canGoOn, heldUntil } = standingOf(open, lane, at, lane);
+  lane.heldUntil = heldUntil;
+  lane.turn = canGoOn ? (lane.turn ?? ++open.turn) : undefined;
+  lane.isChanged = true;
+}
+
+/** Whether a job of a lane can be claimed, and until when time holds it back. */
+function standingOf(
+  open: OpenLanes,
+  lane: Lane,
+  at: number,
+  { active, isWaiting }: Pick<Lane, 'active' | 'isWaiting'>,
+): { readonly canGoOn: boolean; readonly heldUntil: number | undefined } {
+  const limits = limitsOf(open, lane);
   const delay = rateLimitDelay(limits, lane.rate, at);
-  lane.heldUntil = isWaiting && delay > 0 ? at + delay : undefined;
-  if (!isWaiting || delay > 0 || roomFor(limits, lane.rate, lane.active, at) <= 0) {
-    lane.turn = undefined;
-  } else {
-    lane.turn ??= ++open.turn;
+  if (!isWaiting || lane.isPaused || delay > 0) {
+    return { canGoOn: false, heldUntil: isWaiting && !lane.isPaused ? at + delay : undefined };
   }
-  lane.isChanged ||= lane.heldUntil !== heldUntil || lane.turn !== turn;
+  return { canGoOn: roomFor(limits, lane.rate, active, at) > 0, heldUntil: undefined };
 }
 
-/** The lanes, and the jobs without one, that a claim can take from, in the order of their turns. */
-function inTurn({ byName, free }: OpenLanes): ReadonlyArray<Lane> {
-  return [free, ...byName.values()]
-    .filter((lane) => lane.turn !== undefined && !lane.isPassed)
-    .sort((a, b) => (a.turn ?? 0) - (b.turn ?? 0));
+/** The lanes that were read and that a claim can take from, in the order of their turns. */
+function line({ byName }: OpenLanes): ReadonlyArray<Lane> {
+  return [...byName.values()].filter((lane) => lane.turn !== undefined).sort(byTurn);
 }
 
-/** Whether there is a lane that a claim can take from, among those that were read or after them. */
-export function hasTurn({ byName, knownTurn }: OpenLanes): boolean {
-  return (knownTurn > 0 && knownTurn < Infinity) || [...byName.values()].some((lane) => lane.turn !== undefined);
+function byTurn(a: Lane, b: Lane): number {
+  return (a.turn ?? 0) - (b.turn ?? 0);
+}
+
+/** Whether there may be other lanes with a turn. */
+function isMore({ hasChanges, knownTurn }: OpenLanes): boolean {
+  return hasChanges || (knownTurn > 0 && knownTurn < Infinity);
+}
+
+/** Whether a claim leaves lanes that another one can take from. */
+export function hasLeft(open: OpenLanes): boolean {
+  return isMore(open) || line(open).length > 0;
 }
 
 /** Takes jobs that are locked from the lanes in turn, up to `count` in all, or to the first lane that has none locked. */
 function serve(open: OpenLanes, lanes: ReadonlyArray<Lane>, count: number, taken: Array<WaitingJob>): void {
-  const line = [...lanes];
-  for (const lane of line) {
+  const next = [...lanes];
+  for (const lane of next) {
     const [job, ...jobs] = lane.jobs;
     if (job === undefined || taken.length >= count || (lane.turn ?? Infinity) > open.knownTurn) {
       return;
@@ -737,7 +757,7 @@ function serve(open: OpenLanes, lanes: ReadonlyArray<Lane>, count: number, taken
     lane.turn = undefined;
     placeLane(open, lane, open.at);
     if (lane.turn !== undefined) {
-      line.push(lane);
+      next.push(lane);
     }
   }
 }

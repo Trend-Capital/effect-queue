@@ -8,6 +8,7 @@ import {
   answerOf,
   GROUPS,
   KEYS,
+  LANES,
   makeDice,
   makeSteps,
   presentParent,
@@ -85,6 +86,8 @@ function readQueue({ backend }: StoreRun, queue: string, loose: ReadonlySet<numb
       named: ids((yield* backend.search(queue, { name: 'x', order: 'desc', limit: 100 })).jobs),
       keys: yield* Effect.forEach(KEYS, (key) => backend.getDeduplicationJob(queue, key)),
       isPaused: yield* backend.isPaused(queue),
+      lanes: yield* Effect.forEach(LANES, (lane) => backend.getLane(queue, lane)),
+      laneList: yield* backend.listLanes(queue, { after: 'l1', limit: 1 }),
       ended: yield* backend.getMinuteCounts(queue, 120_000).pipe(
         Effect.map(
           (stored) =>

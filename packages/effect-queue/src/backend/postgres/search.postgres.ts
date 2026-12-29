@@ -202,7 +202,9 @@ export function searchOperations(internals: PostgresInternals): SearchOperations
       run(
         sql<{ readonly priority: Int; readonly count: Int }>`
           SELECT priority, count(*) AS count FROM (${allOf(
-            inState(queue, JobState.WAITING).map((condition) => sql`SELECT priority FROM ${jobTable} WHERE ${condition}`),
+            inState(queue, JobState.WAITING).map(
+              (condition) => sql`SELECT priority FROM ${jobTable} WHERE ${condition}`,
+            ),
           )}) AS waiting
           GROUP BY priority ORDER BY priority
         `,

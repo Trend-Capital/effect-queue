@@ -296,6 +296,7 @@ ${columnsOf(JOB_COLUMNS)},
   at bigint NOT NULL,
   statement bigint NOT NULL,
   rank bigint NOT NULL,
+  priority integer NOT NULL,
   place bigint NOT NULL,
   PRIMARY KEY (queue, id)
 )`,
@@ -358,8 +359,8 @@ END $$`,
  * their own. The database does this itself, so that no statement can forget it. For a job without a lane it only has to
  * see that there is none.
  *
- * `statement`, `rank` and `place` tell in which order the jobs that one statement changes come after each other: in that
- * in which they were due or ended, and then in that in which they were dispatched.
+ * `statement` and those after it tell in which order the jobs that one statement changes come after each other: in that in
+ * which they were dispatched, came due (then by priority and age), or ended.
  */
 function laneTriggers(names: Names): ReadonlyArray<string> {
   const job = quoteIdentifier(names.job);
@@ -384,12 +385,21 @@ DECLARE
   noted_at bigint := ${NOW_MS};
   stamp bigint := (extract(epoch from statement_timestamp()) * 1000000)::bigint;
   position bigint := 0;
+  importance integer := 0;
+  place bigint;
   left_active smallint := 0;
   left_waiting smallint := 0;
 BEGIN
-  IF TG_OP <> 'INSERT' THEN
+  IF TG_OP = 'INSERT' THEN
+    place := abs(NEW.sequence);
+  ELSE
     position := COALESCE(CASE OLD.state
       WHEN 'delayed' THEN OLD.process_at WHEN 'active' THEN OLD.lock_expires_at ELSE OLD.finish_sequence END, 0);
+    place := abs(OLD.sequence);
+    IF OLD.state = 'delayed' THEN
+      importance := OLD.priority;
+      place := OLD.sequence;
+    END IF;
     IF OLD.lane IS NOT NULL THEN
       left_active := CASE WHEN OLD.state = 'active' THEN 1 ELSE 0 END;
       left_waiting := CASE
@@ -403,15 +413,15 @@ BEGIN
       AND COALESCE(l.limits, q.lane_limits)::json ->> 'concurrency' IS NOT NULL;
     END IF;
     IF left_active + left_waiting > 0 AND (TG_OP = 'DELETE' OR NEW.state <> 'laned' OR NEW.lane <> OLD.lane) THEN
-      INSERT INTO ${change} (queue, lane, waiting, active, at, statement, rank, place)
-      VALUES (OLD.queue, OLD.lane, -left_waiting, -left_active, noted_at, stamp, position, abs(OLD.sequence));
+      INSERT INTO ${change} (queue, lane, waiting, active, at, statement, rank, priority, place)
+      VALUES (OLD.queue, OLD.lane, -left_waiting, -left_active, noted_at, stamp, position, importance, place);
       left_active := 0;
     END IF;
   END IF;
   IF TG_OP <> 'DELETE' THEN
     IF NEW.state = 'laned' THEN
-      INSERT INTO ${change} (queue, lane, waiting, active, at, statement, rank, place)
-      VALUES (NEW.queue, NEW.lane, 1, -left_active, noted_at, stamp, position, abs(NEW.sequence));
+      INSERT INTO ${change} (queue, lane, waiting, active, at, statement, rank, priority, place)
+      VALUES (NEW.queue, NEW.lane, 1, -left_active, noted_at, stamp, position, importance, place);
     END IF;
   END IF;
   RETURN NULL;

@@ -200,10 +200,13 @@ export function changeInPlace<A>(lanes: MemoryLanes, job: StoredJob, now: number
   if (lane === undefined) {
     return change();
   }
+  const count = lane.waiting.length;
   lane.isPinned = true;
   const result = change();
   lane.isPinned = false;
-  placeLane(lanes, lane, now);
+  if (lane.waiting.length !== count) {
+    placeLane(lanes, lane, now);
+  }
   return result;
 }
 

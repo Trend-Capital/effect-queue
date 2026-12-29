@@ -21,6 +21,7 @@ const ID_COUNT = 8;
 const IDS = Array.from({ length: ID_COUNT }, (_, i) => `j${i}`);
 export const KEYS = ['k1', 'k2'];
 const SCHEDULES = ['s1', 's2', 's3'];
+export const LANES = ['l1', 'l2', 'l3'];
 export const GROUPS = ['g1', 'g2'];
 export const STATES = Object.values(JobState);
 const FINISHED = [JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED] as const;
@@ -170,6 +171,9 @@ export function makeSteps(
   /** Which of a parent and its child is retried first depends on which of them ended first, so a run has either of the two. */
   const isCancellingFlows = chance(0.5);
 
+  /** Whether some jobs have a lane. A run without any is what a queue without lanes does. */
+  const hasLanes = chance(0.5);
+
   const maybe = <A>(probability: number, value: () => A): A | undefined => (chance(probability) ? value() : undefined);
   const retention = (): Retention =>
     pick<Retention>([
@@ -211,6 +215,7 @@ export function makeSteps(
         removeOnComplete: retention(),
         removeOnFail: failureRetention(),
         ...(chance(0.3) ? { removeOnCancel: failureRetention() } : {}),
+        ...(hasLanes && chance(0.7) ? { lane: pick(LANES) } : {}),
         ...(chance(0.2) ? { recordAttempts: pick<AttemptRecording>(['failed', 'all', 'none']) } : {}),
       },
       ...(isTagged
@@ -346,6 +351,7 @@ export function makeSteps(
           reason: maybe(0.7, () => `again ${made}`),
           isAttempt: chance(0.6),
           rateLimitMs: maybe(0.15, () => pick([10, 100])),
+          laneLimitMs: hasLanes ? maybe(0.3, () => pick([1, 10, 100])) : undefined,
           ...(note ? { note } : {}),
         });
     }
@@ -476,6 +482,10 @@ export function makeSteps(
             // It would end them in an order of its own.
             return 'skipped';
           }
+          if (hasLanes && (yield* store.backend.getCounts(queue)).active > 1) {
+            // The first lane that it gives a job back is served first.
+            return 'skipped';
+          }
           const { cancelled, failed, requeued } = (yield* step.run(store)) as StalledResult;
           return { cancelled: cancelled.toSorted(), failed: failed.toSorted(), requeued: requeued.toSorted() };
         }),
@@ -497,6 +507,36 @@ export function makeSteps(
     const { queue, ...lock } = held();
     const options = { ...lock, key: pick(['w1', 'w2']), children: chance(0.8) ? children(1, shuffled(IDS)) : [] };
     return call('suspend', queue, { ...options, ...(chance(0.5) ? { note: { worker: 'w' } } : {}) });
+  };
+
+  const laneLimits = () => ({
+    concurrency: maybe(0.5, () => 1 + upTo(2)),
+    rate: maybe(0.4, () => ({ max: 1 + upTo(2), durationMs: pick([10, 100]) })),
+  });
+
+  const changeLane = (): Step => {
+    if (!hasLanes) {
+      return moveTime();
+    }
+    const lane = pick(LANES);
+    switch (upTo(7)) {
+      case 0:
+        return call('pauseLane', queue(), lane);
+      case 1:
+      case 2:
+        return call('resumeLane', queue(), lane);
+      case 3:
+        return call('rateLimitLane', queue(), lane, pick([1, 10, 100]));
+      case 4:
+        return call('clearLaneRateLimit', queue(), lane);
+      default:
+        return call(
+          'setLaneLimits',
+          queue(),
+          lane,
+          maybe(0.7, () => laneLimits()),
+        );
+    }
   };
 
   const queue = () => pick(queues);
@@ -573,8 +613,10 @@ export function makeSteps(
         call('setLimits', queue(), {
           concurrency: maybe(0.4, () => 1 + upTo(3)),
           rate: maybe(0.4, () => ({ max: 1 + upTo(3), durationMs: pick([10, 100]) })),
+          perLane: hasLanes ? maybe(0.7, laneLimits) : undefined,
         }),
     ],
+    [6, changeLane],
     [1, () => call('rateLimit', queue(), pick([1, 10, 100]))],
     [1, () => call('clearRateLimit', queue())],
     [

@@ -8,11 +8,13 @@ export function limitOperations({ withQueue }: MemoryInternals): LimitOperations
   return {
     setLimits: (name, limits) =>
       withQueue(name, (state, now) => {
-        state.limits = limits;
+        const { perLane = {}, ...own } = limits;
+        // Without any for its lanes, it reads as if they had never been set.
+        state.limits = { ...own, ...((perLane.concurrency ?? perLane.rate) === undefined ? {} : { perLane }) };
         if (limits.rate === undefined) {
           state.rate = { ...state.rate, startedAt: 0, count: 0 };
         }
-        state.lanes.limits = limits.perLane ?? {};
+        state.lanes.limits = perLane;
         for (const lane of waitingLanes(state.lanes)) {
           placeLane(state.lanes, lane, now);
         }

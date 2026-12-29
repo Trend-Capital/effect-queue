@@ -8,7 +8,16 @@ import type { AddFlowsResult, ChildPage, DetachResult, FlowOperations, SuspendRe
 import { packNote } from '../history.util.ts';
 import { LockLostError, QueueBackendError } from '../queue-backend.service.ts';
 import type { AddFlowResult, ChildRecord, NewFlow, NewJob, QueueBackendShape } from '../queue-backend.service.ts';
-import { LANED, pairKey, parseWaits, retryGrown, run, tagColumns, toRecord, TreeGrownError } from './internal.postgres.ts';
+import {
+  LANED,
+  pairKey,
+  parseWaits,
+  retryGrown,
+  run,
+  tagColumns,
+  toRecord,
+  TreeGrownError,
+} from './internal.postgres.ts';
 import type {
   ChildRow,
   FailableRow,
@@ -72,7 +81,14 @@ export function flowOperations(
           ord,
           queue,
           id: job.id,
-          state: childCount > 0 ? 'waiting-children' : delayOf(job) > 0 ? 'delayed' : job.options.lane === undefined ? 'waiting' : LANED,
+          state:
+            childCount > 0
+              ? 'waiting-children'
+              : delayOf(job) > 0
+                ? 'delayed'
+                : job.options.lane === undefined
+                  ? 'waiting'
+                  : LANED,
           lane: job.options.lane ?? null,
           data: job.data,
           options: JSON.stringify(job.options),

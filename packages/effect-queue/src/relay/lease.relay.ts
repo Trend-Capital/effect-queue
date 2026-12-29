@@ -158,8 +158,14 @@ export function makeLeases({ holder, namespace, publish, scope, store, subscribe
 
       const keepRenewing = Effect.gen(function* () {
         yield* Effect.sleep(ttlMs / 3);
+        let failures = 0;
         return yield* renew.pipe(
-          Effect.tapError((error) => Effect.logWarning(`Lease ${name} was not renewed, trying again`, error)),
+          Effect.tapError((error) => {
+            failures++;
+            return failures === 1
+              ? Effect.logWarning(`Lease ${name} was not renewed, trying again`, error)
+              : Effect.void;
+          }),
           Effect.retry(Schedule.spaced(Math.min(LONGEST_RETRY_MS, ttlMs / 20))),
         );
       }).pipe(Effect.repeat({ while: (isHeld) => isHeld }));

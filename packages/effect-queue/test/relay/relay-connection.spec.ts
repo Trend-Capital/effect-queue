@@ -1,6 +1,7 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Effect, Exit, Layer, Scope, Stream } from 'effect';
+import { Effect, Exit, Fiber, Layer, Scope, Stream } from 'effect';
 import type { Context } from 'effect';
+import { LeaseLostError } from '../../src/relay/lease.relay.ts';
 import type { RelayStore } from '../../src/relay/relay-store.service.ts';
 import type { RelayEvent } from '../../src/relay/relay.type.ts';
 import { cutProxy } from '../support/cut-proxy.util.ts';
@@ -169,6 +170,90 @@ for (const [store, remote] of Object.entries(REMOTE_RELAY_STORES)) {
         ),
       30_000,
     );
+
+    it.live(
+      'announces a gap when more was missed than the store keeps, and gives what it kept',
+      () =>
+        runTest(
+          local,
+          Effect.gen(function* () {
+            const proxy = yield* cutProxy(url);
+            const { publisher, subscriber } = yield* pair(proxy.url, { resumeWindow: '20 seconds', maxBacklog: 100 });
+            const topic = Progress.with({ id: 1 });
+            const events = yield* collect(yield* subscriber.subscribe(topic, { bufferSize: 100_000 }));
+            yield* publisher.publish(topic, 0);
+            yield* eventually(
+              Effect.sync(() => events.length),
+              (length) => length === 1,
+            );
+            proxy.cut();
+            const last = 8_000;
+            yield* Effect.forEach(
+              Array.from({ length: last }, (_, i) => i + 1),
+              (i) => publisher.publish(topic, i),
+              { concurrency: 'unbounded', discard: true },
+            );
+            proxy.restore();
+            yield* eventually(
+              Effect.sync(() => events.at(-1)),
+              (event) => event === last,
+              '15 seconds',
+            );
+            const [first, gap, ...kept] = events;
+            expect([first, gap]).toEqual([0, 'Gap']);
+            expect(kept.length).toBeGreaterThanOrEqual(100);
+            expect(kept.length).toBeLessThan(last);
+            expect(kept).toEqual(Array.from(kept, (_, i) => last - kept.length + 1 + i));
+          }),
+        ),
+      30_000,
+    );
+
+    for (const [how, fail] of [
+      ['cut off', 'cut'],
+      ['left without an answer', 'freeze'],
+    ] as const) {
+      it.live(
+        `stops a holder that is ${how} before its lease goes to another`,
+        () =>
+          runTest(
+            local,
+            Effect.gen(function* () {
+              const proxy = yield* cutProxy(url);
+              // One is the publisher of the pair in name only: it waits for the lease on a connection that works.
+              const { publisher: other, subscriber: holder } = yield* pair(proxy.url, { resumeWindow: '20 seconds' });
+              let stoppedAt = Infinity;
+              const work = yield* Effect.forkScoped(
+                holder.withLease('one', { ttl: '2 seconds' }, () =>
+                  Effect.onInterrupt(Effect.never, () =>
+                    Effect.sync(() => {
+                      stoppedAt = performance.now();
+                    }),
+                  ),
+                ),
+              );
+              yield* eventually(other.leases, (leases) => leases.length === 1);
+              const takeover = yield* Effect.forkScoped(
+                Effect.map(other.lease('one', { wait: '15 seconds' }), () => performance.now()),
+              );
+              const failedAt = performance.now();
+              if (fail === 'cut') {
+                proxy.cut();
+              } else {
+                proxy.freeze('all');
+              }
+              const takenAt = yield* Fiber.join(takeover);
+              expect(stoppedAt).toBeLessThan(takenAt);
+              // It holds on for as long as it safely can, and no longer.
+              expect(stoppedAt - failedAt).toBeGreaterThan(1_000);
+              expect(stoppedAt - failedAt).toBeLessThan(2_000);
+              proxy.cut();
+              expect(yield* Effect.flip(Fiber.join(work))).toBeInstanceOf(LeaseLostError);
+            }),
+          ),
+        30_000,
+      );
+    }
 
     it.live(
       'announces a gap when the store lost its data, and goes on',

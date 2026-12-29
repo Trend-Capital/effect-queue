@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Effect, Layer, Stream } from 'effect';
+import { Effect, Layer, Scope, Stream } from 'effect';
 import { SqlClient } from 'effect/sql';
 import * as PostgresRelay from '../../src/relay/relay-store.postgres.ts';
 import { runTest } from '../support/effect-test.util.ts';
@@ -46,17 +46,19 @@ describe('PostgresRelay', () => {
         const sql = yield* SqlClient.SqlClient;
         const relay = yield* makeRelay({ namespace: uniqueNamespace() });
         const stream = yield* relay.subscribe(Status);
+        const scope = yield* Effect.scope;
         const exit = yield* Effect.flip(
           sql.withTransaction(
             Effect.gen(function* () {
               yield* relay.publish(Status.with({ id: 1 }), 'sent');
-              yield* Effect.scoped(relay.lease('a'));
+              yield* Scope.provide(relay.lease('a'), scope);
               expect(yield* Stream.runHead(stream)).toMatchObject({ value: { payload: 'sent' } });
               return yield* Effect.fail('rolled back');
             }),
           ),
         );
         expect(exit).toBe('rolled back');
+        expect(yield* relay.leases).toMatchObject([{ name: 'a' }]);
         expect(yield* relay.getRetained(Status)).toMatchObject([{ payload: 'sent' }]);
       }),
     ),

@@ -8,7 +8,7 @@ Conventions that lint and the type checker do not enforce.
   `backoff.util.ts`. Roles in use: `service` (an Effect service tag and its contract), `backend` (a `QueueBackend`
   implementation), `definition`, `worker`, `scheduler`, `sandbox`, `engine`, `workflow` (a workflow definition, in
   examples), `lua`, `redis` / `postgres` / `memory` (one feature on one store), `queue` (a feature's `JobQueue` methods),
-  `type`, `error`, `metric`, `util`, and
+  `relay` (a part of `Relay`), `type`, `error`, `metric`, `util`, and
   `spec` / `conformance` / `fixture` / `entry` in tests.
 - **Types sit beside their module** in `x.type.ts`. An error class is defined in the file that throws it; errors that
   user code throws (`UnrecoverableError`, `RetryLaterError`, `RateLimitedError`) live in `job/job.error.ts`.

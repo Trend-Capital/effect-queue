@@ -11,13 +11,12 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 
 - Jobs in Redis and Postgres stay as they are and are read as before. A Postgres database gets its new tables and columns on
   the next start.
-- Upgrade every process of a queue before you use what its older ones do not know: `cancel`, `setLimits` and `rateLimit`,
-  `awaitResult` and `execute`, an `index`, `at`, `order: 'lifo'`, `runChildren`, `detach`, `StoreLink`, `onFailure: 'continue'` or
 - Upgrade every process of a queue before you use what its older ones do not know: `cancel`, `setLimits` and `rateLimit`, a `lane`,
-  `awaitResult` and `execute`, an `index`, `at`, `order: 'lifo'`, `runChildren`, `detach`, `onFailure: 'continue'` or
-  `'remove'`, `keepMinuteCounts` and, on Redis, attempts and job logs. The README says for each what goes wrong otherwise.
-  Without them, what is stored is what the older version reads and writes. Old and new processes side by side have
-  been tried on Postgres with plain jobs, and not on Redis.
+  `awaitResult` and `execute`, an `index`, `at`, `order: 'lifo'`, `runChildren`, `detach`, `StoreLink`, `onFailure: 'continue'` or
+  `'remove'`, `keepMinuteCounts` and, on Redis, attempts and job logs. `docs/production.md` says for each what goes wrong
+  otherwise. Without them, what is stored is what the older version reads and writes.
+- Tests read what commit `7e11945` stored, jobs and workflows, on Redis and on Postgres. Old and new processes side by side were
+  tried by hand, with plain jobs on Postgres and with workflows, and not with plain jobs on Redis.
 
 ### Breaking
 
@@ -31,7 +30,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   options: set `captureLogs` on the worker. `killAfter` replaces Effect's `Worker.CloseTimeout`. The layer fails if its
   first thread does not start; `minSize: 0` starts none until there is a job. A `SandboxError` has a `reason`.
 - An implementation of `QueueBackend` of your own has more operations to provide, and must obey the `checks` of `putState` and
-  the check of `removeState`, which workflows rely on.
+  the check of `removeState`, which workflows rely on. `subscribe` is in the place of `events`: an Effect that ends once it
+  listens, with the stream.
 - The metrics `effect_queue_job_duration_ms` and `effect_queue_job_wait_ms` are now `effect_queue_job_duration_seconds` and
   `effect_queue_job_wait_seconds`, and in seconds.
 - Spans are named after OpenTelemetry's conventions: `send <queue>` and `process <queue>`, no longer `effect-queue.dispatch` and
@@ -58,6 +58,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   as text for Prometheus. `getOverview` and `getWorkers` do so for one queue, and `MonitorService` from NestJS.
 - **Live workers**: each worker tells the store every 10 seconds that it is alive. `heartbeatInterval` changes that or stops it.
 - **Events of your own** among those of a queue: `publishEvent`.
+- **Know when you listen**: `subscribe()` is `events()` that says when it has started, so that nothing is missed that you do next.
+  In NestJS too, with a signal to end it.
 - **Typed errors**: an `error` schema on a queue or a job type stores what a handler failed with and gives it back decoded.
   `retryable` decides which of them are worth another attempt.
 - **Wait for a result**: `execute` dispatches and waits, `awaitResult` waits for a job by its id, from any process and also from
@@ -76,13 +78,13 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - **Several stores in one program**: `QueueStore.named('emails')` is a store next to the default one, and `store: Emails` in a
   definition keeps a queue there. A layer that is missing is a type error.
 - **Flows over several stores**: a job in one store can wait for jobs in another, with a `StoreLink` between the two. Each child
-  is added once and each outcome counts once, whatever crashes in between.
+  is added once and each outcome counts once, whatever crashes in between. In NestJS it is `EffectQueueModule.link(...)`.
 - **Children from a handler**: `JobFlow.runChildren(job, key, children)` adds children to the job that runs, frees its slot
   until they are done, and returns their results. Also from NestJS and in a sandbox.
 - **More on flows**: `onFailure: 'continue'` and `'remove'`, `JobFlow.dispatchMany`, `getFlow`, `getChildrenPage`,
   `streamChildren`, `detach` and `removeUnprocessedChildren`.
 - **A dashboard**, `@effect-queue/dashboard`: a web page to see every queue, job, schedule and worker of a store and to act on
-  them, as one web handler for any server. It requires an `authorize` function.
+  them, as one web handler for any server. It requires an `authorize` function. Lanes can be seen, paused and limited there.
 - **A relay between processes**, `effect-queue/relay`: typed topics to publish and subscribe to, retained values, and leases with
   fencing tokens. On Redis (7 or later), on Postgres and in memory. A subscriber that missed something is told.
 - **Sandboxes for groups**: `Sandbox.layerGroup`, `makeGroup`, `handlerGroup` and `serveGroup`. `Sandbox.make` returns the worker's
@@ -146,7 +148,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   - A parent was never woken if the process stopped as a child completed and the child's `retention` passed first.
   - A process that had been frozen could write old results into an execution that had been started again, or delete it.
   - `execute` ran the workflow again when the result expired while it waited. It now dies and says so.
-  - A `JobStep` whose job was detached never ended. It fails with a `JobStepError`.
+  - A `JobStep` whose job was detached, or whose job on the engine's queue was removed, never ended. It fails with a
+    `JobStepError`.
 - `rateLimit`, and a handler that failed with `RateLimitedError`, could let one more claim by on Redis when over 100 jobs settled
   at once.
 - On Postgres, delayed jobs that came due stayed `delayed` while their queue was full or rate limited. `clearRateLimit` did not
@@ -155,8 +158,6 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   job fewer than it should.
 - `removeMany` on Postgres left a dispatch that had waited for the `keep-last` key of a job removed before it in the same call.
 - `retryJobs` left out a parent whose failed child it retried after it, on Redis and in memory.
-  - A `JobStep` whose job was detached, or whose job on the engine's queue was removed, never ended. It fails with a
-    `JobStepError`.
 - Postgres could not store a failure whose text was cut in the middle of an emoji, so the job was never settled.
 - The `failedReason` of an error without a message no longer shows the fields of an error inside it, which can be a request with
   its credentials. Describing an error that refers to the same objects many times over no longer blocks the worker.

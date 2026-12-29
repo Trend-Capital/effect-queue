@@ -86,16 +86,16 @@ export function cancelOperations(internals: PostgresInternals): CancelOperations
               if (id === undefined) {
                 return Option.some<CancelResult>('not-found');
               }
-              const result = yield* cancelAll(yield* lockOne(queue, id), storable(reason), at);
-              if (result === 'cancelled' || result === 'requested') {
-                return Option.some(result);
-              }
-              // Jobs are locked before keys, so the key may have been let go before this one was locked.
+              const jobs = yield* lockOne(queue, id);
+              // Jobs are locked before keys, so the key may have gone to another job before this one was locked. By now it
+              // only can if somebody lets it go by its name.
               const holder = yield* holderOf(queue, key, at);
               if (holder === undefined) {
                 return Option.some<CancelResult>('not-found');
               }
-              return holder === id ? Option.some(result) : Option.none();
+              return holder === id && jobs.length > 0
+                ? Option.some(yield* cancelAll(jobs, storable(reason), at))
+                : Option.none();
             }),
           )
           .pipe(Effect.repeat({ until: Option.isSome })),

@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Effect, Exit, Fiber, Schema, Tracer } from 'effect';
+import { Deferred, Effect, Exit, Fiber, Schema, Tracer } from 'effect';
 import type { Scope } from 'effect';
 import { SqlClient } from 'effect/sql';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
@@ -81,6 +81,28 @@ describe('dispatches to Postgres at the same time', () => {
         }),
       );
       expect((yield* Fiber.join(blocked)).isDuplicate).toBe(true);
+      expect((yield* queue.getCounts()).waiting).toBe(4);
+    }));
+
+  test('are not held up by one with a lane, which waits for the row of the queue', (queue) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const laned = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          // The first job of a queue that has a lane needs it.
+          yield* sql`INSERT INTO eq_queue (name) VALUES (${queue.name})`;
+          const waiting = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>();
+          yield* outside(
+            sql,
+            Effect.gen(function* () {
+              yield* Deferred.succeed(waiting, yield* Effect.forkScoped(queue.dispatch(1, { lane: 'x' })));
+              yield* Effect.forEach([2, 3, 4], (payload) => queue.dispatch(payload), { concurrency: 'unbounded' });
+            }),
+          );
+          return yield* Deferred.await(waiting);
+        }),
+      );
+      yield* Fiber.join(laned);
       expect((yield* queue.getCounts()).waiting).toBe(4);
     }));
 

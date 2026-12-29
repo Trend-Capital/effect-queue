@@ -102,6 +102,24 @@ export function lanesConformance({ describe, it, name }: Suite): void {
           }));
       }
 
+      test('serves a lane that comes behind thousands of new jobs of another one in its turn', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, jobsOf('a', 12_000));
+          yield* backend.add(queue, [laned('b0', 'b')]);
+          expect(idsOf(yield* claimMany(queue, 't', 2))).toEqual(['a0', 'b0']);
+          yield* backend.obliterate(queue);
+        }));
+
+      test('serves a lane after thousands of jobs of other ones were removed', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, jobsOf('a', 6_000));
+          expect(yield* backend.drain(queue, {})).toBe(6_000);
+          yield* backend.add(queue, [laned('b0', 'b')]);
+          expect(idsOf(yield* claimMany(queue, 't', 2))).toEqual(['b0']);
+        }));
+
       test('goes by priority and age in a lane, and not between lanes', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;

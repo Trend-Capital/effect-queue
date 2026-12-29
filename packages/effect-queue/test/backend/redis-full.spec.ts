@@ -20,16 +20,25 @@ local writing = {}
 for name in string.gmatch('DEL UNLINK HDEL ZREM SREM LREM ZPOPMIN RPOP PEXPIRE LTRIM XTRIM XDEL', '%a+') do writing[name] = true end
 local function check(command)
   if taking[command] and not hasWritten then
-    error("OOM command not allowed when used memory > 'maxmemory'.")
+    return "OOM command not allowed when used memory > 'maxmemory'."
   end
   hasWritten = hasWritten or taking[command] or writing[command]
 end
 local redis = {
   call = function(command, ...)
-    check(command)
+    local refusal = check(command)
+    if refusal then
+      error(refusal)
+    end
     return realRedis.call(command, ...)
   end,
-  pcall = realRedis.pcall,
+  pcall = function(command, ...)
+    local refusal = check(command)
+    if refusal then
+      return { err = refusal }
+    end
+    return realRedis.pcall(command, ...)
+  end,
 }
 `;
 
@@ -61,6 +70,11 @@ describe.each(Object.entries(REDIS_CLIENTS))('a Redis without memory left, over 
 
         const refused = yield* Effect.flip(full.add(queue, [newJob('new')]));
         expect(String(refused.cause)).toContain('OOM');
+        // A dispatch that is repeated has nothing to add.
+        expect(yield* full.add(queue, [newJob('a'), newJob('b')])).toEqual([
+          { id: 'a', isDuplicate: true },
+          { id: 'b', isDuplicate: true },
+        ]);
 
         const sweep = { maxStalledCount: 1, intervalMs: 1 };
         expect((yield* full.recoverStalled(queue, sweep)).requeued).toEqual(['stalled']);

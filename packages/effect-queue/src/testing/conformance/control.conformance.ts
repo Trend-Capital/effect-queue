@@ -890,6 +890,16 @@ export function controlConformance({ describe, it, name }: Suite): void {
           expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, waiting: MANY - 1_000, delayed: 1 });
         }));
 
+      test('clean removes no more jobs than its limit, with and without a lane', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const laned = (id: string) => newJob(id, { options: { ...newJob(id).options, lane: 'x' } });
+          yield* backend.add(queue, [newJob('a'), laned('b'), newJob('c'), laned('d')]);
+          expect(yield* backend.clean(queue, { state: JobState.WAITING, olderThanMs: 0, limit: 1 })).toBe(1);
+          expect(yield* backend.clean(queue, { state: JobState.WAITING, olderThanMs: 0, limit: 2 })).toBe(2);
+          expect((yield* backend.getCounts(queue)).waiting).toBe(1);
+        }));
+
       test('retryJobs retries a parent whose failed child it retries after it', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;

@@ -57,6 +57,7 @@ export function flowOperations(
     jobTable,
     lockAll,
     lockJob,
+    readNow,
     removeAllLocked,
     sequence,
     sql,
@@ -203,9 +204,17 @@ export function flowOperations(
       const added = flows.filter((_, i) => isDuplicate[i] === false);
       if (added.length > 0) {
         yield* sql.withTransaction(
-          Effect.flatMap(begin, (at): Effect.Effect<void, SqlError.SqlError | FlowConflictError | QueueBackendError> =>
-            at > notAfter ? Effect.fail(late) : insertEntries(added.flatMap(flattenFlow), at),
-          ),
+          Effect.gen(function* () {
+            const at = yield* begin;
+            if (at > notAfter) {
+              return yield* late;
+            }
+            yield* insertEntries(added.flatMap(flattenFlow), at);
+            // It may have waited for a transaction that had one of these ids.
+            if (notAfter !== Infinity && (yield* readNow) > notAfter) {
+              return yield* late;
+            }
+          }),
         );
       }
       return { _tag: 'Added', isDuplicate } as const;

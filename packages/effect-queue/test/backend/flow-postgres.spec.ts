@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Effect, Random } from 'effect';
+import { Effect, Fiber, Random } from 'effect';
 import type { Scope } from 'effect';
 import { SqlClient } from 'effect/sql';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
@@ -17,7 +17,7 @@ import {
 } from '../support/backend-test.util.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { eventually, NO_JOBS } from '../support/job-test.util.ts';
-import { lockedBefore, overlap, TRANSACTIONAL } from '../support/postgres-lock.util.ts';
+import { awaitBlocked, lockedBefore, outside, overlap, TRANSACTIONAL } from '../support/postgres-lock.util.ts';
 
 function child(queue: string, id: string, overrides: Partial<NewFlowChild> = {}): NewFlowChild {
   return { queue, job: newJob(id), children: [], onFailure: 'ignore', ...overrides };
@@ -43,6 +43,30 @@ describe('flows in Postgres while another transaction has their jobs', () => {
       yield* backend.add(queue, [newJob('parent')]);
       expectClaimed(yield* claim(queue, 'parent'));
     });
+
+  test('a flow that waits for another one past its last moment is not added', (queue) =>
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      const sql = yield* SqlClient.SqlClient;
+      const notAfter = (yield* backend.time(queue)) + 500;
+      const flow = { queue, job: newJob('same'), children: [] };
+      const { adding } = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* backend.addFlow(flow);
+          const [session] = yield* sql<{ readonly pid: number }>`SELECT pg_backend_pid() AS pid`;
+          const fiber = yield* Effect.forkScoped(Effect.flip(outside(sql, backend.addFlows([flow], { notAfter }))));
+          yield* awaitBlocked(sql, session?.pid ?? 0);
+          yield* outside(
+            sql,
+            eventually(backend.time(queue), (now) => now > notAfter),
+          );
+          yield* backend.remove(queue, 'same', {});
+          return { adding: fiber };
+        }),
+      );
+      expect(String((yield* Fiber.join(adding)).cause)).toContain('too late');
+      expect(yield* backend.getCounts(queue)).toEqual(NO_JOBS);
+    }));
 
   test('a cancellation with the children that waits for the parent to add them reaches them', (queue) =>
     Effect.gen(function* () {

@@ -198,10 +198,13 @@ export function batchStatement(names: Names, isCounted: boolean): string {
           j.metadata, j.parent_queue, j.parent_id, j.waits, j.is_awaited)::text END AS rare
     ),
     claimed AS MATERIALIZED (SELECT * FROM moved WHERE is_taken),
+    -- In the order of lockKeys, or a dispatch with the same keys and this could wait for each other.
     freed AS (
-      DELETE FROM ${key} AS k USING claimed AS c
-      WHERE c.deduplication_id IS NOT NULL AND k.queue = $1 AND k.id = c.deduplication_id AND k.job_id = c.id
-      AND k.mode = 'debounce'
+      DELETE FROM ${key} WHERE queue = $1 AND id = ANY(ARRAY(
+        SELECT k.id FROM claimed AS c JOIN ${key} AS k ON k.id = c.deduplication_id AND k.job_id = c.id
+        WHERE c.deduplication_id IS NOT NULL AND k.queue = $1 AND k.mode = 'debounce'
+        ORDER BY k.id FOR UPDATE OF k
+      ))
     ),
     recorded AS (
       INSERT INTO ${event} (queue, type, job_id, at)

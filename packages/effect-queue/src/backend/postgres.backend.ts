@@ -791,10 +791,11 @@ function makePostgresBackend(
       const byId = new Map(rows.map((row) => [row.id, toRecord(row)]));
       const deduplicated = rows.flatMap((row) => row.deduplication_id ?? []);
       if (deduplicated.length > 0) {
-        // Locked in the order of `lockKeys`, and only the keys to free.
+        // Locked in the order of `lockKeys`, and only the keys to free. Not found by their place, which another version of
+        // a row has once this has waited for a dispatch with the key.
         yield* sql`
-          DELETE FROM ${keyTable} WHERE ctid = ANY(ARRAY(
-            SELECT ctid FROM ${keyTable}
+          DELETE FROM ${keyTable} WHERE queue = ${queue} AND id = ANY(ARRAY(
+            SELECT id FROM ${keyTable}
             WHERE queue = ${queue} AND mode = 'debounce' AND ${inIds(deduplicated)}
             AND job_id = ANY(ARRAY(SELECT json_array_elements_text(${JSON.stringify(ids)}::json)))
             ORDER BY id

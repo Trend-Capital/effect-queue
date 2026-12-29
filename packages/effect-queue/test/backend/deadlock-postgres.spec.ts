@@ -3,7 +3,7 @@ import { Deferred, Effect, Fiber } from 'effect';
 import type { Scope } from 'effect';
 import { SqlClient } from 'effect/sql';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import type { QueueBackendShape } from '../../src/backend/queue-backend.service.ts';
+import type { NewJob, QueueBackendShape } from '../../src/backend/queue-backend.service.ts';
 import { claimMany, expectClaimedMany, LOCK_MS, newJob } from '../support/backend-test.util.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { eventually } from '../support/job-test.util.ts';
@@ -19,10 +19,10 @@ function test(
   it.live(title, () => runTest(TRANSACTIONAL, body(uniqueQueueName('lanes'))));
 }
 
-/** Starts one operation after the other while a job with the id that they add is added by a transaction, which is undone then. */
+/** Starts one operation after the other while a transaction adds a job that both have to wait for. It is undone then. */
 function startWhileTaken<A, B>(
   queue: string,
-  id: string,
+  job: NewJob,
   first: Effect.Effect<A, unknown, QueueBackend>,
   second: Effect.Effect<B, unknown, QueueBackend>,
 ) {
@@ -43,7 +43,7 @@ function startWhileTaken<A, B>(
     yield* Effect.flip(
       sql.withTransaction(
         Effect.gen(function* () {
-          yield* backend.add(queue, [newJob(id)]);
+          yield* backend.add(queue, [job]);
           const one = yield* Effect.forkScoped(outside(sql, first));
           yield* awaitWaiting(1);
           const other = yield* Effect.forkScoped(outside(sql, second));
@@ -63,7 +63,7 @@ describe('dispatches on Postgres that share ids', () => {
       const backend = yield* QueueBackend;
       const results = yield* startWhileTaken(
         queue,
-        'same',
+        newJob('same'),
         backend.add(queue, [laned('same')]),
         backend.addFlow({ queue, job: laned('same'), children: [] }),
       );
@@ -87,11 +87,39 @@ describe('dispatches on Postgres that share ids', () => {
         const deduplication = { id: 'key', mode: 'until-finished' } as const;
         yield* startWhileTaken(
           queue,
-          'a',
+          newJob('a'),
           add(backend, queue),
           backend.add(queue, [newJob('z', { deduplication }), newJob('a')]),
         );
         expect((yield* backend.getCounts(queue)).waiting).toBe(2);
+      }));
+  }
+});
+
+describe('a claim on Postgres that frees keys', () => {
+  const keyed = (id: string, key: string) => newJob(id, { deduplication: { id: key, mode: 'debounce' } });
+
+  for (const [kind, limiter] of Object.entries({
+    'in a batch': undefined,
+    'under a limiter': { max: 100, durationMs: 1_000 },
+  })) {
+    test(`locks them in the order of a dispatch, ${kind}`, (queue) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const jobs = [keyed('first', 'z'), keyed('second', 'a'), keyed('third', 'm')];
+        yield* backend.add(queue, jobs);
+        // Dispatched again, a job is a duplicate by its id: that locks its key, and not the job.
+        const [added, claimed] = yield* startWhileTaken(
+          queue,
+          keyed('third', 'm'),
+          backend.add(queue, jobs),
+          backend.claim(queue, { token: 't', lockMs: LOCK_MS, count: 2, limiter }),
+        );
+        expect(added).toEqual(jobs.map(({ id }) => ({ id, isDuplicate: true })));
+        expect(claimed).toMatchObject({ _tag: 'Claimed', jobs: [{ id: 'first' }, { id: 'second' }] });
+        // Though their rows were replaced while the claim waited.
+        expect(yield* backend.getDeduplicationJob(queue, 'a')).toBeUndefined();
+        expect(yield* backend.getDeduplicationJob(queue, 'z')).toBeUndefined();
       }));
   }
 });

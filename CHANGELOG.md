@@ -199,6 +199,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - When Redis had no memory left, the jobs of a worker that died could not be recovered.
 - `dispatchMany` with more than about 100,000 jobs failed on Redis. It takes any number, in one step as before.
 - Many large jobs or results at the same moment made one message to the store of any size. They are sent in parts.
+- On Postgres, a `debounce` key could stay with a job that had started, if a dispatch with that key was under way as a claim took the
+  job. Until the job ended, `getDeduplicationJob` named it, and a dispatch with that key as `until-finished` was its duplicate.
 - On Postgres, `obliterate` could deadlock with workers, and leave half of a flow that was added at the same time. A dispatch that
   Postgres rolls back to end a deadlock runs again, where it is not in a transaction of yours.
 - The backend refuses a Postgres database whose transactions are `REPEATABLE READ` or `SERIALIZABLE` by default. Calls failed there

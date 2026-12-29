@@ -234,7 +234,8 @@ do cannot wait for each other.
 8. **Log lines**, only with their job locked, or deleted just before. Nothing locks one first.
 
 - What a dispatch or a settlement does to a lane is a row that it inserts (`lane_change`), so it waits for no claim, and
-  two of them for no lane. The next claim books these rows while it has the queue's row.
+  two of them for no lane. The next claim books these rows while it has the queue's row: all of them, or a lane would lose turns to
+  one with many changes before its own, but at most 100,000, which took 0.3 s.
 - A claim with a worker's `limiter` on a queue without limits goes the other way round: it has locked waiting jobs when it
   comes to the queue's row. Nobody waits for those jobs while they hold the row, as claims skip locked jobs.
 - A transaction ends jobs on one path to the root only. If a call ends several jobs, as a sweep does, each gets a
@@ -264,13 +265,15 @@ do cannot wait for each other.
 - **The statement that completes jobs in batches and claims the next waits for no lock**, so it is in no order. It skips
   jobs that are locked, and those with a key, a parent or a request to cancel, which need more rows. Each of those is
   settled in a transaction of its own, in the order above. (Settling jobs of several kinds in one statement deadlocked
-  before.) The keys of a `debounce` that it frees as it claims are the exception: only a dispatch holds one of those,
-  and it does not wait for a job meanwhile.
+  before.) The keys of a `debounce` that it frees as it claims are the exception: it locks them sorted, as everything does.
+  Only a dispatch holds one of those, and it does not wait for a job meanwhile.
 - `obliterate` takes everything in this order too, and deletes the jobs last: what is added while it waits then goes as a
   whole. The queue's row, its counts and its events have statements of their own after that, since a claim or a settlement can
   hold one of them while it waits for a job. Jobs that are added while it deletes are in no order, so it starts over after a
   deadlock.
 - No transaction is open in two stores. A link does one step in one store, then one in the other.
+- A row that was locked is found again by its key, not by its `ctid`, if the lock can have waited. After the wait that is the place of
+  a newer version, which the rest of the statement does not see.
 - What was read before a lock is taken may be old once it is. So the statement that takes the lock has the condition in
   it (Postgres checks it again after the wait), or the transaction reads again.
 

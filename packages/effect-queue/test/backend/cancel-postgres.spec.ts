@@ -81,6 +81,19 @@ describe('cancelling in Postgres while another transaction has the job', () => {
       expect(yield* complete(queue, 'a', 't')).toBe(JobState.CANCELLED);
     }));
 
+  test('a cancellation by key that waits for the holder is of the job that has the key by then', (queue) =>
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      const deduplication = { id: 'key', mode: 'debounce' } as const;
+      yield* backend.add(queue, [newJob('a', { deduplication })]);
+      // The start of the job frees its key.
+      const next = Effect.andThen(claim(queue, 't'), backend.add(queue, [newJob('b', { deduplication })]));
+      const [, result] = yield* overlap(next, backend.cancelByDeduplication(queue, 'key', {}));
+      expect(result).toBe('cancelled');
+      expect((yield* getJobOrFail(queue, 'b')).state).toBe(JobState.CANCELLED);
+      expect(yield* backend.getCancelRequests(queue)).toEqual([]);
+    }));
+
   test('a cancellation that waits for a sweep cancels what the sweep put back, or finds it failed', (queue) =>
     Effect.gen(function* () {
       const backend = yield* QueueBackend;

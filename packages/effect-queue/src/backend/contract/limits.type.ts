@@ -13,7 +13,8 @@ export type StoredLimits = {
 export type LimitOperations = {
   /**
    * Replaces the queue's limits, and wakes the workers that the old ones held up. Jobs that are ACTIVE stay so, and count
-   * for the new limits. So do the claims made in the current window of the rate.
+   * for the new limits. So do the claims made in the current window of the rate. A claim that is under way as a queue gets its
+   * first limits may go by there being none.
    *
    * A claim gets no more than what every limit has room for: these, a stop by `rateLimit`, and its own `limiter`.
    */

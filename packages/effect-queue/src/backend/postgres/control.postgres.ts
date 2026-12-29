@@ -281,7 +281,8 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
       : sumBatches((done) =>
           Effect.gen(function* () {
             if (found.length === 0) {
-              found = yield* find(selection, limit - done);
+              // Each stored state has a limit of its own there.
+              found = (yield* find(selection, limit - done)).slice(0, limit - done);
             }
             const chunk = found.slice(0, CHUNK);
             found = found.slice(CHUNK);

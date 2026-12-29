@@ -32,7 +32,8 @@ if (response.status === 429) {
 - Every limit that applies has to have room: these two, a stop by `rateLimit`, and the worker's `concurrency` and
   `limiter`. A refused claim uses up none of them.
 - `setLimits` replaces all limits of the queue. Jobs that run already go on, and count. Waiting workers notice a change at once, or
-  within about 100 ms if a rate limit held them.
+  within about 100 ms if a rate limit held them. It holds for the claims that begin after it: on Postgres, one that was under way
+  as a queue got its first limits can still take the jobs it asked for.
 - A second stop can make the first one longer, not shorter. `clearRateLimit` ends a stop and also starts a new window of
   the queue's `rate`. It leaves the workers' `limiter` alone.
 - A release by `RateLimitedError` counts for `attemptsStarted` and not for `attempts`, so a job can be released any number

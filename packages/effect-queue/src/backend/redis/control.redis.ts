@@ -599,6 +599,9 @@ export function controlOperations({ prefixOf, redis, run }: RedisInternals): Con
         Effect.gen(function* () {
           let count = 0;
           for (const list of states.flatMap(listsOf)) {
+            if (done + count >= limit) {
+              break;
+            }
             const walked = yield* walkThrough(queue, list, action, { from, olderThanMs, limit: limit - done - count });
             count += walked.count;
             from = walked.from;

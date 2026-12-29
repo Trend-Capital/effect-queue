@@ -55,7 +55,11 @@ local results, places = {}, {}
 local areAllNew = true
 if last > first then
   local count = (last + 1 - first) / 10
-  local reserved = call('HINCRBY', prefix .. 'meta', 'sequence', count)
+  local reserved = redis.pcall('HINCRBY', prefix .. 'meta', 'sequence', count)
+  if type(reserved) == 'table' then
+    -- Redis is full. A job that exists needs no memory: the whole script looks for it before it writes.
+    return rest(first, {}, false)
+  end
   local sequence = reserved - count
   local events = prefix .. 'events'
   for i = first, last, 10 do

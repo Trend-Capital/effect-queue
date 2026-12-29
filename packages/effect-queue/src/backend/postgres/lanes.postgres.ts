@@ -10,6 +10,8 @@ import type { Int, PostgresInternals } from './internal.postgres.ts';
 
 /** The changes that one look at them takes: some ten milliseconds of the server's time. */
 const CHANGES = 5_000;
+/** How often a claim looks at more of them before it goes by what it knows. */
+const MAX_LOOKS = 20;
 /** The lanes that one statement places again once the limits of all lanes changed. */
 const PLACED = 5_000;
 const NO_RATE: RateState = { stoppedUntil: 0, startedAt: 0, count: 0 };
@@ -173,6 +175,9 @@ export function makeLanes(internals: PostgresInternals) {
     { isClaim, names = [], withChanges }: LoadOptions,
   ): Effect.Effect<void, SqlError.SqlError> {
     const { at, queue } = open;
+    // None are left once it knows them all, while there may still be changes to look at.
+    const isAllKnown = open.knownTurn === Infinity;
+    const fromTurn = isAllKnown ? 0 : Math.max(open.firstTurn, open.knownTurn + 1);
     return Effect.gen(function* () {
       const rows = yield* sql<LoadedLaneRow>`
         WITH taken AS (
@@ -188,8 +193,8 @@ export function makeLanes(internals: PostgresInternals) {
         ),
         next AS MATERIALIZED (
           SELECT name FROM ${laneTable}
-          WHERE queue = ${queue} AND turn IS NOT NULL AND turn >= ${Math.max(open.firstTurn, open.knownTurn + 1)}::bigint
-          ORDER BY turn LIMIT ${count}
+          WHERE queue = ${queue} AND turn IS NOT NULL AND turn >= ${fromTurn}::bigint
+          ORDER BY turn LIMIT ${isAllKnown ? 0 : count}
         ),
         due AS MATERIALIZED (
           SELECT name FROM ${laneTable} WHERE queue = ${queue} AND held_until <= ${at} ORDER BY held_until, name LIMIT ${isClaim ? BATCH : 0}
@@ -215,7 +220,7 @@ export function makeLanes(internals: PostgresInternals) {
         ) AS l ON true
         LEFT JOIN changed ON changed.name = found.name
       `;
-      if (count > 0) {
+      if (count > 0 && !isAllKnown) {
         const turns = rows.flatMap((row) => (row.is_next ? [Number(row.turn)] : []));
         open.knownTurn = turns.length < count ? Infinity : Math.max(...turns);
       }
@@ -252,6 +257,10 @@ export function makeLanes(internals: PostgresInternals) {
     const isClaim = count > 0;
     return Effect.gen(function* () {
       yield* load(open, count, { isClaim, withChanges: true, names });
+      // All of them, or a lane that is behind many changes of another would lose turns to it.
+      for (let looks = 1; isClaim && open.hasChanges && looks < MAX_LOOKS; looks++) {
+        yield* load(open, 0, { isClaim: false, withChanges: true });
+      }
       while (isClaim ? line(open).length === 0 && isMore(open) : open.hasChanges) {
         yield* load(open, count, { isClaim, withChanges: open.hasChanges });
       }

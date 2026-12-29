@@ -79,6 +79,10 @@
 | a replica takes over                   | what it had not received yet, [see there](redis.md#what-a-failover-can-lose) | the same, unless replication is synchronous |
 | the server's memory or disk is full    | dispatches fail, stored jobs stay                                            | the same                                    |
 
+Repeating a dispatch with a `debounce` or `keep-last` key can run its payload twice, also with a `jobId`. If the first one replaced the
+payload of a job that waited, and that job has started since, there is no job with the id of the repeat, so it counts as a new dispatch.
+Here the handler has to be idempotent by what the payload says.
+
 An event stream is for looking, not for relying on: Redis keeps about the last 10,000 events of a queue, and only
 [`subscribe`](jobs.md#events) tells you from when on you have all.
 

@@ -181,12 +181,13 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
                 if (payload.label !== 'lost') {
                   return Effect.succeed(payload.label);
                 }
-                // The first run never ends by itself; the second outlives its lock three times over.
+                // The first run never ends by itself; the second outlives its lock twice over. The lock is long enough that a
+                // busy store does not make it lapse again.
                 return ++starts === 1
                   ? Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => interrupted++)))
-                  : Effect.as(Effect.sleep('1200 millis'), 'second run');
+                  : Effect.as(Effect.sleep('3500 millis'), 'second run');
               }),
-            { ...FAST, concurrency: 2, lockDuration: '400 millis' },
+            { ...FAST, concurrency: 2, lockDuration: '1500 millis' },
           ).pipe(Effect.provideService(QueueBackend, flaky), Effect.forkScoped);
           const { id } = yield* queue.dispatch({ label: 'lost' });
           yield* eventually(

@@ -16,6 +16,12 @@ type Connections = {
   readonly blocked: Set<ReadonlyArray<string>>;
 };
 
+/** Queues that can share a connection. On a cluster those are the ones of a hash slot, which these names give them. */
+function queuesTogether(count: number): ReadonlyArray<string> {
+  const first = uniqueQueueName('waiter');
+  return Array.from({ length: count }, (_, i) => `${first}-${i}`);
+}
+
 /** The client with the connections that are reserved from it counted, and none of them given out while `isEmpty`. */
 function watched(client: Layer.Layer<Redis.Redis, unknown>, connections: Connections, isEmpty = () => false) {
   return Layer.effect(
@@ -68,7 +74,7 @@ for (const [clientName, clientOf] of Object.entries(REDIS_CLIENTS)) {
 
     test('takes four connections for any number of queues, and none once nobody waits', (connections) =>
       Effect.gen(function* () {
-        const queues = Array.from({ length: 30 }, () => uniqueQueueName('waiter'));
+        const queues = queuesTogether(30);
         const scope = yield* Scope.make();
         const waiters = yield* Scope.provide(waitersOf(queues), scope);
         const waits = yield* Effect.forEach(waiters, (waiter) => Effect.forkChild(timed(waiter.await(30_000))));
@@ -88,7 +94,7 @@ for (const [clientName, clientOf] of Object.entries(REDIS_CLIENTS)) {
 
     test('ends each wait by its own time', (connections) =>
       Effect.gen(function* () {
-        const queues = Array.from({ length: 12 }, () => uniqueQueueName('waiter'));
+        const queues = queuesTogether(12);
         const waiters = yield* waitersOf(queues);
         const times = yield* Effect.forEach(
           waiters,
@@ -121,8 +127,7 @@ for (const [clientName, clientOf] of Object.entries(REDIS_CLIENTS)) {
 
     test('a wake-up that comes when its waiter has gone is passed on to others', (connections) =>
       Effect.gen(function* () {
-        const queue = uniqueQueueName('waiter');
-        const others = Array.from({ length: 4 }, () => uniqueQueueName('waiter'));
+        const [queue, ...others] = queuesTogether(5) as [string, ...ReadonlyArray<string>];
         const [waiter, ...rest] = (yield* waitersOf([queue, ...others])) as [Waiter, ...ReadonlyArray<Waiter>];
         yield* Effect.forEach(rest, (other) => Effect.forkChild(other.await(5_000)));
         yield* awaitBlocked(connections, others);

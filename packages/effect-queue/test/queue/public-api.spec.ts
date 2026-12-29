@@ -12,6 +12,7 @@ import {
   JobTimeoutError,
   JobType,
   JobWorker,
+  JobWorkerStatus,
   LockLostError,
   MemoryBackend,
   QueueBackend,
@@ -71,6 +72,7 @@ describe('public API', () => {
       'JobTimeoutError',
       'JobType',
       'JobWorker',
+      'JobWorkerStatus',
       'LockLostError',
       'MemoryBackend',
       'QueueBackend',
@@ -109,6 +111,9 @@ describe('public API', () => {
       JobQueue.define,
       JobQueue.group,
       JobType.define,
+      JobWorker.make,
+      JobWorker.makeGroup,
+      JobWorker.sharedConcurrency,
       JobWorker.run,
       JobWorker.layer,
       JobWorker.runGroup,
@@ -142,6 +147,7 @@ describe('public API', () => {
   });
 
   it('exports the job states and event types as string enums', () => {
+    expect(Object.values(JobWorkerStatus).map(String).sort()).toEqual(['paused', 'running', 'stopped', 'stopping']);
     expect(Object.values(JobState).map(String).sort()).toEqual([
       'active',
       'cancelled',

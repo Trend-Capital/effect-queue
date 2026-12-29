@@ -19,14 +19,17 @@ export type { MetadataOf } from './job/job-definition.util.ts';
 export * as JobType from './job/job-type.definition.ts';
 export type { JobTypeDefaults } from './job/job-type.definition.ts';
 export * as JobWorker from './worker/job.worker.ts';
-export { JobStalledError, JobTimeoutError } from './worker/job.worker.ts';
+export { JobStalledError, JobTimeoutError, JobWorkerStatus } from './worker/job.worker.ts';
 export type {
+  ActiveJob,
   GroupHandler,
   GroupHandlers,
   GroupJobContext,
   JobContext,
   JobHandler,
   JobWorkerOptions,
+  JobWorkerState,
+  SharedConcurrency,
 } from './worker/job.worker.ts';
 export * as JobScheduler from './scheduler/job.scheduler.ts';
 export type { JobSchedulerOptions } from './scheduler/job.scheduler.ts';

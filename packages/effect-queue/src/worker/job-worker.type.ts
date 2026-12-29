@@ -36,8 +36,8 @@ export type JobWorkerOptions<Payload = unknown> = {
   readonly maxStalledCount?: number | undefined;
   /**
    * Times a job may be started before it is failed without running its handler. Unlike the job's `attempts`, this
-   * counts every start: also those that ended in a release (`RetryLaterError`, shutdown) or a stall. No limit by
-   * default.
+   * counts every start: also those that ended in a release (`RetryLaterError`, shutdown) or a stall, and those before
+   * a `retryJob`. No limit by default.
    */
   readonly maxAttemptsStarted?: number | undefined;
   /** Claims allowed per window, across every worker on the queue. */

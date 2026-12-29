@@ -213,18 +213,17 @@ for (const [client, clientLayer] of Object.entries(REDIS_CLIENTS)) {
     );
 
     test(
-      'keeps working through a planned failover, on a cluster without losing a job',
+      'keeps working through a planned failover without losing a job',
       Effect.gen(function* () {
         const queue = makeQueue();
         const load = yield* makeLoad(queue);
         yield* load.progress(300);
         const port = yield* primaryOfQueue(queue.name);
-        yield* load.confirm(port);
         yield* failOver(port);
         yield* promoted(keyPrefix(queue.name), port);
         yield* load.progress(300);
         const lost = yield* load.settle(`${client}, planned failover`);
-        expect(lost.filter((i) => isCluster || i < load.status.confirmed)).toEqual([]);
+        expect(lost).toEqual([]);
       }),
     );
 

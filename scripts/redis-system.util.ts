@@ -50,7 +50,8 @@ export const REDIS_SYSTEMS: Record<string, RedisSystem> = {
   'valkey-9': single('valkey/valkey:9-alpine', 'valkey'),
   dragonfly: {
     ...single('docker.dragonflydb.io/dragonflydb/dragonfly:latest', 'dragonfly'),
-    options: ['--proactor_threads=4', '--lock_on_hashtags'],
+    // It decides on its memory by what is free, and does not start with less than 256 MB per thread.
+    options: ['--proactor_threads=4', '--maxmemory=2gb', '--lock_on_hashtags'],
     hasSlots: true,
   },
   'redis-7-cluster': { image: 'redis:7-alpine', family: 'redis', topology: 'cluster' },
@@ -113,7 +114,7 @@ export async function startRedisSystem(name: string, port: number, prefix: strin
       stop,
     };
   } catch (error) {
-    const logs = await $`docker logs ${container}`.quiet().nothrow().text();
+    const logs = await $`docker logs ${container} 2>&1`.quiet().nothrow().text();
     await stop();
     throw new Error(`${name} did not start\n${logs}`, { cause: error });
   }

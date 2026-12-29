@@ -1579,7 +1579,7 @@ const Managed = RedisEndpoint.layer({ connect: BunRedis.layer({ url: 'rediss://m
 const Backend = RedisBackend.layer().pipe(Layer.provide(Cluster));
 ```
 
-They notice a new primary within a second or two after the servers have agreed on it, and connect anew. Workers, waits for
+Workers were back at work about three seconds after the servers had agreed on a new primary, at most. Workers, waits for
 results, event streams, relay subscriptions and leases go on by themselves. A command that was under way fails, since it may
 have been carried out: `dispatch` fails then, and is safe to repeat with the same `jobId`. What the server refused, with
 `READONLY` for instance, is sent again for up to ten seconds. Without `RedisEndpoint`, a client can stay connected to the
@@ -1620,17 +1620,33 @@ wait until a replica is back. This narrows the gap and does not close it. To kno
 key of its slot and then `WAIT 1 1000` on one connection of `Redis.reserve`, after the dispatch: replicas get writes in order. A
 job that must not be lost at all belongs in Postgres, or is dispatched again with the same `jobId` until its effect shows.
 
+A planned failover needs no loss. `CLUSTER FAILOVER` hands over without any. `SENTINEL FAILOVER` does not: the old primary takes
+writes for another second or two, and in our runs up to 586 jobs were lost that way, also with `min-replicas-to-write`. Send
+the primary `CLIENT PAUSE 5000 WRITE` before it, and none is lost. Workers stand still for up to four seconds then.
+
 #### Systems it was tested on
 
 `bun run test:redis-systems` runs the specs of the backend, the relay, the queue, workers, flows, schedules and workflows on each,
 with both clients, about 2,700 tests. On those with several servers, primaries are also killed, frozen and replaced under load.
 
-| System                                     | Version | Works                                      | Does not                               |
-| ------------------------------------------ | ------- | ------------------------------------------ | -------------------------------------- |
-| Redis Cluster, 3 primaries, 3 replicas     | 7.4.11  | everything, with failovers and moved slots | flows over queues without a common tag |
-| Valkey cluster, the same                   | 9.2.2   | everything, with failovers and moved slots | flows over queues without a common tag |
-| Redis with 3 sentinels, 2 replicas         | 7.4.11  | everything, with failovers                 |                                        |
-| Redis, a restricted user, without `CONFIG` | 7.4.11  | everything                                 |                                        |
+| System                                     | Version        | Works                                      | Does not                                                              |
+| ------------------------------------------ | -------------- | ------------------------------------------ | --------------------------------------------------------------------- |
+| Redis                                      | 7.4.11, 8.12.2 | everything                                 |                                                                       |
+| Redis                                      | 6.2.24         | everything but the relay                   | the relay, which needs Redis 7                                        |
+| Redis, a restricted user, without `CONFIG` | 7.4.11         | everything                                 |                                                                       |
+| Redis Cluster, 3 primaries, 3 replicas     | 7.4.11, 8.12.2 | everything, with failovers and moved slots | flows over queues without a common tag                                |
+| Redis with 3 sentinels, 2 replicas         | 7.4.11         | everything, with failovers                 |                                                                       |
+| Valkey                                     | 8.1.13, 9.2.2  | everything                                 |                                                                       |
+| Valkey cluster, the same                   | 9.2.2          | everything, with failovers and moved slots | flows over queues without a common tag                                |
+| Valkey with 3 sentinels                    | 9.2.2          | everything, with failovers                 |                                                                       |
+| Dragonfly, with `--lock_on_hashtags`       | 2.2.1          | everything, with `isCluster: true`         | flows over queues without a common tag                                |
+| KeyDB                                      | 6.3.4          |                                            | the server itself hung during the specs, and answered no `PING` after |
+
+Dragonfly refuses scripts that touch keys which they do not declare, unless it runs with `--lock_on_hashtags` as above, and
+`RedisBackend.layer({ isCluster: true, hashTag })`. With `--default_lua_flags=allow-undeclared-keys` flows need no tag, and adding
+jobs is 15 to 20 times slower. TLS was tried on one Redis 7 with both clients. **Not tried**: any managed service (ElastiCache,
+MemoryDB, Upstash, Redis Cloud and others), Redis Cluster over TLS, moving a slot at once, and failovers of Dragonfly. Those that
+offer the cluster protocol need `RedisCluster`, and their user the permissions above.
 
 ## Postgres notes
 

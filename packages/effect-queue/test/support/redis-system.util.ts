@@ -125,6 +125,8 @@ export const replicasOf = (port: number) =>
 export const failOver = (port: number) =>
   Effect.gen(function* () {
     if (!isCluster) {
+      // Or else the old primary goes on taking writes that the new one never gets, for a second or two.
+      yield* cli(port, 'CLIENT PAUSE 5000 WRITE');
       yield* cli(SENTINEL, 'SENTINEL FAILOVER main');
       return;
     }

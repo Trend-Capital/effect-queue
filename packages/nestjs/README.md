@@ -105,9 +105,10 @@ To get a job's result where it was dispatched, wait for it:
 
 ```ts
 @Post('leads/:id')
-public async process(@Param('id') id: string, @Req() request: Request): Promise<void> {
+public async process(@Param('id') id: string, @Res({ passthrough: true }) response: Response): Promise<void> {
+  // Of the response: a request is closed as soon as it has been read.
   const controller = new AbortController();
-  request.once('close', () => controller.abort());
+  response.once('close', () => controller.abort());
   await this.queue.execute(
     LeadProcess,
     { leadId: Number(id) },

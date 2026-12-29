@@ -34,7 +34,7 @@ export type NewRelayMessage = {
  *
  * - `Message`: by increasing id, each at most once.
  * - `Subscribed`: a pattern is registered from `asOf` on, and these were its retained values at that moment. It comes after
- *   every message up to `asOf`. Some later ones may have come before it, and then a value that they replaced is left out.
+ *   every message up to `asOf`. Some later ones may have come before it, and `replaced` has the last id of each topic of those.
  * - `Lost`: messages may be missing between the last one and the next. Every pattern has to be subscribed to again, also the
  *   ones that were not answered yet.
  */
@@ -45,6 +45,7 @@ export type RelayInbound =
       readonly token: number;
       readonly asOf: number;
       readonly retained: ReadonlyArray<RelayRecord>;
+      readonly replaced?: ReadonlyMap<string, number> | undefined;
     }
   | { readonly _tag: 'Lost' };
 

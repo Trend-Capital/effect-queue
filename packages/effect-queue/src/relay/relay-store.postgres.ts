@@ -218,7 +218,8 @@ function makePostgresStore(
             _tag: 'Subscribed',
             token,
             asOf,
-            retained: retained.filter((record) => (newer.get(record.topic) ?? 0) <= record.id),
+            retained,
+            replaced: newer,
           });
         }
       }
@@ -475,11 +476,17 @@ function makePostgresStore(
     acquireLease: (namespace, name, { holder, owner, ttlMs }) =>
       attempt(
         Effect.gen(function* (): Effect.fn.Return<LeaseAnswer, SqlError.SqlError> {
-          // The clock is read again once a row that another process has locked is free, so an expired lease is seen as one.
+          // Those who ask take turns, and get a token when it is theirs. Otherwise one that waited for a release could insert
+          // the token it got before the wait, lower than that of a holder who came and went in the meantime. The clock is
+          // read again once a row that another process has locked is free, so an expired lease is seen as one.
           const [granted] = yield* sql<{ readonly token: Int }>`
+            WITH turn AS MATERIALIZED (
+              SELECT pg_advisory_xact_lock(hashtextextended(${`${names.lease}|${namespace}|${name}`}, 0))
+            )
             INSERT INTO ${leaseTable} AS l (namespace, name, token, owner, holder, expires_at)
-            VALUES (${namespace}, ${name}, nextval(${names.token}::regclass), ${owner}, ${holder ?? null},
-              ${now} + ${Math.ceil(ttlMs)}::bigint)
+            SELECT ${namespace}, ${name}, nextval(${names.token}::regclass), ${owner}, ${holder ?? null},
+              ${now} + ${Math.ceil(ttlMs)}::bigint
+            FROM turn
             ON CONFLICT (namespace, name) DO UPDATE
             SET token = CASE WHEN l.owner = EXCLUDED.owner THEN l.token ELSE nextval(${names.token}::regclass) END,
               owner = EXCLUDED.owner, holder = EXCLUDED.holder, expires_at = ${now} + ${Math.ceil(ttlMs)}::bigint

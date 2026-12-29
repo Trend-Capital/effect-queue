@@ -134,8 +134,12 @@ function openConnection(store: RelayStoreShape, namespace: string, { name, resum
           }
           byToken.delete(event.token);
           subscription.token = undefined;
+          // One that has been live has the messages that replaced these values. A new one gets the values first.
+          const retained = subscription.isLive
+            ? event.retained.filter(({ id, topic }) => (event.replaced?.get(topic) ?? 0) <= id)
+            : event.retained;
           subscription.isLive = true;
-          subscription.buffer.subscribed(event.asOf, event.retained);
+          subscription.buffer.subscribed(event.asOf, retained);
           Deferred.doneUnsafe(subscription.ready, Exit.void);
           wake(subscription);
           askAgain(subscription);

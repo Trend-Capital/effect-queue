@@ -174,6 +174,33 @@ for (const [store, layer] of Object.entries(ALL_RELAY_STORES)) {
     );
 
     it.live(
+      'gives every new holder a higher token, however many ask while it changes hands',
+      () =>
+        runTest(
+          layer,
+          Effect.gen(function* () {
+            const namespace = uniqueNamespace();
+            const { acquireLease, releaseLease } = yield* RelayStore;
+            const tokens: Array<number> = [];
+            const contend = Effect.gen(function* () {
+              const owner = crypto.randomUUID();
+              const answer = yield* acquireLease(namespace, 'one', { owner, holder: undefined, ttlMs: 60_000 });
+              if (answer._tag === 'Granted') {
+                tokens.push(answer.token);
+                yield* releaseLease(namespace, 'one', owner);
+              }
+            });
+            yield* Effect.replicateEffect(Effect.repeat(contend, { until: () => tokens.length >= 300 }), 10, {
+              concurrency: 'unbounded',
+              discard: true,
+            });
+            expect(tokens).toEqual([...new Set(tokens)].toSorted((x, y) => x - y));
+          }),
+        ),
+      TIMEOUT,
+    );
+
+    it.live(
       'is granted again to the same owner, whose answer may have been lost',
       () =>
         runTest(

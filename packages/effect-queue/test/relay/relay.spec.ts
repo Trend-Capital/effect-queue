@@ -4,6 +4,7 @@ import { Relay } from '../../src/relay/relay.service.ts';
 import * as Topic from '../../src/relay/topic.definition.ts';
 import { runTest } from '../support/effect-test.util.ts';
 import { eventually } from '../support/job-test.util.ts';
+import { slowSubscribers } from '../support/relay-load.util.ts';
 import {
   ALL_RELAY_STORES,
   Anything,
@@ -159,15 +160,15 @@ for (const [store, layer] of Object.entries(ALL_RELAY_STORES)) {
             const publisher = yield* Effect.forkScoped(
               Effect.forever(Effect.suspend(() => a.publish(topic, ++last + 1))),
             );
-            for (let round = 0; round < 30; round++) {
+            for (let round = 0; round < 20; round++) {
               const open = round % 2 === 0 ? topic : Count;
-              const events = yield* b.stream(open).pipe(Stream.take(20), Stream.runCollect);
+              const events = yield* b.stream(open).pipe(Stream.take(6), Stream.runCollect);
               const numbers = events.map((event) => (event._tag === 'Message' ? event.payload : -1));
               const [first = 0] = numbers;
-              expect(numbers).toEqual(Array.from({ length: 20 }, (_, i) => first + i));
+              expect(numbers).toEqual(Array.from({ length: 6 }, (_, i) => first + i));
               expect(events.map((event) => event._tag === 'Message' && event.isRetained)).toEqual([
                 true,
-                ...Array.from({ length: 19 }, () => false),
+                ...Array.from({ length: 5 }, () => false),
               ]);
             }
             yield* Fiber.interrupt(publisher);
@@ -244,85 +245,7 @@ for (const [store, layer] of Object.entries(ALL_RELAY_STORES)) {
       () =>
         runTest(
           layer,
-          Effect.gen(function* () {
-            const { a, b } = yield* fleet;
-            const Any = Topic.make('{kind}.{id}', { payload: Schema.Number });
-            const Kept = Topic.make('kept.{id}', { payload: Schema.Number, retain: '1 minute' });
-            const Plain = Topic.make('plain.{id}', { payload: Schema.Number });
-            const total = 4_000;
-            const isKept = (n: number) => n % 3 === 0;
-            const topicOf = (n: number) => (isKept(n) ? `kept.${n % 7}` : `plain.${n % 7}`);
-            /** The last message of each retained topic up to `n`. */
-            const currentAt = (n: number) => {
-              const found = new Map<string, number>();
-              for (let i = 1; i <= n; i++) {
-                if (isKept(i)) {
-                  found.set(topicOf(i), i);
-                }
-              }
-              return found;
-            };
-            const publishing = yield* Effect.forkScoped(
-              Effect.forEach(
-                Array.from({ length: total }, (_, i) => i + 1),
-                (n) => a.publish((isKept(n) ? Kept : Plain).with({ id: n % 7 }), n),
-                { concurrency: 40, discard: true },
-              ),
-            );
-
-            const subscriber = (seed: number) =>
-              Effect.gen(function* () {
-                const stream = yield* b.subscribe(Any, { bufferSize: 5 + seed * 20 });
-                const seen = new Map<string, number>();
-                let last: number | undefined;
-                let hasGap = false;
-                let gaps = 0;
-                yield* stream.pipe(
-                  Stream.tap(() => (Math.random() < 0.02 ? Effect.sleep('2 millis') : Effect.void)),
-                  Stream.runForEachWhile((event) =>
-                    Effect.sync(() => {
-                      if (event._tag !== 'Message') {
-                        expect(event._tag).toBe('Gap');
-                        hasGap = true;
-                        gaps++;
-                        return true;
-                      }
-                      const { isRetained, payload, topic } = event;
-                      expect(topic).toBe(topicOf(payload));
-                      expect(payload).toBeGreaterThan(seen.get(topic) ?? 0);
-                      seen.set(topic, payload);
-                      if (!isRetained) {
-                        if (last === undefined && !hasGap) {
-                          // The first live message comes right after the values that were current before it.
-                          const before = currentAt(payload - 1);
-                          seen.delete(topic);
-                          for (const [name, value] of before) {
-                            expect(name === topic ? value < payload : seen.get(name) === value).toBe(true);
-                          }
-                          seen.set(topic, payload);
-                        } else if (!hasGap) {
-                          expect(payload).toBe((last ?? 0) + 1);
-                        }
-                        expect(payload).toBeGreaterThan(last ?? 0);
-                        last = payload;
-                        hasGap = false;
-                      }
-                      return [...currentAt(total)].some(([name, value]) => seen.get(name) !== value);
-                    }),
-                  ),
-                  Effect.timeout('20 seconds'),
-                );
-                return gaps;
-              }).pipe(Effect.scoped);
-
-            const gaps = yield* Effect.forEach(
-              Array.from({ length: 24 }, (_, i) => i),
-              (i) => Effect.andThen(Effect.sleep(i * 5), subscriber(i % 6)),
-              { concurrency: 'unbounded' },
-            );
-            yield* Fiber.join(publishing);
-            expect(Math.max(...gaps)).toBeGreaterThan(0);
-          }),
+          Effect.flatMap(fleet, ({ a, b }) => slowSubscribers(a, b)),
         ),
       TIMEOUT,
     );

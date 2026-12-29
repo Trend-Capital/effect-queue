@@ -1576,6 +1576,9 @@ return readJob(ARGV[2])
 `,
 }).withReturnType<ReadonlyArray<string | number>>();
 
+/** The most delayed jobs, besides those of the page, that are read to put those with the same due time in order. */
+const MAX_SORTED = 2_000;
+
 /** ARGV: prefix, state, offset, limit, '1' for the reverse of its usual order. Returns what `readJob` returns, per job. */
 export const getJobs = Redis.script(
   (prefix: string, state: string, offset: number, limit: number, isReversed: boolean) => [
@@ -1648,15 +1651,21 @@ elseif state == 'waiting-children' then
   ids = redis.call('ZRANGE', key('waiting-children'), start, stop)
 elseif state == 'delayed' then
   -- The zset orders equal due times by id. So the page is taken from every job due at the page's own due times,
-  -- sorted the way the other backends sort them.
+  -- sorted the way the other backends sort them. If those are very many, reading them all would hold up the server.
   local page = redis.call('ZRANGE', key('delayed'), start, stop, 'WITHSCORES')
   ids = {}
   if #page > 0 then
     local low = textOf(page[2])
     local high = textOf(page[#page])
-    local before = redis.call('ZCOUNT', key('delayed'), '-inf', '(' .. low)
-    local group = redis.call('ZRANGEBYSCORE', key('delayed'), low, high, 'WITHSCORES')
-    ids = slice(group, start - before + 1, stop - before + 1)
+    if redis.call('ZCOUNT', key('delayed'), low, high) > ${MAX_SORTED} + #page / 2 then
+      for i = 1, #page, 2 do
+        ids[#ids + 1] = page[i]
+      end
+    else
+      local before = redis.call('ZCOUNT', key('delayed'), '-inf', '(' .. low)
+      local group = redis.call('ZRANGEBYSCORE', key('delayed'), low, high, 'WITHSCORES')
+      ids = slice(group, start - before + 1, stop - before + 1)
+    end
   end
 elseif state == 'completed' or state == 'failed' or state == 'cancelled' then
   ids = redis.call('ZREVRANGE', key(state), start, stop)

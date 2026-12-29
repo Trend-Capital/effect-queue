@@ -351,7 +351,7 @@ type CoreOperations = {
    * Jobs in one state. Order: waiting, and waiting for children, in claim order; delayed by due time; active by claim
    * time, oldest first; completed, failed and cancelled newest first. Delayed jobs due at the same millisecond, and
    * active jobs claimed in the same millisecond, are in the order they would be claimed from waiting: by priority, then
-   * insertion. `order` chooses the direction: `asc` has the next to run, or the first to have been claimed or finished,
+   * insertion. A store may give up that order among many thousands due at the same millisecond. `order` chooses the direction: `asc` has the next to run, or the first to have been claimed or finished,
    * first, and `desc` the last.
    */
   readonly getJobs: (

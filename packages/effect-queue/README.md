@@ -730,7 +730,8 @@ yield* EmailQueue.events().pipe(Stream.runForEach(Effect.log)); // added, active
   returns such jobs in `unreadable`, each with its stored `record` (`data` is the raw payload) and the `error`. They
   count for `offset` and `limit`. `getJob` fails with that `SchemaError`.
 - `getJobs` order: waiting (and waiting-children) in the order jobs will be claimed, delayed by due time, active by
-  claim time (oldest first), completed, failed and cancelled newest first. Every backend returns the same order. With
+  claim time (oldest first), completed, failed and cancelled newest first. Every backend returns the same order, except
+  that Redis lists delayed jobs by id once thousands of them are due at the same millisecond. With
   `order: 'asc'` the first to run, to be claimed or to finish is at the top, and `'desc'` is the reverse.
 - `failedReason` is the reason of the job's latest failed or released attempt. It stays on a job that later completes,
   so a completed job with `attemptsMade` above 1 still shows what its retries were for. It is the error's name and

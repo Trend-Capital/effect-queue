@@ -225,6 +225,38 @@ yield* JobWorker.make(EmailQueue, sendEmail, { concurrency });
 yield* JobWorker.make(ReportQueue, makeReport, { concurrency });
 ```
 
+### Take jobs by hand
+
+A loop of your own, instead of a handler: for one job per run of a cron task, jobs that are worked on in groups, or an
+order of your own over several queues. `JobWorker.take` gives one job as a lease, held until it is settled or the scope
+closes, with its lock renewed meanwhile:
+
+```ts
+const step = Effect.scoped(
+  Effect.gen(function* () {
+    const lease = yield* JobWorker.take(EmailQueue, { waitFor: '10 seconds' }); // without `waitFor` it does not wait
+    if (Option.isNone(lease)) return;
+    const { payload, complete, awaitRevoked } = lease.value;
+    const send = Effect.flatMap(mailer.send(payload), (messageId) => complete({ messageId }));
+    // Or: fail(error), which does as a worker whose handler fails: retry with backoff while there are attempts left
+    // Or: release({ delay: '1 minute', reason: 'provider is down' }), which does not count the attempt
+    yield* Effect.raceFirst(send, awaitRevoked);
+  }),
+);
+yield* step.pipe(Effect.tapError(Effect.logError), Effect.retry(Schedule.spaced('1 second')), Effect.forever);
+```
+
+- `complete`, `fail` and `release` return the state that the job is in then: `cancelled`, for example, if it was to be cancelled.
+- A scope that closes with the job unsettled puts it back. If it closes with a failure, as when `mailer.send` fails
+  above, that is as good as `fail`.
+- `awaitRevoked` returns when there is no more point in working on the job: `'cancelled'`, or `'lock-lost'` when the store
+  could not be reached for too long. After a lost lock the three fail with `LockLostError` and do not touch the job.
+- A taker respects pauses, limits and the options `name`, `limiter`, `maxAttemptsStarted`, `backoff`, `removeOnComplete`,
+  `removeOnFail` and those of locks and stalls [as a worker does](#worker-options). It recovers stalled jobs too, so a
+  queue needs no worker besides. There is no span around the work, since it is yours.
+- While it waits it holds a connection to the store, like an idle worker.
+- `JobWorker.takeGroup(group)` takes a job of any type of a group: `lease.name` tells which, and narrows the rest.
+
 ### Worker options
 
 | Option                             | Default  |                                                                                                             |

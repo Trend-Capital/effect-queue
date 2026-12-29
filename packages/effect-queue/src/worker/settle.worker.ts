@@ -223,8 +223,7 @@ export function makeSettlement<
       }
       job.isSettling = true;
       const attempt = Effect.suspend(settlement);
-      // Built only when it is needed: the first try is all that nearly every job takes.
-      const attempts = Effect.catchTag(attempt, 'QueueBackendError', () => {
+      const tryAgain = () => {
         job.isAnswerMissing = true;
         return attempt.pipe(
           // An earlier try may have settled the job, which ended the lock, with only its answer lost.
@@ -241,7 +240,8 @@ export function makeSettlement<
           }),
           Effect.delay('100 millis'),
         );
-      });
+      };
+      const attempts = job.isAnswerMissing ? tryAgain() : Effect.catchTag(attempt, 'QueueBackendError', tryAgain);
       return Effect.flatMap(callStore(job, attempts, onSent), (answer): Settled => {
         if (Option.isSome(answer)) {
           metricsOf(job.name).settledAs(FINISHED_OUTCOMES[answer.value] ?? outcome);

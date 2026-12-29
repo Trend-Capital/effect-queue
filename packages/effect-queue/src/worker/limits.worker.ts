@@ -10,11 +10,11 @@ const RECHECK_MS = 100;
  * before it listens, which is also how late it can notice a change. It stops listening a moment before the time, because a
  * store may end a wait late: Redis looks for timeouts ten times a second.
  */
-export function awaitRateLimit(
-  listen: (timeoutMs: number) => Effect.Effect<void>,
+export function awaitRateLimit<E>(
+  listen: (timeoutMs: number) => Effect.Effect<void, E>,
   retryInMs: number,
   blockTimeoutMs: number,
-): Effect.Effect<void> {
+): Effect.Effect<void, E> {
   return retryInMs <= 3 * RECHECK_MS
     ? Effect.sleep(retryInMs)
     : Effect.andThen(Effect.sleep(RECHECK_MS), listen(Math.min(blockTimeoutMs, retryInMs - 2 * RECHECK_MS)));

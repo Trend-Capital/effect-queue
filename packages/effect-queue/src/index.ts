@@ -26,11 +26,15 @@ export type {
   GroupHandler,
   GroupHandlers,
   GroupJobContext,
+  GroupJobLease,
   JobContext,
   JobHandler,
+  JobLease,
   JobWorkerOptions,
   JobWorkerState,
+  LeaseRevocation,
   SharedConcurrency,
+  TakeOptions,
 } from './worker/job.worker.ts';
 export * as JobScheduler from './scheduler/job.scheduler.ts';
 export type { JobSchedulerOptions } from './scheduler/job.scheduler.ts';

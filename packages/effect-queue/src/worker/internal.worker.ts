@@ -36,7 +36,7 @@ export type InFlight = {
   /** The job type's name, once the payload is read. Undefined for a queue that is not a group. */
   name: string | undefined;
   /** What to interrupt when the job is taken away from this run. */
-  fiber: Fiber.Fiber<unknown> | undefined;
+  fiber: Pick<Fiber.Fiber<unknown>, 'interruptUnsafe'> | undefined;
 };
 
 /** The job whose handler a fiber runs for, also if the handler forked it. */
@@ -142,14 +142,22 @@ export function makeWorkerInternals(
     );
   }
 
-  /** Gives up the calls that have been without an answer for too long since `since`. */
-  function giveUpOverdueCalls(since: number): void {
-    const now = monotonicMillis();
-    for (const call of [...storeCalls.values()]) {
-      if (now - Math.max(call.startedAt, since) >= STORE_GRACE_MS) {
-        call.giveUp();
-      }
-    }
+  /**
+   * Runs `effect`, which waits for the store, and meanwhile gives up every call that has been without an answer for too
+   * long since `since`.
+   */
+  function withinGrace<A, E, R>(effect: Effect.Effect<A, E, R>, since = monotonicMillis()): Effect.Effect<A, E, R> {
+    return Effect.suspend(() => {
+      const giveUpOverdue = Effect.sync(() => {
+        const now = monotonicMillis();
+        for (const call of [...storeCalls.values()]) {
+          if (now - Math.max(call.startedAt, since) >= STORE_GRACE_MS) {
+            call.giveUp();
+          }
+        }
+      });
+      return Effect.raceFirst(effect, giveUpOverdue.pipe(Effect.delay('100 millis'), Effect.forever));
+    });
   }
 
   /** Another worker may own the job by now: interrupts its handler, or stops waiting for its settlement. */
@@ -191,7 +199,7 @@ export function makeWorkerInternals(
     /** Waits for a job, so that an idle worker need not look after any. */
     awaitJob: until(() => inFlight.size > 0),
     callStore,
-    giveUpOverdueCalls,
+    withinGrace,
     loseLock,
     metricsOf,
   };

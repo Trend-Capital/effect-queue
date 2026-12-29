@@ -94,11 +94,12 @@ example to copy:
 `backend/<store>/internal.<store>.ts`, and for Redis in the `PRELUDE` of `redis.lua.ts`. The
 `*.backend.ts` files have the core operations and spread the slices in.
 
-The worker is split by what it does. `worker/job.worker.ts` puts the parts together and shuts them down,
-`claim.worker.ts` claims and starts jobs, and is paused and resumed; `slot.worker.ts` counts those that run, for one worker
-or several; `process.worker.ts` reads one job and runs its handler, which `group.worker.ts` picks by the job's type;
-`settle.worker.ts` tells the store its outcome, `lock.worker.ts` keeps the locks, and `stalled.worker.ts` recovers other
-workers' jobs. What they share is in `internal.worker.ts`; options are in `job-worker.type.ts` and `worker-options.util.ts`.
+The worker is split by what it does. `worker/job.worker.ts` puts the parts together and shuts them down, and
+`lease.worker.ts` puts them together for a single job. `claim.worker.ts` claims and starts jobs, and is paused and resumed;
+`slot.worker.ts` counts those that run, for one worker or several; `process.worker.ts` reads one job and runs its handler,
+which `group.worker.ts` picks by the job's type; `settle.worker.ts` tells the store its outcome, `lock.worker.ts` keeps the
+locks, and `stalled.worker.ts` recovers other workers' jobs. What they share is in `internal.worker.ts`; options are in
+`job-worker.type.ts` and `worker-options.util.ts`.
 
 ### State transitions
 
@@ -280,6 +281,13 @@ do cannot wait for each other.
 - **Workers share a concurrency by sharing the count of free slots**, not by one loop over several queues. Each still has
   its own claims, its own wait for work and its own lock renewal, so one queue's trouble does not hold up another's. They
   stand in line for a free slot, and one that got it goes to the back.
+- **A lease is a worker without a handler.** `take` reads, holds and settles its job with the same parts as a worker, so
+  that a job fares the same with either: renewal, lapse watch, cancel check, retry rules, what happens to a payload that
+  does not decode. What looks after a lease ends as soon as the job is settled, so a loop may take any number of jobs in
+  one scope. If the store fails to settle a job, the lease goes on: the caller can try again, and learns if the first try
+  had worked after all. A taker that is interrupted while its claim is under way waits for the answer, 5 seconds at most,
+  and whenever it comes the job is put back. BullMQ's `getNextJob` leaves the stalled check, the renewal and the token to
+  its caller; without them a job that takes longer than its lock runs twice.
 - **A worker's `removeOnComplete` is only a default.** The dispatch and the definition know the job better. Stored
   options do not tell a retention that was chosen from the library's own default, and to store the difference would cost every
   job bytes; so a job that asks for exactly the default counts as not asking.

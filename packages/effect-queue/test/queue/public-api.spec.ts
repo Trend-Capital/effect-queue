@@ -116,6 +116,8 @@ describe('public API', () => {
       JobWorker.make,
       JobWorker.makeGroup,
       JobWorker.sharedConcurrency,
+      JobWorker.take,
+      JobWorker.takeGroup,
       JobWorker.run,
       JobWorker.layer,
       JobWorker.runGroup,

@@ -1,7 +1,7 @@
 import { Effect, Exit, Scope } from 'effect';
 import { QueueBackendError } from '../backend/queue-backend.service.ts';
 import type { QueueBackendShape, Waiter } from '../backend/queue-backend.service.ts';
-import { BACKEND_RETRY_DELAY, STORE_GRACE_MS } from './internal.worker.ts';
+import { abandonable, BACKEND_RETRY_DELAY, STORE_GRACE_MS } from './internal.worker.ts';
 
 /** Waits for work with a waiter of the store, and fails if the store does not end the wait in time. */
 export function awaitWork(waiter: Waiter, timeoutMs: number): Effect.Effect<void, QueueBackendError> {
@@ -9,6 +9,14 @@ export function awaitWork(waiter: Waiter, timeoutMs: number): Effect.Effect<void
     duration: timeoutMs + STORE_GRACE_MS,
     orElse: () => Effect.fail(new QueueBackendError({ message: 'The store did not end a wait in time' })),
   });
+}
+
+/**
+ * Lets another worker know of what the store may have told only this one, for a worker that will not claim. Without it,
+ * the other finds out for itself by the end of its `blockTimeout`; so this does not wait long, nor fail.
+ */
+export function passWakeOn(backend: QueueBackendShape, queue: string): Effect.Effect<void> {
+  return abandonable(backend.wake(queue)).pipe(Effect.timeoutOption('1 second'), Effect.ignore);
 }
 
 export type ResilientWaiter = {

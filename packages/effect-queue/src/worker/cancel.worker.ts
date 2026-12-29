@@ -2,16 +2,18 @@ import { Effect } from 'effect';
 import type { Fiber } from 'effect';
 import type { CancelResult } from '../backend/contract/cancel.type.ts';
 import type { QueueBackendError, QueueBackendShape } from '../backend/queue-backend.service.ts';
+import { abandonable, logBackendError, STORE_GRACE_MS } from './internal.worker.ts';
+import type { WorkerInternals } from './internal.worker.ts';
 
 /** How often a busy worker asks which of its jobs are to be cancelled. An idle one does not ask. */
-export const CANCEL_CHECK_INTERVAL = '1 second';
+const CANCEL_CHECK_INTERVAL = '1 second';
 
 /** A job that the worker runs. */
 type RunningJob = {
   readonly id: string;
   /** Its handler is done. */
   readonly isSettling: boolean;
-  readonly fiber: Fiber.Fiber<unknown> | undefined;
+  readonly fiber: Pick<Fiber.Fiber<unknown>, 'interruptUnsafe'> | undefined;
 };
 
 /**
@@ -44,6 +46,17 @@ export function interruptCancelled(
       );
     });
   });
+}
+
+/** Does so again and again, for as long as the worker has jobs. */
+export function watchCancelRequests({ awaitJob, backend, inFlight, queue }: WorkerInternals): Effect.Effect<never> {
+  return abandonable(interruptCancelled(backend, queue, inFlight)).pipe(
+    Effect.timeoutOption(STORE_GRACE_MS),
+    logBackendError('read the cancel requests'),
+    Effect.delay(CANCEL_CHECK_INTERVAL),
+    (check) => Effect.andThen(awaitJob, check),
+    Effect.forever,
+  );
 }
 
 /** Interrupts the job right away if `cancellation` finds that it runs, and that is here. */

@@ -3,11 +3,11 @@ import type { Schema } from 'effect';
 import { QueueBackend } from '../backend/queue-backend.service.ts';
 import type { Any as AnyJobType } from '../job/job-type.definition.ts';
 import type { JobQueue, JobQueueGroup } from '../queue/job-queue.definition.ts';
-import { CANCEL_CHECK_INTERVAL, cancelRunning, interruptCancelled } from './cancel.worker.ts';
+import { cancelRunning, watchCancelRequests } from './cancel.worker.ts';
 import { makeClaimer } from './claim.worker.ts';
 import type { Claimer } from './claim.worker.ts';
 import { dispatchByName, namingOf } from './group.worker.ts';
-import { abandonable, CurrentRun, logBackendError, makeWorkerInternals, STORE_GRACE_MS } from './internal.worker.ts';
+import { abandonable, CurrentRun, makeWorkerInternals } from './internal.worker.ts';
 import type { InFlight, WorkerInternals } from './internal.worker.ts';
 import { JobWorkerStatus } from './job-worker.type.ts';
 import type {
@@ -41,6 +41,8 @@ export type {
   JobWorkerState,
   SharedConcurrency,
 } from './job-worker.type.ts';
+export { take, takeGroup } from './lease.worker.ts';
+export type { GroupJobLease, JobLease, LeaseRevocation, TakeOptions } from './lease.worker.ts';
 export { JobTimeoutError } from './process.worker.ts';
 export { JobStalledError } from './stalled.worker.ts';
 
@@ -212,14 +214,7 @@ function start<P extends Schema.Constraint, Res extends Schema.Constraint, Err e
         Effect.repeat(Schedule.spaced(config.stalledInterval)),
         Effect.forkScoped,
       );
-      yield* abandonable(interruptCancelled(backend, queue.name, inFlight)).pipe(
-        Effect.timeoutOption(STORE_GRACE_MS),
-        logBackendError('read the cancel requests'),
-        Effect.delay(CANCEL_CHECK_INTERVAL),
-        (check) => Effect.andThen(internals.awaitJob, check),
-        Effect.forever,
-        Effect.forkScoped,
-      );
+      yield* Effect.forkScoped(watchCancelRequests(internals));
 
       const slots = slotsFor(options.concurrency);
       const settlement = makeSettlement(internals, queue, options.backoff, naming, slots.leaveUnconfirmed);
@@ -355,8 +350,7 @@ function shutDown(internals: WorkerInternals, claimer: Claimer, hasEnded: () => 
         yield* Effect.logWarning(`Interrupting ${running.length} job(s) still running after the shutdown timeout`);
       }
       claimer.interruptJobs(running);
-      const giveUpOverdue = Effect.sync(() => internals.giveUpOverdueCalls(startedAt));
-      yield* Effect.raceFirst(awaitEnd, giveUpOverdue.pipe(Effect.repeat(Schedule.spaced('100 millis'))));
+      yield* internals.withinGrace(awaitEnd, startedAt);
     }).pipe(Effect.andThen(claimer.passOnWake), Effect.asVoid);
   });
 }

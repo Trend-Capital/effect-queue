@@ -440,6 +440,34 @@ describe('JobWorker.make', () => {
   );
 
   test(
+    'puts back the jobs of a claim that is only answered once the shutdown is out of patience',
+    Effect.gen(function* () {
+      const queue = makeQueue();
+      const gate = yield* makeGate;
+      const isAsked = yield* Deferred.make<void>();
+      const mayAnswer = yield* Deferred.make<void>();
+      const backend = yield* wrapBackend(({ claim }) => ({
+        claim: (name, options) =>
+          Effect.andThen(Deferred.succeed(isAsked, undefined), Deferred.await(mayAnswer)).pipe(
+            Effect.andThen(claim(name, options)),
+          ),
+      }));
+      yield* queue.dispatch('a');
+      const scope = yield* Scope.make();
+      yield* JobWorker.make(queue, gate.handler, { ...PATIENT, shutdownTimeout: '10 millis' }).pipe(
+        Effect.provideService(QueueBackend, backend),
+        Scope.provide(scope),
+      );
+      yield* Deferred.await(isAsked);
+      const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
+      yield* Effect.sleep('50 millis');
+      yield* Deferred.succeed(mayAnswer, undefined);
+      yield* Effect.timeout(Fiber.join(closing), '2 seconds');
+      expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, waiting: 1 });
+    }),
+  );
+
+  test(
     'rejects a concurrency that is no whole number above zero',
     Effect.gen(function* () {
       const queue = makeQueue();

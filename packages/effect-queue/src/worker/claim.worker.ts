@@ -1,11 +1,67 @@
 import { Cause, Duration, Effect, Exit, Fiber, Option } from 'effect';
-import type { ClaimResult } from '../backend/queue-backend.service.ts';
+import type { ClaimResult, QueueBackendError } from '../backend/queue-backend.service.ts';
 import type { JobRecord } from '../job/job.type.ts';
-import { abandonable, BACKEND_RETRY_DELAY, toInFlight } from './internal.worker.ts';
+import { BACKEND_RETRY_DELAY, toInFlight } from './internal.worker.ts';
 import type { InFlight, WorkerInternals } from './internal.worker.ts';
 import { awaitRateLimit } from './limits.worker.ts';
 import type { SlotPool } from './slot.worker.ts';
-import { makeResilientWaiter } from './waiter.worker.ts';
+import { makeResilientWaiter, passWakeOn } from './waiter.worker.ts';
+
+/** What the store answered to a claim, or undefined if that failed, and the jobs of it that are held. */
+export type ClaimAnswer = {
+  readonly result: ClaimResult | undefined;
+  readonly jobs: ReadonlyArray<JobRecord>;
+  /** As in `InFlight`. */
+  readonly lapsesAt: number;
+};
+
+export const FAILED_CLAIM: ClaimAnswer = { result: undefined, jobs: [], lapsesAt: 0 };
+
+/**
+ * Claims up to `count` jobs. Only for uninterruptible regions: a claim that was sent has to be answered for. Returns None
+ * if the wait for the answer was given up.
+ */
+export function sendClaim(
+  { backend, callStore, config, monotonicMillis, queue }: WorkerInternals,
+  token: string,
+  count: number,
+): Effect.Effect<Option.Option<ClaimAnswer>, QueueBackendError> {
+  return Effect.suspend(() => {
+    const sentAt = monotonicMillis();
+    const claim = backend.claim(queue, { token, lockMs: config.lockMs, limiter: config.limiter, count });
+    return Effect.flatMap(callStore(token, claim), (answer) => {
+      if (Option.isNone(answer)) {
+        return Effect.succeedNone;
+      }
+      const result = answer.value;
+      const jobs = result._tag === 'Claimed' ? result.jobs : [];
+      const answeredAt = monotonicMillis();
+      const prompt: ClaimAnswer = { result, jobs, lapsesAt: sentAt + config.lockMs };
+      if (jobs.length === 0 || answeredAt - sentAt < config.lockMs / 3) {
+        return Effect.succeedSome(prompt);
+      }
+      // After a slow claim the locks may lapse very soon, or seem past when the claim only reached the store late. So
+      // they are renewed before the jobs start.
+      const locks = jobs.map(({ id }) => ({ id, token }));
+      return callStore(token, backend.extendLocks(queue, locks, config.lockMs)).pipe(
+        Effect.map(
+          Option.match({
+            onNone: () => prompt,
+            onSome: (lostIds): ClaimAnswer => ({
+              result,
+              jobs: jobs.filter(({ id }) => !lostIds.includes(id)),
+              lapsesAt: answeredAt + config.lockMs,
+            }),
+          }),
+        ),
+        Effect.catchTag('QueueBackendError', (error) =>
+          Effect.as(Effect.logError('Failed to renew locks', error), prompt),
+        ),
+        Effect.asSome,
+      );
+    });
+  });
+}
 
 /** The claim loop did not claim. */
 const NOT_NOW = 'not-now';
@@ -22,7 +78,7 @@ export function makeClaimer(
   isStartingPaused: boolean,
   forkJob: (job: InFlight) => Fiber.Fiber<unknown>,
 ) {
-  const { backend, callStore, config, inFlight, loseLock, monotonicMillis, notify, queue, until, workerId } = internals;
+  const { backend, config, inFlight, loseLock, notify, queue, until, workerId } = internals;
   /** Jobs that this worker has claimed again, after their lock lapsed, before their first run ended. */
   const displaced = new Set<InFlight>();
   let isPaused = isStartingPaused;
@@ -106,13 +162,9 @@ export function makeClaimer(
       isClaiming = true;
       isCountedOn = false;
       const token = `${workerId}:${number}`;
-      const sentAt = monotonicMillis();
-      const answer = yield* callStore(
-        token,
-        backend.claim(queue, { token, lockMs: config.lockMs, limiter: config.limiter, count }),
-      ).pipe(
+      const answer = yield* sendClaim(internals, token, count).pipe(
         Effect.catchTag('QueueBackendError', (error) =>
-          Effect.as(Effect.logError('Failed to claim a job', error), Option.some(undefined)),
+          Effect.as(Effect.logError('Failed to claim a job', error), Option.some(FAILED_CLAIM)),
         ),
       );
       if (Option.isNone(answer)) {
@@ -120,17 +172,7 @@ export function makeClaimer(
           'Shutting down without an answer from the store on a claim; the stalled sweep will recover what it claimed',
         );
       }
-      const result: ClaimResult | undefined = Option.getOrUndefined(answer);
-      let jobs: ReadonlyArray<JobRecord> = result?._tag === 'Claimed' ? result.jobs : [];
-      let lapsesAt = sentAt + config.lockMs;
-      const answeredAt = monotonicMillis();
-      if (jobs.length > 0 && answeredAt - sentAt >= config.lockMs / 3) {
-        const renewed = yield* renewLate(jobs, token);
-        if (renewed !== undefined) {
-          jobs = renewed;
-          lapsesAt = answeredAt + config.lockMs;
-        }
-      }
+      const { jobs, lapsesAt, result } = Option.getOrElse(answer, () => FAILED_CLAIM);
       for (const record of jobs) {
         const earlier = inFlight.get(record.id);
         // One that is being settled ends by itself: the store may have settled it, and been given its id again since.
@@ -154,41 +196,13 @@ export function makeClaimer(
     }),
   );
 
-  /**
-   * After a slow claim the locks may lapse very soon, or seem past when the claim only reached the store late. So
-   * they are renewed before the jobs start. Returns the jobs that are still held, or undefined if it failed.
-   */
-  const renewLate = (records: ReadonlyArray<JobRecord>, token: string) =>
-    callStore(
-      token,
-      backend.extendLocks(
-        queue,
-        records.map(({ id }) => ({ id, token })),
-        config.lockMs,
-      ),
-    ).pipe(
-      Effect.map((answer) =>
-        Option.match(answer, {
-          onNone: () => undefined,
-          onSome: (lostIds) => records.filter(({ id }) => !lostIds.includes(id)),
-        }),
-      ),
-      Effect.catchTag('QueueBackendError', (error) =>
-        Effect.as(Effect.logError('Failed to renew locks', error), undefined),
-      ),
-    );
-
   /** Lets another worker know of what the store told only this one, if it did. */
   const passOnWake = Effect.suspend(() => {
     if (!isCountedOn) {
       return Effect.void;
     }
     isCountedOn = false;
-    return abandonable(backend.wake(queue)).pipe(
-      Effect.timeoutOption('1 second'),
-      // Without it, the other worker finds out for itself, by the end of its `blockTimeout`.
-      Effect.ignore,
-    );
+    return passWakeOn(backend, queue);
   });
 
   return Effect.map(makeResilientWaiter(backend, queue), (waiter) => {

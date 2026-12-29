@@ -1,18 +1,9 @@
 import { Effect } from 'effect';
-import type { Fiber } from 'effect';
 import type { CancelResult } from '../backend/contract/cancel.type.ts';
 import type { QueueBackendError, QueueBackendShape } from '../backend/queue-backend.service.ts';
 import { noted, noting } from '../outage.util.ts';
-import { abandonable, STORE_GRACE_MS } from './internal.worker.ts';
-import type { WorkerInternals } from './internal.worker.ts';
-
-/** A job that the worker runs. */
-type RunningJob = {
-  readonly id: string;
-  /** Its handler is done. */
-  readonly isSettling: boolean;
-  readonly fiber: Pick<Fiber.Fiber<unknown>, 'interruptUnsafe'> | undefined;
-};
+import { abandonable, interruptJob, STORE_GRACE_MS } from './internal.worker.ts';
+import type { InFlight, WorkerInternals } from './internal.worker.ts';
 
 /**
  * Interrupts the handlers of the jobs that were asked to be cancelled. The worker then settles them like any job that
@@ -22,7 +13,7 @@ type RunningJob = {
 export function interruptCancelled(
   backend: QueueBackendShape,
   queue: string,
-  running: ReadonlyMap<string, RunningJob>,
+  running: ReadonlyMap<string, InFlight>,
 ): Effect.Effect<void, QueueBackendError> {
   return Effect.suspend(() => {
     // Taken before the store is asked: a job that starts under one of these ids later is another run.
@@ -32,13 +23,16 @@ export function interruptCancelled(
     }
     return Effect.flatMap(backend.getCancelRequests(queue), (ids) => {
       const requested = new Set(ids);
-      const jobs = asked.filter((job) => requested.has(job.id) && running.get(job.id) === job && !job.isSettling);
+      const jobs = asked.filter((job) => requested.has(job.id) && running.get(job.id) === job);
+      for (const job of jobs) {
+        job.isCancelled = true;
+      }
       return Effect.forEach(
-        jobs,
+        jobs.filter((job) => !job.isSettling),
         (job) =>
           Effect.logInfo('The job is to be cancelled; interrupting it').pipe(
             Effect.annotateLogs({ jobId: job.id }),
-            Effect.andThen(Effect.sync(() => job.fiber?.interruptUnsafe())),
+            Effect.andThen(Effect.sync(() => interruptJob(job))),
           ),
         { discard: true },
       );
@@ -65,7 +59,7 @@ export function watchCancelRequests({
 
 /** Interrupts the job right away if `cancellation` finds that it runs, and that is here. */
 export function cancelRunning(
-  running: ReadonlyMap<string, RunningJob>,
+  running: ReadonlyMap<string, InFlight>,
   id: string,
   cancellation: Effect.Effect<CancelResult, QueueBackendError>,
 ): Effect.Effect<CancelResult, QueueBackendError> {
@@ -74,8 +68,11 @@ export function cancelRunning(
     const job = running.get(id);
     return Effect.tap(cancellation, (result) =>
       Effect.sync(() => {
-        if (result === 'requested' && job !== undefined && running.get(id) === job && !job.isSettling) {
-          job.fiber?.interruptUnsafe();
+        if (result === 'requested' && job !== undefined && running.get(id) === job) {
+          job.isCancelled = true;
+          if (!job.isSettling) {
+            interruptJob(job);
+          }
         }
       }),
     );

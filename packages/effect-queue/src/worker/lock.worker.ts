@@ -7,7 +7,7 @@ import type { WorkerInternals } from './internal.worker.ts';
 /** Keeps the locks of the jobs in flight, and interrupts the handlers of those that lost theirs, until the scope closes. */
 export function holdLocks(internals: WorkerInternals): Effect.Effect<void, never, Scope.Scope> {
   return Effect.gen(function* () {
-    yield* Effect.addFinalizer(() => Effect.sync(internals.dropLate));
+    yield* Effect.addFinalizer(() => Effect.sync(internals.stop));
     yield* Effect.forkScoped(renewLocks(internals));
     yield* Effect.forkScoped(watchLapses(internals));
   });

@@ -7,7 +7,14 @@ import path from 'node:path';
 import type { QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
 import type { QueueEvent } from '../../src/job/job.type.ts';
 import { JobState, QueueEventType } from '../../src/job/job.type.ts';
-import { FIRST_LANE_LIMITS, LANE_CONCURRENCY, LANES, LIMITED_CONCURRENCY, LIMITED_RATE } from './chaos.fixture.ts';
+import {
+  FIRST_LANE_LIMITS,
+  LANE_CONCURRENCY,
+  LANES,
+  LIMITED_CONCURRENCY,
+  LIMITED_RATE,
+  SHUTDOWN_MS,
+} from './chaos.fixture.ts';
 import type { ChaosQueues, ChaosStore, JournalLine } from './chaos.fixture.ts';
 
 export type ChaosReport = {
@@ -376,7 +383,13 @@ function checkLimits(
   }
 }
 
-/** No worker, nor several with a shared concurrency, runs more than it was told to, or starts a job while it is paused. */
+/** How long after the deadline of its shutdown a process may look as if it still started a job, in milliseconds. */
+const STOP_MARGIN_MS = 1_000;
+
+/**
+ * No worker, nor several with a shared concurrency, runs more than it was told to, starts a job while it is paused, or after
+ * the deadline of its shutdown.
+ */
 function checkSlots(lines: ReadonlyArray<JournalLine>, nameOf: NameOf, report: Report): void {
   const processes = new Map<number, Array<JournalLine>>();
   for (const line of lines) {
@@ -387,8 +400,11 @@ function checkSlots(lines: ReadonlyArray<JournalLine>, nameOf: NameOf, report: R
   for (const [by, own] of processes) {
     const pools = new Map<string, { concurrency: number; readonly running: Set<string> }>();
     const paused = new Set<string>();
+    let deadline = Infinity;
     for (const line of own) {
-      if (line.type === 'slots') {
+      if (line.type === 'phase' && line.name === 'stopping') {
+        deadline = line.at + SHUTDOWN_MS;
+      } else if (line.type === 'slots') {
         const running = pools.get(line.queues[0] ?? '')?.running ?? new Set();
         for (const queue of line.queues) {
           pools.set(queue, { concurrency: line.concurrency, running });
@@ -403,6 +419,9 @@ function checkSlots(lines: ReadonlyArray<JournalLine>, nameOf: NameOf, report: R
         pool?.running.add(`${line.queue} ${line.id} ${line.run}`);
         if (pool !== undefined && pool.running.size > pool.concurrency) {
           report('over the slots', `${name}: ${pool.running.size} of ${pool.concurrency} at ${line.at}`);
+        }
+        if (line.at > deadline + STOP_MARGIN_MS) {
+          report('started after its deadline', `${name} ${line.id}, by ${line.at - deadline} ms`);
         }
         if (paused.has(line.queue)) {
           report('started while paused', `${name} ${line.id} at ${line.at}`);

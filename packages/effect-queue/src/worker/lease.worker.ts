@@ -11,7 +11,7 @@ import { watchCancelRequests } from './cancel.worker.ts';
 import { FAILED_CLAIM, sendClaim } from './claim.worker.ts';
 import type { ClaimAnswer } from './claim.worker.ts';
 import { namingOf, toGroupContext } from './group.worker.ts';
-import { abandonable, makeWorkerInternals, STORE_GRACE_MS, toInFlight } from './internal.worker.ts';
+import { abandonable, makeWorkerInternals, runBy, STORE_GRACE_MS, toInFlight } from './internal.worker.ts';
 import type { InFlight, WorkerInternals } from './internal.worker.ts';
 import type { GroupJobContext, JobContext, JobNaming, JobWorkerOptions } from './job-worker.type.ts';
 import { awaitRateLimit } from './limits.worker.ts';
@@ -327,11 +327,11 @@ function makeLease<P extends Schema.Constraint, Res extends Schema.Constraint, E
   };
   const startedAt = currentTimeMillis();
   const isRevoked = Deferred.makeUnsafe<LeaseRevocation>();
-  job.fiber = {
+  runBy(job, {
     interruptUnsafe: () => {
       Deferred.doneUnsafe(isRevoked, Exit.succeed(job.isLockLost ? 'lock-lost' : 'cancelled'));
     },
-  };
+  });
   // One settlement at a time: what the second is told depends on how the first went.
   const turn = Semaphore.makeUnsafe(1);
   let isSettled = false;

@@ -27,7 +27,7 @@ import { holdLocks } from './lock.worker.ts';
 import { makeProcessJob } from './process.worker.ts';
 import { stayListed } from './registry.worker.ts';
 import { makeScheduleRunner } from './schedule.worker.ts';
-import { makeSettlement } from './settle.worker.ts';
+import { logUnsettled, makeSettlement } from './settle.worker.ts';
 import { makeSlotPool } from './slot.worker.ts';
 import { sweepStalled } from './stalled.worker.ts';
 import { integerOption, resolveOptions, slotsFor, WorkerTuning } from './worker-options.util.ts';
@@ -267,14 +267,27 @@ function start<P extends Schema.Constraint, Res extends Schema.Constraint, Err e
       >();
       const annotations = yield* References.CurrentLogAnnotations;
       // A context per job costs less than an Effect around each that provides the same.
-      const forkJob = (job: InFlight) => {
+      const forkFor = (job: InFlight, work: ReturnType<typeof processJob>) => {
         const jobContext = context.pipe(
           Context.add(References.CurrentLogAnnotations, { ...annotations, jobId: job.id }),
           Context.add(CurrentRun, job),
         );
-        return Effect.runForkWith(jobContext)(processJob(job));
+        return Effect.runForkWith(jobContext)(work);
       };
-      const claimer = yield* makeClaimer(internals, slots, options.startPaused ?? false, schedules.note, forkJob);
+      const putBack = (job: InFlight) =>
+        settlement.release(job, 0, undefined).pipe(
+          Effect.catch((error) => logUnsettled(job, error)),
+          Effect.asVoid,
+          Effect.uninterruptible,
+        );
+      const claimer = yield* makeClaimer(
+        internals,
+        slots,
+        options.startPaused ?? false,
+        schedules.note,
+        (job) => forkFor(job, processJob(job)),
+        (job) => forkFor(job, putBack(job)),
+      );
 
       let claiming: Fiber.Fiber<never> | undefined;
       let hasEnded = false;
@@ -296,6 +309,10 @@ function start<P extends Schema.Constraint, Res extends Schema.Constraint, Err e
       };
 
       yield* stayListed(internals, state);
+      yield* Effect.acquireRelease(
+        Effect.sync(() => slots.watchers.add(internals.notify)),
+        () => Effect.sync(() => slots.watchers.delete(internals.notify)),
+      );
 
       // Finalizers run in reverse order, so this runs before the lock renewal, stalled sweep, cancel checks and heartbeat stop:
       // in-flight jobs get `shutdownTimeout` to finish, and to end once they are interrupted, with their locks still
@@ -305,6 +322,8 @@ function start<P extends Schema.Constraint, Res extends Schema.Constraint, Err e
         Effect.suspend(() => {
           isStopping = true;
           internals.notify();
+          // By itself: the loop only ends once its claim is answered, and until then others would go on claiming.
+          claimer.stop();
           claiming?.interruptUnsafe();
           return shutDown(internals, claimer, () => claiming === undefined || hasEnded).pipe(
             Effect.provideService(References.CurrentLogAnnotations, annotations),
@@ -344,7 +363,6 @@ function start<P extends Schema.Constraint, Res extends Schema.Constraint, Err e
           integerOption('concurrency', concurrency, 1);
           return Effect.sync(() => {
             slots.setConcurrency(concurrency);
-            internals.notify();
           });
         },
         activeJobs: Effect.sync(() =>

@@ -44,7 +44,8 @@ scope and returns a [handle](#control-a-running-worker). Whichever it is, shutdo
 1. The worker stops claiming.
 2. In-flight jobs get `shutdownTimeout` (30 s) to finish, with their locks still renewed.
 3. Anything still running is then interrupted and put back. If the store does not answer within 5 seconds, the worker
-   stops anyway, with a warning, and the stalled sweep recovers the jobs it left.
+   stops anyway, with a warning, and the stalled sweep recovers the jobs it left. A handler that has finished by then keeps its
+   result: a schema that takes its time to encode it has another 5 seconds.
 
 ## Options
 

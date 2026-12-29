@@ -44,9 +44,15 @@ export type InFlight = {
   log: JobLog | undefined;
   /** What its handler's `timeout` goes by, if it has one. */
   timer: AttemptTimer | undefined;
-  /** What to interrupt when the job is taken away from this run. */
-  fiber: Pick<Fiber.Fiber<unknown>, 'interruptUnsafe'> | undefined;
+  /** The worker has heard that it is to be cancelled. However it is settled, the store then has it as cancelled. */
+  isCancelled: boolean;
+  /** It was taken away from this run. */
+  isInterrupted: boolean;
+  /** What to interrupt then. For `runBy` and `interruptJob`. */
+  fiber: Interruptible | undefined;
 };
+
+type Interruptible = Pick<Fiber.Fiber<unknown>, 'interruptUnsafe'>;
 
 /** Measures how long an attempt has run, for its `timeout`. */
 export type AttemptTimer = {
@@ -77,8 +83,24 @@ export function toInFlight(record: JobRecord, token: string, lapsesAt: number): 
     name: undefined,
     log: undefined,
     timer: undefined,
+    isCancelled: false,
+    isInterrupted: false,
     fiber: undefined,
   };
+}
+
+/** Takes a job away from its run, also from one that is only about to begin. */
+export function interruptJob(job: InFlight): void {
+  job.isInterrupted = true;
+  job.fiber?.interruptUnsafe();
+}
+
+/** Notes what runs a job, which may have been interrupted already: a handler starts before its fiber is known. */
+export function runBy(job: InFlight, fiber: Interruptible): void {
+  job.fiber = fiber;
+  if (job.isInterrupted) {
+    fiber.interruptUnsafe();
+  }
 }
 
 /** The store never answered a call, and the wait for it was ended to try again. It may still be answered. */
@@ -93,6 +115,8 @@ type StoreCall = {
   readonly expire: (() => void) | undefined;
   /** Interrupts it, however long that takes. */
   readonly interrupt: () => void;
+  /** Gives it up by itself, if there is no answer in `STORE_GRACE_MS` from now. */
+  readonly limit: () => void;
 };
 
 export type WorkerInternals = ReturnType<typeof makeWorkerInternals>;
@@ -116,6 +140,7 @@ export function makeWorkerInternals(
   const lateCalls = new Set<StoreCall>();
   const monotonicMillis = () => Number(clock.monotonicTimeNanosUnsafe()) / 1e6;
   const watchers = new Set<() => void>();
+  let hasStopped = false;
 
   /** Tells whoever waits with `until` that something changed. Next to nothing if nobody does. */
   function notify(): void {
@@ -147,23 +172,29 @@ export function makeWorkerInternals(
    *
    * With `onLate`, the wait fails once `giveUpExpired` finds it too long, and `onLate` gets the answer if it comes after that.
    */
-  function callStore<A, E>(
+  function callStore<A, E, R>(
     key: string | InFlight,
-    call: Effect.Effect<A, E>,
+    call: Effect.Effect<A, E, R>,
     {
       onLate,
       onSent,
     }: { readonly onSent?: (() => void) | undefined; readonly onLate?: (answer: A) => Effect.Effect<void> } = {},
-  ): Effect.Effect<Option.Option<A>, E | QueueBackendError> {
-    return Effect.withFiber((caller) =>
+  ): Effect.Effect<Option.Option<A>, E | QueueBackendError, R> {
+    return Effect.withFiber((caller: Fiber.Fiber<unknown, unknown>) =>
       Effect.callback<Option.Option<A>, E | QueueBackendError>((resume) => {
         const startedAt = monotonicMillis();
-        const fiber = Effect.runForkWith(caller.context)(call);
+        const fiber = Effect.runForkWith(caller.context as Context.Context<R>)(call);
         let isLate = false;
+        // Once it is given up, the next call of the same job may have its place, before this one has ended.
+        const forget = () => {
+          if (storeCalls.get(key) === storeCall) {
+            storeCalls.delete(key);
+          }
+        };
         const storeCall: StoreCall = {
           startedAt,
           giveUp: () => {
-            storeCalls.delete(key);
+            forget();
             resume(Effect.succeedNone);
             fiber.interruptUnsafe();
           },
@@ -172,16 +203,24 @@ export function makeWorkerInternals(
               ? undefined
               : () => {
                   isLate = true;
-                  storeCalls.delete(key);
+                  forget();
                   lateCalls.add(storeCall);
                   resume(Effect.fail(new SilentStoreError({ message: 'The store did not answer in time' })));
                 },
           interrupt: () => fiber.interruptUnsafe(),
+          limit: () => {
+            const timer = Effect.runForkWith(context)(Effect.delay(Effect.sync(storeCall.giveUp), STORE_GRACE_MS));
+            // It would keep the process running.
+            fiber.addObserver(() => timer.interruptUnsafe());
+          },
         };
         storeCalls.set(key, storeCall);
+        if (hasStopped) {
+          storeCall.limit();
+        }
         fiber.addObserver((exit) => {
           if (!isLate) {
-            storeCalls.delete(key);
+            forget();
             resume(Exit.map(exit, Option.some));
             return;
           }
@@ -214,10 +253,17 @@ export function makeWorkerInternals(
     }
   }
 
-  /** For a worker that stops. */
-  function dropLate(): void {
+  /**
+   * For a worker that has stopped. Only the handler that closed it can still have calls under way, or make any. Nothing
+   * else looks after those, and one without an answer would hold the job's slot for good, which other workers may share.
+   */
+  function stop(): void {
+    hasStopped = true;
     for (const call of lateCalls) {
       call.interrupt();
+    }
+    for (const call of storeCalls.values()) {
+      call.limit();
     }
   }
 
@@ -249,7 +295,7 @@ export function makeWorkerInternals(
         return;
       }
       yield* Effect.logWarning(message).pipe(Effect.annotateLogs({ jobId: job.id }));
-      job.fiber?.interruptUnsafe();
+      interruptJob(job);
     });
   }
 
@@ -281,7 +327,7 @@ export function makeWorkerInternals(
     awaitJob: until(() => inFlight.size > 0),
     callStore,
     giveUpExpired,
-    dropLate,
+    stop,
     withinGrace,
     loseLock,
     metricsOf,

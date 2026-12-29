@@ -18,7 +18,16 @@ import * as RedisEndpoint from '../../src/redis/redis-endpoint.service.ts';
 import * as Sandbox from '../../src/sandbox/job.sandbox.ts';
 import * as JobScheduler from '../../src/scheduler/job.scheduler.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
-import { chaosQueues, handleTask, LANES, LIMITED_CONCURRENCY, makeJournal, realNow, seeded } from './chaos.fixture.ts';
+import {
+  chaosQueues,
+  handleTask,
+  LANES,
+  LIMITED_CONCURRENCY,
+  makeJournal,
+  realNow,
+  seeded,
+  SHUTDOWN_MS,
+} from './chaos.fixture.ts';
 import type { ChaosConfig, ChaosQueueName, ChaosTask } from './chaos.fixture.ts';
 
 const config = JSON.parse(process.env['CHAOS'] ?? '') as ChaosConfig;
@@ -235,7 +244,7 @@ const options = {
   lockDuration: '2 seconds',
   stalledInterval: '700 millis',
   maxStalledCount: 3,
-  shutdownTimeout: '2 seconds',
+  shutdownTimeout: SHUTDOWN_MS,
   heartbeatInterval: '1 second',
 } as const;
 
@@ -386,6 +395,10 @@ const backend: Layer.Layer<QueueBackend, unknown> =
     : PostgresBackend.layer().pipe(
         Layer.provide(PgClient.layer({ url: Redacted.make(config.url), maxConnections: 12 })),
       );
+
+process.once('SIGTERM', () => {
+  journal({ type: 'phase', name: 'stopping' });
+});
 
 const program = Effect.gen(function* () {
   yield* Effect.sync(() => {

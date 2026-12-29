@@ -2,7 +2,14 @@ import { Cause, Duration, Effect, Exit, Fiber, Option } from 'effect';
 import type { ClaimResult, QueueBackendError } from '../backend/queue-backend.service.ts';
 import type { JobRecord } from '../job/job.type.ts';
 import { storeCaller } from '../outage.util.ts';
-import { BACKEND_RETRY_DELAY, STORE_GRACE_MS, toInFlight, WITHIN_PROGRAM } from './internal.worker.ts';
+import {
+  BACKEND_RETRY_DELAY,
+  interruptJob,
+  runBy,
+  STORE_GRACE_MS,
+  toInFlight,
+  WITHIN_PROGRAM,
+} from './internal.worker.ts';
 import type { InFlight, WorkerInternals } from './internal.worker.ts';
 import { awaitRateLimit } from './limits.worker.ts';
 import type { SlotPool } from './slot.worker.ts';
@@ -59,19 +66,20 @@ export function sendClaim(
       // After a slow claim the locks may lapse very soon, or seem past when the claim only reached the store late. So
       // they are renewed before the jobs start.
       const locks = jobs.map(({ id }) => ({ id, token }));
-      // Without an answer, a job whose lock may have lapsed does not start: another worker may have it by now.
-      const withoutAnswer = Effect.suspend(() => {
-        if (monotonicMillis() < prompt.lapsesAt) {
-          return Effect.succeed(prompt);
-        }
-        return Effect.as(Effect.forkDetach(putBack(jobs)), { ...prompt, jobs: [] });
-      });
+      // A job whose lock may have lapsed by now does not start: another worker may have it. That can also be so with an
+      // answer to the renewal, if it took as long as the claim.
+      const ifHeld = (claimed: ClaimAnswer) =>
+        Effect.suspend(() =>
+          monotonicMillis() < claimed.lapsesAt
+            ? Effect.succeed(claimed)
+            : Effect.as(Effect.forkDetach(putBack(claimed.jobs)), { ...claimed, jobs: [] }),
+        );
       return callStore(token, backend.extendLocks(queue, locks, config.lockMs), { onLate: () => Effect.void }).pipe(
         Effect.flatMap(
           Option.match({
-            onNone: () => withoutAnswer,
+            onNone: () => ifHeld(prompt),
             onSome: (lostIds) =>
-              Effect.succeed({
+              ifHeld({
                 result,
                 jobs: jobs.filter(({ id }) => !lostIds.includes(id)),
                 lapsesAt: answeredAt + config.lockMs,
@@ -79,7 +87,7 @@ export function sendClaim(
           }),
         ),
         Effect.catchTag('QueueBackendError', (error) =>
-          Effect.andThen(Effect.logError('Failed to renew locks', error), withoutAnswer),
+          Effect.andThen(Effect.logError('Failed to renew locks', error), ifHeld(prompt)),
         ),
         Effect.asSome,
       );
@@ -101,7 +109,7 @@ export type Claimer = Effect.Success<ReturnType<typeof makeClaimer>>;
 /**
  * Makes the claim loop, with what controls it: it waits for a free slot, claims jobs for all that are free and starts
  * them, or waits for work if there is none. `noteSchedule` hears from each claim when the first schedule is due.
- * `forkJob` runs a job in a fiber of its own, which outlives the loop.
+ * `forkJob` runs a job in a fiber of its own, which outlives the loop, and `forkReturn` puts one back that is not to run.
  */
 export function makeClaimer(
   internals: WorkerInternals,
@@ -109,6 +117,7 @@ export function makeClaimer(
   isStartingPaused: boolean,
   noteSchedule: (nextInMs: number | undefined) => void,
   forkJob: (job: InFlight) => Fiber.Fiber<unknown>,
+  forkReturn: (job: InFlight) => Fiber.Fiber<unknown>,
 ) {
   const { backend, config, inFlight, loseLock, notify, queue, until, workerId } = internals;
   /** Jobs that this worker has claimed again, after their lock lapsed, before their first run ended. */
@@ -172,12 +181,10 @@ export function makeClaimer(
       displaced.add(earlier);
     }
     inFlight.set(job.id, job);
+    // An interrupted handler would still run up to its first wait.
+    const fiber = isInterrupting ? forkReturn(job) : forkJob(job);
+    runBy(job, fiber);
     notify();
-    const fiber = forkJob(job);
-    job.fiber = fiber;
-    if (isInterrupting) {
-      fiber.interruptUnsafe();
-    }
     fiber.addObserver(() => {
       if (!displaced.delete(job)) {
         inFlight.delete(job.id);
@@ -250,7 +257,9 @@ export function makeClaimer(
 
   /** Takes the slots that get free while the loop waits for the answer to its claim, as long as there is much to do. */
   function offerExtra(): void {
-    if (underWay === 0 || underWay >= MAX_CLAIMS || !hasMore || isExtraDue || slots.concurrency() === 1) {
+    // The loop can claim at any time, so one is kept for it.
+    const isFull = extras >= MAX_CLAIMS - 1;
+    if (isStopped || underWay === 0 || isFull || !hasMore || isExtraDue || slots.concurrency() === 1) {
       slots.line.delete(claimExtra);
     } else if (slots.line.size === 0) {
       slots.line.add(claimExtra);
@@ -275,10 +284,19 @@ export function makeClaimer(
     );
     Effect.runForkWith(internals.context)(extra).addObserver(() => {
       extras--;
+      offerExtra();
       // It may have found the worker paused.
       slots.callNext();
       notify();
     });
+  }
+
+  /** Claims no more. The claims under way are still answered, and their jobs run. */
+  function stop(): void {
+    isStopped = true;
+    slots.line.delete(claimExtra);
+    // It may have been called for a slot that it no longer takes.
+    slots.callNext();
   }
 
   /** Lets another worker know of what the store told only this one, if it did. */
@@ -341,17 +359,13 @@ export function makeClaimer(
       Effect.andThen(Effect.suspend(() => (slots.concurrency() > 1 ? Effect.yieldNow : Effect.void))),
       Effect.forever({ disableYield: true }),
       Effect.onExit(() =>
-        Effect.sync(() => {
-          isStopped = true;
-          slots.line.delete(claimExtra);
-          // It may have been called for a slot that it no longer takes.
-          slots.callNext();
-        }).pipe(Effect.andThen(until(() => extras === 0)), Effect.andThen(Effect.sync(noted.forget))),
+        Effect.sync(stop).pipe(Effect.andThen(until(() => extras === 0)), Effect.andThen(Effect.sync(noted.forget))),
       ),
     );
 
     return {
       loop,
+      stop,
       passOnWake,
       jobs: (): ReadonlyArray<InFlight> => [...inFlight.values(), ...displaced],
       isPaused: () => isPaused,
@@ -377,7 +391,7 @@ export function makeClaimer(
       interruptJobs: (jobs: ReadonlyArray<InFlight>): void => {
         isInterrupting = true;
         for (const job of jobs) {
-          job.fiber?.interruptUnsafe();
+          interruptJob(job);
         }
       },
 

@@ -32,6 +32,9 @@ export type ChaosConfig = {
   readonly isDraining: boolean;
 };
 
+/** How long a process that is asked to stop lets its jobs run on, in milliseconds. */
+export const SHUTDOWN_MS = 2_000;
+
 /** The wall clock before anything shifts it: the one that the lines of all processes are ordered by. */
 export const realNow = Date.now.bind(Date);
 
@@ -78,7 +81,7 @@ export type JournalLine = { readonly at: number; readonly by: number } & (
   | { readonly type: 'slots'; readonly queues: ReadonlyArray<string>; readonly concurrency: number }
   /** Its worker of the queue claims no more, or may again. */
   | { readonly type: 'paused' | 'resumed'; readonly queue: string }
-  | { readonly type: 'phase'; readonly name: 'up' | 'stopped' | 'unhandled'; readonly detail?: string }
+  | { readonly type: 'phase'; readonly name: 'up' | 'stopping' | 'stopped' | 'unhandled'; readonly detail?: string }
 );
 
 type Entry = JournalLine extends infer Line ? (Line extends unknown ? Omit<Line, 'at' | 'by'> : never) : never;

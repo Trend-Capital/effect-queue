@@ -162,6 +162,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   completion without an answer while the renewals of its lock had one.
 - A job could start although its lock had lapsed while the answer to its claim was on the way.
 - `RedisEndpoint`, `RedisSentinel` and `RedisCluster` replace a connection that has gone silent.
+- A job that a worker only got after the deadline of its shutdown still ran, up to where its handler first waited.
+- A result whose schema never ended encoding it held up a shutdown for good.
 - A parent that a child had failed could never be retried once that child was removed. `retryJob` retries it then.
 - On Postgres, idle workers held one pooled connection each. As many of them as the pool has connections, ten by default, and
   everything in the program hung. They now share one.

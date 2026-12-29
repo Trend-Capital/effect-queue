@@ -534,7 +534,8 @@ do cannot wait for each other.
   for that answer and then for its own, 1.5 round trips on average, and its job was settled by a script without a claim. At a
   round trip of 2 ms, 20 slots and jobs of 1 ms, that made a worker 30% slower than one claim per job. It also halves the
   scripts where jobs trickle in, as from a sandbox. Jobs that end together still share one claim. Any other answer than a full one
-  leaves it to the loop alone, which knows how to wait.
+  leaves it to the loop alone, which knows how to wait. A shutdown stops them all at once, and does not wait for the loop: that ends
+  with the answer to its claim, and the slots of interrupted jobs would have been filled until then.
 - **A job on Redis is stored small.** A new job is a hash of two fields: its payload, and one string with its priority,
   sequence, creation time and packed options. Counters appear once they are not zero, a waiting job has no `state`,
   and ids are 22 characters instead of the 36 of a UUID, because Redis keeps each id in several places. That took a job
@@ -702,12 +703,14 @@ do cannot wait for each other.
   seconds. What the store did with it is then unknown, and the stalled sweep recovers the job if need be. A renewal
   without an answer does not delay the next one, and an idle wait that the store does not end gets a new connection.
   A settlement is sent a second time if there is no answer after `lockDuration` although its lock is still renewed, over other
-  connections. A job does not start if its claim was so slow that its lock may have lapsed and the renewal has no answer.
+  connections. A job does not start if its claim was so slow that its lock may have lapsed and the renewal has no answer, or got one as late.
   A worker that runs on gives a claim up after `lockDuration` (at least 5 seconds) and sends another. Whatever the lost one
   claimed has lapsed by then, so it takes nothing from anybody. If its answer comes after all, the jobs go back in line.
   After twice that time the call is interrupted, for clients that then replace the connection: `PgClient` does, the Redis
   clients have one connection for everything and don't. `RedisEndpoint`, `RedisSentinel` and `RedisCluster` send a `PING`
   every so often and connect anew if it goes 10 seconds without an answer. An error is an answer.
+  A handler that closes its own worker is still to be settled when nothing of the worker is left to look after that, so each of
+  its calls then has a timer of its own. Otherwise one without an answer would keep a shared slot for good.
 - **An outage is one line in the log.** Everything that asks the store in a loop reports to one record per store
   (`outage.util.ts`), not per worker or loop. The first failure is logged as an error, then one a minute with the number that was
   not logged, and one line once the loops that failed work again. The others are there at `Debug`. A failure that

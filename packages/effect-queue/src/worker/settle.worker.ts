@@ -17,7 +17,7 @@ import { toNewChildren } from '../link/stand-in.util.ts';
 import { InvalidJobOptionsError } from '../queue/invalid-job-options.error.ts';
 import type { JobQueue } from '../queue/job-queue.definition.ts';
 import { MAX_RATE_LIMIT_MS } from '../queue/limits.queue.ts';
-import { SilentStoreError } from './internal.worker.ts';
+import { SilentStoreError, STORE_GRACE_MS } from './internal.worker.ts';
 import type { InFlight, WorkerInternals } from './internal.worker.ts';
 import type { SettledJobContext, JobNaming, JobWorkerOptions } from './job-worker.type.ts';
 
@@ -104,10 +104,13 @@ export function makeSettlement<
     context,
   ) => {
     if (Exit.isSuccess(exit)) {
-      return Effect.matchCauseEffect(queue.encodeResult(exit.value), {
-        onFailure: (cause) => fail(job, `invalid result: ${describeCause(cause)}`, cause),
-        onSuccess: (result) => complete(job, result, onCompletionSent && (() => onCompletionSent(job))),
-      });
+      return Effect.flatMap(encodeResult(job, exit.value), (encoded) =>
+        encoded === undefined
+          ? release(job, 0, undefined)
+          : Exit.isFailure(encoded)
+            ? fail(job, `invalid result: ${describeCause(encoded.cause)}`, encoded.cause)
+            : complete(job, encoded.value, onCompletionSent && (() => onCompletionSent(job))),
+      );
     }
     const { cause } = exit;
     if (Cause.hasInterruptsOnly(cause)) {
@@ -132,6 +135,32 @@ export function makeSettlement<
       : failAttempt(job, error, cause, context);
   };
 
+  /**
+   * Encodes what a handler returned, which a schema can take its time for, or never end. An interrupt of the job, by a
+   * shutdown or a cancellation, does not drop the result: it is encoded once more then, with a few seconds for that. Gives
+   * undefined if they were not enough.
+   */
+  const encodeResult = (job: InFlight, value: Res['Type']) => {
+    const encodeAgain = () =>
+      Effect.flatMap(
+        callStore(job, Effect.timeoutOption(Effect.exit(queue.encodeResult(value)), STORE_GRACE_MS)),
+        (answer) => {
+          const again = Option.getOrUndefined(Option.flatten(answer));
+          return again !== undefined || job.isLockLost
+            ? Effect.succeed(again)
+            : Effect.as(
+                Effect.logWarning('The result of the job was not encoded in time; putting the job back'),
+                again,
+              );
+        },
+      );
+    return Effect.filterOrElse(
+      Effect.exit(Effect.interruptible(queue.encodeResult(value))),
+      (exit) => Exit.isSuccess(exit) || !Cause.hasInterruptsOnly(exit.cause),
+      encodeAgain,
+    );
+  };
+
   /** Fails a job, or retries it if it has attempts left and the failure is worth another one. */
   const failAttempt = (
     job: InFlight,
@@ -147,7 +176,8 @@ export function makeSettlement<
       return isLast ? fail(job, describeCause(cause), cause) : retry(job, attempt, cause, context);
     }
     return Effect.gen(function* () {
-      const typed = yield* queue.encodeError(failure);
+      // For a shutdown to give up. The failure is told without its details then.
+      const typed = Option.flatten(yield* callStore(job, queue.encodeError(failure)));
       return yield* isLast || (Option.isSome(typed) && !(yield* isRetryable(failure)))
         ? fail(job, describeCause(cause), cause, Option.getOrUndefined(typed))
         : retry(job, attempt, cause, context);
@@ -381,7 +411,7 @@ export function makeSettlement<
    * would have left it. Any other end of the claim shows: the stalled sweep and the next claim are counted on the job. One
    * that is gone, or runs again without having stalled, was settled too, unless the lock can have lapsed.
    */
-  const settledState = (outcome: JobOutcome, { lapsesAt, record: claimed }: InFlight) =>
+  const settledState = (outcome: JobOutcome, { isCancelled, lapsesAt, record: claimed }: InFlight) =>
     Effect.suspend(() => {
       const isStillHeld = monotonicMillis() < lapsesAt;
       return Effect.map(backend.getJob(queue.name, claimed.id), (found) => {
@@ -390,7 +420,7 @@ export function makeSettlement<
           job?.createdAt !== claimed.createdAt ||
           (job.stalledCount === claimed.stalledCount && job.attemptsStarted > claimed.attemptsStarted);
         if (hasMovedOn) {
-          const [state] = SETTLED_STATES[outcome];
+          const [state] = isCancelled ? [JobState.CANCELLED] : SETTLED_STATES[outcome];
           return isStillHeld ? Option.fromUndefinedOr(state) : Option.none();
         }
         return (SETTLED_STATES[outcome].includes(job.state) || job.state === JobState.CANCELLED) &&

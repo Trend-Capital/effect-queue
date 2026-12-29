@@ -11,6 +11,8 @@ export function makeSlotPool(initial: number) {
   let unconfirmed = 0;
   /** Who waits for a slot, first come first served. Whoever is called takes every free slot, or calls `callNext`. */
   const line = new Set<() => void>();
+  /** Who wants to hear that the concurrency was changed: each worker that shares it. */
+  const watchers = new Set<() => void>();
 
   function callNext(): void {
     if (free > 0) {
@@ -37,6 +39,7 @@ export function makeSlotPool(initial: number) {
 
   return {
     line,
+    watchers,
     callNext,
     release,
     hasFree: (): boolean => free > 0,
@@ -46,6 +49,9 @@ export function makeSlotPool(initial: number) {
       free += value - concurrency;
       concurrency = value;
       callNext();
+      for (const watcher of watchers) {
+        watcher();
+      }
     },
 
     /** Takes every free slot, and returns how many. */

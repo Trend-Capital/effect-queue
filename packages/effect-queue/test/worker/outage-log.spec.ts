@@ -88,7 +88,10 @@ describe('what a process logs of an outage', () => {
               (length) => length === outages,
             );
           }
-          const told = lines.filter(({ level }) => level !== 'Debug');
+          // Without those on a job that could not be settled, if an outage took longer than the tries for that.
+          const told = lines.filter(
+            ({ annotations, level }) => level !== 'Debug' && annotations['jobId'] === undefined,
+          );
           // The first to notice may be a heartbeat, which has nothing worse to say than a warning.
           expect(told.filter(({ level }) => level === 'Error')).toHaveLength(2);
           expect(told.filter(({ level }) => level === 'Warn').length).toBeLessThanOrEqual(10);

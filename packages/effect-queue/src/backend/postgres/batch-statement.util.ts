@@ -144,6 +144,7 @@ export function batchStatement(names: Names, isCounted: boolean): string {
       RETURNING h.ord, h.id, h.finish
     ),
     settled AS MATERIALIZED (SELECT * FROM completed UNION ALL SELECT * FROM removed),${isCounted ? counted : ''}
+    -- With a rate, a stop or lanes (is_counted), what a claim takes has to be counted under the lock of the queue: not here.
     q AS MATERIALIZED (
       SELECT q.is_paused, q.concurrency,
         q.rate_max IS NOT NULL OR q.stopped_until > (SELECT now FROM input) OR q.lane_channel IS NOT NULL AS is_counted,

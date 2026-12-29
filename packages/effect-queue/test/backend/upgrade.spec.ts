@@ -182,6 +182,26 @@ function checkLimits(queue: string) {
   });
 }
 
+/** Adds jobs with a lane to the queue of the fixtures: those that wait there have none, and take their turn as one more. */
+function checkLanes(queue: string) {
+  return Effect.gen(function* () {
+    const backend = yield* QueueBackend;
+    expect(yield* backend.listLanes(queue, { limit: 10 })).toEqual([]);
+    const laned = (id: string, lane: string) => newJob(id, { options: { ...OPTIONS, lane } });
+    yield* backend.add(queue, [laned('a1', 'a'), laned('a2', 'a'), laned('b1', 'b')]);
+    yield* backend.setLimits(queue, { perLane: { concurrency: 1 } });
+    const waiting = yield* idsIn(queue, JobState.WAITING);
+    expect(waiting).toHaveLength(8);
+    const claimed = expectClaimedMany(yield* claimMany(queue, 't', 3));
+    expect(claimed.map(({ options }) => options.lane ?? '').sort()).toEqual(['', 'a', 'b']);
+    const rest = expectClaimedMany(yield* claimMany(queue, 't', 10));
+    expect(rest.map(({ id }) => id)).not.toContain('a2');
+    yield* complete(queue, 'a1', 't');
+    expect(expectClaimedMany(yield* claimMany(queue, 't', 10)).map(({ id }) => id)).toEqual(['a2']);
+    expect(yield* backend.getLane(queue, 'a')).toMatchObject({ waiting: 0, active: 1 });
+  });
+}
+
 /** Reads the parent of the fixtures, and has it wait again, for a child that its handler adds. */
 function checkFlows(queue: string) {
   return Effect.gen(function* () {
@@ -247,6 +267,8 @@ for (const [client, makeClient] of Object.entries(REDIS_CLIENTS)) {
 
     test('takes limits', (queue) => Effect.andThen(restoreRedis(queue), checkLimits(queue)));
 
+    test('takes jobs with lanes', (queue) => Effect.andThen(restoreRedis(queue), checkLanes(queue)));
+
     test('stores a job without optional options in the same bytes as before', (queue) =>
       Effect.gen(function* () {
         const backend = yield* QueueBackend;
@@ -291,6 +313,15 @@ describe('a Postgres store of 7e11945', () => {
       const prefix = `eq_upgrade_${crypto.randomUUID().slice(0, 8)}_`;
       yield* restoreFirstVersion(yield* SqlClient.SqlClient, prefix);
       yield* checkLimits('legacy').pipe(Effect.provide(PostgresBackend.layer({ prefix })));
+    }),
+  );
+
+  test(
+    'takes jobs with lanes',
+    Effect.gen(function* () {
+      const prefix = `eq_upgrade_${crypto.randomUUID().slice(0, 8)}_`;
+      yield* restoreFirstVersion(yield* SqlClient.SqlClient, prefix);
+      yield* checkLanes('legacy').pipe(Effect.provide(PostgresBackend.layer({ prefix })));
     }),
   );
 

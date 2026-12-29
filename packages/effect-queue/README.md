@@ -82,6 +82,7 @@ const { id, isDuplicate } = yield* EmailQueue.dispatch(
     removeOnCancel: true, // without it, cancelled jobs are kept as removeOnFail says
     timeout: '1 minute', // of one attempt; if the worker has a `timeout` too, the shorter one applies
     metadata: { campaign: 'spring' }, // optional; stored with the job, see "Metadata and search"
+    lane: 'tenant-42', // optional: lanes are served in turn, see "Lanes"
   },
 );
 
@@ -226,6 +227,7 @@ What the handler's outcome does to the job:
 | `RetryLaterError({ delay })`                                                     | put back after `delay` **without counting the attempt** (rate limits, open circuit breakers) |
 | `WaitForChildrenError`, by [`JobFlow.runChildren`](#add-children-from-a-handler) | put aside until its children are done, **without counting the attempt**                      |
 | `RateLimitedError({ delay })`                                                    | put back like that, and **no worker starts a job of the queue** for `delay`                  |
+| `RateLimitedError({ delay, scope: 'lane' })`                                     | the same, for the jobs of its [lane](#lanes-fair-shares-for-tenants) only                    |
 | interrupted (shutdown, `Effect.interrupt`)                                       | put back at once without counting the attempt                                                |
 | anything, after `cancel`                                                         | cancelled                                                                                    |
 | a payload or result its schema rejects                                           | failed at once                                                                               |
@@ -826,13 +828,76 @@ if (response.status === 429) {
   around the end of one, up to twice `max` can start in a short time.
 - Every limit that applies has to have room: these two, a stop by `rateLimit`, and the worker's `concurrency` and
   `limiter`. A refused claim uses up none of them.
-- `setLimits` replaces both limits. Jobs that run already go on, and count. Waiting workers notice a change at once, or
+- `setLimits` replaces all limits of the queue. Jobs that run already go on, and count. Waiting workers notice a change at once, or
   within about 100 ms if a rate limit held them.
 - A second stop can make the first one longer, not shorter. `clearRateLimit` ends a stop and also starts a new window of
   the queue's `rate`. It leaves the workers' `limiter` alone.
 - A release by `RateLimitedError` counts for `attemptsStarted` and not for `attempts`, so a job can be released any number
   of times. Use `RetryLaterError` when only this job has to wait.
 - **Upgrade every worker before you use them.** A worker of an earlier version does not know the limits and claims past them.
+
+### Lanes: fair shares for tenants
+
+Without lanes a queue is one line, so a tenant that adds 100,000 jobs holds up everybody after it. Give each job a `lane`,
+and the workers serve the lanes in turn:
+
+```ts
+const ReportQueue = JobQueue.define({
+  name: 'report-render',
+  payload: Schema.Struct({ tenantId: Schema.String, reportId: Schema.String }),
+  lane: ({ tenantId }) => tenantId, // of every job, also those of schedules and flows
+});
+
+yield* ReportQueue.dispatch(report, { lane: 'big-tenant' }); // or for one job; it wins over the definition's
+```
+
+**Once a lane has a job that may run, no other lane is served twice before it is served.** So with 100 busy tenants, a new
+one waits for at most 100 jobs to start, however many are waiting.
+
+A lane is any string of 1 to 512 characters without a NUL character: a tenant, an account, a host. Nobody has to create or delete one. It
+is not the job's type, which says how to run it, nor a [deduplication key](#deduplication), which drops jobs.
+
+Each lane can have a concurrency and a rate of its own, next to those of the queue:
+
+```ts
+yield* ReportQueue.setLimits({
+  concurrency: 50, // of the queue
+  perLane: { concurrency: 5, rate: { max: 100, duration: '1 minute' } }, // of each lane
+});
+yield* ReportQueue.setLimits({ concurrency: 20 }, { lane: 'big-tenant' }); // of this one, in place of `perLane`
+yield* ReportQueue.setLimits(undefined, { lane: 'big-tenant' }); // `perLane` holds again
+
+yield* ReportQueue.pause({ lane: 'big-tenant' }); // until resume({ lane: 'big-tenant' })
+yield* ReportQueue.rateLimit('30 seconds', { lane: 'big-tenant' });
+yield* ReportQueue.clearRateLimit({ lane: 'big-tenant' });
+
+yield* ReportQueue.getLane('big-tenant');
+// { lane, waiting: 1200, active: 5, isPaused: false, limits: undefined, rateLimitDelay: 0 }
+const { lanes, next } = yield* ReportQueue.listLanes({ limit: 100 }); // those with waiting jobs, by name
+yield* ReportQueue.listLanes({ after: next }); // the next page
+```
+
+A handler that is told to slow down for one tenant stops only the lane of its job:
+
+```ts
+return yield* new RateLimitedError({ delay: retryAfter, scope: 'lane' }); // a job without a lane waits by itself
+```
+
+- **Inside a lane** `priority`, `lifo` and age count as in a queue without lanes. **Between lanes they do not**: an urgent job of one
+  tenant does not go before the turn of another.
+- **Jobs without a lane** are one more lane together. `perLane` does not hold for it, and it cannot be paused or limited by itself.
+- A delayed or retried job is in no lane until it is due. A flow's parent joins its lane when its children are done. A lane that had no
+  job to run joins behind all others when it gets one, or when its limit, stop or pause is over.
+- **A lane that is at its limit costs nothing** until it has room again: it is not looked at by a claim, and holds up no other lane.
+- `setLimits` for a lane replaces both of its limits. `{}` is no limit at all for it, whatever `perLane` says.
+- Limits and pauses of a lane stay until they are taken back, also while it has no jobs. Of any other lane nothing stays stored once its last
+  job has ended and its rate's window is over.
+- Lanes share what the workers can do, and `concurrency` of the queue and of the workers comes on top. A lane does not get slots that long jobs
+  of other lanes hold, so use `perLane` if one tenant could fill them all.
+- **Upgrade every process before you use lanes.** A worker of an earlier version does not find jobs with a lane, or takes them past
+  their limits. Queues without lanes are not affected.
+- A claim costs more once a queue has lanes, whatever their number: see the notes on [Redis](#redis-notes) and
+  [Postgres](#postgres-notes).
 
 ### Metadata and search
 
@@ -1534,6 +1599,7 @@ time against the real store, on queues with names of their own, and take a minut
 | `counts`   | no `keepMinuteCounts`                                                           |
 | `flow`     | no `runChildren`, `dispatchMany` of flows, `getChildrenPage` or `detach`        |
 | `history`  | no attempts and no job logs                                                     |
+| `lanes`    | no `lane` of a job, and no `perLane` limits. Needs `limits`                     |
 | `limits`   | no `setLimits` and `rateLimit`, and none by `RateLimitedError`                  |
 | `overview` | no `QueueMonitor`, `getOverview` and `publishEvent`                             |
 | `results`  | no `execute` and `awaitResult`                                                  |
@@ -1557,6 +1623,7 @@ time against the real store, on queues with names of their own, and take a minut
 - **A process that crashes runs its unconfirmed jobs again**: those in progress, and up to `concurrency` more that had
   completed while the store had yet to confirm it. A worker does not wait for that answer to start its next job.
 - **Ordering.** Lower `priority` first, FIFO within a priority, behind the `lifo` jobs. Released and stalled jobs keep their original place.
+  Between [lanes](#lanes-fair-shares-for-tenants) turns count instead.
 - **Time comes from the store**, never the client clock: Redis `TIME`, or `Clock` in memory, which works with
   `TestClock`. Clock skew between hosts does not shift delays.
 
@@ -1585,6 +1652,8 @@ For those of a worker see [Worker options](#worker-options).
   2^32 - 1 is the most it takes. `NodeRedis` keeps trying by default.
 - Keys live under `eq:{<queue>}:`; change the root with `RedisBackend.layer({ prefix })`. Every transition is a single
   Lua script. A state group is one hash, `eq:{<queue>}:state:<group>`.
+- A claim from a queue with [lanes](#lanes-fair-shares-for-tenants) took Redis 1.2 to 1.3 ms, with 10 lanes as with 100,000, and 0.2 ms from one
+  without. A queue whose last laned job has ended is as fast as before.
 - Redis 6.2 or later, or one of the [systems below](#clusters-failover-and-other-systems).
 - Set `maxmemory-policy noeviction`. Any other policy makes Redis delete parts of a queue when its memory is full. With it,
   adding a job fails instead, and nothing is half done: a script gets that answer at its first write.
@@ -1774,6 +1843,9 @@ yield* sql.withTransaction(
   the disk sets the pace. With a `concurrency` of 10, jobs of 5 ms and four processes, a queue ran 650 to 1,100 jobs/s where
   a commit took 1 ms; Redis ran 1,500. Other queues are not affected. `setLimits` and
   `rateLimit` inside your own transaction hold those claims up until it ends.
+- The claims of a queue with [lanes](#lanes-fair-shares-for-tenants) take turns in the same way, and one takes about ten round trips, so
+  let workers have a `concurrency` that claims many jobs at once. A claim of 50 jobs took as long as one of a single job: 9 to 14 ms on a busy
+  laptop, with 10 lanes as with 100,000. A queue that has had lanes claims in this way until it is obliterated.
 - `events()` polls every `pollInterval`. To never skip an event that commits late, a stream only reads events from
   transactions older than every running one. A transaction on the server that has written something and stays
   open delays events for every queue until it ends; one that has only read does not. Job processing is not affected.

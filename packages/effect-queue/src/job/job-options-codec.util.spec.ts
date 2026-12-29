@@ -38,6 +38,7 @@ describe('packJobOptions', () => {
       'the schedule of a job, whatever its id',
       { ...DEFAULT_JOB_OPTIONS, schedule: { id: 'a;b=c/d%2F ü😀', dueAt: 8.64e15 }, removeOnCancel: true },
     ],
+    ['a lane, whatever its name', { ...DEFAULT_JOB_OPTIONS, lane: 'a;b=c/d%2F ü😀\n"' }],
     ['an option that few jobs have', { ...DEFAULT_JOB_OPTIONS, removeOnCancel: { count: 0, age: 5 } }],
   ])('gives back %s', (_, options) => {
     expect(unpackJobOptions(packJobOptions(options))).toEqual(options);

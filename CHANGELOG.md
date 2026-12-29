@@ -13,6 +13,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   the next start.
 - Upgrade every process of a queue before you use what its older ones do not know: `cancel`, `setLimits` and `rateLimit`,
   `awaitResult` and `execute`, an `index`, `at`, `order: 'lifo'`, `runChildren`, `detach`, `StoreLink`, `onFailure: 'continue'` or
+- Upgrade every process of a queue before you use what its older ones do not know: `cancel`, `setLimits` and `rateLimit`, a `lane`,
+  `awaitResult` and `execute`, an `index`, `at`, `order: 'lifo'`, `runChildren`, `detach`, `onFailure: 'continue'` or
   `'remove'`, `keepMinuteCounts` and, on Redis, attempts and job logs. The README says for each what goes wrong otherwise.
   Without them, what is stored is what the older version reads and writes. Old and new processes side by side have
   been tried on Postgres with plain jobs, and not on Redis.
@@ -42,6 +44,9 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   is stored with the job, so it holds even if the worker crashes. `removeOnCancel` says how long they are kept.
 - **Limits for a queue**, over all its workers and changeable while they run: `setLimits({ concurrency, rate })`. `rateLimit`
   stops a queue for a time, and so does a handler that fails with `RateLimitedError`.
+- **Lanes**: jobs with a `lane`, for example their tenant, are served in turn, so that one with 100,000 jobs does not hold up the others.
+  Each lane can have a concurrency and a rate, `setLimits({ perLane })` for all and `setLimits(limits, { lane })` for one, and can
+  be paused or stopped by itself, also by `RateLimitedError({ scope: 'lane' })`. `getLane` and `listLanes` read them.
 - **Change jobs that are stored**: `promote`, `changeDelay`, `changePriority`, `updatePayload`. In bulk: `promoteAll`,
   `retryJobs`, `removeMany`, `drain`, `clean`, `trimEvents`. `remove(id, { children: true })` removes a flow.
 - **Dispatch options**: `at` for a date, `order: 'lifo'`, `timeout` for each attempt, `metadata`, and a `debounce` that keeps the

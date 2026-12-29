@@ -30,6 +30,7 @@ Research behind these decisions: [`research/README.md`](../research/README.md).
   - delayed jobs;
   - priorities;
   - a rate limiter, and limits on concurrency and rate that are stored with the queue;
+  - lanes that are served in turn, with limits of their own;
   - pause and resume;
   - retention;
   - progress;
@@ -95,7 +96,7 @@ example to copy:
 | `worker/cancel.worker.ts`             | what a worker does for it, if anything                   |
 | `test/backend/cancel.spec.ts`         | the behaviour of the operations, once for every backend  |
 
-`limits`, `flow`, `counts`, `workers` and `overview` are laid out in the same way (`worker/registry.worker.ts` is the heartbeat).
+`limits`, `lanes`, `flow`, `counts`, `workers` and `overview` are laid out in the same way (`worker/registry.worker.ts` is the heartbeat).
 `monitor/` reads many queues at once and turns that into metrics. What the transitions of a backend share is in
 `backend/<store>/internal.<store>.ts`, and for Redis in the `PRELUDE` of `redis.lua.ts`. The
 `*.backend.ts` files have the core operations and spread the slices in.
@@ -219,7 +220,8 @@ do cannot wait for each other.
 
 1. **Schedules**: first the row of the group, then the schedules by id. Firing takes them with `SKIP LOCKED`, and adds its
    jobs after. Nothing that holds a queue, job, key or child ever takes a schedule.
-2. **The queue's row**, for a claim of a queue with limits, and for a release that stops the queue.
+2. **The queue's row**, for a claim of a queue with limits or lanes, and for a release that stops the queue. **Rows of lanes** are locked only by who
+   holds it.
 3. **Jobs.** Several jobs of one flow by `abs(sequence)`, from the highest to the lowest. A child is always added after its
    parent, so that is from child to parent, which is also the order in which ending a child reaches its parents. The
    sequence of a LIFO job is negative, hence `abs`. What locks several jobs at once and is not a claim (which skips locked
@@ -231,6 +233,8 @@ do cannot wait for each other.
    mailbox says `SKIP LOCKED`.
 8. **Log lines**, only with their job locked, or deleted just before. Nothing locks one first.
 
+- What a dispatch or a settlement does to a lane is a row that it inserts (`lane_change`), so it waits for no claim, and two of them for no
+  lane. The next claim books these rows while it has the queue's row.
 - A claim with a worker's `limiter` on a queue without limits goes the other way round: it has locked waiting jobs when it
   comes to the queue's row. Nobody waits for those jobs while they hold the row, as claims skip locked jobs.
 - A transaction ends jobs on one path to the root only. If a call ends several jobs, as a sweep does, each gets a
@@ -678,9 +682,27 @@ do cannot wait for each other.
 - **A worker listens while the queue's limits hold it**, for they can change. For a rate it waits 100 ms before it does,
   because each new job wakes it and would cost a refused claim. A worker held by its own `limiter` sleeps instead: only
   time helps it, and a wake-up token it took would be missing for a worker that has room.
-- **Limits per key** (a tenant's share of a queue) would go where a claim now computes how many jobs it may take:
-  `claimJobs` in Lua, `admit` in `limits.postgres.ts`, and `claim` in memory. They also have to choose which jobs, and
-  `wakeFreed` has to wake for a key that gets a slot back while the queue has room.
+- **Lanes are served by turns that are numbers.** Each lane with a job that may run has the number of its turn, and a claim takes the
+  lowest, which then gets a new highest one. So a claim is one step in an ordered index, whatever the number of lanes, and the promise
+  is easy to state: once a lane has a job that may run, no other is served twice before it. It is called a lane and not a group or a
+  key, because `JobQueueGroup` and deduplication have these words.
+- **A lane at its limit is not in that index.** It comes back by an event: a slot that gets free, a resume, new limits, or a
+  time that a second index has. BullMQ Pro does the same with sets of limited, paused and full groups.
+- **Priority counts inside a lane only.** Between lanes it would let one tenant's urgent jobs starve the others, which is what lanes are to
+  prevent. Weights would go into the number a lane gets as its next turn.
+- **Jobs without a lane are one lane more**, and keep their place while there are none. Their line is the queue's own, so a queue without
+  lanes has nothing new in it, and one that begins to use them has nothing to move.
+- **Limits of a lane are looked up and not copied to it.** Only a lane that has some of its own has a record of them. A change of `perLane`
+  has to look at each lane that waits, because any may have to come or go. On Redis that takes several scripts of 500 lanes each, and a
+  cursor in the queue's `meta`, so that claims finish what a caller leaves undone.
+- **On Redis a lane is a hash key and a sorted set, and `laneTurn` in `meta` says that the queue has lanes.** A claim takes the field away once no lane has
+  a job, so the short path is open again. All of it is in `lanes.lua.ts`, whose functions are only made if a script needs them.
+- **On Postgres a job that waits in a lane has the state `laned`** in its row, and `waiting` everywhere else. So the statements for queues
+  without lanes do not find it, and their index has not grown. Its numbers are kept by claims alone, from the rows that adds and
+  settlements leave in `lane_change`. Counters that these update themselves would make every dispatch of a tenant wait for the
+  one before it to commit.
+- **What a lane's books say is compared with the jobs** in `differential.spec.ts`: random steps on a store and in memory have to
+  give the same answers, and after them each count and place of a lane has to be what a scan of all jobs gives.
 - **Stored schedules are fired by every worker, without a lease.** A lease would save calls, but a holder that crashes
   would delay every run by the rest of it. All workers sleep until the due time and the store lets one through; when many
   are due at once, a worker that finds most of its page taken goes on at a random place among the rest. Claims

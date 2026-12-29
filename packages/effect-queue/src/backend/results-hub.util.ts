@@ -55,8 +55,14 @@ export type Mailbox = {
     nonce: number,
   ) => Effect.Effect<{ readonly added: AddResult; readonly registration: Registration }, QueueBackendError>;
 
-  /** Returns up to `RESULT_BATCH` answers per queue that it has not returned before. */
-  readonly collect: (queues: ReadonlyArray<string>) => Effect.Effect<ReadonlyArray<Answer>, QueueBackendError>;
+  /**
+   * Delivers up to `RESULT_BATCH` answers per queue that it has not delivered before, and returns how many. The store may
+   * only forget an answer that was delivered: if the call fails after that, it is lost to nobody.
+   */
+  readonly collect: (
+    queues: ReadonlyArray<string>,
+    deliver: (answers: ReadonlyArray<Answer>) => void,
+  ) => Effect.Effect<number, QueueBackendError>;
 
   /** Yields something whenever an answer may have come. Undefined, at once or later, if the client cannot do that. */
   readonly signals: Effect.Effect<Queue.Dequeue<unknown, unknown> | undefined, unknown, Scope.Scope> | undefined;
@@ -342,13 +348,12 @@ function sendWaits(
 }
 
 function collect(session: Session): Effect.Effect<void, QueueBackendError> {
-  return Effect.suspend(() => bounded(session.mailbox.collect([...session.queues]))).pipe(
-    Effect.map((answers) => {
-      for (const answer of answers) {
-        settle(session, answer);
-      }
-      return answers.length;
-    }),
+  const deliver = (answers: ReadonlyArray<Answer>) => {
+    for (const answer of answers) {
+      settle(session, answer);
+    }
+  };
+  return Effect.suspend(() => bounded(session.mailbox.collect([...session.queues], deliver))).pipe(
     Effect.repeat({ while: (count) => count >= RESULT_BATCH }),
     Effect.asVoid,
   );

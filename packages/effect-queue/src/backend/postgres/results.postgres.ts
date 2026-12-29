@@ -234,7 +234,7 @@ export function resultOperations(
           'add a job and wait for it',
         ),
 
-      collect: () =>
+      collect: (_queues, deliver) =>
         run(
           Effect.gen(function* () {
             yield* renew;
@@ -252,13 +252,16 @@ export function resultOperations(
               ORDER BY nonce
               LIMIT ${RESULT_BATCH}
             `;
+            deliver(
+              rows.map((row) => ({
+                queue: row.queue,
+                id: row.job_id,
+                nonce: Number(row.nonce),
+                end: toEnd(row.state, row.value, row.error),
+              })),
+            );
             done = [...done.slice(gone.length), ...rows.map((row) => Number(row.nonce))];
-            return rows.map((row) => ({
-              queue: row.queue,
-              id: row.job_id,
-              nonce: Number(row.nonce),
-              end: toEnd(row.state, row.value, row.error),
-            }));
+            return rows.length;
           }),
           'collect results',
         ),

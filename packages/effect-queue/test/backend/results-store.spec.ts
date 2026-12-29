@@ -9,6 +9,7 @@ import type { QueueBackendShape } from '../../src/backend/queue-backend.service.
 import * as RedisBackend from '../../src/backend/redis.backend.ts';
 import { claimMany, expectClaimedMany, finish, newJob } from '../support/backend-test.util.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
+import { eventually } from '../support/job-test.util.ts';
 import { namedPostgresClient, POSTGRES_CLIENT, POSTGRES_URL } from '../support/postgres.util.ts';
 import { hasOneRedis, killRedisConnections, REDIS_CLIENTS, REDIS_URL } from '../support/redis.util.ts';
 import { awaitingEnd } from '../support/results-test.util.ts';
@@ -322,6 +323,42 @@ function addAll(queue: string, ids: ReadonlyArray<string>) {
     ),
   );
 }
+
+describe.skipIf(!hasOneRedis)('the mailboxes on Redis', () => {
+  it.live('deliver an answer although the connection breaks between its deletion and the reply', () =>
+    Effect.gen(function* () {
+      const queue = uniqueQueueName('results');
+      let broken = 0;
+      const breaking = Layer.effect(
+        Redis.Redis,
+        Effect.map(Effect.service(Redis.Redis), (redis) => ({
+          ...redis,
+          send: <A>(command: string, ...args: ReadonlyArray<string>) =>
+            Effect.filterOrFail(
+              redis.send<A>(command, ...args),
+              () => command !== 'XDEL' || broken++ > 0,
+              () => new Redis.RedisError({ cause: new Error('the socket was closed') }),
+            ),
+        })),
+      ).pipe(Layer.provide(REDIS_CLIENTS['BunRedis']!(REDIS_DB_URL)));
+      const backend = RedisBackend.layer({ prefix: PREFIX }).pipe(Layer.provide(breaking));
+      yield* runTest(
+        backend,
+        Effect.gen(function* () {
+          yield* addAll(queue, ['a']);
+          const ends = yield* awaitingEnd(queue, ['a']);
+          // The job goes when it ends, so nothing else can tell how it did.
+          yield* finish(queue, 'a', { retention: true });
+          expect(yield* ends).toEqual([NULL_RESULT]);
+          yield* eventually(
+            Effect.sync(() => broken),
+            (count) => count > 0,
+          );
+        }),
+      );
+    }),
+  );
+});
 
 describe('the mailboxes on Postgres', () => {
   it.live('leave no wait behind that was being answered when its process stopped', () =>

@@ -49,12 +49,13 @@ function overFakeStore({ hasSignals = true }: { readonly hasSignals?: boolean } 
           store.registered.push({ id: job.id, nonce });
           return store.add(queue, job, nonce);
         }),
-      collect: () =>
+      collect: (_queues, deliver) =>
         Effect.sync(() => {
           store.calls.push('collect');
           const { answers } = store;
           store.answers = [];
-          return answers;
+          deliver(answers);
+          return answers.length;
         }),
       signals: hasSignals
         ? Effect.acquireRelease(

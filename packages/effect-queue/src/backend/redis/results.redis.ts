@@ -108,7 +108,7 @@ export function resultOperations({ prefixOf, redis, rootPrefix, run }: RedisInte
           })),
         ),
 
-      collect: (queues) =>
+      collect: (queues, deliver) =>
         Effect.forEach(
           queues,
           (queue) =>
@@ -119,16 +119,18 @@ export function resultOperations({ prefixOf, redis, rootPrefix, run }: RedisInte
               );
               const entries = (Array.isArray(reply) ? reply : []) as ReadonlyArray<readonly [string, unknown]>;
               if (entries.length > 0) {
-                // They are here now. If this fails they are read again, and answer nobody.
+                // Before they are deleted: that can happen without this process hearing of it. If it did not, they are read
+                // again, and answer nobody.
+                deliver(entries.map(([, fields]) => parseAnswer(queue, fields)));
                 yield* run(
                   redis.send('XDEL', keyOf(queue), ...entries.map(([entryId]) => entryId)),
                   'delete collected results',
                 );
               }
-              return entries.map(([, fields]) => parseAnswer(queue, fields));
+              return entries.length;
             }),
           { concurrency: 'unbounded' },
-        ).pipe(Effect.map((answers) => answers.flat())),
+        ).pipe(Effect.map((counts) => Math.max(0, ...counts))),
 
       signals: redis.subscribe(`${rootPrefix}:mailbox:${id}`),
       // One entry per job and process, which goes with the job.

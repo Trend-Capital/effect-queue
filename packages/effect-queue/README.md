@@ -889,7 +889,8 @@ return yield* new RateLimitedError({ delay: retryAfter, scope: 'lane' }); // a j
 - A delayed or retried job is in no lane until it is due. A flow's parent joins its lane when its children are done. A lane that had no
   job to run joins behind all others when it gets one, or when its limit, stop or pause is over.
 - **A lane that is at its limit costs nothing** until it has room again: it is not looked at by a claim, and holds up no other lane.
-- `setLimits` for a lane replaces both of its limits. `{}` is no limit at all for it, whatever `perLane` says.
+- `setLimits` for a lane replaces both of its limits. `{}` is no limit at all for it, whatever `perLane` says. A longer `duration` holds from
+  a lane's next window on.
 - Limits and pauses of a lane stay until they are taken back, also while it has no jobs. Of any other lane nothing stays stored once its last
   job has ended and its rate's window is over.
 - Lanes share what the workers can do, and `concurrency` of the queue and of the workers comes on top. A lane does not get slots that long jobs

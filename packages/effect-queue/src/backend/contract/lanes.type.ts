@@ -18,7 +18,8 @@ import type { StoredLimits } from './limits.type.ts';
  *
  * What a lane has of its own, its limits, pause, stop and the window of its rate, holds next to what the queue has. A claim
  * must not look again at a lane that is held back before it can have room, and nothing may stay stored of a lane that has
- * no jobs, limits or pause, once its stop and window are over.
+ * no jobs, limits or pause, once its stop and window are over. So a window is never longer than by the rate it was counted for:
+ * a longer one holds from the next window on, a shorter one at once.
  */
 export type LaneOperations = {
   /**

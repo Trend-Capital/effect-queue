@@ -1,5 +1,5 @@
 import type { StoredLaneLimits } from '../contract/lanes.type.ts';
-import { rateLimitDelay, roomFor, windowAt } from '../limits.util.ts';
+import { countClaim, rateLimitDelay, restEndsAt, roomFor } from '../limits.util.ts';
 import type { RateState } from '../limits.util.ts';
 import { compareCodePoints } from '../schedule.util.ts';
 import type { StoredJob } from './internal.memory.ts';
@@ -143,8 +143,7 @@ export function takeInTurn(
     lane.active += 1;
     const { rate } = limitsOf(lanes, lane);
     if (rate !== undefined) {
-      const window = windowAt(rate, lane.rate, now);
-      lane.rate = { ...lane.rate, startedAt: window.startedAt, count: window.count + 1 };
+      lane.rate = countClaim(rate, lane.rate, now);
     }
     unlink(lanes, lane);
     placeLane(lanes, lane, now);
@@ -161,9 +160,6 @@ export function placeLane(lanes: MemoryLanes, lane: MemoryLane, now: number): bo
     return false;
   }
   const limits = limitsOf(lanes, lane);
-  if (limits.rate === undefined) {
-    lane.rate = { ...lane.rate, startedAt: 0, count: 0 };
-  }
   const isWaiting = lane.waiting.length > 0 && !lane.isPaused;
   const delay = rateLimitDelay(limits, lane.rate, now);
   if (lane.heldUntil !== undefined) {
@@ -188,7 +184,7 @@ export function placeLane(lanes: MemoryLanes, lane: MemoryLane, now: number): bo
   if (!canGoOn && lane.turn !== undefined) {
     unlink(lanes, lane);
   }
-  if (isForgettable(lane, limits, now)) {
+  if (isForgettable(lane, now)) {
     lanes.byName.delete(lane.name);
   }
   return false;
@@ -218,7 +214,7 @@ export function laneOf(lanes: MemoryLanes, name: string, now: number): MemoryLan
   }
   if (lanes.byName.size >= lanes.sweepSize) {
     for (const lane of lanes.byName.values()) {
-      if (isForgettable(lane, limitsOf(lanes, lane), now)) {
+      if (isForgettable(lane, now)) {
         lanes.byName.delete(lane.name);
       }
     }
@@ -252,14 +248,13 @@ export function waitingLanes(lanes: MemoryLanes): ReadonlyArray<MemoryLane> {
     .sort((a, b) => compareCodePoints(a.name, b.name));
 }
 
-function isForgettable(lane: MemoryLane, { rate }: StoredLaneLimits, now: number): boolean {
+function isForgettable(lane: MemoryLane, now: number): boolean {
   return (
     lane.waiting.length === 0 &&
     lane.active === 0 &&
     !lane.isPaused &&
     lane.limits === undefined &&
-    lane.rate.stoppedUntil <= now &&
-    windowAt(rate, lane.rate, now).count === 0
+    restEndsAt(lane.rate) <= now
   );
 }
 

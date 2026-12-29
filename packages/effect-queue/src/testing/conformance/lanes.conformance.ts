@@ -528,6 +528,22 @@ export function lanesConformance({ describe, it, name }: Suite): void {
           expect(yield* claimAll(queue)).toEqual(['a2']);
         }));
 
+      test('takes a shorter rate for the window of a lane that is under way, and a longer one for the next', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const setRate = (durationMs: number) => backend.setLaneLimits(queue, 'a', { rate: { max: 1, durationMs } });
+          yield* setRate(60_000);
+          yield* backend.add(queue, jobsOf('a', 3));
+          expect(yield* claimAll(queue)).toEqual(['a0']);
+          yield* setRate(50);
+          yield* Effect.sleep(80);
+          expect(yield* claimAll(queue)).toEqual(['a1']);
+          yield* setRate(60_000);
+          yield* Effect.sleep(80);
+          expect(yield* claimAll(queue)).toEqual(['a2']);
+          expect((yield* backend.getLane(queue, 'a')).rateLimitDelay).toBeGreaterThan(50_000);
+        }));
+
       test('stops the lane of a job in the step that puts it back, and no other', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;

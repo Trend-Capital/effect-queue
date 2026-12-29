@@ -1,7 +1,7 @@
 import { Effect, Option } from 'effect';
 import type { SqlError, Statement } from 'effect/sql';
 import type { LaneOperations, StoredLane, StoredLaneLimits } from '../contract/lanes.type.ts';
-import { rateLimitDelay, roomFor, windowAt } from '../limits.util.ts';
+import { countClaim, rateLimitDelay, restEndsAt, roomFor } from '../limits.util.ts';
 import type { RateState } from '../limits.util.ts';
 import { compareCodePoints } from '../schedule.util.ts';
 import { BATCH, isActive, LANED, optionalNumber, run, whole } from './internal.postgres.ts';
@@ -34,6 +34,7 @@ type StoredLaneRow = {
   readonly held_until: Int | null;
   readonly rate_started_at: Int | null;
   readonly rate_count: Int | null;
+  readonly rate_ends_at: Int | null;
   readonly stopped_until: Int | null;
   readonly is_paused: boolean | null;
   readonly limits: string | null;
@@ -196,7 +197,7 @@ export function makeLanes(internals: PostgresInternals) {
           SELECT name FROM changed UNION SELECT name FROM next UNION SELECT name FROM due
           UNION SELECT value COLLATE "C" FROM json_array_elements_text(${JSON.stringify(names)}::json)
         )
-        SELECT found.name, l.turn, l.held_until, l.rate_started_at, l.rate_count, l.stopped_until, l.is_paused, l.limits,
+        SELECT found.name, l.turn, l.held_until, l.rate_started_at, l.rate_count, l.rate_ends_at, l.stopped_until, l.is_paused, l.limits,
           EXISTS (SELECT 1 FROM next WHERE next.name = found.name) AS is_next, changed.changes, (
             SELECT count(*) FROM (
               SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND ${isLaned} AND lane = found.name
@@ -347,17 +348,18 @@ export function makeLanes(internals: PostgresInternals) {
     const { at, byName, queue } = open;
     const changed = [...byName.values()].filter((lane) => lane.isChanged);
     const input = changed.map((lane) => {
-      const endsAt = restEndsAt(open, lane);
+      const endsAt = restEndsAt(lane.rate);
       const isKept = lane.isWaiting || lane.isPaused || lane.limits !== undefined;
       return {
         name: lane.name,
-        is_gone: !isKept && endsAt === undefined,
+        is_gone: !isKept && endsAt <= at,
         is_waiting: lane.isWaiting,
         turn: lane.turn,
         held_until: lane.heldUntil,
         ends_at: isKept ? undefined : endsAt,
         rate_started_at: lane.rate.startedAt,
         rate_count: lane.rate.count,
+        rate_ends_at: lane.rate.endsAt ?? 0,
         stopped_until: lane.rate.stoppedUntil,
         is_paused: lane.isPaused,
         limits: lane.limits === undefined ? undefined : JSON.stringify(lane.limits),
@@ -374,7 +376,7 @@ export function makeLanes(internals: PostgresInternals) {
       WITH input AS MATERIALIZED (
         SELECT * FROM json_to_recordset(${JSON.stringify(input)}::json) AS i(name text COLLATE "C", is_gone boolean,
           is_waiting boolean, turn bigint, held_until bigint, ends_at bigint, rate_started_at bigint, rate_count bigint,
-          stopped_until bigint, is_paused boolean, limits text)
+          rate_ends_at bigint, stopped_until bigint, is_paused boolean, limits text)
       ),
       -- With those of which nothing is left since their rate or stop is over.
       gone AS (
@@ -391,13 +393,13 @@ export function makeLanes(internals: PostgresInternals) {
       ),
       kept AS (
         INSERT INTO ${laneTable} (queue, name, is_waiting, turn, held_until, ends_at, rate_started_at, rate_count,
-          stopped_until, is_paused, limits)
-        SELECT ${queue}, name, is_waiting, turn, held_until, ends_at, rate_started_at, rate_count, stopped_until,
-          is_paused, limits
+          rate_ends_at, stopped_until, is_paused, limits)
+        SELECT ${queue}, name, is_waiting, turn, held_until, ends_at, rate_started_at, rate_count, rate_ends_at,
+          stopped_until, is_paused, limits
         FROM input WHERE NOT is_gone
         ON CONFLICT (queue, name) DO UPDATE SET is_waiting = EXCLUDED.is_waiting, turn = EXCLUDED.turn,
           held_until = EXCLUDED.held_until, ends_at = EXCLUDED.ends_at, rate_started_at = EXCLUDED.rate_started_at,
-          rate_count = EXCLUDED.rate_count, stopped_until = EXCLUDED.stopped_until, is_paused = EXCLUDED.is_paused,
+          rate_count = EXCLUDED.rate_count, rate_ends_at = EXCLUDED.rate_ends_at, stopped_until = EXCLUDED.stopped_until, is_paused = EXCLUDED.is_paused,
           limits = EXCLUDED.limits
       )
       UPDATE ${queueTable} SET lane_turn = ${open.turn}, lane_free_turn = ${open.free.turn ?? 0},
@@ -539,7 +541,7 @@ export function laneOperations(internals: PostgresInternals): LaneOperations {
       >`
         WITH found AS MATERIALIZED (${names})
         SELECT ${now} AS at, (SELECT lane_limits FROM ${queueTable} WHERE name = ${queue}) AS lane_limits, found.name,
-          l.turn, l.held_until, l.rate_started_at, l.rate_count, l.stopped_until, l.is_paused, l.limits,
+          l.turn, l.held_until, l.rate_started_at, l.rate_count, l.rate_ends_at, l.stopped_until, l.is_paused, l.limits,
           (SELECT count(*) FROM ${jobTable} WHERE queue = ${queue} AND ${isLaned} AND lane = found.name) AS waiting,
           (SELECT count(*) FROM ${jobTable} WHERE queue = ${queue} AND ${isActiveJob} AND lane = found.name) AS active
         FROM found LEFT JOIN LATERAL (
@@ -648,6 +650,7 @@ function readLane(row: StoredLaneRow): Lane {
       stoppedUntil: Number(row.stopped_until ?? 0),
       startedAt: Number(row.rate_started_at ?? 0),
       count: Number(row.rate_count ?? 0),
+      endsAt: Number(row.rate_ends_at ?? 0),
     },
     turn: optionalNumber(row.turn),
     heldUntil: optionalNumber(row.held_until),
@@ -713,9 +716,6 @@ function release(open: OpenLanes): void {
 
 /** Puts a lane where it belongs: behind the others if a job of it can be claimed and it has no turn yet, or nowhere. */
 function placeLane(open: OpenLanes, lane: Lane, at: number): void {
-  if (lane.rate.count !== 0 && limitsOf(open, lane).rate === undefined) {
-    lane.rate = { ...lane.rate, startedAt: 0, count: 0 };
-  }
   const { canGoOn, heldUntil } = standingOf(open, lane, at, lane);
   lane.heldUntil = heldUntil;
   lane.turn = canGoOn ? (lane.turn ?? ++open.turn) : undefined;
@@ -772,8 +772,7 @@ function serve(open: OpenLanes, lanes: ReadonlyArray<Lane>, count: number, taken
     lane.isWaiting = lane.name === undefined || lane.waiting > lane.taken;
     const { rate } = limitsOf(open, lane);
     if (rate !== undefined) {
-      const window = windowAt(rate, lane.rate, open.at);
-      lane.rate = { ...lane.rate, startedAt: window.startedAt, count: window.count + 1 };
+      lane.rate = countClaim(rate, lane.rate, open.at);
     }
     lane.turn = undefined;
     placeLane(open, lane, open.at);
@@ -781,12 +780,4 @@ function serve(open: OpenLanes, lanes: ReadonlyArray<Lane>, count: number, taken
       next.push(lane);
     }
   }
-}
-
-/** When a lane without jobs has nothing left of its stop and the window of its rate. Undefined if it has nothing now. */
-function restEndsAt(open: OpenLanes, lane: Lane): number | undefined {
-  const { rate } = limitsOf(open, lane);
-  const { count, startedAt } = windowAt(rate, lane.rate, open.at);
-  const endsAt = Math.max(lane.rate.stoppedUntil, rate === undefined || count === 0 ? 0 : startedAt + rate.durationMs);
-  return endsAt > open.at ? endsAt : undefined;
 }

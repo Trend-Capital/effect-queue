@@ -1,5 +1,5 @@
 import { expect } from '@effect/vitest';
-import { Effect, Fiber, Option, Stream } from 'effect';
+import { Effect, Fiber, Stream } from 'effect';
 import type { Scope } from 'effect';
 import type { ScheduleRecord } from '../../src/backend/contract/schedule.type.ts';
 import { MINUTE_MS } from '../../src/backend/counts.util.ts';

@@ -17,7 +17,8 @@ export const LANE_BATCH = 500;
  *   lane-active   hash  the number of active jobs per lane that has any
  *   lane-settings hash  what was set for a lane: '1' if it is paused or '0', then a semicolon and its limits, if it has any
  *                       of its own, written like `limits` in meta
- *   lane-rates    hash  <stopped until>;<start of the window of its rate>;<jobs claimed in it>, until both are over
+ *   lane-rates    hash  <stopped until>;<start of the window of its rate>;<jobs claimed in it>;<its end>, until both are over.
+ *                       A longer rate that is set later leaves that end as it is
  *   lane-ends     zset  the lanes in lane-rates, scored by when that is over. The two keys expire with the last of them
  *
  * In meta: `laneTurn`, the last turn given out, `freeTurn`, that of the jobs without a lane, `laneLimits`, those of the lanes
@@ -58,24 +59,29 @@ local function lanes()
     lane.concurrency, lane.max, lane.duration = tonumber(concurrency), tonumber(max), tonumber(duration)
     lane.active = tonumber(call('HGET', key('lane-active'), name) or '0')
     local rate = call('HGET', key('lane-rates'), name)
-    local stoppedUntil, startedAt, count = string.match(rate or '0;0;0', '^(%d+);(%d+);(%d+)$')
-    lane.hasRecord = rate and true
-    lane.stoppedUntil, lane.startedAt, lane.count = tonumber(stoppedUntil), tonumber(startedAt), tonumber(count)
+    local stoppedUntil, startedAt, count, endsAt = string.match(rate or '0;0;0;0', '^(%d+);(%d+);(%d+);(%d+)$')
+    lane.stoppedUntil, lane.startedAt = tonumber(stoppedUntil), tonumber(startedAt)
+    lane.count, lane.endsAt = tonumber(count), tonumber(endsAt)
     return lane
   end
 
-  -- How long a stop or its rate holds a lane back. Begins a new window of the rate if the last one is over.
+  -- The start of the current window of its rate, the jobs claimed in it, and its end: a new one if the last one is over.
+  local function windowOf(lane)
+    local endsAt = math.min(lane.endsAt, lane.startedAt + lane.duration)
+    if now < lane.startedAt or now >= endsAt then
+      return now, 0, now + lane.duration
+    end
+    return lane.startedAt, lane.count, endsAt
+  end
+
+  -- How long a stop or its rate holds a lane back.
   local function delayOf(lane)
     local delay = math.max(0, lane.stoppedUntil - now)
-    if not lane.max then
-      lane.startedAt, lane.count = 0, 0
-      return delay
-    end
-    local endsAt = lane.startedAt + lane.duration
-    if now < lane.startedAt or now >= endsAt then
-      lane.startedAt, lane.count = now, 0
-    elseif lane.count >= lane.max then
-      delay = math.max(delay, endsAt - now)
+    if lane.max then
+      local _, count, endsAt = windowOf(lane)
+      if count >= lane.max then
+        delay = math.max(delay, endsAt - now)
+      end
     end
     return delay
   end
@@ -88,14 +94,16 @@ local function lanes()
   local function storeRate(lane)
     local endsAt = lane.stoppedUntil
     if lane.count > 0 then
-      endsAt = math.max(endsAt, lane.startedAt + lane.duration)
+      endsAt = math.max(endsAt, lane.endsAt)
     end
     if endsAt <= now then
       forgetRate(lane.name)
       return
     end
     local rates, ends = key('lane-rates'), key('lane-ends')
-    call('HSET', rates, lane.name, int(lane.stoppedUntil) .. ';' .. int(lane.startedAt) .. ';' .. int(lane.count))
+    call('HSET', rates, lane.name, table.concat({
+      int(lane.stoppedUntil), int(lane.startedAt), int(lane.count), int(lane.endsAt),
+    }, ';'))
     call('ZADD', ends, int(endsAt), lane.name)
     if call('PTTL', rates) < endsAt - now then
       call('PEXPIRE', rates, int(endsAt - now))
@@ -127,12 +135,7 @@ local function lanes()
 
   -- For when something else than its jobs has changed.
   local function placeAnew(name)
-    local lane = read(name)
-    delayOf(lane)
-    if lane.hasRecord then
-      storeRate(lane)
-    end
-    return place(lane)
+    return place(read(name))
   end
 
   -- Another waiting job more or less makes no difference to a lane, unless time held it back until now.
@@ -192,7 +195,6 @@ local function lanes()
   -- Stops a lane for a time, unless it is stopped for longer.
   local function stop(name, duration)
     local lane = read(name)
-    delayOf(lane)
     lane.stoppedUntil = math.max(lane.stoppedUntil, now + duration)
     storeRate(lane)
     return place(lane)
@@ -276,6 +278,7 @@ local function lanes()
             call('ZREM', key('laned'), id)
             lane.active = call('HINCRBY', key('lane-active'), name, 1)
             if lane.max then
+              lane.startedAt, lane.count, lane.endsAt = windowOf(lane)
               lane.count = lane.count + 1
               storeRate(lane)
             end

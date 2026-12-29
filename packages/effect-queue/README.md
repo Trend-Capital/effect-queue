@@ -917,8 +917,9 @@ yield* sql.withTransaction(
   connection. Size `PgClient`'s `maxConnections` to cover your workers. Other `SqlClient`s poll every `pollInterval`
   (500 ms).
 - The claims of a queue with limits take turns: each locks the queue's row until it commits, and counts the active jobs. So
-  such a queue starts fewer jobs per second: with a `concurrency` of 10, jobs of 5 ms and four processes, about 800 on one
-  machine, where Redis did 1,400. Other queues are not affected. `setLimits` and `rateLimit` inside your own transaction hold those claims up until it ends.
+  the disk sets the pace. With a `concurrency` of 10, jobs of 5 ms and four processes, a queue ran about 650 jobs/s where a
+  commit took 1 ms, and 140 where it took 10 to 20 ms; Redis ran 1,500. Other queues are not affected. `setLimits` and
+  `rateLimit` inside your own transaction hold those claims up until it ends.
 - `events()` polls every `pollInterval`. To never skip an event that commits late, a stream only reads events from
   transactions older than every running one. A transaction on the server that has written something and stays
   open delays events for every queue until it ends; one that has only read does not. Job processing is not affected.

@@ -27,15 +27,15 @@ import type { NewJob } from '../../src/backend/queue-backend.service.ts';
 import { JobState, QueueEventType } from '../../src/job/job.type.ts';
 import type { QueueEvent, Retention, StoredJobOptions } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
+import { testQueueBackend } from '../../src/testing/conformance.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { awaitState, eventually, FAST, NO_JOBS } from '../support/job-test.util.ts';
 import { awaitBlocked, outside } from '../support/postgres-lock.util.ts';
 import { freezingProxy, namedPostgresClient, POSTGRES_BACKENDS, POSTGRES_CLIENT } from '../support/postgres.util.ts';
-import { backendConformance } from './backend.conformance.ts';
 
 for (const [client, layer] of Object.entries(POSTGRES_BACKENDS)) {
-  backendConformance(client, layer);
+  testQueueBackend({ name: client, layer, runner: { describe, expect, it }, parts: ['core'] });
 }
 
 /** A client with `listen` hidden, like a `SqlClient` from a driver that cannot LISTEN. */
@@ -59,7 +59,12 @@ const POLLING_BACKEND = PostgresBackend.layer({ pollInterval: '100 millis' }).pi
   Layer.provide(CLIENT_WITHOUT_LISTEN),
 );
 
-backendConformance('postgres without LISTEN', POLLING_BACKEND);
+testQueueBackend({
+  name: 'postgres without LISTEN',
+  layer: POLLING_BACKEND,
+  runner: { describe, expect, it },
+  parts: ['core'],
+});
 
 /** The backend and the `SqlClient` it runs on, so a test can open the transactions it dispatches in. */
 const TRANSACTIONAL = PostgresBackend.layer().pipe(Layer.provideMerge(POSTGRES_CLIENT));

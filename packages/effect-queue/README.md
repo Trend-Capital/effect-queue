@@ -25,17 +25,18 @@ type declarations, for TypeScript 5.8 or later with `moduleResolution` `bundler`
 
 ### Entry points
 
-| Import                  | Exports                                                                                                                                  | Loads                                                           |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| `effect-queue`          | `JobQueue`, `JobType`, `JobFlow`, `JobWorker`, `JobScheduler`, `JobMetric`, `QueueStore`, `MemoryBackend`, `QueueBackend`, errors, types | `effect`, `effect/http/Headers`, `effect/http/HttpTraceContext` |
-| `effect-queue/redis`    | `RedisBackend`, `RedisRelay`                                                                                                             | `effect/persistence`                                            |
-| `effect-queue/postgres` | `PostgresBackend`, `PostgresRelay`, their options                                                                                        | `effect/sql`                                                    |
-| `effect-queue/sandbox`  | `Sandbox`, `SandboxError`                                                                                                                | `effect/workers`                                                |
-| `effect-queue/relay`    | `Relay`, `Topic`, `MemoryRelay`, `RelayStore`, errors, types                                                                             | nothing more                                                    |
-| `effect-queue/workflow` | `QueueWorkflowEngine`, `JobStep`, types                                                                                                  | `effect/workflow`                                               |
+| Import                             | Exports                                                                                                                                  | Loads                                                           |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `effect-queue`                     | `JobQueue`, `JobType`, `JobFlow`, `JobWorker`, `JobScheduler`, `JobMetric`, `QueueStore`, `MemoryBackend`, `QueueBackend`, errors, types | `effect`, `effect/http/Headers`, `effect/http/HttpTraceContext` |
+| `effect-queue/redis`               | `RedisBackend`, `RedisRelay`                                                                                                             | `effect/persistence`                                            |
+| `effect-queue/postgres`            | `PostgresBackend`, `PostgresRelay`, their options                                                                                        | `effect/sql`                                                    |
+| `effect-queue/sandbox`             | `Sandbox`, `SandboxError`                                                                                                                | `effect/workers`                                                |
+| `effect-queue/relay`               | `Relay`, `Topic`, `MemoryRelay`, `RelayStore`, errors, types                                                                             | nothing more                                                    |
+| `effect-queue/testing/conformance` | `testQueueBackend`, `CONFORMANCE_PARTS`, types                                                                                           | nothing more                                                    |
+| `effect-queue/workflow`            | `QueueWorkflowEngine`, `JobStep`, types                                                                                                  | `effect/workflow`                                               |
 
 The root never imports a subpath, so an app on `MemoryBackend` alone never loads or type checks the Redis, Postgres,
-sandbox, relay or workflow code.
+sandbox, relay, testing or workflow code.
 
 ## Define a queue
 
@@ -1385,6 +1386,36 @@ with `LeaseLostError`: on the next renewal if someone took it, and otherwise a t
 process that is frozen cannot stop itself in time**, so what must never have two writers has to check `lease.token`: it is
 higher for every new holder, and the resource refuses one lower than the highest it has seen.
 
+## Testing
+
+### Test a backend of your own
+
+A store that the library has no backend for needs an implementation of the `QueueBackend` service. The suite that defines
+what one has to do comes with the package, and the library's own backends run through the same:
+
+```ts
+import { testQueueBackend } from 'effect-queue/testing/conformance';
+import { describe, expect, it } from 'vitest'; // or 'bun:test', or @jest/globals
+
+testQueueBackend({ name: 'my store', layer: MyBackend.layer, runner: { describe, expect, it } });
+```
+
+It needs no test runner of its own. With `node:test`, take `expect` from the package of that name. The tests run in real
+time against the real store, on queues with names of their own, and take a minute or so.
+
+`parts` runs some of them, to spread them over files or while the backend grows. A worker needs `core`, `cancel` and
+`wake`, so these are required. The rest is each for one thing an application may do:
+
+| Part       | Without it                                                                      |
+| ---------- | ------------------------------------------------------------------------------- |
+| `control`  | no promoting, changing, retrying, removing, draining or cleaning of stored jobs |
+| `flow`     | no `runChildren`, `dispatchMany` of flows, `getChildrenPage` or `detach`        |
+| `history`  | no attempts and no job logs                                                     |
+| `limits`   | no `setLimits` and `rateLimit`, and none by `RateLimitedError`                  |
+| `results`  | no `execute` and `awaitResult`                                                  |
+| `schedule` | no stored schedules. A claim must leave out `nextScheduleInMs` then             |
+| `search`   | no `search` and `getCountsByPriority`                                           |
+
 ## Guarantees
 
 - **At-least-once delivery.** A job can run more than once:
@@ -1509,9 +1540,8 @@ yield* sql.withTransaction(
 - **Search is by exact values of fields that were indexed at dispatch.** There is no search by payload, prefix or range
   of a field, and none over several states at once.
 - **Workflow executions are listed, not searched.** There is no index by status, payload or time.
-- **Another store needs a backend of its own.** The `QueueBackend` interface and its conformance suite
-  (`test/backend/backend.conformance.ts`, and the `cancel`, `control`, `history`, `limits`, `results`, `schedule` and
-  `search` specs next to it) are the contract it has to meet.
+- **Another store needs a backend of its own.** The contract is the `QueueBackend` service and its
+  [conformance suite](#test-a-backend-of-your-own).
 
 ## More
 

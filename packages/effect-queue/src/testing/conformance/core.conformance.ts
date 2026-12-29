@@ -1,10 +1,8 @@
-import { describe, expect, it } from '@effect/vitest';
 import { Duration, Effect, Fiber, Option, Stream } from 'effect';
-import type { Layer } from 'effect';
-import { LockLostError, QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import type { QueueBackendError, StateCheck } from '../../src/backend/queue-backend.service.ts';
-import { JobState, QueueEventType } from '../../src/job/job.type.ts';
-import type { Retention } from '../../src/job/job.type.ts';
+import { LockLostError, QueueBackend } from '../../backend/queue-backend.service.ts';
+import type { QueueBackendError, StateCheck } from '../../backend/queue-backend.service.ts';
+import { JobState, QueueEventType } from '../../job/job.type.ts';
+import type { Retention } from '../../job/job.type.ts';
 import {
   OPTIONS,
   LOCK_MS,
@@ -28,16 +26,14 @@ import {
   summarize,
   drain,
   timeWait,
-} from '../support/backend-test.util.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { NO_JOBS } from '../support/job-test.util.ts';
+  NO_JOBS,
+} from './step.util.ts';
+import { expect, uniqueQueueName } from './suite.util.ts';
+import type { Suite } from './suite.util.ts';
 
-/**
- * The behaviour every `QueueBackend` must have. Run it from a spec file with a layer that builds the backend.
- */
-export function backendConformance(name: string, layer: Layer.Layer<QueueBackend, unknown>): void {
+export function coreConformance({ describe, it, name }: Suite): void {
   function test(title: string, body: (queue: string) => Effect.Effect<void, unknown, QueueBackend>, timeout = 10_000) {
-    it.live(title, () => runTest(layer, body(uniqueQueueName(name))), timeout);
+    it(title, body(uniqueQueueName('core')), timeout);
   }
 
   describe(`${name} backend`, () => {
@@ -1422,6 +1418,15 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           for (const id of ['a', 'b', 'c']) {
             expect(yield* backend.getJob(queue, id)).toEqual(Option.none());
           }
+        }));
+
+      test('counts from the job that ended, not from the parent that it fails in the same step', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const child = { queue, job: newJob('child'), children: [], onFailure: 'fail' } as const;
+          yield* backend.addFlow({ queue, job: newJob('parent'), children: [child] });
+          yield* finish(queue, 'child', { isFailure: true, retention: { count: 1 } });
+          expect(yield* idsIn(queue, JobState.FAILED)).toEqual(['parent', 'child']);
         }));
 
       test('applies a retention age and count together', (queue) =>

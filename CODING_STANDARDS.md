@@ -43,8 +43,10 @@ Conventions that lint and the type checker do not enforce.
 - **Payloads are opaque strings in the store.** Never parse them in Lua.
 - **Numbers written from Lua go through `int()`**: Lua's default number format drops digits.
 - **A feature of the store is a slice**, as `cancel` is: see "Code layout" in `docs/design.md`.
-- **A new backend passes `packages/effect-queue/test/backend/backend.conformance.ts` and the spec of each slice
-  unchanged.**
+- **A new backend passes the conformance suite in `packages/effect-queue/src/testing/conformance` unchanged.** What every
+  backend has to do is tested there, never in a spec of its own: the package exports it. It is source code, so the rules
+  for `src` hold, and it takes `expect` from `suite.util.ts`.
+- **A new operation is added to the random steps** of `packages/effect-queue/test/support/differential-step.util.ts`.
 - **State writes are all or nothing.** `putState` checks every `ifVersion`, then writes and adds its jobs, in one
   atomic step. Code on top of it (the workflow engine) reads, decides in TypeScript and writes conditionally, starting
   over when the write is refused; it never assumes two calls happen together.

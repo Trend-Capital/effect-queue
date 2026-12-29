@@ -91,7 +91,7 @@ describe('the entry points of effect-queue', () => {
     const readme = await fs.readFile(path.join(library.dir, 'README.md'), 'utf8');
     // | `effect-queue/redis` | `RedisBackend` | `effect/persistence` |
     const table = new Map(
-      [...readme.matchAll(/^\| `effect-queue(\/[\w-]+)?` *\|.*\|([^|]*)\|$/gm)].map(([, subpath = '', loads = '']) => [
+      [...readme.matchAll(/^\| `effect-queue(\/[\w/-]+)?` *\|.*\|([^|]*)\|$/gm)].map(([, subpath = '', loads = '']) => [
         `.${subpath}`,
         [...loads.matchAll(/`([^`]+)`/g)].map(([, name]) => name ?? ''),
       ]),

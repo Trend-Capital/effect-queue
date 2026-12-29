@@ -1,9 +1,8 @@
-import { describe, expect, it } from '@effect/vitest';
-import { Effect, Fiber } from 'effect';
+import { Effect } from 'effect';
 import type { Scope } from 'effect';
-import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import type { ClaimResult, LockLostError, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
-import { JobState } from '../../src/job/job.type.ts';
+import { QueueBackend } from '../../backend/queue-backend.service.ts';
+import type { ClaimResult, LockLostError, QueueBackendError } from '../../backend/queue-backend.service.ts';
+import { JobState } from '../../job/job.type.ts';
 import {
   claim,
   claimMany,
@@ -18,11 +17,10 @@ import {
   newJob,
   release,
   timeWait,
-} from '../support/backend-test.util.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, NO_JOBS } from '../support/job-test.util.ts';
-import { MEMORY_BACKENDS } from '../support/memory.util.ts';
-import { REDIS_BACKENDS } from '../support/redis.util.ts';
+  NO_JOBS,
+} from './step.util.ts';
+import { expect, uniqueQueueName } from './suite.util.ts';
+import type { Suite } from './suite.util.ts';
 
 /** Every way in which a claim ends. Each gives a job of the queue that is ACTIVE under the token `t`. */
 const ENDINGS: Record<
@@ -72,14 +70,14 @@ const idsOf = (result: ClaimResult) => expectClaimedMany(result).map((job) => jo
 
 const jobs = (count: number, prefix = 'job-') => Array.from({ length: count }, (_, i) => newJob(`${prefix}${i}`));
 
-for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
+export function limitsConformance({ describe, it, name }: Suite): void {
   describe(`limits on ${name}`, () => {
     function test(
       title: string,
       body: (queue: string) => Effect.Effect<void, unknown, QueueBackend | Scope.Scope>,
       timeout = 20_000,
     ) {
-      it.live(title, () => runTest(layer, body(uniqueQueueName('limit'))), timeout);
+      it(title, body(uniqueQueueName('limit')), timeout);
     }
 
     test('stores the limits, replaces them as a whole, and drops them with the queue', (queue) =>
@@ -133,6 +131,28 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
           yield* backend.pause(queue);
           expect(yield* claim(queue, 't2')).toEqual({ _tag: 'Paused' });
         }));
+
+      for (const [why, stop] of [
+        ['is full', (queue: string) => Effect.map(claim(queue, 'a'), (result) => void expectClaimed(result))],
+        [
+          'is stopped',
+          (queue: string) =>
+            Effect.flatMap(Effect.service(QueueBackend), (backend) => backend.rateLimit(queue, 60_000)),
+        ],
+      ] as const) {
+        test(`puts delayed jobs in line when they come due, though the queue ${why}`, (queue) =>
+          Effect.gen(function* () {
+            const backend = yield* QueueBackend;
+            yield* backend.setLimits(queue, { concurrency: 1 });
+            yield* backend.add(queue, [newJob('first')]);
+            yield* stop(queue);
+            yield* backend.add(queue, [newJob('late', { delayMs: 10 }), newJob('later', { delayMs: 60_000 })]);
+            yield* Effect.sleep('30 millis');
+            expect((yield* claim(queue, 'b'))._tag).not.toBe('Claimed');
+            expect(yield* getJobOrFail(queue, 'late')).toMatchObject({ state: JobState.WAITING });
+            expect((yield* backend.getCounts(queue)).delayed).toBe(1);
+          }));
+      }
 
       test('says when the next delayed job is due while the queue is full', (queue) =>
         Effect.gen(function* () {
@@ -415,6 +435,18 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
           expect(yield* backend.getLimits(queue)).toEqual({ rate });
         }));
 
+      test('is cleared so that the next claim begins a window of the rate', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.setLimits(queue, { rate: { max: 1, durationMs: 10_000 } });
+          yield* backend.add(queue, jobs(2));
+          expectClaimed(yield* claim(queue, 'a'));
+          yield* Effect.sleep('1 second');
+          yield* backend.clearRateLimit(queue);
+          expectClaimed(yield* claim(queue, 'b'));
+          expect(yield* backend.getRateLimitDelay(queue)).toBeGreaterThan(9_300);
+        }));
+
       test('comes with a release, and holds for a claim that is sent together with it', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;
@@ -454,134 +486,5 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
           expectRateLimited(yield* claim(queue, 'a'));
         }));
     });
-  });
-}
-
-for (const [name, layer] of Object.entries(REDIS_BACKENDS)) {
-  describe(`limits in one script on ${name}`, () => {
-    /** Settles jobs under `t` and claims in the same turn, so that the claim goes along with the settlements. */
-    function settleWithClaim(
-      queue: string,
-      settlements: ReadonlyArray<Effect.Effect<unknown, QueueBackendError | LockLostError, QueueBackend>>,
-    ) {
-      return Effect.gen(function* () {
-        const backend = yield* QueueBackend;
-        const all = yield* Effect.forkChild(Effect.all(settlements, { concurrency: 'unbounded' }), {
-          startImmediately: true,
-        });
-        const result = yield* backend.claim(queue, { token: 'next', lockMs: LOCK_MS, count: 1_000 });
-        yield* Fiber.join(all);
-        return result;
-      });
-    }
-
-    for (const count of [1, 100, 350]) {
-      it.live(`stops the claim that travels with the last of ${count} settlements`, () =>
-        runTest(
-          layer,
-          Effect.gen(function* () {
-            const queue = uniqueQueueName('limit');
-            const backend = yield* QueueBackend;
-            yield* backend.add(queue, jobs(count * 2));
-            const claimed = idsOf(yield* claimMany(queue, 't', count));
-            const [first = '', ...rest] = claimed;
-            const stop = backend.retry(queue, {
-              id: first,
-              token: 't',
-              delayMs: 0,
-              reason: undefined,
-              isAttempt: false,
-              rateLimitMs: 60_000,
-            });
-            expectRateLimited(yield* settleWithClaim(queue, [stop, ...rest.map((id) => complete(queue, id, 't'))]));
-          }),
-        ),
-      );
-    }
-
-    it.live('gives a claim the slots that the settlements it travels with have freed', () =>
-      runTest(
-        layer,
-        Effect.gen(function* () {
-          const queue = uniqueQueueName('limit');
-          const backend = yield* QueueBackend;
-          yield* backend.setLimits(queue, { concurrency: 40 });
-          yield* backend.add(queue, jobs(100));
-          const claimed = idsOf(yield* claimMany(queue, 't', 100));
-          const next = yield* settleWithClaim(
-            queue,
-            claimed.slice(0, 30).map((id) => complete(queue, id, 't')),
-          );
-          expect(idsOf(next)).toHaveLength(30);
-        }),
-      ),
-    );
-
-    it.live('leaves no wake-up behind for the jobs of a full queue', () =>
-      runTest(
-        layer,
-        Effect.gen(function* () {
-          const queue = uniqueQueueName('limit');
-          const backend = yield* QueueBackend;
-          yield* backend.setLimits(queue, { concurrency: 1 });
-          yield* backend.add(queue, jobs(2));
-          const waiter = yield* backend.waiter(queue);
-          yield* drain(waiter);
-          expect(yield* timeWait(waiter, 400, Effect.asVoid(claim(queue, 't')))).toBeGreaterThan(350);
-          expect((yield* backend.getCounts(queue)).active).toBe(1);
-          expect(yield* timeWait(waiter, 400, backend.add(queue, jobs(3, 'more-')))).toBeGreaterThan(350);
-        }),
-      ),
-    );
-  });
-}
-
-for (const [name, layer] of Object.entries({ ...MEMORY_BACKENDS, ...REDIS_BACKENDS })) {
-  // Postgres wakes every waiter each time.
-  describe(`the one wake-up of ${name}`, () => {
-    for (const ending of ['completing', 'the stalled sweep'] as const) {
-      it.live(`comes for a delayed job that was added to a full queue, once ${ending} frees a slot`, () =>
-        runTest(
-          layer,
-          Effect.gen(function* () {
-            const queue = uniqueQueueName('limit');
-            const backend = yield* QueueBackend;
-            yield* backend.setLimits(queue, { concurrency: 1 });
-            yield* backend.add(queue, [newJob('a')]);
-            const waiter = yield* backend.waiter(queue);
-            yield* drain(waiter);
-            yield* backend.claim(queue, { token: 't', lockMs: ending === 'completing' ? LOCK_MS : 1 });
-            expect(
-              yield* timeWait(waiter, 300, backend.add(queue, [newJob('b', { delayMs: 60_000 })])),
-            ).toBeGreaterThan(250);
-            const end =
-              ending === 'completing'
-                ? complete(queue, 'a', 't')
-                : backend.recoverStalled(queue, { maxStalledCount: 0, intervalMs: 1 });
-            expect(yield* timeWait(waiter, 5_000, end)).toBeLessThan(2_000);
-          }),
-        ),
-      );
-    }
-
-    it.live('is passed on by a claim whose limiter refuses the job it is for', () =>
-      runTest(
-        layer,
-        Effect.gen(function* () {
-          const queue = uniqueQueueName('limit');
-          const backend = yield* QueueBackend;
-          const limited = { token: 't', lockMs: LOCK_MS, limiter: { max: 1, durationMs: 3_600_000 } };
-          const waiter = yield* backend.waiter(queue);
-          yield* backend.add(queue, jobs(1));
-          expectClaimed(yield* backend.claim(queue, limited));
-          yield* backend.add(queue, [newJob('b')]);
-          yield* drain(waiter);
-          const refused = backend
-            .claim(queue, limited)
-            .pipe(Effect.map((result) => expect(result).toMatchObject({ _tag: 'RateLimited' })));
-          expect(yield* timeWait(waiter, 5_000, refused)).toBeLessThan(2_000);
-        }),
-      ),
-    );
   });
 }

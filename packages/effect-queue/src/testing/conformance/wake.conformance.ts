@@ -1,15 +1,14 @@
-import { describe, expect, it } from '@effect/vitest';
 import { Effect } from 'effect';
 import type { Scope } from 'effect';
-import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import { claim, drain, newJob, timeWait } from '../support/backend-test.util.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS } from '../support/job-test.util.ts';
+import { QueueBackend } from '../../backend/queue-backend.service.ts';
+import { claim, drain, newJob, timeWait } from './step.util.ts';
+import { expect, uniqueQueueName } from './suite.util.ts';
+import type { Suite } from './suite.util.ts';
 
-for (const [backendName, layer] of Object.entries(ALL_BACKENDS)) {
+export function wakeConformance({ describe, it, name: backendName }: Suite): void {
   describe(`passing on a wake-up, on ${backendName}`, () => {
     function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | Scope.Scope>) {
-      it.live(title, () => runTest(layer, body), 15_000);
+      it(title, body, 15_000);
     }
 
     for (const [kind, delayMs] of [

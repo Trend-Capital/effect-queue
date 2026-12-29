@@ -1,10 +1,9 @@
-import { describe, expect, it } from '@effect/vitest';
 import { Effect, Option } from 'effect';
 import type { Scope } from 'effect';
-import type { ChildEntry } from '../../src/backend/contract/flow.type.ts';
-import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import type { NewFlow, NewFlowChild } from '../../src/backend/queue-backend.service.ts';
-import { JobState } from '../../src/job/job.type.ts';
+import type { ChildEntry } from '../../backend/contract/flow.type.ts';
+import { QueueBackend } from '../../backend/queue-backend.service.ts';
+import type { NewFlow, NewFlowChild } from '../../backend/queue-backend.service.ts';
+import { JobState } from '../../job/job.type.ts';
 import {
   claim,
   claimMany,
@@ -19,10 +18,11 @@ import {
   newJob,
   OPTIONS,
   summarize,
-} from '../support/backend-test.util.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, NO_JOBS } from '../support/job-test.util.ts';
-import { awaitingEnd } from '../support/results-test.util.ts';
+  NO_JOBS,
+  awaitingEnd,
+} from './step.util.ts';
+import { expect, uniqueQueueName } from './suite.util.ts';
+import type { Suite } from './suite.util.ts';
 
 function child(queue: string, id: string, overrides: Partial<NewFlowChild> = {}): NewFlowChild {
   return { queue, job: newJob(id), children: [], onFailure: 'fail', ...overrides };
@@ -75,21 +75,15 @@ const summary = ({ position, record }: ChildEntry) => [
   record.result ?? record.failedReason,
 ];
 
-for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
+export function flowConformance({ describe, it, name }: Suite): void {
   describe(`flows on ${name}`, () => {
     function test(
       title: string,
       body: (queue: string, children: string) => Effect.Effect<void, unknown, QueueBackend | Scope.Scope>,
       timeout = 20_000,
     ) {
-      it.live(
-        title,
-        () => {
-          const queue = uniqueQueueName('flow');
-          return runTest(layer, body(queue, `${queue}-children`));
-        },
-        timeout,
-      );
+      const queue = uniqueQueueName('flow');
+      it(title, body(queue, `${queue}-children`), timeout);
     }
 
     describe('a job that waits for children it added', () => {

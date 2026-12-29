@@ -18,8 +18,8 @@ Research behind these decisions: [`research/README.md`](../research/README.md).
   | Sandboxed handler | `effect` `Worker.WorkerPlatform` + `Worker.Spawner`   | `BunWorker.layer`       | `NodeWorker.layer` (threads or `fork`) | run inline            |
   | Worker entrypoint | `WorkerRunner.WorkerRunnerPlatform`                   | `BunWorkerRunner.layer` | `NodeWorkerRunner.layer`               | n/a                   |
 
-  New backends (Postgres, for example) implement the `QueueBackend` service and pass the shared conformance suite in
-  `packages/effect-queue/test/backend/`.
+  New backends (Postgres, for example) implement the `QueueBackend` service and pass the conformance suite, which the package exports as
+  `effect-queue/testing/conformance`.
 
 - **Production-grade correctness core:**
   - at-least-once delivery;
@@ -877,10 +877,25 @@ do cannot wait for each other.
 
 ## Testing
 
-- **One conformance suite defines a backend.** `test/backend/backend.conformance.ts` runs unchanged on memory, Redis over
-  BunRedis and NodeRedis, and Postgres with and without `LISTEN`. A new store has to pass it. What only one store has
-  (key layout, transactional dispatch, dropped connections, schema upgrades) has a spec of its own next to it.
-- **The index is tested with a model.** `search.spec.ts` runs random operations on every backend, counts the index entries
+- **One conformance suite defines a backend, and the package exports it.** `src/testing/conformance` has a part for each file
+  in `src/backend/contract`, and `core`. It runs unchanged on memory, Redis over BunRedis and NodeRedis, and Postgres with and
+  without `LISTEN`, through the same `testQueueBackend` that others call, so it cannot rot; `conformance.spec.ts` fails when a
+  file of the contract has no part, when we do not run one, or when a test for all backends is somewhere else. What only one
+  store has (key layout, transactional dispatch, dropped connections, schema upgrades) has a spec of its own in
+  `test/backend`.
+  - It takes `describe`, `it` and `expect` from the caller. An optional peer on Vitest would have been less work, but Bun's,
+    Jest's and Node's users would have had to install it. All of their `expect`s have the 15 matchers that it uses.
+  - Three parts are required, because every worker calls them. The rest can be left out by name, which a reader of the test
+    file sees.
+  - The suite waits in real time, because a store has a clock of its own. effect-mq's asks a store to take its time from
+    Effect's `Clock`, which no database does.
+- **Random operations are compared between the stores.** `differential.spec.ts` runs the same random steps on memory and on
+  Redis or Postgres, at the same times, and compares every answer, all that can be read, and the events. A failure gives the
+  fewest steps it found that show it. The stores' clocks are set by the test: a Lua prelude answers `TIME` and keeps expiries
+  on Redis, and on Postgres a `clock_timestamp()` in the schema comes before the real one. It runs 40 seeds per store; to look
+  for longer, set `DIFFERENTIAL_SEEDS`. An operation that is added to the contract belongs in `differential-step.util.ts`.
+  What the contract leaves open is kept out of it, with the reason there: mostly the order in which one step changes many jobs.
+- **The index is tested with a model.** The `search` part runs random operations on every backend, counts the index entries
   against a scan of all jobs, and compares what searches find with the same scan. An operation that adds, replaces or
   deletes jobs belongs in its list.
 - **Queue and workflow scenarios run on every backend**, except those that need `TestClock` or an injected store failure,

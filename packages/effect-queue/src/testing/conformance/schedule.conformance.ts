@@ -1,4 +1,3 @@
-import { describe, expect, it } from '@effect/vitest';
 import { Effect } from 'effect';
 import type {
   DueSchedule,
@@ -6,9 +5,9 @@ import type {
   FiringOutcome,
   ScheduleGroupVersion,
   SchedulePut,
-} from '../../src/backend/contract/schedule.type.ts';
-import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import { JobState } from '../../src/job/job.type.ts';
+} from '../../backend/contract/schedule.type.ts';
+import { QueueBackend } from '../../backend/queue-backend.service.ts';
+import { JobState } from '../../job/job.type.ts';
 import {
   claim,
   claimMany,
@@ -21,9 +20,10 @@ import {
   OPTIONS,
   summarize,
   timeWait,
-} from '../support/backend-test.util.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, NO_JOBS } from '../support/job-test.util.ts';
+  NO_JOBS,
+} from './step.util.ts';
+import { expect, uniqueQueueName } from './suite.util.ts';
+import type { Suite } from './suite.util.ts';
 
 const HOUR = 3_600_000;
 
@@ -85,14 +85,14 @@ function aboutToFire(queue: string, overrides: Partial<SchedulePut> = {}) {
   });
 }
 
-for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
+export function scheduleConformance({ describe, it, name }: Suite): void {
   describe(`schedules on ${name}`, () => {
     function test(
       title: string,
       body: (queue: string) => Effect.Effect<void, unknown, QueueBackend>,
       timeout = 20_000,
     ) {
-      it.live(title, () => runTest(layer, body(uniqueQueueName('schedule'))), timeout);
+      it(title, body(uniqueQueueName('schedule')), timeout);
     }
 
     describe('storing', () => {
@@ -493,8 +493,9 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
           if (a === undefined || b === undefined || c === undefined) {
             throw new Error('three schedules should be due');
           }
-          const firings = [toFiring(c), toFiring(b, { revision: 999 }), toFiring(a, { isSkipped: true })];
-          expect(yield* outcomesOf(queue, [...firings, { ...firings[0]!, id: 'none' }])).toEqual([
+          const first = toFiring(c);
+          const firings = [first, toFiring(b, { revision: 999 }), toFiring(a, { isSkipped: true })];
+          expect(yield* outcomesOf(queue, [...firings, { ...first, id: 'none' }])).toEqual([
             'added',
             'refused',
             'skipped',
@@ -505,6 +506,14 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
     });
 
     describe('the due schedules', () => {
+      test('come with what a worker needs to fire them, and no more', (queue) =>
+        Effect.gen(function* () {
+          yield* put(queue, [newSchedule('a', { dueAt: 'now', jobName: 'named' })]);
+          const { schedules } = yield* look(queue);
+          const { dueAt, revision, timing } = yield* read(queue, 'a');
+          expect(schedules).toEqual([{ id: 'a', revision, runs: 0, timing, jobName: 'named', dueAt }]);
+        }));
+
       test('come longest due first, in pages that can start further on', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;

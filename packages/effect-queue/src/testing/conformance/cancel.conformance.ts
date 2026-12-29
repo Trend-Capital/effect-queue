@@ -1,9 +1,8 @@
-import { describe, expect, it } from '@effect/vitest';
 import { Effect, Option } from 'effect';
-import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import type { LockLostError, NewFlowChild, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
-import { JobState } from '../../src/job/job.type.ts';
-import type { Deduplication } from '../../src/job/job.type.ts';
+import { QueueBackend } from '../../backend/queue-backend.service.ts';
+import type { LockLostError, NewFlowChild, QueueBackendError } from '../../backend/queue-backend.service.ts';
+import { JobState } from '../../job/job.type.ts';
+import type { Deduplication } from '../../job/job.type.ts';
 import {
   claim,
   claimMany,
@@ -22,9 +21,10 @@ import {
   OPTIONS,
   release,
   summarize,
-} from '../support/backend-test.util.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, NO_JOBS } from '../support/job-test.util.ts';
+  NO_JOBS,
+} from './step.util.ts';
+import { expect, uniqueQueueName } from './suite.util.ts';
+import type { Suite } from './suite.util.ts';
 
 /** Every way in which the holder of a lock can end its claim, with the state it asks for. */
 const SETTLEMENTS: Record<
@@ -73,14 +73,14 @@ function child(queue: string, id: string, overrides: Partial<NewFlowChild> = {})
 
 const stateOf = (queue: string, id: string) => Effect.map(getJobOrFail(queue, id), (job) => job.state);
 
-for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
+export function cancelConformance({ describe, it, name }: Suite): void {
   describe(`cancelling on ${name}`, () => {
     function test(
       title: string,
       body: (queue: string) => Effect.Effect<void, unknown, QueueBackend>,
       timeout = 20_000,
     ) {
-      it.live(title, () => runTest(layer, body(uniqueQueueName('cancel'))), timeout);
+      it(title, body(uniqueQueueName('cancel')), timeout);
     }
 
     describe('a job that is not running', () => {

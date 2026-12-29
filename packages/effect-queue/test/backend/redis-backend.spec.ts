@@ -11,6 +11,7 @@ import * as Lua from '../../src/backend/redis.lua.ts';
 import { JobState, QueueEventType } from '../../src/job/job.type.ts';
 import type { QueueEvent, StoredJobOptions } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
+import { testQueueBackend } from '../../src/testing/conformance.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { awaitState, eventually, FAST } from '../support/job-test.util.ts';
@@ -22,10 +23,9 @@ import {
   REDIS_ISOLATED_DB,
   REDIS_ISOLATED_URL,
 } from '../support/redis.util.ts';
-import { backendConformance } from './backend.conformance.ts';
 
 for (const [client, layer] of Object.entries(REDIS_BACKENDS)) {
-  backendConformance(`redis over ${client}`, layer);
+  testQueueBackend({ name: `redis over ${client}`, layer, runner: { describe, expect, it }, parts: ['core'] });
 }
 
 const OPTIONS: StoredJobOptions = {

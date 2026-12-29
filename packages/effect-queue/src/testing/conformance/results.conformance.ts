@@ -1,10 +1,9 @@
-import { describe, expect, it } from '@effect/vitest';
 import { Effect, Fiber } from 'effect';
 import type { Scope } from 'effect';
-import type { JobEnd } from '../../src/backend/contract/results.type.ts';
-import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import type { NewFlowChild } from '../../src/backend/queue-backend.service.ts';
-import { JobState } from '../../src/job/job.type.ts';
+import type { JobEnd } from '../../backend/contract/results.type.ts';
+import { QueueBackend } from '../../backend/queue-backend.service.ts';
+import type { NewFlowChild } from '../../backend/queue-backend.service.ts';
+import { JobState } from '../../job/job.type.ts';
 import {
   claim,
   claimMany,
@@ -17,10 +16,12 @@ import {
   LOCK_MS,
   newJob,
   release,
-} from '../support/backend-test.util.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, eventually } from '../support/job-test.util.ts';
-import { awaitingEnd, HOLDING_MODES } from '../support/results-test.util.ts';
+  eventually,
+  awaitingEnd,
+  HOLDING_MODES,
+} from './step.util.ts';
+import { expect, uniqueQueueName } from './suite.util.ts';
+import type { Suite } from './suite.util.ts';
 
 const NOT_FOUND: JobEnd = { state: 'not-found' };
 const NULL_RESULT: JobEnd = { state: 'completed', result: 'null' };
@@ -30,14 +31,14 @@ function child(queue: string, id: string, overrides: Partial<NewFlowChild> = {})
   return { queue, job: newJob(id), children: [], onFailure: 'fail', ...overrides };
 }
 
-for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
+export function resultsConformance({ describe, it, name }: Suite): void {
   describe(`waiting for results on ${name}`, () => {
     function test(
       title: string,
       body: (queue: string) => Effect.Effect<void, unknown, QueueBackend | Scope.Scope>,
       timeout = 20_000,
     ) {
-      it.live(title, () => runTest(layer, body(uniqueQueueName('results'))), timeout);
+      it(title, body(uniqueQueueName('results')), timeout);
     }
 
     describe('awaitResult', () => {

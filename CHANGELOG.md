@@ -90,6 +90,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   them (`minSize`) and lets them go (`idleTimeout`). `SandboxPool` says what it is doing.
 - **Worker options** `name`, `startPaused`, `maxAttemptsStarted`, `removeOnComplete` and `removeOnFail`.
 - **NestJS**: `@InjectWorker` for the worker's handle, and `queue.take` for jobs by hand.
+- **A conformance suite for backends of your own**, `effect-queue/testing/conformance`: the one that ours pass, for Vitest, Bun,
+  Jest and Node.
 - **Compiled packages**: ESM JavaScript with declarations and source maps, for Node 22.19 and later and for Bun.
 
 ### Changed
@@ -111,6 +113,11 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   - A process that had been frozen could write old results into an execution that had been started again, or delete it.
   - `execute` ran the workflow again when the result expired while it waited. It now dies and says so.
   - A `JobStep` whose job was detached never ended. It fails with a `JobStepError`.
+- `rateLimit`, and a handler that failed with `RateLimitedError`, could let one more claim by on Redis when over 100 jobs settled
+  at once.
+- On Postgres, delayed jobs that came due stayed `delayed` while their queue was full or rate limited. `clearRateLimit` did not
+  start a new window. A child that failed its parent on the same queue could be deleted at once although `removeOnFail` kept it.
+- `retryJobs` left out a parent whose failed child it retried after it, on Redis and in memory.
 - Postgres could not store a failure whose text was cut in the middle of an emoji, so the job was never settled.
 - The `failedReason` of an error without a message no longer shows the fields of an error inside it, which can be a request with
   its credentials. Describing an error that refers to the same objects many times over no longer blocks the worker.

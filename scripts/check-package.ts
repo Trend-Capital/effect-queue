@@ -164,6 +164,18 @@ async function runPrograms(project: string, runtime: 'node' | 'bun', store: stri
   say(`  ${runtime} on ${store}: producer and worker, sandbox, workflow, NestJS, dashboard`);
 }
 
+/** Runs the conformance suite that the package has for the authors of backends, on the test runner of the runtime. */
+async function runConformance(project: string, runtime: 'node' | 'bun') {
+  const file = `build/conformance-${runtime}.test.js`;
+  // Bun reports on stderr.
+  const report = await run(project, ['sh', '-c', runtime === 'node' ? `node --test ${file}` : `bun test ${file} 2>&1`]);
+  const passed = /\bpass (\d+)|(\d+) pass\b/.exec(report)?.[0].replace(/\D/g, '') ?? '0';
+  if (Number(passed) < 100) {
+    throw new Error(`The conformance suite ran next to nothing on ${runtime}:\n${report}`);
+  }
+  say(`  ${runtime}: the conformance suite, ${passed} tests on the memory backend`);
+}
+
 /** Checks what an app gets that uses only a part of the library, unbundled and bundled. */
 async function checkParts(project: string) {
   const loaded = async (name: string) =>
@@ -174,7 +186,7 @@ async function checkParts(project: string) {
     const extra = [...files].filter(
       (file) =>
         !effect.has(file) &&
-        /\/effect\/dist\/(persistence|sql|rpc|workers|workflow)\/|\/effect-queue\/dist\/(redis|postgres|sandbox|workflow)\b|\/dist\/backend\/(redis|postgres)\b/.test(
+        /\/effect\/dist\/(persistence|sql|rpc|workers|workflow)\/|\/effect-queue\/dist\/(redis|postgres|sandbox|testing|workflow)\b|\/dist\/backend\/(redis|postgres)\b/.test(
           file,
         ),
     );
@@ -279,7 +291,10 @@ async function check(project: string, runtime: 'node' | 'bun') {
   }
   await typeCheck(project);
   const stores = hasPostgres ? ['redis', 'postgres'] : ['redis'];
-  await Promise.all(stores.map(async (store) => await runPrograms(project, runtime, store)));
+  await Promise.all([
+    ...stores.map(async (store) => await runPrograms(project, runtime, store)),
+    runConformance(project, runtime),
+  ]);
   if (runtime === 'node') {
     await checkParts(project);
     for (const { manifest } of packages) {

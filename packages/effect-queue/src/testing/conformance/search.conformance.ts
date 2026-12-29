@@ -1,16 +1,10 @@
-import { describe, expect, it } from '@effect/vitest';
-import { Effect, Layer, Random } from 'effect';
-import { Redis } from 'effect/persistence';
-import { SqlClient } from 'effect/sql';
-import type { RecordSearch } from '../../src/backend/contract/search.type.ts';
-import * as MemoryBackend from '../../src/backend/memory.backend.ts';
-import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
-import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import type { NewFlow, NewJob } from '../../src/backend/queue-backend.service.ts';
-import * as RedisBackend from '../../src/backend/redis.backend.ts';
-import { InvalidSearchError } from '../../src/backend/search.util.ts';
-import { JobState } from '../../src/job/job.type.ts';
-import type { JobMetadata, JobRecord, Retention } from '../../src/job/job.type.ts';
+import { Effect, Random } from 'effect';
+import type { RecordSearch } from '../../backend/contract/search.type.ts';
+import { QueueBackend } from '../../backend/queue-backend.service.ts';
+import type { NewFlow, NewJob } from '../../backend/queue-backend.service.ts';
+import { InvalidSearchError } from '../../backend/search.util.ts';
+import { JobState } from '../../job/job.type.ts';
+import type { JobMetadata, JobRecord, Retention } from '../../job/job.type.ts';
 import {
   claimMany,
   complete,
@@ -21,53 +15,9 @@ import {
   idsIn,
   newJob,
   OPTIONS,
-} from '../support/backend-test.util.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { POSTGRES_CLIENT } from '../support/postgres.util.ts';
-import { REDIS_CLIENTS } from '../support/redis.util.ts';
-
-type Store = {
-  readonly layer: Layer.Layer<QueueBackend | Redis.Redis | SqlClient.SqlClient, unknown>;
-  /** How many entries the store's own index has for a queue. */
-  readonly countEntries: (queue: string) => Effect.Effect<number, unknown, Redis.Redis | SqlClient.SqlClient>;
-};
-
-// Each store with its client next to it, to look at what it stored. A test only asks for the client it has.
-const STORES = {
-  memory: { layer: MemoryBackend.layer, countEntries: undefined },
-  ...Object.fromEntries(
-    Object.entries(REDIS_CLIENTS).map(([name, makeClient]) => [
-      name,
-      { layer: RedisBackend.layer().pipe(Layer.provideMerge(makeClient())), countEntries: countRedisEntries },
-    ]),
-  ),
-  postgres: {
-    layer: PostgresBackend.layer().pipe(Layer.provideMerge(POSTGRES_CLIENT)),
-    countEntries: countPostgresEntries,
-  },
-} as unknown as Record<string, Omit<Store, 'countEntries'> & Partial<Pick<Store, 'countEntries'>>>;
-
-function indexKeys(queue: string) {
-  return Effect.flatMap(Effect.service(Redis.Redis), (redis) =>
-    redis.send<ReadonlyArray<string>>('KEYS', `eq:{${queue}}:index:*`),
-  );
-}
-
-function countRedisEntries(queue: string) {
-  return Effect.gen(function* () {
-    const redis = yield* Redis.Redis;
-    const sizes = yield* Effect.forEach(yield* indexKeys(queue), (key) => redis.send<number>('ZCARD', key));
-    return sizes.reduce((sum, size) => sum + size, 0);
-  });
-}
-
-function countPostgresEntries(queue: string) {
-  return Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    const [row] = yield* sql<{ readonly count: bigint }>`SELECT count(*) AS count FROM eq_index WHERE queue = ${queue}`;
-    return Number(row?.count);
-  });
-}
+} from './step.util.ts';
+import { expect, uniqueQueueName } from './suite.util.ts';
+import type { Suite } from './suite.util.ts';
 
 const INDEX = ['tenant', 'kind'];
 
@@ -118,14 +68,18 @@ function addOverTime(queue: string, jobs: ReadonlyArray<NewJob>, size: number) {
   });
 }
 
-for (const [name, { countEntries, layer }] of Object.entries(STORES)) {
+/** `countEntries` returns how many entries the store's own index has for a queue, to see that none is left behind. */
+export function searchConformance<R = never>(
+  { describe, it, name }: Suite<R>,
+  countEntries?: (queue: string) => Effect.Effect<number, unknown, R>,
+): void {
   describe(`searching on ${name}`, () => {
     function test(
       title: string,
-      body: (queue: string) => Effect.Effect<void, unknown, QueueBackend | Redis.Redis | SqlClient.SqlClient>,
-      timeout?: number,
+      body: (queue: string) => Effect.Effect<void, unknown, QueueBackend | R>,
+      timeout = 20_000,
     ) {
-      it.live(title, () => runTest(layer, body(uniqueQueueName('search'))), timeout);
+      it(title, body(uniqueQueueName('search')), timeout);
     }
 
     function expectEntries(queue: string, count: number) {
@@ -484,10 +438,7 @@ const RETENTIONS: ReadonlyArray<Retention> = [
 ];
 
 /** Random operations on one queue. Every few of them, what a search finds is compared to a scan of all its jobs. */
-function runModel(
-  queue: string,
-  expectEntries: (queue: string, count: number) => Effect.Effect<void, unknown, Redis.Redis | SqlClient.SqlClient>,
-) {
+function runModel<R>(queue: string, expectEntries: (queue: string, count: number) => Effect.Effect<void, unknown, R>) {
   return Effect.gen(function* () {
     const backend = yield* QueueBackend;
     let made = 0;
@@ -594,7 +545,9 @@ function runModel(
           const expected = all.filter(isExpected);
           const forwards = yield* searchAll(queue, { ...options, limit: 7 });
           expect(idsOf(forwards).toSorted()).toEqual(idsOf(expected).toSorted());
-          expect(forwards.map((job) => job.createdAt)).toEqual(expected.map((job) => job.createdAt).toSorted());
+          expect(forwards.map((job) => job.createdAt)).toEqual(
+            expected.map((job) => job.createdAt).toSorted((a, b) => a - b),
+          );
           const backwards = yield* searchAll(queue, { ...options, limit: 7, order: 'desc' });
           expect(idsOf(backwards).toReversed()).toEqual(idsOf(forwards));
         });

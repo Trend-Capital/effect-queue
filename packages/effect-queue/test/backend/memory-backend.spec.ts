@@ -6,11 +6,11 @@ import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import type { NewJob } from '../../src/backend/queue-backend.service.ts';
 import { JobState, QueueEventType } from '../../src/job/job.type.ts';
 import type { StoredJobOptions } from '../../src/job/job.type.ts';
+import { testQueueBackend } from '../../src/testing/conformance.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { NO_JOBS } from '../support/job-test.util.ts';
-import { backendConformance } from './backend.conformance.ts';
 
-backendConformance('memory', MemoryBackend.layer);
+testQueueBackend({ name: 'memory', layer: MemoryBackend.layer, runner: { describe, expect, it }, parts: ['core'] });
 
 const OPTIONS: StoredJobOptions = {
   attempts: 3,

@@ -35,6 +35,7 @@
     "./postgres": "./src/postgres.ts",
     "./relay": "./src/relay.ts",
     "./sandbox": "./src/sandbox.ts",
+    "./testing/conformance": "./src/testing/conformance.ts",
     "./workflow": "./src/workflow.ts"
   },
   "files": [

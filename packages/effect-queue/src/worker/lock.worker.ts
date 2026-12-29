@@ -1,16 +1,22 @@
 import { Duration, Effect, Fiber } from 'effect';
 import type { Scope } from 'effect';
-import { abandonable, logBackendError } from './internal.worker.ts';
+import { noted, noting } from '../outage.util.ts';
+import { abandonable } from './internal.worker.ts';
 import type { WorkerInternals } from './internal.worker.ts';
 
 /** Keeps the locks of the jobs in flight, and interrupts the handlers of those that lost theirs, until the scope closes. */
 export function holdLocks(internals: WorkerInternals): Effect.Effect<void, never, Scope.Scope> {
-  return Effect.andThen(Effect.forkScoped(renewLocks(internals)), Effect.forkScoped(watchLapses(internals)));
+  return Effect.gen(function* () {
+    yield* Effect.addFinalizer(() => Effect.sync(internals.dropLate));
+    yield* Effect.forkScoped(renewLocks(internals));
+    yield* Effect.forkScoped(watchLapses(internals));
+  });
 }
 
 function renewLocks({
   backend,
   config,
+  giveUpExpired,
   inFlight,
   loseLock,
   monotonicMillis,
@@ -28,16 +34,22 @@ function renewLocks({
         yield* loseLock(job, 'Lost the lock on a running job; interrupting it');
       }
     }
-  }).pipe(logBackendError('renew locks'));
+  });
   // A renewal that gets no answer does not hold up the next, which may go over another connection. Three at most
   // are under way: after `lockMs` an answer is of no use.
-  return Effect.gen(function* () {
-    const renewal = yield* abandonable(renewAll).pipe(Effect.timeoutOption(config.lockMs), Effect.forkChild);
-    yield* Effect.sleep(config.renewInterval);
-    yield* Fiber.await(renewal).pipe(
-      Effect.timeoutOption(Math.max(0, config.lockMs / 3 - Duration.toMillis(config.renewInterval))),
-    );
-  }).pipe(Effect.forever);
+  return noting(backend, { isSteady: true }, (caller) =>
+    Effect.gen(function* () {
+      const renewal = yield* abandonable(noted(caller, 'Failed to renew locks', renewAll)).pipe(
+        Effect.timeoutOption(config.lockMs),
+        Effect.forkChild,
+      );
+      yield* Effect.sleep(config.renewInterval);
+      giveUpExpired();
+      yield* Fiber.await(renewal).pipe(
+        Effect.timeoutOption(Math.max(0, config.lockMs / 3 - Duration.toMillis(config.renewInterval))),
+      );
+    }).pipe(Effect.forever),
+  );
 }
 
 /** The store is not needed to know that a lock has lapsed, and may be out of reach when it does. */

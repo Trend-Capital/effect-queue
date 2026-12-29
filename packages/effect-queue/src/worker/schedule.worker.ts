@@ -3,6 +3,7 @@ import type { DueSchedule, Firing } from '../backend/contract/schedule.type.ts';
 import { QueueBackendError } from '../backend/queue-backend.service.ts';
 import { count } from '../job/job-metric.util.ts';
 import { jobsDispatched } from '../job/job.metric.ts';
+import { storeCaller } from '../outage.util.ts';
 import { toFiring } from '../scheduler/schedule-timing.util.ts';
 import { abandonable, BACKEND_RETRY_DELAY, STORE_GRACE_MS, WITHIN_PROGRAM } from './internal.worker.ts';
 import type { WorkerInternals } from './internal.worker.ts';
@@ -36,6 +37,9 @@ export function makeScheduleRunner({ backend, config, monotonicMillis, queue }: 
   /** The sleep that is under way: when it ends, and how to end it before. */
   let sleep: { readonly until: number; readonly end: () => void } | undefined;
   let complainedAt = -Infinity;
+  const caller = storeCaller(backend, { isSteady: false });
+  const retryLater = (error: unknown) =>
+    Effect.andThen(caller.failed('Failed to fire schedules', error), Effect.sleep(BACKEND_RETRY_DELAY));
 
   /** `askedAt` is when the store was asked: what was heard since may be newer than its answer. */
   const hear = (nextInMs: number | undefined, askedAt: number) => {
@@ -113,6 +117,7 @@ export function makeScheduleRunner({ backend, config, monotonicMillis, queue }: 
       }
     }
   }).pipe(
+    Effect.andThen(caller.worked),
     Effect.catch(retryLater),
     // One schedule must not keep the worker from firing the others from then on.
     Effect.catchDefect(retryLater),
@@ -127,7 +132,7 @@ export function makeScheduleRunner({ backend, config, monotonicMillis, queue }: 
       }
       hear(nextInMs, heardAt);
     },
-    run: Effect.forever(Effect.andThen(awaitDue, fireDue)),
+    run: Effect.ensuring(Effect.forever(Effect.andThen(awaitDue, fireDue)), Effect.sync(caller.forget)),
   };
 }
 
@@ -137,10 +142,6 @@ function bound<A>(call: Effect.Effect<A, QueueBackendError>): Effect.Effect<A, Q
     duration: STORE_GRACE_MS,
     orElse: () => Effect.fail(new QueueBackendError({ message: 'The store did not answer in time' })),
   });
-}
-
-function retryLater(error: unknown): Effect.Effect<void> {
-  return Effect.andThen(Effect.logError('Failed to fire schedules', error), Effect.sleep(BACKEND_RETRY_DELAY));
 }
 
 function toFirings(schedules: ReadonlyArray<DueSchedule>, now: number) {

@@ -438,6 +438,38 @@ describe('postgres backend events', () => {
   );
 
   test(
+    'delivers the events of a job in the order they happened, also from a transaction that is older than the job',
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      const sql = yield* SqlClient.SqlClient;
+      const queue = uniqueQueueName('pg-event');
+      const live = yield* backend.events(queue).pipe(Stream.take(4), Stream.runCollect, Effect.forkChild);
+      yield* Effect.sleep('200 millis');
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          // As a claim under a limit does, which locks the queue first.
+          yield* backend.add(queue, [newJob('other')]);
+          yield* outsideTransaction(sql, backend.add(queue, [newJob('job')]));
+          yield* backend.cancel(queue, 'job', {});
+          yield* backend.cancel(queue, 'other', {});
+        }),
+      );
+      const expected = ['added other', 'added job', 'cancelled job', 'cancelled other'];
+      const inOrder = (events: ReadonlyArray<QueueEvent>) => events.map(({ jobId, type }) => `${type} ${jobId}`);
+      // With nothing else going on: the last one must not wait for another transaction.
+      const events = yield* Fiber.join(live).pipe(Effect.timeout('5 seconds'));
+      expect(inOrder(events)).toEqual(expected);
+      for (const [place, { id }] of events.slice(0, -1).entries()) {
+        const rest = yield* backend
+          .events(queue, { after: id })
+          .pipe(Stream.take(3 - place), Stream.runCollect, Effect.timeout('5 seconds'));
+        expect(inOrder(rest)).toEqual(expected.slice(place + 1));
+      }
+      yield* backend.obliterate(queue);
+    }),
+  );
+
+  test(
     'delivers events while a transaction that has only read stays open',
     Effect.gen(function* () {
       const backend = yield* QueueBackend;

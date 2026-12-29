@@ -693,6 +693,15 @@ do cannot wait for each other.
   and the worker stops waiting for it: a settlement when its lock lapses, and in a shutdown either of them after 5
   seconds. What the store did with it is then unknown, and the stalled sweep recovers the job if need be. A renewal
   without an answer does not delay the next one, and an idle wait that the store does not end gets a new connection.
+  A worker that runs on gives a claim up after `lockDuration` (at least 5 seconds) and sends another. Whatever the lost one
+  claimed has lapsed by then, so it takes nothing from anybody. If its answer comes after all, the jobs go back in line.
+  After twice that time the call is interrupted, for clients that then replace the connection: `PgClient` does, the Redis
+  clients have one connection for everything and don't. `RedisEndpoint`, `RedisSentinel` and `RedisCluster` send a `PING`
+  every so often and connect anew if it goes 10 seconds without an answer. An error is an answer.
+- **An outage is one line in the log.** Everything that asks the store in a loop reports to one record per store
+  (`outage.util.ts`), not per worker or loop. The first failure is logged as an error, then one a minute with the number that was
+  not logged, and one line once the loops that failed work again. The others are there at `Debug`. A failure that
+  concerns a job, such as a settlement that did not arrive, is still logged each time.
 - **Release without spending an attempt.** A handler can fail with `RetryLaterError({ delay })` (rate limited, circuit
   open), and shutdown interrupts in-flight jobs. Both put the job back without counting an attempt. This is the
   `CircuitBreaker` integration pattern verified in `research/effect-circuit-breaker.md`.
@@ -803,6 +812,9 @@ do cannot wait for each other.
   of order, so a reader polling `id > last` would skip events. Event ids are `<xid>-<id>`, and a stream reads only
   events from transactions older than every running one (`pg_snapshot_xmin`). Nothing is skipped; a long
   transaction anywhere on the server that has written something delays events until it ends.
+  A transaction can be older than the job it writes about: one that began first and then waited for a row. Its own `xid`
+  would sort its events before those that it waited for. So an event takes the `xid` to sort by from the newest transaction that its
+  statement can see, if that is newer, and the column `writer` has the transaction that decides if it can be read yet.
 - **A Postgres statement that changes some jobs finds them first, in a subquery that runs once**
   (`ctid = ANY(ARRAY(SELECT ... FOR UPDATE SKIP LOCKED))`). The planner's statistics know nothing of a queue that is new
   or was empty until now, and with `id IN (SELECT ...)` it then read the whole queue on every claim, or ran the
@@ -1092,6 +1104,15 @@ do cannot wait for each other.
 - **The same random operations also run at once**, in `concurrent.spec.ts`, on Redis and Postgres: eight callers on two queues with a few jobs. Answers
   cannot be compared then. So it asks that no call fails, a deadlock above all, and that jobs, flows, lanes and counts agree in
   the end.
+- **Chaos runs look at what no single test sets up.** `test/chaos` starts processes on Bun and Node that dispatch, work, take
+  leases, run flows with dynamic children, schedules and sandboxes, cancel, retry and wait for results on the same queues, all at once.
+  Meanwhile they are killed, stopped for longer than their locks last, asked to stop, cut off from the store or left with
+  silent connections, and their clocks are off by up to an hour. Each writes a journal of what it is about to do and what came of
+  it. The check goes by the journals, the events and the store: each job ended once, no two runs of one settled, no limit was
+  exceeded, no parent is stuck, whoever waited got the right answer, every process stopped in time, nothing is left in the
+  store that should not be, and the logs are short. The seed decides on the jobs and the faults, but not on when they meet. The suite
+  has ten seconds of it on Redis and Postgres. For more: `bun run test:chaos --store postgres --seconds 60 --seeds 1-20`, and with
+  `--container` the store is killed too.
 - **The index is tested with a model.** The `search` part runs random operations on every backend, counts the index entries
   against a scan of all jobs, and compares what searches find with the same scan. An operation that adds, replaces or
   deletes jobs belongs in its list.

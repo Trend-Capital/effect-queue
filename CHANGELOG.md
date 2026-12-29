@@ -151,6 +151,12 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   longer count.
 - A handler that died with an object that very many paths lead through held up its process for good while the reason was
   written. So did a failure of that kind with an `ErrorReporter`.
+- A store that could not be reached filled the log, with several lines per second and worker. An outage is one error when it
+  begins, a reminder a minute, and a line when the store answers again. The rest is logged at `Debug`.
+- On Postgres, `events()` could deliver the events of a job in the wrong order, such as `active` before `added`.
+- A claim that never got an answer, on a connection that had gone silent without closing, held its worker up for good. The
+  worker now claims again after `lockDuration`, and puts back what the lost claim got if its answer comes after all.
+- `RedisEndpoint`, `RedisSentinel` and `RedisCluster` replace a connection that has gone silent.
 - On Postgres, idle workers held one pooled connection each. As many of them as the pool has connections, ten by default, and
   everything in the program hung. They now share one.
 - Behind PgBouncer in transaction mode workers heard of no job for seconds. They notice, log a warning and poll.

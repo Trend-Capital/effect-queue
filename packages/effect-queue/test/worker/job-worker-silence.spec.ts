@@ -10,12 +10,16 @@ import { JobState } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import type { JobWorkerOptions } from '../../src/worker/job.worker.ts';
+import { cutProxy } from '../support/cut-proxy.util.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { awaitState, eventually, FAST } from '../support/job-test.util.ts';
 import { POSTGRES_URL } from '../support/postgres.util.ts';
 import { hasOneRedis, REDIS_CLIENTS, REDIS_URL } from '../support/redis.util.ts';
 import { silentProxy } from '../support/silent-proxy.util.ts';
 import { timed, wrapBackend } from '../support/worker-test.util.ts';
+
+const postgresAt = (url: string) =>
+  PostgresBackend.layer().pipe(Layer.provide(PgClient.layer({ url: Redacted.make(url) })));
 
 /** Each networked backend, at a URL of the test's choosing. */
 const NETWORKED: Record<
@@ -30,7 +34,7 @@ const NETWORKED: Record<
   ),
   postgres: {
     url: POSTGRES_URL,
-    at: (url) => PostgresBackend.layer().pipe(Layer.provide(PgClient.layer({ url: Redacted.make(url) }))),
+    at: postgresAt,
   },
 };
 
@@ -342,6 +346,59 @@ describe('JobWorker with a slow or silent store', () => {
       expect(job.stalledCount).toBe(0);
       expect(interrupted).toBe(0);
     }),
+  );
+
+  test(
+    'claims again when a claim gets no answer, and puts back what that one got if it is answered after all',
+    Effect.gen(function* () {
+      const queue = makeQueue();
+      let claims = 0;
+      const late = yield* wrapBackend((backend) => ({
+        claim: (name, options) =>
+          Effect.suspend(() =>
+            // The second is lost for good, with a slot, and the first only slow.
+            ++claims > 2
+              ? backend.claim(name, options)
+              : claims === 2
+                ? Effect.never
+                : Effect.andThen(Effect.sleep('7 seconds'), backend.claim(name, options)),
+          ),
+      }));
+      const log = makeLog();
+      const { id } = yield* queue.dispatch('held', { delay: '6500 millis' });
+      yield* JobWorker.run(queue, () => Effect.succeed('done'), { ...FAST, lockDuration: '1 second' }).pipe(
+        Effect.provideService(QueueBackend, late),
+        Effect.provide(log.layer),
+        Effect.forkScoped,
+      );
+      const job = yield* awaitState(queue, id, JobState.COMPLETED, '20 seconds');
+      expect(claims).toBeGreaterThan(2);
+      expect(job).toMatchObject({ attemptsStarted: 2, attemptsMade: 1, stalledCount: 0 });
+      expect(log.messages.filter((message) => message.startsWith('Failed to claim'))).toHaveLength(1);
+    }),
+    30_000,
+  );
+
+  it.live(
+    'works on over another connection to Postgres when those it has never answer again',
+    () =>
+      runTest(
+        postgresAt(POSTGRES_URL),
+        Effect.gen(function* () {
+          const queue = makeQueue();
+          const proxy = yield* cutProxy(POSTGRES_URL);
+          yield* JobWorker.run(queue, () => Effect.succeed('done'), { ...FAST, lockDuration: '1 second' }).pipe(
+            Effect.provide(postgresAt(proxy.url)),
+            Effect.forkScoped,
+          );
+          const first = yield* queue.dispatch('a');
+          yield* awaitState(queue, first.id, JobState.COMPLETED);
+          proxy.freeze('all');
+          const second = yield* queue.dispatch('b');
+          yield* awaitState(queue, second.id, JobState.COMPLETED, '25 seconds');
+        }),
+      ),
+    50_000,
   );
 
   test(

@@ -148,6 +148,8 @@ describe('JobWorker resilience', () => {
       ).pipe(
         Effect.provideService(QueueBackend, { ...down, waiter: () => Effect.fail(outage('no connection to reserve')) }),
         Effect.provide(Logger.layer([logger])),
+        // All but the first line of an outage.
+        Effect.provideService(References.MinimumLogLevel, 'Debug'),
         Effect.forkIn(scope),
       );
       yield* awaitLine('Failed to claim');

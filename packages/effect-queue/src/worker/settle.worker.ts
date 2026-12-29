@@ -352,7 +352,7 @@ export function makeSettlement<
       const attempts = job.isAnswerMissing ? tryAgain() : Effect.catchTag(attempt, 'QueueBackendError', tryAgain);
       // The last lines of its log first, while its lock is still held.
       const call = job.log === undefined || job.log.isStored() ? attempts : Effect.andThen(job.log.flush, attempts);
-      return Effect.flatMap(callStore(job, call, onSent), (answer) => {
+      return Effect.flatMap(callStore(job, call, onSent === undefined ? {} : { onSent }), (answer) => {
         if (Option.isSome(answer)) {
           const state = answer.value;
           if (state !== undefined) {

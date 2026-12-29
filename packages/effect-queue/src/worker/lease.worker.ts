@@ -4,6 +4,8 @@ import { LockLostError } from '../backend/queue-backend.service.ts';
 import type { QueueBackend, QueueBackendError, QueueBackendShape, Waiter } from '../backend/queue-backend.service.ts';
 import type { Any as AnyJobType } from '../job/job-type.definition.ts';
 import type { JobState } from '../job/job.type.ts';
+import { storeCaller } from '../outage.util.ts';
+import type { StoreCaller } from '../outage.util.ts';
 import type { JobQueue, JobQueueGroup } from '../queue/job-queue.definition.ts';
 import { watchCancelRequests } from './cancel.worker.ts';
 import { FAILED_CLAIM, sendClaim } from './claim.worker.ts';
@@ -83,7 +85,8 @@ export type GroupJobLease<T extends AnyJobType, Store = QueueBackend> = T extend
   : never;
 
 /** When the stalled jobs of a queue were last looked after here, by the monotonic clock. */
-const lastSweeps = new WeakMap<QueueBackendShape, Map<string, number>>();
+type LastSweep = { readonly at: number; readonly caller: StoreCaller };
+const lastSweeps = new WeakMap<QueueBackendShape, Map<string, LastSweep>>();
 
 /**
  * Takes one job of the queue, for a loop of your own: `None` if there is none. The job is held, with its lock renewed,
@@ -294,15 +297,16 @@ function makeSingleClaimer(
 function sweepIfDue(internals: WorkerInternals): Effect.Effect<void> {
   return Effect.suspend(() => {
     const { backend, config, monotonicMillis, queue } = internals;
-    const sweeps = lastSweeps.get(backend) ?? new Map<string, number>();
+    const sweeps = lastSweeps.get(backend) ?? new Map<string, LastSweep>();
     lastSweeps.set(backend, sweeps);
     const now = monotonicMillis();
     const last = sweeps.get(queue);
-    if (last !== undefined && now - last < Duration.toMillis(config.stalledInterval)) {
+    if (last !== undefined && now - last.at < Duration.toMillis(config.stalledInterval)) {
       return Effect.void;
     }
-    sweeps.set(queue, now);
-    return Effect.asVoid(Effect.timeoutOption(abandonable(sweepStalled(internals)), STORE_GRACE_MS));
+    const caller = last?.caller ?? storeCaller(backend, { isSteady: false });
+    sweeps.set(queue, { at: now, caller });
+    return Effect.asVoid(Effect.timeoutOption(abandonable(sweepStalled(internals, caller)), STORE_GRACE_MS));
   });
 }
 

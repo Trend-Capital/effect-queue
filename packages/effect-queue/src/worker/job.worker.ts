@@ -2,6 +2,7 @@ import { Cause, Clock, Context, Effect, Exit, Fiber, Layer, Option, References, 
 import type { Schema } from 'effect';
 import type { QueueBackend } from '../backend/queue-backend.service.ts';
 import type { Any as AnyJobType } from '../job/job-type.definition.ts';
+import { noting } from '../outage.util.ts';
 import type { JobQueue, JobQueueGroup } from '../queue/job-queue.definition.ts';
 import { cancelRunning, watchCancelRequests } from './cancel.worker.ts';
 import { makeClaimer } from './claim.worker.ts';
@@ -46,6 +47,9 @@ export type {
 } from './job-worker.type.ts';
 export { take, takeGroup } from './lease.worker.ts';
 export type { GroupJobLease, JobLease, LeaseRevocation, TakeOptions } from './lease.worker.ts';
+
+/** The next sweep must not wait for ever for one that gets no answer. */
+const MAX_SWEEP_MS = 30_000;
 
 /** What `run` needs of a worker besides what everyone gets. */
 type RunningWorker = JobWorker & {
@@ -244,10 +248,12 @@ function start<P extends Schema.Constraint, Res extends Schema.Constraint, Err e
       const scope = yield* Effect.scope;
 
       yield* holdLocks(internals);
-      yield* abandonable(sweepStalled(internals)).pipe(
-        Effect.repeat(Schedule.spaced(config.stalledInterval)),
-        Effect.forkScoped,
-      );
+      yield* noting(backend, { isSteady: true }, (caller) =>
+        Effect.repeat(
+          Effect.timeoutOption(abandonable(sweepStalled(internals, caller)), MAX_SWEEP_MS),
+          Schedule.spaced(config.stalledInterval),
+        ),
+      ).pipe(Effect.forkScoped);
       yield* Effect.forkScoped(watchCancelRequests(internals));
 
       const schedules = makeScheduleRunner(internals);

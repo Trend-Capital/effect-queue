@@ -2,7 +2,8 @@ import { Cause, Data, Duration, Effect, ErrorReporter } from 'effect';
 import type { StalledResult } from '../backend/queue-backend.service.ts';
 import { count } from '../job/job-metric.util.ts';
 import { jobsStalled, StalledOutcome } from '../job/job.metric.ts';
-import { logBackendError } from './internal.worker.ts';
+import { noted } from '../outage.util.ts';
+import type { StoreCaller } from '../outage.util.ts';
 import type { WorkerInternals } from './internal.worker.ts';
 
 /** Reported to `ErrorReporter` when the stalled sweep fails a job that stalled more than `maxStalledCount` times. */
@@ -13,7 +14,7 @@ export class JobStalledError extends Data.TaggedError('JobStalledError')<{
 }> {}
 
 /** Recovers the queue's stalled jobs, unless another worker has within the interval, and reports on them. */
-export function sweepStalled({ backend, config, queue }: WorkerInternals): Effect.Effect<void> {
+export function sweepStalled({ backend, config, queue }: WorkerInternals, caller: StoreCaller): Effect.Effect<void> {
   const report = ({ cancelled, failed, requeued }: StalledResult) =>
     Effect.gen(function* () {
       yield* Effect.logWarning('Recovered stalled jobs').pipe(Effect.annotateLogs({ requeued, failed, cancelled }));
@@ -38,6 +39,6 @@ export function sweepStalled({ backend, config, queue }: WorkerInternals): Effec
       Effect.tap((result) =>
         result.requeued.length + result.failed.length + result.cancelled.length === 0 ? Effect.void : report(result),
       ),
-      logBackendError('recover stalled jobs'),
+      (sweep) => noted(caller, 'Failed to recover stalled jobs', sweep),
     );
 }

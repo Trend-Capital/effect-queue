@@ -1,6 +1,7 @@
 import { Duration, Effect, Option, Schedule, Semaphore } from 'effect';
 import type { Scope } from 'effect';
 import type { WorkerReport } from '../backend/contract/workers.type.ts';
+import { storeCaller } from '../outage.util.ts';
 import { VERSION } from '../version.util.ts';
 import { abandonable, STORE_GRACE_MS } from './internal.worker.ts';
 import type { WorkerInternals } from './internal.worker.ts';
@@ -34,7 +35,7 @@ export function stayListed(
   const ttlMs = Duration.toMillis(heartbeatInterval) * BEATS_MISSED;
   // One call at a time: a report that is still under way must not list the worker again after it was forgotten.
   const turn = Semaphore.makeUnsafe(1);
-  let isFailing = false;
+  const caller = storeCaller(backend, { isSteady: false, level: 'Warn' });
 
   const beat = Effect.suspend(() => {
     const { active, concurrency, status } = state();
@@ -54,16 +55,8 @@ export function stayListed(
     abandonable,
     Effect.timeout(STORE_GRACE_MS),
     Effect.matchEffect({
-      onSuccess: () =>
-        Effect.sync(() => {
-          isFailing = false;
-        }),
-      // Once per outage: the worker itself logs what matters of it.
-      onFailure: (error) => {
-        const log = isFailing ? Effect.logDebug : Effect.logWarning;
-        isFailing = true;
-        return log('Failed to list the worker as alive', error);
-      },
+      onSuccess: () => caller.worked,
+      onFailure: (error) => caller.failed('Failed to list the worker as alive', error),
     }),
   );
   const forget = backend.forgetWorker(queue, workerId).pipe(
@@ -78,7 +71,7 @@ export function stayListed(
   );
   return Effect.gen(function* () {
     // Runs after the beat below has stopped.
-    yield* Effect.addFinalizer(() => forget);
+    yield* Effect.addFinalizer(() => Effect.andThen(Effect.sync(caller.forget), forget));
     yield* Effect.forkScoped(Effect.repeat(beat, Schedule.spaced(heartbeatInterval)));
   });
 }

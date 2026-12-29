@@ -104,6 +104,7 @@ const ADDED_COLUMNS = {
   // Groups written before it was added are listed last.
   state: { sequence: 'bigint NOT NULL DEFAULT 0' },
   child: { error: 'text' },
+  event: { writer: 'xid8' },
 } as const;
 
 function columnsOf(columns: Readonly<Record<string, string>>): string {
@@ -120,6 +121,7 @@ function addedColumns(
     [names.queue, ADDED_COLUMNS.queue],
     [names.state, ADDED_COLUMNS.state],
     [names.child, ADDED_COLUMNS.child],
+    [names.event, ADDED_COLUMNS.event],
   ];
 }
 
@@ -164,7 +166,7 @@ ${columnsOf(JOB_COLUMNS)},
     `CREATE UNLOGGED TABLE IF NOT EXISTS ${event} (
   id bigserial NOT NULL,
   queue text NOT NULL,
-  xid xid8 NOT NULL DEFAULT pg_current_xact_id(),
+  xid xid8 NOT NULL,
   type text NOT NULL,
   job_id text,
   detail text,
@@ -306,6 +308,11 @@ ${columnsOf(JOB_COLUMNS)},
         ([column, type]) => `ALTER TABLE ${quoteIdentifier(table)} ADD COLUMN IF NOT EXISTS ${column} ${type}`,
       ),
     ),
+    // `xid` is what events are read by: the latest transaction to have begun as the event was written, or the event's own if
+    // that is later. So an event comes after all that its transaction had seen, though that may have been written by a
+    // transaction with a higher id. `writer` is its own. As defaults, they hold for the versions from before as well.
+    `ALTER TABLE ${event} ALTER COLUMN writer SET DEFAULT pg_current_xact_id(), ALTER COLUMN xid SET DEFAULT
+  GREATEST(pg_current_xact_id(), (pg_snapshot_xmax(pg_current_snapshot())::text::bigint - 1)::text::xid8)`,
     // The first version listed the job states in a check constraint, which would refuse the ones added since.
     `DO $$ DECLARE old record; BEGIN
   FOR old IN SELECT conname FROM pg_constraint WHERE conrelid = to_regclass(${quoteText(job)}) AND contype = 'c' LOOP

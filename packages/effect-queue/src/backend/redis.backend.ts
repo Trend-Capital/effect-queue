@@ -3,6 +3,7 @@ import type { Fiber } from 'effect';
 import { Redis } from 'effect/persistence';
 import type { QueueEvent, QueueEventType } from '../job/job.type.ts';
 import { JobState } from '../job/job.type.ts';
+import { storeCaller } from '../outage.util.ts';
 import { IsRedisCluster } from '../redis/cluster-mode.service.ts';
 import { reserveConnection } from '../redis/reserve.util.ts';
 import { splitBatch, stalledReason, whole } from './backend.util.ts';
@@ -375,6 +376,8 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
         }
         let lastId = after ?? (yield* latestEventId(streamKey));
         const connection = yield* makeReplaceableConnection();
+        const caller = storeCaller(redis, { isSteady: true });
+        yield* Effect.addFinalizer(() => Effect.sync(caller.forget));
         // Suspended so each read sends the latest `lastId`.
         const read = Effect.suspend(() =>
           Effect.flatMap(connection.get, (reserved) =>
@@ -401,6 +404,7 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
             ),
           ),
         ).pipe(
+          Effect.tap(Effect.annotateLogs(caller.worked, { queue })),
           Effect.map((reply) => {
             const events = parseStreamReply(reply);
             const last = events.at(-1);
@@ -411,12 +415,14 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
           }),
           // A dropped connection is replaced, and the next read resumes after the last event delivered.
           Effect.catchTag('QueueBackendError', (error) =>
-            Effect.logError('Reading events failed; reconnecting', error).pipe(
-              Effect.annotateLogs({ queue }),
-              Effect.andThen(connection.discard),
-              Effect.andThen(Effect.sleep(EVENT_RETRY_DELAY)),
-              Effect.as<ReadonlyArray<QueueEvent>>([]),
-            ),
+            caller
+              .failed('Reading events failed; reconnecting', error)
+              .pipe(
+                Effect.annotateLogs({ queue }),
+                Effect.andThen(connection.discard),
+                Effect.andThen(Effect.sleep(EVENT_RETRY_DELAY)),
+                Effect.as<ReadonlyArray<QueueEvent>>([]),
+              ),
           ),
         );
         return Stream.fromEffectRepeat(read).pipe(Stream.flatMap(Stream.fromIterable));

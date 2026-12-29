@@ -1,6 +1,7 @@
 import { Effect, Exit, Scope } from 'effect';
 import { QueueBackendError } from '../backend/queue-backend.service.ts';
 import type { QueueBackendShape, Waiter } from '../backend/queue-backend.service.ts';
+import { storeCaller } from '../outage.util.ts';
 import { abandonable, BACKEND_RETRY_DELAY, STORE_GRACE_MS } from './internal.worker.ts';
 
 /** Waits for work with a waiter of the store, and fails if the store does not end the wait in time. */
@@ -34,6 +35,8 @@ export function makeResilientWaiter(
   return Effect.gen(function* () {
     // Its own scope closes at its place among the worker's finalizers, and not before the wait is over.
     const parent = yield* Scope.fork(yield* Effect.scope);
+    const caller = storeCaller(backend, { isSteady: true });
+    yield* Effect.addFinalizer(() => Effect.sync(caller.forget));
     let current: { readonly waiter: Waiter; readonly scope: Scope.Closeable } | undefined;
 
     const acquire = Effect.gen(function* () {
@@ -59,12 +62,12 @@ export function makeResilientWaiter(
       await: (timeoutMs) =>
         acquire.pipe(
           Effect.flatMap((waiter) => awaitWork(waiter, timeoutMs)),
+          Effect.andThen(caller.worked),
           Effect.onInterrupt(() => release),
           Effect.catchTag('QueueBackendError', (error) =>
-            Effect.logError('Waiting for work failed; reconnecting', error).pipe(
-              Effect.andThen(release),
-              Effect.andThen(Effect.sleep(BACKEND_RETRY_DELAY)),
-            ),
+            caller
+              .failed('Waiting for work failed; reconnecting', error)
+              .pipe(Effect.andThen(release), Effect.andThen(Effect.sleep(BACKEND_RETRY_DELAY))),
           ),
         ),
       release,

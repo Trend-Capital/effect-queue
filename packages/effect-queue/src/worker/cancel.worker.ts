@@ -2,7 +2,8 @@ import { Effect } from 'effect';
 import type { Fiber } from 'effect';
 import type { CancelResult } from '../backend/contract/cancel.type.ts';
 import type { QueueBackendError, QueueBackendShape } from '../backend/queue-backend.service.ts';
-import { abandonable, logBackendError, STORE_GRACE_MS } from './internal.worker.ts';
+import { noted, noting } from '../outage.util.ts';
+import { abandonable, STORE_GRACE_MS } from './internal.worker.ts';
 import type { WorkerInternals } from './internal.worker.ts';
 
 /** A job that the worker runs. */
@@ -53,11 +54,12 @@ export function watchCancelRequests({
   inFlight,
   queue,
 }: WorkerInternals): Effect.Effect<never> {
-  return abandonable(interruptCancelled(backend, queue, inFlight)).pipe(
-    Effect.timeoutOption(STORE_GRACE_MS),
-    logBackendError('read the cancel requests'),
-    (check) => Effect.andThen(Effect.andThen(awaitJob, config.awaitCancelCheck), check),
-    Effect.forever,
+  const check = Effect.timeoutOption(abandonable(interruptCancelled(backend, queue, inFlight)), STORE_GRACE_MS);
+  return noting(backend, { isSteady: false }, (caller) =>
+    Effect.andThen(awaitJob, config.awaitCancelCheck).pipe(
+      Effect.andThen(noted(caller, 'Failed to read the cancel requests', check)),
+      Effect.forever,
+    ),
   );
 }
 

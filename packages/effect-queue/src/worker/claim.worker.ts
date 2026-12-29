@@ -1,6 +1,7 @@
 import { Cause, Duration, Effect, Exit, Fiber, Option } from 'effect';
 import type { ClaimResult, QueueBackendError } from '../backend/queue-backend.service.ts';
 import type { JobRecord } from '../job/job.type.ts';
+import { storeCaller } from '../outage.util.ts';
 import { BACKEND_RETRY_DELAY, toInFlight, WITHIN_PROGRAM } from './internal.worker.ts';
 import type { InFlight, WorkerInternals } from './internal.worker.ts';
 import { awaitRateLimit } from './limits.worker.ts';
@@ -19,7 +20,7 @@ export const FAILED_CLAIM: ClaimAnswer = { result: undefined, jobs: [], lapsesAt
 
 /**
  * Claims up to `count` jobs. Only for uninterruptible regions: a claim that was sent has to be answered for. Returns None
- * if the wait for the answer was given up.
+ * if the wait for the answer was given up, and fails if there was none in time.
  */
 export function sendClaim(
   { backend, callStore, config, monotonicMillis, queue }: WorkerInternals,
@@ -29,7 +30,25 @@ export function sendClaim(
   return Effect.suspend(() => {
     const sentAt = monotonicMillis();
     const claim = backend.claim(queue, { token, lockMs: config.lockMs, limiter: config.limiter, count });
-    return Effect.flatMap(callStore(token, claim), (answer) => {
+    // Its locks may have lapsed by then, or not, if it was only the store that got it late.
+    const putBack = (result: ClaimResult) =>
+      result._tag === 'Claimed'
+        ? Effect.forEach(
+            result.jobs,
+            ({ id }) =>
+              Effect.ignore(
+                backend.retry(queue, {
+                  id,
+                  token,
+                  delayMs: 0,
+                  reason: 'the answer to its claim came too late',
+                  isAttempt: false,
+                }),
+              ),
+            { concurrency: 'unbounded', discard: true },
+          )
+        : Effect.void;
+    return Effect.flatMap(callStore(token, claim, { onLate: putBack }), (answer) => {
       if (Option.isNone(answer)) {
         return Effect.succeedNone;
       }
@@ -89,6 +108,7 @@ export function makeClaimer(
   const { backend, config, inFlight, loseLock, notify, queue, until, workerId } = internals;
   /** Jobs that this worker has claimed again, after their lock lapsed, before their first run ended. */
   const displaced = new Set<InFlight>();
+  const noted = storeCaller(backend, { isSteady: true });
   let isPaused = isStartingPaused;
   let isInterrupting = false;
 
@@ -181,7 +201,7 @@ export function makeClaimer(
       const token = `${workerId}:${number}`;
       const answer = yield* sendClaim(internals, token, count).pipe(
         Effect.catchTag('QueueBackendError', (error) =>
-          Effect.as(Effect.logError('Failed to claim a job', error), Option.some(FAILED_CLAIM)),
+          Effect.as(noted.failed('Failed to claim a job', error), Option.some(FAILED_CLAIM)),
         ),
       );
       if (Option.isNone(answer)) {
@@ -191,6 +211,9 @@ export function makeClaimer(
       }
       const { jobs, lapsesAt, result } = Option.getOrElse(answer, () => FAILED_CLAIM);
       if (result !== undefined) {
+        if (noted.isFailing()) {
+          yield* noted.worked;
+        }
         noteSchedule(result.nextScheduleInMs);
       }
       for (const record of jobs) {
@@ -316,6 +339,7 @@ export function makeClaimer(
         Effect.sync(() => {
           isStopped = true;
           slots.line.delete(claimExtra);
+          noted.forget();
           // It may have been called for a slot that it no longer takes.
           slots.callNext();
         }).pipe(Effect.andThen(until(() => extras === 0))),

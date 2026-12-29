@@ -3,6 +3,7 @@ import type { Schema } from 'effect';
 import type { QueueBackend } from '../backend/queue-backend.service.ts';
 import { invalidJobId } from '../job/job-id.util.ts';
 import type { DispatchOptions } from '../job/job.type.ts';
+import { storeCaller } from '../outage.util.ts';
 import type { JobProducer } from '../queue/job-queue.definition.ts';
 import { nextFireTime } from './job-schedule.util.ts';
 import type { JobSchedule } from './job-schedule.util.ts';
@@ -63,6 +64,9 @@ export function run<P extends Schema.Constraint, Store = QueueBackend>(
 
   return Effect.gen(function* () {
     const backend = yield* Effect.service(queue.store);
+    const caller = storeCaller(backend, { isSteady: false });
+    const retryLater = (error: unknown) =>
+      Effect.andThen(caller.failed('Failed to schedule the next run', error), Effect.sleep(ERROR_RETRY_DELAY));
     // The latest fire time dispatched, so a store clock that reads slightly early never schedules a run twice.
     let lastFiresAt = 0;
 
@@ -72,6 +76,7 @@ export function run<P extends Schema.Constraint, Store = QueueBackend>(
       const delay = Duration.millis(firesAt - now);
       yield* queue.dispatch(payloadAt(firesAt), { ...options.options, jobId: `${options.id}:${firesAt}`, delay });
       lastFiresAt = firesAt;
+      yield* caller.worked;
       yield* Effect.logDebug('Scheduled the next run').pipe(Effect.annotateLogs({ firesAt }));
       // Once this run fires, schedule the one after it.
       yield* Effect.sleep(delay);
@@ -81,14 +86,8 @@ export function run<P extends Schema.Constraint, Store = QueueBackend>(
       Effect.catchDefect(retryLater),
     );
 
-    return yield* Effect.forever(scheduleNext);
+    return yield* Effect.ensuring(Effect.forever(scheduleNext), Effect.sync(caller.forget));
   }).pipe(Effect.annotateLogs({ queue: queue.name, scheduler: options.id }));
-}
-
-function retryLater(error: unknown): Effect.Effect<void> {
-  return Effect.logError('Failed to schedule the next run', error).pipe(
-    Effect.andThen(Effect.sleep(ERROR_RETRY_DELAY)),
-  );
 }
 
 /** `run` as a layer: the scheduler starts when the layer is built and stops when it is released. */

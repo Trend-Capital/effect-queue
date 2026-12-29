@@ -1,6 +1,8 @@
 import { Cause, Clock, Deferred, Effect, Queue } from 'effect';
 import type { Context, Scope } from 'effect';
 import { generateJobId } from '../job/job-id.util.ts';
+import { storeCaller } from '../outage.util.ts';
+import type { StoreCaller } from '../outage.util.ts';
 import type { AwaitedJob, JobEnd, ResultOperations } from './contract/results.type.ts';
 import { QueueBackendError } from './queue-backend.service.ts';
 import type { AddResult, NewJob } from './queue-backend.service.ts';
@@ -16,6 +18,8 @@ export const RESULT_BATCH = 500;
 const CHECK_INTERVAL_MS = 30_000;
 /** Longest wait for a signal before the mailbox is looked into: a signal can be lost with its connection. */
 const SIGNAL_TIMEOUT_MS = 5_000;
+/** A connection for signals that lasts this long is there again. */
+const STEADY_MS = 5_000;
 /** The same while there is no connection to get signals on, because the pool has none left for example. */
 export const POLL_INTERVAL_MS = 500;
 /** How long the connection is kept once nobody waits. */
@@ -105,6 +109,8 @@ export function makeResultOperations(
         Effect.updateContext(effect, (_: Context.Context<never>) => context),
         scope,
       );
+    const collecting = storeCaller(openMailbox, { isSteady: true });
+    const listening = storeCaller(openMailbox, { isSteady: false, level: 'Warn' });
     let nonce = 0;
     let current: Session | undefined;
     let isClosed = false;
@@ -219,7 +225,7 @@ export function makeResultOperations(
     const attend = (session: Session): Effect.Effect<void> =>
       Effect.gen(function* () {
         const state = { isListening: false, checkedAt: session.usedAt };
-        yield* Effect.forkChild(listen(session, state));
+        yield* Effect.forkChild(listen(session, state, listening));
         for (;;) {
           yield* Effect.timeoutOption(Queue.take(session.signal), state.isListening ? SIGNAL_TIMEOUT_MS : pollMs);
           const now = yield* Clock.currentTimeMillis;
@@ -230,6 +236,7 @@ export function makeResultOperations(
           }
           const isCheckDue = Math.abs(now - state.checkedAt) >= CHECK_INTERVAL_MS;
           yield* (isCheckDue ? check(session) : collect(session)).pipe(
+            Effect.andThen(collecting.worked),
             Effect.andThen(
               Effect.sync(() => {
                 state.checkedAt = isCheckDue ? now : state.checkedAt;
@@ -238,7 +245,7 @@ export function makeResultOperations(
             Effect.catchCause((cause) =>
               Cause.hasInterruptsOnly(cause)
                 ? Effect.interrupt
-                : Effect.logError('Collecting results failed; retrying', cause).pipe(
+                : collecting.failed('Collecting results failed; retrying', cause).pipe(
                     Effect.andThen(Effect.sleep(RETRY_DELAY_MS)),
                     Effect.andThen(
                       Effect.sync(() => {
@@ -272,7 +279,7 @@ export function makeResultOperations(
 }
 
 /** Passes the store's signals on for as long as the fiber runs, over a new connection whenever one is lost. */
-function listen(session: Session, state: { isListening: boolean }): Effect.Effect<void> {
+function listen(session: Session, state: { isListening: boolean }, caller: StoreCaller): Effect.Effect<void> {
   const { signals } = session.mailbox;
   if (signals === undefined) {
     return Effect.void;
@@ -283,6 +290,8 @@ function listen(session: Session, state: { isListening: boolean }): Effect.Effec
       return yield* Effect.never;
     }
     state.isListening = true;
+    // A client may only find out after a while that it has no connection.
+    yield* Effect.forkChild(Effect.delay(caller.worked, STEADY_MS));
     for (;;) {
       // First without one: an answer may have come before.
       Queue.offerUnsafe(session.signal, undefined);
@@ -294,7 +303,7 @@ function listen(session: Session, state: { isListening: boolean }): Effect.Effec
       state.isListening = false;
       return Cause.hasInterruptsOnly(cause)
         ? Effect.interrupt
-        : Effect.logWarning('Lost the connection that announces results; polling until it is back', cause);
+        : caller.failed('Lost the connection that announces results; polling until it is back', cause);
     }),
     Effect.andThen(Effect.sleep(RETRY_DELAY_MS)),
     Effect.forever,

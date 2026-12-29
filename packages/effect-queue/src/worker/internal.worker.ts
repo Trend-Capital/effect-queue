@@ -1,7 +1,8 @@
 import { Context, Duration, Effect, Exit, Metric, Option } from 'effect';
 import type { Fiber } from 'effect';
 import type { Clock } from 'effect';
-import type { QueueBackendError, QueueBackendShape } from '../backend/queue-backend.service.ts';
+import { QueueBackendError } from '../backend/queue-backend.service.ts';
+import type { QueueBackendShape } from '../backend/queue-backend.service.ts';
 import { generateJobId } from '../job/job-id.util.ts';
 import { jobDuration, jobsSettled, jobWait } from '../job/job.metric.ts';
 import type { JobOutcome } from '../job/job.metric.ts';
@@ -85,6 +86,10 @@ type StoreCall = {
   readonly startedAt: number;
   /** Ends the wait for its answer. */
   readonly giveUp: () => void;
+  /** Ends the wait with an error, and hands on an answer that comes later. Only what `onLate` was given for. */
+  readonly expire: (() => void) | undefined;
+  /** Interrupts it, however long that takes. */
+  readonly interrupt: () => void;
 };
 
 export type WorkerInternals = ReturnType<typeof makeWorkerInternals>;
@@ -104,6 +109,8 @@ export function makeWorkerInternals(
   const inFlight = new Map<string, InFlight>();
   /** The claim under way, by its token, and the settlements under way, by their job. */
   const storeCalls = new Map<string | InFlight, StoreCall>();
+  /** Those that nobody waits for any more, which may still be answered. */
+  const lateCalls = new Set<StoreCall>();
   const monotonicMillis = () => Number(clock.monotonicTimeNanosUnsafe()) / 1e6;
   const watchers = new Set<() => void>();
 
@@ -134,31 +141,78 @@ export function makeWorkerInternals(
   /**
    * Runs a call that must not be interrupted, in a fiber of its own so that the wait for it can be given up, which
    * returns None. Only for uninterruptible regions. `onSent` runs once the call is under way.
+   *
+   * With `onLate`, the wait fails once `giveUpExpired` finds it too long, and `onLate` gets the answer if it comes after that.
    */
   function callStore<A, E>(
     key: string | InFlight,
     call: Effect.Effect<A, E>,
-    onSent?: () => void,
-  ): Effect.Effect<Option.Option<A>, E> {
+    { onLate, onSent }: { readonly onSent?: () => void; readonly onLate?: (answer: A) => Effect.Effect<void> } = {},
+  ): Effect.Effect<Option.Option<A>, E | QueueBackendError> {
     return Effect.withFiber((caller) =>
-      Effect.callback<Option.Option<A>, E>((resume) => {
+      Effect.callback<Option.Option<A>, E | QueueBackendError>((resume) => {
         const startedAt = monotonicMillis();
         const fiber = Effect.runForkWith(caller.context)(call);
-        storeCalls.set(key, {
+        let isLate = false;
+        const storeCall: StoreCall = {
           startedAt,
           giveUp: () => {
             storeCalls.delete(key);
             resume(Effect.succeedNone);
             fiber.interruptUnsafe();
           },
-        });
+          expire:
+            onLate === undefined
+              ? undefined
+              : () => {
+                  isLate = true;
+                  storeCalls.delete(key);
+                  lateCalls.add(storeCall);
+                  resume(Effect.fail(new QueueBackendError({ message: 'The store did not answer in time' })));
+                },
+          interrupt: () => fiber.interruptUnsafe(),
+        };
+        storeCalls.set(key, storeCall);
         fiber.addObserver((exit) => {
-          storeCalls.delete(key);
-          resume(Exit.map(exit, Option.some));
+          if (!isLate) {
+            storeCalls.delete(key);
+            resume(Exit.map(exit, Option.some));
+            return;
+          }
+          lateCalls.delete(storeCall);
+          if (Exit.isSuccess(exit) && onLate !== undefined) {
+            Effect.runForkWith(caller.context)(onLate(exit.value));
+          }
         });
         onSent?.();
       }, WITHIN_PROGRAM),
     );
+  }
+
+  /**
+   * Ends the waits that can `expire` and have been too long, for the caller to try again: a connection can stay open and
+   * never answer. Interrupts those that expired as long ago, for the client to replace their connection.
+   */
+  function giveUpExpired(): void {
+    const limitMs = Math.max(config.lockMs, STORE_GRACE_MS);
+    const now = monotonicMillis();
+    for (const call of lateCalls) {
+      if (now - call.startedAt >= limitMs * 2) {
+        call.interrupt();
+      }
+    }
+    for (const call of [...storeCalls.values()]) {
+      if (now - call.startedAt >= limitMs) {
+        call.expire?.();
+      }
+    }
+  }
+
+  /** For a worker that stops. */
+  function dropLate(): void {
+    for (const call of lateCalls) {
+      call.interrupt();
+    }
   }
 
   /**
@@ -220,6 +274,8 @@ export function makeWorkerInternals(
     /** Waits for a job, so that an idle worker need not look after any. */
     awaitJob: until(() => inFlight.size > 0),
     callStore,
+    giveUpExpired,
+    dropLate,
     withinGrace,
     loseLock,
     metricsOf,
@@ -229,14 +285,6 @@ export function makeWorkerInternals(
 /** Adds the job type's name, if it has one, to what `effect` logs. */
 export function annotateJobName(job: InFlight): <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R> {
   return (effect) => (job.name === undefined ? effect : Effect.annotateLogs(effect, { jobName: job.name }));
-}
-
-export function logBackendError<A, R>(action: string) {
-  return (effect: Effect.Effect<A, QueueBackendError, R>): Effect.Effect<void, never, R> =>
-    effect.pipe(
-      Effect.asVoid,
-      Effect.catchTag('QueueBackendError', (error) => Effect.logError(`Failed to ${action}`, error)),
-    );
 }
 
 /**

@@ -5,6 +5,7 @@ import { AttemptOutcome } from '../job/job-history.type.ts';
 import { toMillis } from '../job/job-options.util.ts';
 import type { JobRecord, QueueEvent, Retention } from '../job/job.type.ts';
 import { JobState, QueueEventType } from '../job/job.type.ts';
+import { storeCaller } from '../outage.util.ts';
 import { delayFrom, dueCode, stalledReason, whole } from './backend.util.ts';
 import type { AttemptNote } from './contract/history.type.ts';
 import type { ResultOperations } from './contract/results.type.ts';
@@ -495,7 +496,7 @@ function makePostgresBackend(
       WHERE e.queue = ${queue}
       AND (e.xid, e.id) > (${cursor.xid}::xid8, ${cursor.id}::bigint)
       AND e.xid < pg_snapshot_xmin(pg_current_snapshot())
-      ${cursor.startedAt === undefined ? sql`` : sql`AND NOT pg_visible_in_snapshot(e.xid, ${cursor.startedAt}::pg_snapshot)`}
+      ${cursor.startedAt === undefined ? sql`` : sql`AND NOT pg_visible_in_snapshot(COALESCE(e.writer, e.xid), ${cursor.startedAt}::pg_snapshot)`}
       ORDER BY e.xid, e.id
       LIMIT ${EVENT_BATCH}
     `;
@@ -1306,8 +1307,11 @@ function makePostgresBackend(
           options?.after === undefined
             ? yield* run(latestCursor, 'read where new events begin')
             : yield* parseCursor(options.after);
+        const caller = storeCaller(sql, { isSteady: true });
+        yield* Effect.addFinalizer(() => Effect.sync(caller.forget));
         // Suspended so each read sends the latest cursor.
         const read = Effect.suspend(() => run(readEvents(queue, cursor), 'read events')).pipe(
+          Effect.tap(Effect.annotateLogs(caller.worked, { queue })),
           Effect.flatMap((rows) => {
             const last = rows.at(-1);
             if (last === undefined) {
@@ -1318,11 +1322,13 @@ function makePostgresBackend(
           }),
           // A failed read is tried again from the same cursor, so a dropped connection loses no events.
           Effect.catchTag('QueueBackendError', (error) =>
-            Effect.logError('Reading events failed; retrying', error).pipe(
-              Effect.annotateLogs({ queue }),
-              Effect.andThen(Effect.sleep(EVENT_RETRY_DELAY)),
-              Effect.as<ReadonlyArray<QueueEvent>>([]),
-            ),
+            caller
+              .failed('Reading events failed; retrying', error)
+              .pipe(
+                Effect.annotateLogs({ queue }),
+                Effect.andThen(Effect.sleep(EVENT_RETRY_DELAY)),
+                Effect.as<ReadonlyArray<QueueEvent>>([]),
+              ),
           ),
         );
         return Stream.fromEffectRepeat(read).pipe(Stream.flatMap(Stream.fromIterable));

@@ -438,7 +438,11 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     queue: string,
     state: FinishedState,
     retention: Retention,
-    asOf: { readonly at: number; readonly finish?: string | Statement.Fragment | undefined; readonly isAlone?: boolean },
+    asOf: {
+      readonly at: number;
+      readonly finish?: string | Statement.Fragment | undefined;
+      readonly isAlone?: boolean;
+    },
   ): ReadonlyArray<Trim> {
     if (typeof retention === 'boolean') {
       return [];

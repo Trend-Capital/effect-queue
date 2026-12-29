@@ -92,10 +92,15 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - **NestJS**: `@InjectWorker` for the worker's handle, and `queue.take` for jobs by hand.
 - **A conformance suite for backends of your own**, `effect-queue/testing/conformance`: the one that ours pass, for Vitest, Bun,
   Jest and Node.
+- **Your own migrations on Postgres**: `PostgresBackend.schemaSql()` is the schema as SQL for any migration tool, `schemaVersion` its
+  version, and `layer({ migrate: false })` never changes a table and fails early if one is missing or old. `PostgresRelay` too.
 - **Compiled packages**: ESM JavaScript with declarations and source maps, for Node 22.19 and later and for Bun.
 
 ### Changed
 
+- Postgres runs jobs twice as fast: those that finish together are completed in one statement, which also claims the next. It writes
+  less than half as much to the log of the server, for tables made by this version.
+- The events in Postgres are in an `UNLOGGED` table: a crash of the server empties the history of events. Jobs are not affected.
 - A sandbox takes a third of the time per job that it did.
 - The `timeout` of a sandboxed job counts from when a thread takes it, not from when the worker does.
 - Importing `effect-queue` no longer loads Effect's HTTP modules: 47 modules fewer to load at every start.
@@ -105,6 +110,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 
 ### Fixed
 
+- A transaction that stayed open anywhere on a Postgres server slowed its queues down more and more, to a fifth after 30 seconds.
+- Adding many jobs to a Postgres queue that had been small made each claim read all of them, until the next autovacuum.
 - **Workflows**, each of which needed a crash, a delay or an interrupt at a bad moment:
   - An interrupted workflow whose compensation waits could go on, and even succeed, when what it had waited for arrived in
     between. With a child workflow it ended as failed and not as interrupted. A workflow that had failed could do the same

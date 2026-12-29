@@ -244,6 +244,13 @@ do cannot wait for each other.
   held one table while it waited for the next, against jobs that use the same tables in another order: with four loops of
   dispatches and claims, 29 of 30 upgrades ended in a deadlock, and now none of 15. Each statement can run again, so a start that
   is cut short is finished by the next. A start that waited for another looks again first, and mostly finds nothing to do.
+  The script for migration tools may have to run in one transaction. So its first statement locks all the tables at once, or
+  gives them all back after 200 ms and tries again.
+- **The statement that completes jobs in batches and claims the next waits for no lock**, so it is in no order. It skips jobs
+  that are locked, and those with a key, a parent or a request to cancel, which need more rows. Each of those is settled
+  in a transaction of its own, in the order above. (Settling jobs of several kinds in one statement deadlocked before.)
+  The keys of a `debounce` that it frees as it claims are the exception: only a dispatch holds one of those, and it does not wait for a job
+  meanwhile.
 - What was read before a lock is taken may be old once it is. So the statement that takes the lock has the condition in
   it (Postgres checks it again after the wait), or the transaction reads again.
 
@@ -675,10 +682,40 @@ do cannot wait for each other.
   (`ctid = ANY(ARRAY(SELECT ... FOR UPDATE SKIP LOCKED))`). The planner's statistics know nothing of a queue that is new
   or was empty until now, and with `id IN (SELECT ...)` it then read the whole queue on every claim, or ran the
   subquery once for each job: with 20,000 jobs waiting, a sweep of 500 stalled ones took 1.9 s, and now takes 12 ms.
+- **On Postgres jobs are completed in batches, and the claim for the next ones goes along**, as on Redis: one statement, one
+  round trip and one commit. A completion waits a few turns of the event loop for others and for a claim. Before, each
+  completion was a transaction of three round trips and each claim one of six. With 5,000 jobs of 1 kB and 20 slots, that
+  took the client from 140 to about 45 us per job, the server from 238 to 80 us, and the drain from 5,000 to 10,000 jobs/s
+  (without waiting for the disk). The parts:
+  - One job must not hold up or fail the others: see the lock order above, and if the server refuses the statement each job is
+    settled by itself.
+  - With a `concurrency`, a job that ends hands its slot to the claim in the same statement. No other claim has to be kept
+    away for that, so it does not lock the queue's row. All other claims under limits still do.
+  - It notifies other workers only if it leaves due jobs that it had locked, or frees slots that it does not fill. A claim used
+    to notify whenever jobs were left, and commits that notify go one at a time on the whole server.
+- **Postgres keeps index entries of deleted jobs while any transaction that could see them is open**, and a queue deletes at
+  the end where it looks. With a transaction open elsewhere the drain fell from 3,000 to 540 jobs/s in 30 s. So
+  once a look from the start of an index takes over 5 ms, the next ones start where the last one found something, and
+  looks from the start take a twentieth of the time (`scan-start.util.ts`). And no lookup by id may use the small index of the
+  active jobs (`isActive`). Now it stays between 7,900 and 9,500 jobs/s for as long as measured, 50 s.
+- **Prepared statements are planned again when one turns slow** (`plan.util.ts`). Postgres keeps the plan it made while a table
+  was small, until the table is analyzed: after 100,000 jobs were added to an empty queue, a claim and a completion took
+  17 to 29 ms, now 1.6 ms.
+- **The columns of the job table are ordered by how often they change.** An update writes what differs between the old and
+  the new row to the log, as one stretch from the first to the last difference. With the state in front of the payload that was the payload each
+  time: 4,200 bytes for each job of 1 kB that is run, and with what changes at the end 1,650. A tenth of each page is left free
+  (`fillfactor`), so that more updates stay on their page: 1,190. Tables from before keep their order.
+- **Events are in an `UNLOGGED` table with one index.** They were a fifth of all that a job writes to the log, and nobody
+  needs them after a crash of the server. Someone who publishes the table for logical replication keeps it as it was.
+- **The Postgres schema has a version**, in a comment on the queue table, and one list of statements that leads to it from nothing
+  and from every version before (`schema.postgres.ts`). A start runs the list if the version is too low or a table, column or
+  index is missing. `schemaSql` is the same list as a script, so there is no second way to get to a schema that could differ;
+  a test compares them. A list of numbered steps would need the state of each step to be known in databases that never stored one.
 - **On Postgres a retention count is approximate.** Finding the jobs past the limit means reading those within it, and
   doing so after every job took three quarters of the database's time at the default of 1,000. A process now trims once
-  in every tenth of the limit. Keeping the exact number in a counter would make the settlements of a queue wait for
-  each other's commits.
+  in every tenth of the limit, after the settlement and without waiting for the disk. Keeping the exact number in a counter would
+  make the settlements of a queue wait for each other's commits. With a history of 100,000 jobs, a trim every 5,000 jobs instead
+  of every 500 took the drain from about 7,500 to 10,500 jobs/s.
 - **Workflows implement Effect's `WorkflowEngine`, not an API of our own.** `effect/workflow` already has the
   authoring model (`Workflow`, `Activity`, `DurableClock`, `DurableDeferred`) and treats the engine as a service:
   `WorkflowEngine.makeUnsafe` (`workflow/WorkflowEngine.ts:516`) turns a small encoded contract into the typed one.

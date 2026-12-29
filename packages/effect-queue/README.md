@@ -1504,10 +1504,9 @@ yield* sql.withTransaction(
   not come. Dispatch in the transaction and wait after it.
 - A failing `dispatch` aborts your transaction, as any failing statement does in Postgres. Wrap it in a nested
   `withTransaction` (a savepoint) if you want to recover from that.
-- Tables (`eq_job`, `eq_queue`, `eq_event`, `eq_state`, `eq_deduplication`, `eq_child`, `eq_index`, `eq_log`,
-  `eq_schedule`, `eq_schedule_group`, `eq_wait`, `eq_mailbox`, `eq_sequence`; change the prefix with
-  `PostgresBackend.layer({ prefix })`) are created at layer build when missing, and so are columns that a
-  newer version adds. A database made by an earlier version is upgraded on the next start.
+- The tables (`eq_job`, `eq_queue`, `eq_event` and others; change the prefix with `PostgresBackend.layer({ prefix })`) are
+  created when the layer is built, and a database of an earlier version is brought up to date. That works while older
+  processes run. If you run migrations yourself, see [below](#postgres-migrations).
 - `putState` joins your transaction like `dispatch` does. Writers of one state group take turns (an advisory lock
   held to the end of the transaction), so keep a transaction that writes state short.
 - A dispatch with a deduplication key locks the key to the end of your transaction. Until then, other dispatches with
@@ -1516,8 +1515,14 @@ yield* sql.withTransaction(
   frees the jobs. The backend sets `idle_in_transaction_session_timeout` for this in the transactions it opens, unless the
   connection already has one. It leaves your transactions alone, so set your own for those.
 - A retention `count` of 20 or more is approximate. A process trims a queue on the first job it finishes there and then
-  on one in every tenth of `count` (at most 500), so the queue can hold that many more for each process that works on
-  it, also once it is idle.
+  on one in every tenth of `count` (at most 5,000), so the queue can hold that many more for each process that works on
+  it, also once it is idle. For an `age` it looks after a tenth of that, and at least once a second.
+- Workers complete jobs that finish at the same time in one statement, which also claims the next ones. A job with a
+  deduplication key or a parent, one with `recordAttempts: 'all'`, and one that fails or is retried takes a transaction of its own.
+- A transaction elsewhere on the server that stays open for minutes does not slow the queue down, but Postgres cannot reuse the
+  space of deleted jobs until it ends.
+- The history of events is in an `UNLOGGED` table, which costs no write to the log. A crash of the server empties it, and a
+  standby starts without it. Jobs are not affected.
 - Idle workers `LISTEN` for wake-ups when the client supports it (`PgClient` does), each holding one pooled
   connection. So does a process while anything in it waits for results. Size `PgClient`'s `maxConnections` to cover them.
   Other `SqlClient`s poll every `pollInterval` (500 ms).
@@ -1536,6 +1541,32 @@ yield* sql.withTransaction(
   only those it wants. Give topics with much traffic that few processes need a `namespace` of their own.
 - What the relay does is never part of your transaction. To tell others about a change, publish after the commit. Inside a
   transaction it needs a second connection of the pool.
+
+### Postgres migrations
+
+By default the library creates and upgrades its tables. To do that with your own tool, for example because the app's role may
+not change tables, take the schema as SQL and tell the layer to leave it alone:
+
+```ts
+import { writeFileSync } from 'node:fs';
+import { PostgresBackend } from 'effect-queue/postgres';
+
+const file = `migrations/0042_effect_queue_v${PostgresBackend.schemaVersion}.sql`;
+writeFileSync(file, PostgresBackend.schemaSql()); // schemaSql({ prefix }) for another prefix
+
+const Backend = PostgresBackend.layer({ migrate: false });
+```
+
+- The file is plain SQL for Prisma, Drizzle, Flyway, `psql` or anything else that runs files. It may run as a whole, in one
+  transaction or not. For tools that send one statement at a time, split it at `--> statement-breakpoint`, as Drizzle does.
+- With `migrate: false` the layer never changes a table. It fails to build, and says what is missing, if the tables are
+  not there or older than the library needs.
+- `schemaVersion` goes up with a release that changes the tables; the changelog says so. Then add a new migration with the new
+  `schemaSql()`. The script is always the whole schema: it creates what is missing and can run again. Run it before
+  the new version starts. Processes of the version before go on working.
+- It is safe while jobs run. It first locks all tables together, for which it waits for transactions that use them. In
+  one transaction, jobs then stand still until the script is done, which takes as long as building the new indexes does.
+- `PostgresRelay` has the same: `migrate`, `schemaSql` and `schemaVersion`.
 
 ## Known limitations
 

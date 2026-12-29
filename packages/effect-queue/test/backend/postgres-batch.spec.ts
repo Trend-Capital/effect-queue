@@ -140,6 +140,19 @@ describe('postgres backend batches', () => {
       expect(Option.getOrThrow(yield* backend.getJob(queue, id)).state).toBe(JobState.COMPLETED);
     }));
 
+  test('finds what has come in front of where it looks while looks are slow, once there is nothing behind', (queue, probe) =>
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      yield* backend.add(queue, [newJob('a', { priority: 5 }), newJob('b', { priority: 5 })]);
+      probe.tookMs = 60_000;
+      expect(yield* claim(queue)).toEqual(['a']);
+      yield* backend.add(queue, [newJob('urgent', { priority: 1 })]);
+      // It goes on from where it was, which is why this test is about something.
+      expect(yield* claim(queue)).toEqual(['b']);
+      expect(yield* claim(queue)).toEqual(['urgent']);
+      expect(yield* backend.claim(queue, { token: 'worker', lockMs: LOCK_MS })).toEqual({ _tag: 'Empty' });
+    }));
+
   test('refuses only the completions whose lock was lost', (queue) =>
     Effect.gen(function* () {
       const backend = yield* QueueBackend;

@@ -30,6 +30,8 @@ export const SINGLE_CONNECTION_CLIENT = PgClient.layer({ url: Redacted.make(POST
 export type Probe = {
   statements: number;
   before: Effect.Effect<void, SqlError.SqlError>;
+  /** What the server is to say that they took, in milliseconds. */
+  tookMs?: number;
 };
 
 /** A backend whose batches go through `probe`, and the client that it runs on, without the probe. */
@@ -49,7 +51,13 @@ function probedClient(client: SqlClient.SqlClient, probe: Probe): SqlClient.SqlC
     return isBatch
       ? Effect.suspend(() => {
           probe.statements++;
-          return Effect.andThen(probe.before, statement);
+          const { tookMs } = probe;
+          return Effect.andThen(
+            probe.before,
+            tookMs === undefined
+              ? statement
+              : Effect.map(statement, (rows) => rows.map((row) => ({ ...row, took: tookMs }))),
+          );
         })
       : statement;
   };

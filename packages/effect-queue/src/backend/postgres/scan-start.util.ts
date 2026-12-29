@@ -22,7 +22,8 @@ export type Look<Place> = {
  * are gone for as long as any transaction on the server may still see them. So while one stays open for long, every look
  * from the beginning passes over more of them. Once that is slow, most looks start where the last one found something.
  * What has come in front of that since is found by the next look from the beginning, of which there are fewer the longer
- * they take. As long as they are fast, every look is one.
+ * they take. As long as they are fast, every look is one. A look that finds nothing where it started says nothing of what is
+ * in front of that, so whoever wants to know has to `forget` the place and look again.
  */
 export function makeStarts<Place>() {
   const starts = new Map<string, Start<Place>>();
@@ -33,10 +34,9 @@ export function makeStarts<Place>() {
       return start === undefined || at >= start.fullAgainAt ? undefined : start.place;
     },
 
-    /** How long until a look starts from the beginning again, if the next one does not. */
-    untilFull: (key: string, at: number): number | undefined => {
-      const start = starts.get(key);
-      return start === undefined || at >= start.fullAgainAt ? undefined : start.fullAgainAt - at;
+    /** Has the next look start from the beginning. */
+    forget: (key: string): void => {
+      starts.delete(key);
     },
 
     /** Notes what a look came to that started at `next`. */

@@ -211,10 +211,14 @@ export function batchOperations(internals: PostgresInternals, single: SingleOper
               ? undefined
               : { priority: head.priority, sequence: String(head.sequence), due: Number(head.now) },
         });
+        const claimed = toClaim(queue, rows, first);
+        if (from !== undefined && first.outcome === 'done' && claimed._tag === 'Empty') {
+          // There may be jobs in front of where it started to look, such as those that are tried again.
+          starts.forget(queue);
+          return yield* sendStatement(queue, [], pending);
+        }
         pending.resume(
-          first.outcome === 'transaction'
-            ? yield* Effect.exit(single.claim(queue, options))
-            : Effect.succeed(toClaim(queue, rows, first, starts.untilFull(queue, at))),
+          first.outcome === 'transaction' ? yield* Effect.exit(single.claim(queue, options)) : Effect.succeed(claimed),
         );
       }
     }).pipe(
@@ -343,12 +347,7 @@ export function batchOperations(internals: PostgresInternals, single: SingleOper
     );
   }
 
-  function toClaim(
-    queue: string,
-    rows: ReadonlyArray<BatchRow>,
-    first: BatchRow,
-    untilFullLook: number | undefined,
-  ): ClaimResult {
+  function toClaim(queue: string, rows: ReadonlyArray<BatchRow>, first: BatchRow): ClaimResult {
     const scheduleInMs = msUntil(first.schedule_in);
     const schedule = scheduleInMs === undefined ? {} : { nextScheduleInMs: scheduleInMs };
     if (first.outcome === 'paused') {
@@ -358,13 +357,7 @@ export function batchOperations(internals: PostgresInternals, single: SingleOper
     if (head !== undefined) {
       return { _tag: 'Claimed', jobs: [head, ...rest], ...schedule };
     }
-    const dueInMs = msUntil(first.due_in);
-    return {
-      _tag: 'Empty',
-      // There may be jobs in front of where it started to look.
-      nextDelayedInMs: untilFullLook === undefined ? dueInMs : Math.min(dueInMs ?? Infinity, untilFullLook),
-      ...schedule,
-    };
+    return { _tag: 'Empty', nextDelayedInMs: msUntil(first.due_in), ...schedule };
   }
 
   function toJob(queue: string, row: BatchRow): JobRecord {

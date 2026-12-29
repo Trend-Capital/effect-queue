@@ -6,7 +6,6 @@ describe('makeStarts', () => {
     const starts = makeStarts<number>();
     starts.note('q', { at: 0, tookMs: 5, next: 7 });
     expect(starts.next('q', 1)).toBeUndefined();
-    expect(starts.untilFull('q', 1)).toBeUndefined();
   });
 
   it('goes on from where a slow look found something, and starts over after twenty times as long', () => {
@@ -15,7 +14,6 @@ describe('makeStarts', () => {
     expect(starts.next('q', 1)).toBe(7);
     starts.note('q', { at: 1, tookMs: 1, next: 9 });
     expect(starts.next('q', 999)).toBe(9);
-    expect(starts.untilFull('q', 999)).toBe(1);
     expect(starts.next('q', 1_000)).toBeUndefined();
     expect(starts.next('other', 1)).toBeUndefined();
   });
@@ -25,6 +23,13 @@ describe('makeStarts', () => {
     starts.note('q', { at: 0, tookMs: 50, next: 7 });
     starts.note('q', { at: 1, tookMs: 1, next: undefined });
     expect(starts.next('q', 2)).toBe(7);
+  });
+
+  it('looks from the beginning again once it is told to', () => {
+    const starts = makeStarts<number>();
+    starts.note('q', { at: 0, tookMs: 50, next: 7 });
+    starts.forget('q');
+    expect(starts.next('q', 1)).toBeUndefined();
   });
 
   it('has no place to go on from when a look from the beginning finds nothing, or is fast again', () => {

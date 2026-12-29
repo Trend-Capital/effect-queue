@@ -238,7 +238,8 @@ export function makeClaimer(
         }
         startJob(record, token, lapsesAt);
       }
-      if (result?._tag === 'Empty' || result?._tag === 'Paused') {
+      // With something due at once there is a job to run after all.
+      if ((result?._tag === 'Empty' && result.nextDelayedInMs !== 0) || result?._tag === 'Paused') {
         emptyClaim = Math.max(emptyClaim, number);
       }
       underWay--;

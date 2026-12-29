@@ -11,13 +11,14 @@ import type { RedisInternals } from './internal.redis.ts';
 const cancelScript = Redis.script(
   (prefix: string, id: string, isKey: boolean, reason: string, hasChildren: boolean) => [
     prefix,
+    prefix,
     id,
     isKey ? '1' : '0',
     reason,
     hasChildren ? '1' : '0',
   ],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${TREE}
 local id, reason = ARGV[2], ARGV[4]
 if ARGV[3] == '1' then

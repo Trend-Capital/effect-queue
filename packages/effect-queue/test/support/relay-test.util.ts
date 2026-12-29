@@ -1,6 +1,7 @@
 import { PgClient } from '@effect/sql-pg';
 import { Context, Effect, Layer, Redacted, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
+import { Redis } from 'effect/persistence';
 import * as MemoryRelay from '../../src/relay/relay-store.memory.ts';
 import * as PostgresRelay from '../../src/relay/relay-store.postgres.ts';
 import * as RedisRelay from '../../src/relay/relay-store.redis.ts';
@@ -74,10 +75,7 @@ export function loseLeases(store: string, namespace: string) {
       await sql.close();
       return;
     }
-    const redis = new Bun.RedisClient(REDIS_URL);
-    const keys = (await redis.send('KEYS', [`eq:relay:{${namespace}}:l:*`])) as Array<string>;
-    await redis.send('DEL', keys);
-    redis.close();
+    await deleteKeys(`eq:relay:{${namespace}}:l:*`);
   });
 }
 
@@ -97,10 +95,8 @@ export function stored(store: string, namespace: string) {
       await sql.close();
       return found;
     }
-    const redis = new Bun.RedisClient(REDIS_URL);
     const prefix = `eq:relay:{${namespace}}:`;
-    const keys = (await redis.send('KEYS', [`${prefix}*`])) as Array<string>;
-    redis.close();
+    const keys = await onRedis((redis) => redis.send<ReadonlyArray<string>>('KEYS', `${prefix}*`));
     return keys.map((key) => key.slice(prefix.length)).toSorted();
   });
 }
@@ -116,8 +112,16 @@ export function crash(store: string, namespace: string) {
       await sql.close();
       return;
     }
-    const redis = new Bun.RedisClient(REDIS_URL);
-    await redis.send('DEL', (await redis.send('KEYS', [`eq:relay:{${namespace}}:*`])) as Array<string>);
-    redis.close();
+    await deleteKeys(`eq:relay:{${namespace}}:*`);
   });
+}
+
+async function onRedis<A>(use: (redis: Redis.Redis['Service']) => Effect.Effect<A, Redis.RedisError>): Promise<A> {
+  return await Effect.runPromise(Effect.flatMap(Redis.Redis, use).pipe(Effect.provide(REDIS_CLIENTS['BunRedis']!())));
+}
+
+async function deleteKeys(pattern: string): Promise<void> {
+  await onRedis((redis) =>
+    Effect.flatMap(redis.send<ReadonlyArray<string>>('KEYS', pattern), (keys) => redis.send('DEL', ...keys)),
+  );
 }

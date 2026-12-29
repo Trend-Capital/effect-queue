@@ -26,7 +26,7 @@ import type { JobContext } from '../../src/index.ts';
 import * as PostgresApi from '../../src/postgres.ts';
 import { PostgresBackend } from '../../src/postgres.ts';
 import * as RedisApi from '../../src/redis.ts';
-import { RedisBackend } from '../../src/redis.ts';
+import { RedisBackend, RedisCluster, RedisEndpoint, RedisSentinel } from '../../src/redis.ts';
 import * as RelayApi from '../../src/relay.ts';
 import * as SandboxApi from '../../src/sandbox.ts';
 import { Sandbox, SandboxError } from '../../src/sandbox.ts';
@@ -103,7 +103,13 @@ describe('public API', () => {
       'UnrecoverableError',
       'WaitForChildrenError',
     ]);
-    expect(Object.keys(RedisApi).sort()).toEqual(['RedisBackend', 'RedisRelay']);
+    expect(Object.keys(RedisApi).sort()).toEqual([
+      'RedisBackend',
+      'RedisCluster',
+      'RedisEndpoint',
+      'RedisRelay',
+      'RedisSentinel',
+    ]);
     expect(Object.keys(PostgresApi).sort()).toEqual(['PostgresBackend', 'PostgresRelay']);
     expect(Object.keys(RelayApi).sort()).toEqual([
       'LeaseHeldError',
@@ -187,6 +193,9 @@ describe('public API', () => {
       Sandbox.handler,
       Sandbox.serve,
       RedisBackend.layer,
+      RedisCluster.layer,
+      RedisSentinel.layer,
+      RedisEndpoint.layer,
       PostgresBackend.layer,
       QueueWorkflowEngine.layer,
     ]) {

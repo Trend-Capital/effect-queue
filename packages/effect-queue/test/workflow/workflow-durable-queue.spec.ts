@@ -1,5 +1,3 @@
-import { BunRedis } from '@effect/platform-bun';
-import { NodeRedis } from '@effect/platform-node';
 import { describe, expect, it } from '@effect/vitest';
 import { Cause, Effect, Exit, Latch, Layer, Schema } from 'effect';
 import type { Scope } from 'effect';
@@ -11,7 +9,7 @@ import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { ALL_BACKENDS, eventually, NO_JOBS } from '../support/job-test.util.ts';
 import { POSTGRES_BACKENDS, POSTGRES_CLIENT } from '../support/postgres.util.ts';
-import { REDIS_BACKENDS, REDIS_URL } from '../support/redis.util.ts';
+import { REDIS_BACKENDS, REDIS_CLIENTS } from '../support/redis.util.ts';
 import { awaitResult, countsOf, engineLayer, startProcess } from './workflow-test.util.ts';
 
 const Thumbnail = Workflow.make('Thumbnail', {
@@ -48,7 +46,8 @@ const memoryItems: Effect.Effect<ItemStore, never, Scope.Scope> = Effect.map(
  */
 function redisItems(client: Layer.Layer<Redis.Redis, unknown>): Effect.Effect<ItemStore, never, Scope.Scope> {
   return Effect.gen(function* () {
-    const prefix = `${uniqueQueueName('eq-test-items')}:`;
+    // The braces keep them together on a cluster.
+    const prefix = `{${uniqueQueueName('eq-test-items')}}:`;
     // Added before any process starts, so it runs once they have all stopped.
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
@@ -91,11 +90,11 @@ const SETUPS: Record<string, Setup> = {
   ),
   'BunRedis, items in Redis': {
     backend: REDIS_BACKENDS.BunRedis,
-    items: redisItems(BunRedis.layer({ url: REDIS_URL })),
+    items: redisItems(REDIS_CLIENTS['BunRedis']!()),
   },
   'NodeRedis, items in Redis': {
     backend: REDIS_BACKENDS.NodeRedis,
-    items: redisItems(NodeRedis.layer({ url: REDIS_URL })),
+    items: redisItems(REDIS_CLIENTS['NodeRedis']!()),
   },
   'postgres, items in Postgres': { backend: POSTGRES_BACKENDS.postgres, items: postgresItems },
 };

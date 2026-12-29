@@ -1,0 +1,72 @@
+import { Clock, Effect } from 'effect';
+import { flattenFlow } from '../backend.util.ts';
+import type { NewFlow, QueueBackendError, QueueBackendShape } from '../queue-backend.service.ts';
+import type { RedisInternals } from './internal.redis.ts';
+
+/** How often a process says that a queue is there that it uses, in case another one has obliterated it in the meantime. */
+const REGISTERED_FOR_MS = 60_000;
+
+/**
+ * Adds queues to the list of those in the store, on a cluster. Everywhere else the scripts do that when they store the first
+ * thing of a queue, but the list is in a slot of its own.
+ */
+export function registerQueues(backend: QueueBackendShape, internals: RedisInternals): QueueBackendShape {
+  if (!internals.isCluster) {
+    return backend;
+  }
+  const { redis, rootPrefix } = internals;
+  const listKey = `${rootPrefix}:queues`;
+  /** The queues that this process has added, and when. */
+  const registered = new Map<string, number>();
+
+  /** Not worth failing for: it is tried again with whatever comes next. */
+  const register = (queues: Iterable<string>): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis;
+      const added = [...new Set(queues)].filter(
+        (queue) => now - (registered.get(queue) ?? -Infinity) >= REGISTERED_FOR_MS,
+      );
+      if (added.length > 0) {
+        yield* redis.send('SADD', listKey, ...added);
+        added.forEach((queue) => registered.set(queue, now));
+      }
+    }).pipe(Effect.ignore);
+
+  const registering =
+    <Args extends ReadonlyArray<unknown>, A, E, R>(
+      operation: (queue: string, ...args: Args) => Effect.Effect<A, E, R>,
+    ) =>
+    (queue: string, ...args: Args): Effect.Effect<A, E, R> =>
+      Effect.andThen(register([queue]), operation(queue, ...args));
+
+  return {
+    ...backend,
+    add: registering(backend.add),
+    addAwaited: registering(backend.addAwaited),
+    addFlow: (flow) => Effect.andThen(register(queuesOf([flow])), backend.addFlow(flow)),
+    addFlows: (flows) => Effect.andThen(register(queuesOf(flows)), backend.addFlows(flows)),
+    suspend: (queue, options) =>
+      Effect.andThen(register([queue, ...queuesOf(options.children)]), backend.suspend(queue, options)),
+    putState: registering(backend.putState),
+    putSchedules: registering(backend.putSchedules),
+    setLimits: registering(backend.setLimits),
+    keepMinuteCounts: registering(backend.keepMinuteCounts),
+    pause: registering(backend.pause),
+    resume: registering(backend.resume),
+    publishEvent: registering(backend.publishEvent),
+    reportWorker: registering(backend.reportWorker),
+    obliterate: (queue) =>
+      backend.obliterate(queue).pipe(
+        Effect.andThen(
+          Effect.suspend(() => {
+            registered.delete(queue);
+            return internals.run(Effect.asVoid(redis.send('SREM', listKey, queue)), 'obliterate the queue');
+          }),
+        ),
+      ) satisfies Effect.Effect<void, QueueBackendError>,
+  };
+}
+
+function queuesOf(flows: ReadonlyArray<NewFlow>): ReadonlyArray<string> {
+  return flows.flatMap(flattenFlow).map(({ queue }) => queue);
+}

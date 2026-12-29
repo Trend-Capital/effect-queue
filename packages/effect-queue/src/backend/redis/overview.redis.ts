@@ -12,6 +12,7 @@ import { parseLimits } from './limits.redis.ts';
 /** Jobs that are looked at, at most, for the one that has waited the longest. */
 const LOOKED_AT = 1_000;
 const KEYS_SCANNED = 1_000;
+const QUEUES_ADDED = 1_000;
 
 /** The states in the order in which the script counts them. */
 const COUNTED: ReadonlyArray<JobState> = [
@@ -28,8 +29,8 @@ const COUNTED: ReadonlyArray<JobState> = [
  * ARGV: prefix, the number of jobs to look at. Returns the size of each list, the longest wait (ms), whether the queue is
  * paused, its limits, its version and how long it keeps counts, the last three empty if there is none, then the counts.
  */
-const overviewScript = Redis.script((prefix: string) => [prefix, LOOKED_AT], {
-  numberOfKeys: 0,
+const overviewScript = Redis.script((prefix: string) => [prefix, prefix, LOOKED_AT], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}
 local meta = redis.call('HMGET', key('meta'), 'paused', 'limits', 'version', 'keepCounts', 'lifo')
 local lowest = tonumber(meta[5] or '0')
@@ -68,7 +69,7 @@ while left > 0 do
     break
   end
   local first = math.floor((tonumber(last[2]) - lowest) / 4294967296) * 4294967296
-  look('ZRANGEBYSCORE', int(first), last[2])
+  look('ZRANGEBYSCORE', int(first), textOf(last[2]))
   if lowest < 0 then
     -- The last-in, first-out jobs, whose numbers count down.
     look('ZREVRANGEBYSCORE', '(' .. int(first), int(first + lowest))
@@ -92,12 +93,13 @@ return {
 const publishScript = Redis.script(
   (prefix: string, detail: string, jobId: string | undefined) => [
     prefix,
+    prefix,
     QueueEventType.CUSTOM,
     detail,
     ...(jobId === undefined ? [] : [jobId]),
   ],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}
 register()
 if ARGV[4] then
@@ -109,26 +111,11 @@ end
   },
 );
 
-/** ARGV: the set of queues, the key that says that it is complete, then queues to add. */
-const adoptScript = Redis.script(
-  (queuesKey: string, completeKey: string, queues: ReadonlyArray<string>) => [queuesKey, completeKey, ...queues],
-  {
-    numberOfKeys: 0,
-    lua: `
-for i = 3, #ARGV do
-  redis.call('SADD', ARGV[1], ARGV[i])
-end
-redis.call('SET', ARGV[2], '1')
-`,
-  },
-);
-
 type ScanReply = readonly [cursor: string | number, keys: ReadonlyArray<string>];
 
 export function overviewOperations({ prefixOf, redis, rootPrefix, run }: RedisInternals): OverviewOperations {
   const overview = redis.eval(overviewScript);
   const publish = redis.eval(publishScript);
-  const adopt = redis.eval(adoptScript);
   const queuesKey = `${rootPrefix}:queues`;
   const completeKey = `${rootPrefix}:queues-complete`;
 
@@ -151,10 +138,15 @@ export function overviewOperations({ prefixOf, redis, rootPrefix, run }: RedisIn
       );
       cursor = String(next);
       for (const key of keys) {
-        found.add(key.slice(`${rootPrefix}:{`.length, -'}:meta'.length));
+        // With a hash tag it is `{tag}{queue}:meta`.
+        found.add(key.slice(key.lastIndexOf('{') + 1, -'}:meta'.length));
       }
     } while (cursor !== '0');
-    yield* adopt(queuesKey, completeKey, [...found]);
+    const names = [...found];
+    for (let at = 0; at < names.length; at += QUEUES_ADDED) {
+      yield* redis.send('SADD', queuesKey, ...names.slice(at, at + QUEUES_ADDED));
+    }
+    yield* redis.send('SET', completeKey, '1');
   });
 
   return {

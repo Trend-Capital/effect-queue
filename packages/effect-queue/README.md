@@ -28,7 +28,7 @@ type declarations, for TypeScript 5.8 or later with `moduleResolution` `bundler`
 | Import                             | Exports                                                                                                                                  | Loads                                                           |
 | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
 | `effect-queue`                     | `JobQueue`, `JobType`, `JobFlow`, `JobWorker`, `JobScheduler`, `JobMetric`, `QueueStore`, `MemoryBackend`, `QueueBackend`, errors, types | `effect`, `effect/http/Headers`, `effect/http/HttpTraceContext` |
-| `effect-queue/redis`               | `RedisBackend`, `RedisRelay`                                                                                                             | `effect/persistence`                                            |
+| `effect-queue/redis`               | `RedisBackend`, `RedisRelay`, `RedisCluster`, `RedisSentinel`, `RedisEndpoint`, their options                                            | `effect/persistence`                                            |
 | `effect-queue/postgres`            | `PostgresBackend`, `PostgresRelay`, their options                                                                                        | `effect/sql`                                                    |
 | `effect-queue/sandbox`             | `Sandbox`, `SandboxError`                                                                                                                | `effect/workers`                                                |
 | `effect-queue/relay`               | `Relay`, `Topic`, `MemoryRelay`, `RelayStore`, errors, types                                                                             | nothing more                                                    |
@@ -1538,12 +1538,96 @@ For those of a worker see [Worker options](#worker-options).
   2^32 - 1 is the most it takes. `NodeRedis` keeps trying by default.
 - Keys live under `eq:{<queue>}:`; change the root with `RedisBackend.layer({ prefix })`. Every transition is a single
   Lua script. A state group is one hash, `eq:{<queue>}:state:<group>`.
-- No Redis Cluster support (Bun's client has none). Redis 6.0+ is required (fractional `BLPOP` timeouts); tested on 7.
+- Redis 6.2 or later, or one of the [systems below](#clusters-failover-and-other-systems).
+- Set `maxmemory-policy noeviction`. Any other policy makes Redis delete parts of a queue when its memory is full. With it,
+  adding a job fails instead, and nothing is half done: a script gets that answer at its first write.
+- An ACL user needs `~eq:* &eq:* -@all +@read +@write +@blocking +@pubsub +@connection +@scripting +time -@dangerous`, and
+  neither `CONFIG` nor `KEYS`. A cluster takes `+cluster|info +cluster|slots` on top, and the user of a sentinel
+  `+sentinel|get-master-addr-by-name`.
+- TLS is up to the client: `BunRedis.layer({ url: 'rediss://…', tls: { ca } })`, or `NodeRedis.layer({ url: 'rediss://…',
+  socket: { tls: true, ca } })`.
 - The event stream is capped at about 10,000 entries per queue. It is a live feed, not an audit log.
 
 - **The relay needs Redis 7.** Its keys are under `eq:relay:{<namespace>}:`, and go when nobody uses them. A process with
   subscriptions holds one connection from `Redis.reserve` and has a stream there with what it has yet to read, of at most
   about `maxBacklog` entries. A message goes only to the processes that listen to its topic.
+
+### Clusters, failover and other systems
+
+The clients of `@effect/platform-bun` and `@effect/platform-node` talk to one server. Three layers make a client for more out
+of them, one connection pool per server. Each is an ordinary `Redis.Redis`, for the queues, the relay and your own code:
+
+```ts
+import { BunRedis } from '@effect/platform-bun';
+import { RedisBackend, RedisCluster, RedisEndpoint, RedisSentinel } from 'effect-queue/redis';
+
+// The client for one server. With NodeRedis it is the same.
+const connect = ({ host, port }: { host: string; port: number }) => BunRedis.layer({ url: `redis://${host}:${port}` });
+
+// Redis Cluster. Any of its servers will do to find the others.
+const Cluster = RedisCluster.layer({ nodes: ['10.0.0.1:6379', '10.0.0.2:6379'], connect });
+
+// Sentinel. `connectSentinel` is there for sentinels with a password of their own.
+const Sentinel = RedisSentinel.layer({ sentinels: ['10.0.0.1:26379', '10.0.0.2:26379'], name: 'main', connect });
+
+// One address that leads to another server after a failover, as managed services and proxies have it.
+const Managed = RedisEndpoint.layer({ connect: BunRedis.layer({ url: 'rediss://my-redis.example.com' }) });
+
+const Backend = RedisBackend.layer().pipe(Layer.provide(Cluster));
+```
+
+They notice a new primary within a second or two after the servers have agreed on it, and connect anew. Workers, waits for
+results, event streams, relay subscriptions and leases go on by themselves. A command that was under way fails, since it may
+have been carried out: `dispatch` fails then, and is safe to repeat with the same `jobId`. What the server refused, with
+`READONLY` for instance, is sent again for up to ten seconds. Without `RedisEndpoint`, a client can stay connected to the
+former primary, and every job fails with `READONLY` until the process restarts.
+
+**On a cluster, a flow needs its queues in one hash slot.** A queue has all its keys in one slot, so it is on one server, and
+different queues are spread over the servers. A flow over queues in different slots fails with a `QueueBackendError` that names
+two of them, before anything is written. Give queues that belong together the same tag, in every process:
+
+```ts
+RedisBackend.layer({ hashTag: (queue) => (queue.startsWith('order-') ? 'orders' : undefined) });
+```
+
+A queue that gets a tag has new keys, so it starts out empty: let it run dry before. `RedisBackend.layer({ prefix: '{eq}' })`
+puts all queues in one slot, which leaves the other servers without work. The queue of a workflow engine needs the tag of
+the queues that its `JobStep`s use.
+
+- While a slot is moved key by key, its queue stands still, for up to ten seconds. After that its commands fail until the slot
+  has moved, and workers go on then. No job is lost. Redis 8.4 and Valkey 9 have a way to move a slot at once, which we have not tried.
+- `maxConnections` is per server. Size it for all workers and event streams whose queues may be on one.
+- Time comes from the server that has the queue. If the clocks of two servers differ, delays and locks shift by that much when
+  one takes over from the other. Run NTP on them.
+
+#### What a failover can lose
+
+Redis replicates after it has answered. **The jobs that the primary took last, and that no replica has yet, are lost with it**,
+also when `dispatch` has succeeded. The same goes for the last results and settlements: such a job runs again. Usually that is
+the last moment before the crash; with a replica that lags, or a primary that is cut off and goes on alone, it is as long as
+that lasts. To put a limit to it:
+
+```
+min-replicas-to-write 1
+min-replicas-max-lag 10
+```
+
+A primary that has had no sign of a replica for ten seconds then refuses writes. `dispatch` fails with `NOREPLICAS`, and workers
+wait until a replica is back. This narrows the gap and does not close it. To know that a job is safe, send a write to a
+key of its slot and then `WAIT 1 1000` on one connection of `Redis.reserve`, after the dispatch: replicas get writes in order. A
+job that must not be lost at all belongs in Postgres, or is dispatched again with the same `jobId` until its effect shows.
+
+#### Systems it was tested on
+
+`bun run test:redis-systems` runs the specs of the backend, the relay, the queue, workers, flows, schedules and workflows on each,
+with both clients, about 2,700 tests. On those with several servers, primaries are also killed, frozen and replaced under load.
+
+| System                                     | Version | Works                                      | Does not                               |
+| ------------------------------------------ | ------- | ------------------------------------------ | -------------------------------------- |
+| Redis Cluster, 3 primaries, 3 replicas     | 7.4.11  | everything, with failovers and moved slots | flows over queues without a common tag |
+| Valkey cluster, the same                   | 9.2.2   | everything, with failovers and moved slots | flows over queues without a common tag |
+| Redis with 3 sentinels, 2 replicas         | 7.4.11  | everything, with failovers                 |                                        |
+| Redis, a restricted user, without `CONFIG` | 7.4.11  | everything                                 |                                        |
 
 ## Postgres notes
 
@@ -1646,7 +1730,7 @@ const Backend = PostgresBackend.layer({ migrate: false });
 
 ## Known limitations
 
-- **No Redis Cluster.** Bun's Redis client has no support for it, and a flow's script touches the keys of several queues.
+- **On a Redis Cluster, a flow stays in one hash slot.** Its queues need [the same tag](#clusters-failover-and-other-systems).
 - **A thread can only be killed in JavaScript.** One that is inside a long native call ends after it. Its job is settled anyway
   a second after the kill. A process ends at once.
 - **Search is by exact values of fields that were indexed at dispatch.** There is no search by payload, prefix or range

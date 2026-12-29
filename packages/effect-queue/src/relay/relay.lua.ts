@@ -108,9 +108,14 @@ end
 
 /** ARGV: prefix, how many entries an inbox may have, and for each message its topic, for how long to retain it, and its data. */
 export const publish = Redis.script(
-  (prefix: string, maxBacklog: number, messages: ReadonlyArray<string | number>) => [prefix, maxBacklog, ...messages],
+  (prefix: string, maxBacklog: number, messages: ReadonlyArray<string | number>) => [
+    prefix,
+    prefix,
+    maxBacklog,
+    ...messages,
+  ],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}
 local count = (#ARGV - 2) / 3
 local id = takeIds(count)
@@ -182,9 +187,11 @@ return int(id)
 ).withReturnType<string>();
 
 /** ARGV: prefix, resume window, name. Returns the new node's id. The first entry of its inbox is `0-1`. */
-export const register = Redis.script((prefix: string, windowMs: number, name: string) => [prefix, windowMs, name], {
-  numberOfKeys: 0,
-  lua: `${PRELUDE}
+export const register = Redis.script(
+  (prefix: string, windowMs: number, name: string) => [prefix, prefix, windowMs, name],
+  {
+    numberOfKeys: 1,
+    lua: `${PRELUDE}
 local window = tonumber(ARGV[2])
 if redis.call('ZCOUNT', key('nodes'), '(' .. int(now), '+inf') == 0 then
   -- Nobody is left, so nobody listens. What was left behind may have lost the records that say whose it is.
@@ -197,13 +204,14 @@ redis.call('PEXPIRE', key('inbox:' .. node), int(window))
 keepNode(node, window)
 return node
 `,
-}).withReturnType<string>();
+  },
+).withReturnType<string>();
 
 /** ARGV: prefix, resume window, node, the first entry of its inbox to keep. Returns 0 if the node is gone. */
 export const heartbeat = Redis.script(
-  (prefix: string, windowMs: number, node: string, firstEntry: string) => [prefix, windowMs, node, firstEntry],
+  (prefix: string, windowMs: number, node: string, firstEntry: string) => [prefix, prefix, windowMs, node, firstEntry],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}
 local window, node = tonumber(ARGV[2]), ARGV[3]
 if redis.call('PEXPIRE', key('inbox:' .. node), int(window)) == 0 then
@@ -216,8 +224,8 @@ return 1
   },
 ).withReturnType<number>();
 
-export const unregister = Redis.script((prefix: string, node: string) => [prefix, node], {
-  numberOfKeys: 0,
+export const unregister = Redis.script((prefix: string, node: string) => [prefix, prefix, node], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}
 forgetNode(ARGV[2])
 `,
@@ -231,12 +239,13 @@ forgetNode(ARGV[2])
 export const change = Redis.script(
   (prefix: string, windowMs: number, node: string, changes: ReadonlyArray<string | number>) => [
     prefix,
+    prefix,
     windowMs,
     node,
     ...changes,
   ],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}
 local window, node = tonumber(ARGV[2]), ARGV[3]
 local inbox = key('inbox:' .. node)
@@ -274,15 +283,18 @@ return 1
 ).withReturnType<number>();
 
 /** ARGV: prefix, what the topics start with, a Lua pattern or an empty string. */
-export const getRetained = Redis.script((prefix: string, start: string, match: string) => [prefix, start, match], {
-  numberOfKeys: 0,
-  lua: `${PRELUDE}
+export const getRetained = Redis.script(
+  (prefix: string, start: string, match: string) => [prefix, prefix, start, match],
+  {
+    numberOfKeys: 1,
+    lua: `${PRELUDE}
 return retained(ARGV[2], ARGV[3])
 `,
-}).withReturnType<ReadonlyArray<string>>();
+  },
+).withReturnType<ReadonlyArray<string>>();
 
-export const deleteRetained = Redis.script((prefix: string, topic: string) => [prefix, topic], {
-  numberOfKeys: 0,
+export const deleteRetained = Redis.script((prefix: string, topic: string) => [prefix, prefix, topic], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}
 redis.call('ZREM', key('topics'), ARGV[2])
 redis.call('ZREM', key('expiry'), ARGV[2])
@@ -291,8 +303,8 @@ return redis.call('DEL', key('v:' .. ARGV[2]))
 }).withReturnType<number>();
 
 /** Returns the id and the fields of each node. */
-export const getNodes = Redis.script((prefix: string) => [prefix], {
-  numberOfKeys: 0,
+export const getNodes = Redis.script((prefix: string) => [prefix, prefix], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}
 local found = {}
 for _, node in ipairs(redis.call('ZRANGEBYSCORE', key('nodes'), '(' .. int(now), '+inf')) do
@@ -304,9 +316,16 @@ return found
 
 /** ARGV: prefix, name, owner, time to live, holder. Returns { token } or { '', milliseconds left, holder }. */
 export const acquireLease = Redis.script(
-  (prefix: string, name: string, owner: string, ttlMs: number, holder: string) => [prefix, name, owner, ttlMs, holder],
+  (prefix: string, name: string, owner: string, ttlMs: number, holder: string) => [
+    prefix,
+    prefix,
+    name,
+    owner,
+    ttlMs,
+    holder,
+  ],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}
 local lease, ttl = key('l:' .. ARGV[2]), tonumber(ARGV[4])
 local current = redis.call('GET', lease)
@@ -331,9 +350,9 @@ return { token }
 
 /** ARGV: prefix, name, owner, time to live; 0 releases it. Returns 0 if the owner does not have it. */
 export const updateLease = Redis.script(
-  (prefix: string, name: string, owner: string, ttlMs: number) => [prefix, name, owner, ttlMs],
+  (prefix: string, name: string, owner: string, ttlMs: number) => [prefix, prefix, name, owner, ttlMs],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}
 local lease, ttl = key('l:' .. ARGV[2]), tonumber(ARGV[4])
 local current = redis.call('GET', lease)
@@ -354,8 +373,8 @@ return 1
 ).withReturnType<number>();
 
 /** Returns the name, the expiry and the value of each lease. */
-export const getLeases = Redis.script((prefix: string) => [prefix], {
-  numberOfKeys: 0,
+export const getLeases = Redis.script((prefix: string) => [prefix, prefix], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}
 local found = {}
 for _, name in ipairs(redis.call('ZRANGEBYSCORE', key('leases'), '(' .. int(now), '+inf')) do

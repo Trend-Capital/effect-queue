@@ -115,8 +115,8 @@ type Values = ReadonlyArray<string | number>;
  * ARGV: prefix, then the jobs. Adds the flows whose root is new. Returns the number (from 0) of the first job below a new
  * root whose id exists, in which case nothing is added, or -1, then the numbers of the roots that exist.
  */
-export const addFlows = Redis.script((prefix: string, jobs: Values) => [prefix, ...jobs], {
-  numberOfKeys: 0,
+export const addFlows = Redis.script((prefix: string, jobs: Values) => [prefix, prefix, ...jobs], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}${FLOWS}
 local conflict, roots = checkFlows(ARGV, 2, false)
 if conflict >= 0 then
@@ -147,6 +147,7 @@ return { -1, unpack(roots) }
 export const stageJobs = Redis.script(
   (prefix: string, spawn: string, ttlMs: number, length: number, isDuplicate: boolean, jobs: Values) => [
     prefix,
+    prefix,
     spawn,
     ttlMs,
     length,
@@ -154,7 +155,7 @@ export const stageJobs = Redis.script(
     ...jobs,
   ],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${FLOWS}
 local list, isSkipped = key('spawn:' .. ARGV[2]), ARGV[5] == '1'
 if redis.call('LLEN', list) ~= tonumber(ARGV[4]) then
@@ -189,8 +190,8 @@ return { -1, unpack(roots) }
 ).withReturnType<ReadonlyArray<number>>();
 
 /** ARGV: prefix, a spawn. Adds what was staged. Returns 0 if that is gone. */
-export const commitSpawn = Redis.script((prefix: string, spawn: string) => [prefix, spawn], {
-  numberOfKeys: 0,
+export const commitSpawn = Redis.script((prefix: string, spawn: string) => [prefix, prefix, spawn], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}
 if redis.call('PERSIST', key('spawn:' .. ARGV[2])) == 0 then
   return 0
@@ -204,8 +205,8 @@ return 1
  * ARGV: prefix, a spawn, how many jobs. Puts the next jobs of a spawn in place. Returns 1 if there are no more, then the
  * queue and id of each root that exists by now. Any number of callers can do this at once.
  */
-export const putSpawn = Redis.script((prefix: string, spawn: string, count: number) => [prefix, spawn, count], {
-  numberOfKeys: 0,
+export const putSpawn = Redis.script((prefix: string, spawn: string, count: number) => [prefix, prefix, spawn, count], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}${FLOWS}
 local list, skips, size = key('spawn:' .. ARGV[2]), key('skip:' .. ARGV[2]), tonumber(ARGV[3]) * PARTS
 local _, home = splitPrefix()
@@ -294,9 +295,9 @@ export const suspend = Redis.script(
     count: number,
     note: string,
     jobs: Values,
-  ) => [prefix, id, token, waitKey, spawn, count, note, ...jobs],
+  ) => [prefix, prefix, id, token, waitKey, spawn, count, note, ...jobs],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${LIMITS}${FLOWS}
 local id, waitKey, spawn, added = ARGV[2], ARGV[4], ARGV[5], tonumber(ARGV[6])
 if not holds(id, ARGV[3]) then
@@ -390,13 +391,14 @@ return { 'settled', state[1] or state[2] and 'waiting' or job[1] and 'cancelled'
 export const readChildren = Redis.script(
   (prefix: string, id: string, from: number, limit: number, withJobs: boolean) => [
     prefix,
+    prefix,
     id,
     from,
     limit,
     withJobs ? '1' : '0',
   ],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${READ_JOB}
 local children = childrenKey(ARGV[2])
 local own = redis.call('HMGET', children, 'count', 'holes', 'pending', 'failures')
@@ -439,8 +441,8 @@ return result
 >();
 
 /** ARGV: prefix, id. Returns a `DetachResult`. */
-export const detachChild = Redis.script((prefix: string, id: string) => [prefix, id], {
-  numberOfKeys: 0,
+export const detachChild = Redis.script((prefix: string, id: string) => [prefix, prefix, id], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}
 local id = ARGV[2]
 if redis.call('EXISTS', jobKey(id)) == 0 then
@@ -465,9 +467,9 @@ return 'detached'
  * `suspend` does for a spawn that is not in place yet.
  */
 export const removePendingChildren = Redis.script(
-  (prefix: string, id: string, from: number, limit: number) => [prefix, id, from, limit],
+  (prefix: string, id: string, from: number, limit: number) => [prefix, prefix, id, from, limit],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${STATE_OF}${REMOVE_JOB}${TREE}${FLOWS}
 local id, from, limit = ARGV[2], tonumber(ARGV[3]), tonumber(ARGV[4])
 local _, own = splitPrefix()

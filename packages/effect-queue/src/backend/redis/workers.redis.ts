@@ -11,13 +11,14 @@ import type { RedisInternals } from './internal.redis.ts';
 const reportScript = Redis.script(
   (prefix: string, report: WorkerReport, ttlMs: number) => [
     prefix,
+    prefix,
     report.id,
     packReport(report),
     report.version,
     whole(ttlMs),
   ],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}
 local dead = redis.call('ZRANGEBYSCORE', key('worker-expiry'), '-inf', int(now), 'LIMIT', 0, 100)
 if #dead > 0 then
@@ -42,8 +43,8 @@ redis.call('PEXPIREAT', key('worker-expiry'), int(tonumber(last)))
 );
 
 /** ARGV: prefix, id. */
-const forgetScript = Redis.script((prefix: string, id: string) => [prefix, id], {
-  numberOfKeys: 0,
+const forgetScript = Redis.script((prefix: string, id: string) => [prefix, prefix, id], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}
 redis.call('HDEL', key('workers'), ARGV[2])
 redis.call('ZREM', key('worker-expiry'), ARGV[2])
@@ -51,8 +52,8 @@ redis.call('ZREM', key('worker-expiry'), ARGV[2])
 });
 
 /** ARGV: prefix. Returns the ids of the workers that are alive, each followed by what is stored of it. */
-const listScript = Redis.script((prefix: string) => [prefix], {
-  numberOfKeys: 0,
+const listScript = Redis.script((prefix: string) => [prefix, prefix], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}
 local result = {}
 for _, id in ipairs(redis.call('ZRANGEBYSCORE', key('worker-expiry'), '(' .. int(now), '+inf')) do

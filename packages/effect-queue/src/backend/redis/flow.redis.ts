@@ -36,7 +36,7 @@ const lost = new QueueBackendError({ message: 'Redis backend lost the jobs of a 
 type Staged = { readonly _tag: 'Staged'; readonly spawn: Spawn; readonly duplicates: ReadonlySet<FlowEntry> };
 
 /** The operations on flows, and what the others need of them. */
-export function makeRedisFlows({ prefixOf, redis, run }: RedisInternals) {
+export function makeRedisFlows({ checkTogether, prefixOf, redis, run }: RedisInternals) {
   const addFlowsScript = redis.eval(Lua.addFlows);
   const stageJobs = redis.eval(Lua.stageJobs);
   const commitSpawn = redis.eval(Lua.commitSpawn);
@@ -110,6 +110,7 @@ export function makeRedisFlows({ prefixOf, redis, run }: RedisInternals) {
       if (home === undefined) {
         return { _tag: 'Added', isDuplicate: [] };
       }
+      yield* checkTogether(entries.map((entry) => entry.queue));
       const roots = entries.filter((entry) => entry.parent === undefined);
       if (entries.length <= PLACE_BATCH) {
         const [conflict = -1, ...existing] = yield* run(
@@ -180,6 +181,7 @@ export function makeRedisFlows({ prefixOf, redis, run }: RedisInternals) {
     suspend: (queue, { children, id, key, note, token }) =>
       Effect.gen(function* () {
         const entries = flattenChildren({ queue, id }, children, 0);
+        yield* checkTogether([queue, ...entries.map((entry) => entry.queue)]);
         const staged = entries.length <= PLACE_BATCH ? undefined : yield* stage(queue, entries);
         // If staging found an id that exists, that matters only to a job that is still held, and has not waited yet.
         const spawn = staged?._tag === 'Conflict' ? STAGE_FAILED : (staged?.spawn.id ?? '');

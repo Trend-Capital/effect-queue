@@ -125,8 +125,8 @@ end
 `;
 
 /** ARGV: prefix, id. Returns a `PromoteResult`. */
-const promoteScript = Redis.script((prefix: string, id: string) => [prefix, id], {
-  numberOfKeys: 0,
+const promoteScript = Redis.script((prefix: string, id: string) => [prefix, prefix, id], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}${STATE_OF}${PROMOTE_JOB}
 local state = stateOf(ARGV[2])
 if not state then
@@ -141,8 +141,8 @@ return 'promoted'
 }).withReturnType<string>();
 
 /** ARGV: prefix, id, delayMs. Returns an `EditResult`. */
-const changeDelayScript = Redis.script((prefix: string, id: string, delayMs: number) => [prefix, id, delayMs], {
-  numberOfKeys: 0,
+const changeDelayScript = Redis.script((prefix: string, id: string, delayMs: number) => [prefix, prefix, id, delayMs], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}${STATE_OF}${PLACE_DUE}
 local id = ARGV[2]
 local state = stateOf(id)
@@ -168,9 +168,11 @@ return 'changed'
 }).withReturnType<string>();
 
 /** ARGV: prefix, id, priority. Returns an `EditResult`. */
-const changePriorityScript = Redis.script((prefix: string, id: string, priority: number) => [prefix, id, priority], {
-  numberOfKeys: 0,
-  lua: `${PRELUDE}${STATE_OF}
+const changePriorityScript = Redis.script(
+  (prefix: string, id: string, priority: number) => [prefix, prefix, id, priority],
+  {
+    numberOfKeys: 1,
+    lua: `${PRELUDE}${STATE_OF}
 local id = ARGV[2]
 local state, meta = stateOf(id)
 if not state then
@@ -187,13 +189,14 @@ if state ~= 'delayed' then
 end
 return 'changed'
 `,
-}).withReturnType<string>();
+  },
+).withReturnType<string>();
 
 /** ARGV: prefix, id, data, then what `packStoredTags` writes if the tags are to be replaced. Returns an `EditResult`. */
 const updatePayloadScript = Redis.script(
-  (prefix: string, id: string, data: string, tags: ReadonlyArray<string>) => [prefix, id, data, ...tags],
+  (prefix: string, id: string, data: string, tags: ReadonlyArray<string>) => [prefix, prefix, id, data, ...tags],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${STATE_OF}
 local state, old = stateOf(ARGV[2])
 if not state then
@@ -217,9 +220,9 @@ return 'changed'
 
 /** ARGV: prefix, id, '1' to remove the jobs below it too. Returns a `RemoveResult`. */
 const removeScript = Redis.script(
-  (prefix: string, id: string, hasChildren: boolean) => [prefix, id, hasChildren ? '1' : '0'],
+  (prefix: string, id: string, hasChildren: boolean) => [prefix, prefix, id, hasChildren ? '1' : '0'],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${STATE_OF}${REMOVE_JOB}${TREE}
 local id = ARGV[2]
 if not stateOf(id) then
@@ -248,8 +251,8 @@ return 'removed'
 ).withReturnType<string>();
 
 /** ARGV: prefix, then ids. Returns a `RemoveResult` for each. */
-const removeManyScript = Redis.script((prefix: string, ids: ReadonlyArray<string>) => [prefix, ...ids], {
-  numberOfKeys: 0,
+const removeManyScript = Redis.script((prefix: string, ids: ReadonlyArray<string>) => [prefix, prefix, ...ids], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}${STATE_OF}${REMOVE_JOB}
 local results = {}
 for i = 2, #ARGV do
@@ -268,8 +271,8 @@ return results
 }).withReturnType<ReadonlyArray<string>>();
 
 /** ARGV: prefix, id. Returns a `RetryResult`. */
-const retryJobScript = Redis.script((prefix: string, id: string) => [prefix, id], {
-  numberOfKeys: 0,
+const retryJobScript = Redis.script((prefix: string, id: string) => [prefix, prefix, id], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}${STATE_OF}${RETRY_JOB}
 local result = retryJob(ARGV[2])
 if result == 'retried' then
@@ -287,13 +290,20 @@ return result
  * A job that fails again meanwhile gets a higher score than any there was, so it is not retried twice.
  */
 const retryJobsScript = Redis.script(
-  (prefix: string, state: string, after: string, last: string, count: number) => [prefix, state, after, last, count],
+  (prefix: string, state: string, after: string, last: string, count: number) => [
+    prefix,
+    prefix,
+    state,
+    after,
+    last,
+    count,
+  ],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${STATE_OF}${RETRY_JOB}
 local list, after, last, size = key(ARGV[2]), ARGV[3], ARGV[4], tonumber(ARGV[5])
 if last == '' then
-  last = redis.call('ZREVRANGE', list, 0, 0, 'WITHSCORES')[2]
+  last = textOf(redis.call('ZREVRANGE', list, 0, 0, 'WITHSCORES')[2])
   if not last then
     return { 0, 1, '', '', 0 }
   end
@@ -310,7 +320,7 @@ for i = 1, #page, 2 do
       held = held + 1
     end
   end
-  after = page[i + 1]
+  after = textOf(page[i + 1])
 end
 if count > 0 then
   wake()
@@ -355,9 +365,9 @@ const walkScript = Redis.script(
     olderThanMs: number,
     size: number,
     limit: number,
-  ) => [prefix, state, action, ...position, olderThanMs, size, limit],
+  ) => [prefix, prefix, state, action, ...position, olderThanMs, size, limit],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${STATE_OF}${REMOVE_JOB}${PROMOTE_JOB}
 local state, action, lastId, lastScore, lastDue = ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6]
 local sequence, lifo, startedAt = tonumber(ARGV[7]), tonumber(ARGV[8]), tonumber(ARGV[9])
@@ -373,10 +383,10 @@ local list = key(listOf(state))
 local page, isLast = {}, true
 if state == 'delayed' then
   if lastDue == '' then
-    lastDue = redis.call('ZREVRANGE', list, 0, 0, 'WITHSCORES')[2] or ''
+    lastDue = textOf(redis.call('ZREVRANGE', list, 0, 0, 'WITHSCORES')[2]) or ''
   end
   local from, offset = lastScore == '' and '-inf' or lastScore, 0
-  if lastId ~= '' and redis.call('ZSCORE', list, lastId) == lastScore then
+  if lastId ~= '' and textOf(redis.call('ZSCORE', list, lastId)) == lastScore then
     -- Many jobs can be due at one time. If that one has moved, they are looked at again.
     offset = redis.call('ZRANK', list, lastId) + 1 - redis.call('ZCOUNT', list, '-inf', '(' .. lastScore)
   end
@@ -408,7 +418,7 @@ end
 local isPageLast = #page < size * 2
 local function leave(id, score)
   if state == 'delayed' or not isPageLast then
-    lastId, lastScore = id, score
+    lastId, lastScore = id, textOf(score)
   end
 end
 local count = 0
@@ -469,13 +479,14 @@ return { count, isLast and 1 or 0, lastId, lastScore, lastDue, int(sequence), in
 const cleanFinishedScript = Redis.script(
   (prefix: string, state: string, keepFrom: string, olderThanMs: number, count: number) => [
     prefix,
+    prefix,
     state,
     keepFrom,
     olderThanMs,
     count,
   ],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}
 local list, keepFrom = key(ARGV[2]), ARGV[3]
 if keepFrom == '' then

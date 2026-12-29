@@ -16,12 +16,15 @@ import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { awaitState, eventually, FAST } from '../support/job-test.util.ts';
 import {
+  hasOneRedis,
+  keyPrefix,
   killRedisConnections,
   makeRedisProxy,
   REDIS_BACKENDS,
   REDIS_CLIENTS,
   REDIS_ISOLATED_DB,
   REDIS_ISOLATED_URL,
+  redisBackend,
 } from '../support/redis.util.ts';
 
 for (const [client, layer] of Object.entries(REDIS_BACKENDS)) {
@@ -53,7 +56,7 @@ function send<A>(command: string, ...args: ReadonlyArray<string>) {
 
 for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
   describe(`redis backend keys over ${clientName}`, () => {
-    const layer = RedisBackend.layer().pipe(Layer.provideMerge(makeClient()));
+    const layer = redisBackend().pipe(Layer.provideMerge(makeClient()));
 
     function test(
       title: string,
@@ -65,7 +68,7 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         title,
         () => {
           const queue = uniqueQueueName('redis-keys');
-          return runTest(layer, body(queue, `eq:{${queue}}:`));
+          return runTest(layer, body(queue, keyPrefix(queue)));
         },
         timeout,
       );
@@ -451,7 +454,7 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
           // Jobs only share a millisecond by chance, so this repeats to give a wrong order every chance to show.
           for (let attempt = 0; attempt < 3; attempt++) {
             const name = `${queue}-${attempt}`;
-            const keys = `eq:{${name}}:`;
+            const keys = keyPrefix(name);
             yield* backend.add(
               name,
               ids.map((id) => newJob(id)),
@@ -502,7 +505,7 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
 
         expect((yield* keysUnder(`${left}:{${queue}}:`)).length).toBeGreaterThan(0);
         expect((yield* keysUnder(`${right}:{${queue}}:`)).length).toBeGreaterThan(0);
-        expect(yield* keysUnder(`eq:{${queue}}:`)).toEqual([]);
+        expect(yield* keysUnder(keyPrefix(queue))).toEqual([]);
 
         yield* first.obliterate(queue);
         expect(yield* keysUnder(`${left}:{${queue}}:`)).toEqual([]);
@@ -540,9 +543,9 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
       }).pipe(Effect.provide(TestClock.layer())));
   });
 
-  describe(`redis backend over ${clientName} when its connections drop`, () => {
+  describe.skipIf(!hasOneRedis)(`redis backend over ${clientName} when its connections drop`, () => {
     // On its own logical database, so killing "every connection on that database" only hits this suite.
-    const layer = RedisBackend.layer().pipe(Layer.provideMerge(makeClient(REDIS_ISOLATED_URL)));
+    const layer = redisBackend().pipe(Layer.provideMerge(makeClient(REDIS_ISOLATED_URL)));
     const Payload = Schema.Struct({ n: Schema.Number });
 
     function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | Redis.Redis | Scope.Scope>) {
@@ -654,7 +657,7 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
             yield* awaitState(queue, 'after', JobState.COMPLETED, '15 seconds');
             yield* eventually(Effect.succeed(completed), (ids) => ids.includes('after'), '15 seconds');
             yield* queue.obliterate();
-          }).pipe(Effect.scoped, Effect.provide(RedisBackend.layer().pipe(Layer.provideMerge(makeClient(proxy.url)))));
+          }).pipe(Effect.scoped, Effect.provide(redisBackend().pipe(Layer.provideMerge(makeClient(proxy.url)))));
         }).pipe(Effect.scoped),
       40_000,
     );

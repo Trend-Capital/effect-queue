@@ -10,7 +10,7 @@ import * as RedisBackend from '../../src/backend/redis.backend.ts';
 import { claimMany, expectClaimedMany, finish, newJob } from '../support/backend-test.util.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { namedPostgresClient, POSTGRES_CLIENT, POSTGRES_URL } from '../support/postgres.util.ts';
-import { killRedisConnections, REDIS_CLIENTS, REDIS_URL } from '../support/redis.util.ts';
+import { hasOneRedis, killRedisConnections, REDIS_CLIENTS, REDIS_URL } from '../support/redis.util.ts';
 import { awaitingEnd } from '../support/results-test.util.ts';
 import { silentProxy } from '../support/silent-proxy.util.ts';
 
@@ -141,7 +141,8 @@ function movableClock() {
 }
 
 for (const [name, store] of Object.entries(STORES)) {
-  describe(`waiting for results over ${name}`, () => {
+  // They go through a proxy to one server.
+  describe.skipIf(!hasOneRedis && name !== 'postgres')(`waiting for results over ${name}`, () => {
     /** The process that waits has a backend of its own; `inOther` runs something in another process. */
     const inTwoProcesses = (
       layer: Layer.Layer<QueueBackend, unknown>,

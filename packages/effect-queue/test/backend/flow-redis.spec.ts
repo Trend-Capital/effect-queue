@@ -15,7 +15,7 @@ import {
 } from '../support/backend-test.util.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { eventually, NO_JOBS } from '../support/job-test.util.ts';
-import { probedBackend, REDIS_BACKENDS, REDIS_CLIENTS } from '../support/redis.util.ts';
+import { keyPrefix, probedBackend, REDIS_BACKENDS, REDIS_CLIENTS } from '../support/redis.util.ts';
 import type { Probe } from '../support/redis.util.ts';
 
 /** More than one script puts in place, and than one stages. */
@@ -112,7 +112,7 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
     const leftovers = (queue: string) =>
       Effect.gen(function* () {
         const redis = yield* Redis.Redis;
-        const keys = yield* redis.send<ReadonlyArray<string>>('KEYS', `eq:{${queue}}:s*`);
+        const keys = yield* redis.send<ReadonlyArray<string>>('KEYS', `${keyPrefix(queue)}s*`);
         return keys.filter((name) => /:(spawns?|skip)/.test(name));
       });
 

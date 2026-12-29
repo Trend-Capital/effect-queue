@@ -15,9 +15,9 @@ const OUTCOMES = { completed: 'c', failed: 'f', cancelled: 'x' } as const;
 
 /** ARGV: prefix, then how long to keep a minute (ms), or nothing to keep none. */
 const keepScript = Redis.script(
-  (prefix: string, keepMs: number | undefined) => (keepMs === undefined ? [prefix] : [prefix, whole(keepMs)]),
+  (prefix: string, keepMs: number | undefined) => [prefix, prefix, ...(keepMs === undefined ? [] : [whole(keepMs)])],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${DROP_COUNTS}
 local old = redis.call('HGET', key('meta'), 'keepCounts')
 if not ARGV[2] then
@@ -42,8 +42,8 @@ end
 );
 
 /** ARGV: prefix. Returns the time and how long minutes are kept, both in ms, then `counts` as fields and values. */
-const readScript = Redis.script((prefix: string) => [prefix], {
-  numberOfKeys: 0,
+const readScript = Redis.script((prefix: string) => [prefix, prefix], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}
 local keep = redis.call('HGET', key('meta'), 'keepCounts')
 if not keep then
@@ -54,8 +54,8 @@ return { int(now), keep, redis.call('HGETALL', key('counts')) }
 }).withReturnType<readonly [string, string, ReadonlyArray<string>] | null>();
 
 /** ARGV: prefix, the first hour since the epoch, and how many. Returns the fields and values of each. */
-const readHoursScript = Redis.script((prefix: string, first: number, count: number) => [prefix, first, count], {
-  numberOfKeys: 0,
+const readHoursScript = Redis.script((prefix: string, first: number, count: number) => [prefix, prefix, first, count], {
+  numberOfKeys: 1,
   lua: `
 local hours = {}
 for i = 0, tonumber(ARGV[3]) - 1 do

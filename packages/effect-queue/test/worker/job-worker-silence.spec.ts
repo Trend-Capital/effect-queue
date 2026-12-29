@@ -13,7 +13,7 @@ import type { JobWorkerOptions } from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { awaitState, eventually, FAST } from '../support/job-test.util.ts';
 import { POSTGRES_URL } from '../support/postgres.util.ts';
-import { REDIS_CLIENTS, REDIS_URL } from '../support/redis.util.ts';
+import { hasOneRedis, REDIS_CLIENTS, REDIS_URL } from '../support/redis.util.ts';
 import { silentProxy } from '../support/silent-proxy.util.ts';
 import { timed, wrapBackend } from '../support/worker-test.util.ts';
 
@@ -50,7 +50,8 @@ function until(isDone: () => boolean, timeout: `${number} seconds` = '5 seconds'
 }
 
 for (const [backendName, { at, url }] of Object.entries(NETWORKED)) {
-  describe(`JobWorker with a silent store on ${backendName}`, () => {
+  // They go through a proxy to one server.
+  describe.skipIf(!hasOneRedis && backendName !== 'postgres')(`JobWorker with a silent store on ${backendName}`, () => {
     function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | Scope.Scope>, timeout = 40_000) {
       it.live(title, () => runTest(at(url), body), timeout);
     }

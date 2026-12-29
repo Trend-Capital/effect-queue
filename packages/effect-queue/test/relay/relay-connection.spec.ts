@@ -7,6 +7,7 @@ import type { RelayEvent } from '../../src/relay/relay.type.ts';
 import { cutProxy } from '../support/cut-proxy.util.ts';
 import { runTest } from '../support/effect-test.util.ts';
 import { eventually } from '../support/job-test.util.ts';
+import { hasOneRedis } from '../support/redis.util.ts';
 import {
   ALL_RELAY_STORES,
   collect,
@@ -56,7 +57,8 @@ for (const [store, remote] of Object.entries(REMOTE_RELAY_STORES)) {
     });
   }
 
-  describe.concurrent(`Relay connection (${store})`, () => {
+  // They go through a proxy to one server.
+  (!hasOneRedis && store !== 'postgres' ? describe.skip : describe.concurrent)(`Relay connection (${store})`, () => {
     it.live(
       'gets every message once, in order, over a connection that drops and comes back',
       () =>

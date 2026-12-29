@@ -12,8 +12,10 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
 /**
  * Lua scripts for the Redis backend. Each script is one atomic state transition.
  *
- * Every script takes the queue's key prefix as ARGV[1] and builds its keys from it, so scripts declare no KEYS. That
- * rules out Redis Cluster, which Bun's client does not support anyway.
+ * Every script takes the queue's key prefix as KEYS[1] and as ARGV[1], and builds its keys from it. It is declared so that a
+ * cluster knows the slot, which all keys of the queue are in. There must never be a key of that name: a server that has given
+ * away a part of the slot refuses a script whose key is missing, and would run one whose key is still there with half of the
+ * queue. Only flows reach other queues, and `checkTogether` makes sure that those are in the same slot.
  *
  * Numbers written back to Redis go through `int`, because Lua formats large numbers with an exponent (`%.14g`),
  * which loses the low digits of scores and timestamps.
@@ -90,9 +92,13 @@ local time = redis.call('TIME')
 local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 
 local function int(n) return string.format('%.0f', n) end
+-- A score as the text that it has in Redis. Dragonfly gives scripts a number, which Lua would shorten.
+local function textOf(score) return type(score) == 'number' and int(score) or score end
 local function key(name) return prefix .. name end
+-- The root of what belongs to no queue. A queue with a hash tag of its own has it before its name: root:{tag}{queue}:
+local function rootPrefix() return (string.gsub(string.match(prefix, '^(.*){'), '{[^{}]*}$', '')) end
 -- One for all queues.
-local function mailboxChannel(mailbox) return string.match(prefix, '^(.*){') .. 'mailbox:' .. mailbox end
+local function mailboxChannel(mailbox) return rootPrefix() .. 'mailbox:' .. mailbox end
 local function jobKey(id) return prefix .. 'job:' .. id end
 local function lockKey(id) return prefix .. 'lock:' .. id end
 
@@ -400,15 +406,16 @@ local function enqueue(id, due)
   end
 end
 
--- The root of every queue's keys, and this queue's name. Neither a queue name nor what follows it has a brace.
+-- What comes before the name of this queue in its keys, and its name. Neither a queue name nor what follows it has a brace.
 local function splitPrefix()
   return string.match(prefix, '^(.*){([^{}]*)}:$')
 end
 
 -- Adds the queue to the list of those in the store. Whatever can be the first thing to be stored of a queue calls this.
+-- The list is in one slot, so on a cluster this fails for most queues, and registerQueues does it.
 local function register()
-  local root, name = splitPrefix()
-  redis.call('SADD', root .. 'queues', name)
+  local _, name = splitPrefix()
+  redis.pcall('SADD', rootPrefix() .. 'queues', name)
 end
 
 -- Stores a new job in no list yet, and returns its place in line. The caller has checked that the id is free. A
@@ -944,8 +951,8 @@ end
 `;
 
 /** ARGV: prefix, then the jobs, as `addJobs` takes them. Returns what it returns. */
-export const add = Redis.script((prefix: string, args: ReadonlyArray<string | number>) => [prefix, ...args], {
-  numberOfKeys: 0,
+export const add = Redis.script((prefix: string, args: ReadonlyArray<string | number>) => [prefix, prefix, ...args], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}${ADD_JOBS}
 return addJobs(2, #ARGV)
 `,
@@ -979,9 +986,9 @@ export const putState = Redis.script(
     writes: ReadonlyArray<string | number>,
     checks: ReadonlyArray<string | number>,
     jobs: ReadonlyArray<string | number>,
-  ) => [prefix, group, writes.length / 3, checks.length / 3, ...writes, ...checks, ...jobs],
+  ) => [prefix, prefix, group, writes.length / 3, checks.length / 3, ...writes, ...checks, ...jobs],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${ADD_JOBS}${STATE_CHECK}
 local stateKey = key('state:' .. ARGV[2])
 local last = 4 + tonumber(ARGV[3]) * 3
@@ -1105,7 +1112,7 @@ local function claimReady(meta, token, lockMs, limiterMax, limiterMs, count)
   callMany('SADD', key('active'), ids)
   -- Work is left that no idle worker knows of: a ready job, or a delayed one that none was told to wait for. If the queue is
   -- full now, whatever frees a slot wakes one.
-  if (ready > granted or (nextDue and nextDue ~= meta[2])) and (not room or room > granted)
+  if (ready > granted or (nextDue and textOf(nextDue) ~= meta[2])) and (not room or room > granted)
     and redis.call('LLEN', key('marker')) == 0 then
     redis.call('RPUSH', key('marker'), '1')
   end
@@ -1160,12 +1167,13 @@ export type ClaimArgs = readonly [
 export const settleAndClaim = Redis.script(
   (prefix: string, settlements: ReadonlyArray<SettlementArgs>, claim: ClaimArgs | undefined) => [
     prefix,
+    prefix,
     settlements.length,
     ...settlements.flat(),
     ...(claim ?? []),
   ],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${CLAIM_JOBS}
 finishScores, trims, counted = {}, {}, {}
 
@@ -1275,9 +1283,9 @@ return result
 
 /** ARGV: prefix, lockMs, then id, token pairs. Returns the ids whose lock is not held. */
 export const extendLocks = Redis.script(
-  (prefix: string, lockMs: number, pairs: ReadonlyArray<string>) => [prefix, lockMs, ...pairs],
+  (prefix: string, lockMs: number, pairs: ReadonlyArray<string>) => [prefix, prefix, lockMs, ...pairs],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}
 local lost = {}
 for i = 3, #ARGV, 2 do
@@ -1295,9 +1303,9 @@ return lost
 
 /** ARGV: prefix, id, token, progress. Returns 1, or 0 when the lock is not held. */
 export const updateProgress = Redis.script(
-  (prefix: string, id: string, token: string, progress: string) => [prefix, id, token, progress],
+  (prefix: string, id: string, token: string, progress: string) => [prefix, prefix, id, token, progress],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}
 local id = ARGV[2]
 if not holds(id, ARGV[3]) then
@@ -1317,12 +1325,13 @@ return 1
 export const recoverStalled = Redis.script(
   (prefix: string, maxStalledCount: number, intervalMs: number, reason: string) => [
     prefix,
+    prefix,
     maxStalledCount,
     intervalMs,
     reason,
   ],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${LIMITS}
 if not redis.call('SET', key('stalled-check'), '1', 'NX', 'PX', ARGV[3]) then
   return { {}, {}, {}, {} }
@@ -1390,8 +1399,8 @@ end
 `;
 
 /** ARGV: prefix, id. Returns what `readJob` returns. */
-export const getJob = Redis.script((prefix: string, id: string) => [prefix, id], {
-  numberOfKeys: 0,
+export const getJob = Redis.script((prefix: string, id: string) => [prefix, prefix, id], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}${READ_JOB}
 return readJob(ARGV[2])
 `,
@@ -1401,17 +1410,19 @@ return readJob(ARGV[2])
 export const getJobs = Redis.script(
   (prefix: string, state: string, offset: number, limit: number, isReversed: boolean) => [
     prefix,
+    prefix,
     state,
     offset,
     limit,
     isReversed ? '1' : '0',
   ],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${READ_JOB}
 local state = ARGV[2]
 local start = tonumber(ARGV[3])
-local stop = start + tonumber(ARGV[4]) - 1
+-- Whoever wants every job asks for 2^53 - 1. More than that is no whole number any more, and Dragonfly refuses it.
+local stop = math.min(start + tonumber(ARGV[4]) - 1, 9007199254740991)
 if ARGV[5] == '1' then
   -- The same page counted from the other end, turned round when it is returned.
   local count = state == 'active' and redis.call('SCARD', key('active'))
@@ -1459,8 +1470,8 @@ elseif state == 'delayed' then
   local page = redis.call('ZRANGE', key('delayed'), start, stop, 'WITHSCORES')
   ids = {}
   if #page > 0 then
-    local low = page[2]
-    local high = page[#page]
+    local low = textOf(page[2])
+    local high = textOf(page[#page])
     local before = redis.call('ZCOUNT', key('delayed'), '-inf', '(' .. low)
     local group = redis.call('ZRANGEBYSCORE', key('delayed'), low, high, 'WITHSCORES')
     ids = slice(group, start - before + 1, stop - before + 1)
@@ -1485,8 +1496,8 @@ return jobs
 ).withReturnType<ReadonlyArray<ReadonlyArray<string | number>>>();
 
 /** ARGV: prefix. Returns waiting, delayed, active, completed, failed, waiting-children and cancelled counts. */
-export const getCounts = Redis.script((prefix: string) => [prefix], {
-  numberOfKeys: 0,
+export const getCounts = Redis.script((prefix: string) => [prefix, prefix], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}
 return {
   redis.call('ZCARD', key('ready')),
@@ -1501,8 +1512,8 @@ return {
 }).withReturnType<ReadonlyArray<number>>();
 
 /** ARGV: prefix, '1' to pause or '0' to resume. */
-export const setPaused = Redis.script((prefix: string, isPaused: boolean) => [prefix, isPaused ? '1' : '0'], {
-  numberOfKeys: 0,
+export const setPaused = Redis.script((prefix: string, isPaused: boolean) => [prefix, prefix, isPaused ? '1' : '0'], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}
 redis.call('HSET', key('meta'), 'paused', ARGV[2])
 register()
@@ -1518,16 +1529,16 @@ end
 });
 
 /** ARGV: prefix, deduplication key. Returns the id of the job that holds it, or nil. */
-export const getDeduplicationJob = Redis.script((prefix: string, id: string) => [prefix, id], {
-  numberOfKeys: 0,
+export const getDeduplicationJob = Redis.script((prefix: string, id: string) => [prefix, prefix, id], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}
 return holderOf(ARGV[2])
 `,
 }).withReturnType<string | null>();
 
 /** ARGV: prefix, deduplication key. Returns 1, or 0 when no job holds it. */
-export const releaseDeduplication = Redis.script((prefix: string, id: string) => [prefix, id], {
-  numberOfKeys: 0,
+export const releaseDeduplication = Redis.script((prefix: string, id: string) => [prefix, prefix, id], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}
 if not holderOf(ARGV[2]) then
   return 0
@@ -1545,6 +1556,7 @@ return 1
 export const listState = Redis.script(
   (prefix: string, stateKey: string, groupPrefix: string, after: string, limit: number, scan: number) => [
     prefix,
+    prefix,
     stateKey,
     groupPrefix,
     after,
@@ -1552,7 +1564,7 @@ export const listState = Redis.script(
     scan,
   ],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}
 local max = '+inf'
 if ARGV[4] ~= '' then
@@ -1588,8 +1600,8 @@ return result
  * ARGV: prefix, group. Returns every field of a state group and its value in turn. A script, because clients turn the
  * reply of a plain HGETALL into different things.
  */
-export const getStateGroup = Redis.script((prefix: string, group: string) => [prefix, group], {
-  numberOfKeys: 0,
+export const getStateGroup = Redis.script((prefix: string, group: string) => [prefix, prefix, group], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}
 return redis.call('HGETALL', key('state:' .. ARGV[2]))
 `,
@@ -1597,9 +1609,9 @@ return redis.call('HGETALL', key('state:' .. ARGV[2]))
 
 /** ARGV: prefix, group, then a check as `holds` takes it, if there is one. Deletes a state group. */
 export const removeState = Redis.script(
-  (prefix: string, group: string, check: ReadonlyArray<string | number>) => [prefix, group, ...check],
+  (prefix: string, group: string, check: ReadonlyArray<string | number>) => [prefix, prefix, group, ...check],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${STATE_CHECK}
 if ARGV[3] and not holds(key('state:' .. ARGV[2]), ARGV[3], ARGV[4], ARGV[5]) then
   return
@@ -1614,8 +1626,8 @@ redis.call('ZREM', key('groups'), ARGV[2])
  * ARGV: prefix, limit. Deletes up to `limit` jobs, schedules, state groups and deduplication keys, each of them whole. Returns 1 once none are left
  * and the queue's own keys are deleted too, or 0 when it has to be called again.
  */
-export const obliterate = Redis.script((prefix: string, limit: number) => [prefix, limit], {
-  numberOfKeys: 0,
+export const obliterate = Redis.script((prefix: string, limit: number) => [prefix, prefix, limit], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}${DROP_COUNTS}
 local left = tonumber(ARGV[2])
 local _, own = splitPrefix()
@@ -1672,7 +1684,7 @@ for _, group in ipairs(redis.call('HKEYS', key('schedule-groups'))) do
   redis.call('UNLINK', key('schedule-group:' .. group))
 end
 dropCounts()
-redis.call('SREM', splitPrefix() .. 'queues', own)
+redis.pcall('SREM', rootPrefix() .. 'queues', own)
 redis.call('UNLINK', key('workers'), key('worker-expiry'), key('cancels'), key('kept'), key('spawns'), key('meta'), key('marker'), key('limiter'), key('stalled-check'), key('events'),
   key('due-schedules'), key('schedule-groups'))
 return 1

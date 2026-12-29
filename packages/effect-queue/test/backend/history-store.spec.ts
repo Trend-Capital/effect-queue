@@ -1,4 +1,3 @@
-import { BunRedis } from '@effect/platform-bun';
 import { describe, expect, it } from '@effect/vitest';
 import { Deferred, Effect, Layer } from 'effect';
 import { Redis } from 'effect/persistence';
@@ -6,13 +5,12 @@ import { SqlClient } from 'effect/sql';
 import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import type { NewJob } from '../../src/backend/queue-backend.service.ts';
-import * as RedisBackend from '../../src/backend/redis.backend.ts';
 import type { StoredJobOptions } from '../../src/job/job.type.ts';
 import { claim, complete, fail, LOCK_MS, newJob, OPTIONS } from '../support/backend-test.util.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { eventually } from '../support/job-test.util.ts';
 import { POSTGRES_CLIENT } from '../support/postgres.util.ts';
-import { REDIS_URL } from '../support/redis.util.ts';
+import { keyPrefix, REDIS_CLIENTS, redisBackend } from '../support/redis.util.ts';
 
 function withOptions(id: string, options: Partial<StoredJobOptions>): NewJob {
   return newJob(id, { options: { ...OPTIONS, ...options } });
@@ -27,17 +25,17 @@ function appendLogs(queue: string, id: string, token: string, lines: ReadonlyArr
 const numbers = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => String(from + i));
 
 describe('the keys of a history on Redis', () => {
-  const layer = RedisBackend.layer().pipe(Layer.provideMerge(BunRedis.layer({ url: REDIS_URL })));
+  const layer = redisBackend().pipe(Layer.provideMerge(REDIS_CLIENTS['BunRedis']!()));
   function test(title: string, body: (queue: string) => Effect.Effect<void, unknown, QueueBackend | Redis.Redis>) {
     it.live(title, () => runTest(layer, body(uniqueQueueName('history'))));
   }
   const keysOf = (queue: string) =>
     Effect.flatMap(Effect.service(Redis.Redis), (redis) =>
-      redis.send<ReadonlyArray<string>>('KEYS', `eq:{${queue}}:*`),
-    ).pipe(Effect.map((keys) => keys.map((key) => key.slice(`eq:{${queue}}:`.length)).sort()));
+      redis.send<ReadonlyArray<string>>('KEYS', `${keyPrefix(queue)}*`),
+    ).pipe(Effect.map((keys) => keys.map((key) => key.slice(keyPrefix(queue).length)).sort()));
   const fieldsOf = (queue: string, key: string) =>
     Effect.flatMap(Effect.service(Redis.Redis), (redis) =>
-      redis.send<ReadonlyArray<string>>('HKEYS', `eq:{${queue}}:${key}`),
+      redis.send<ReadonlyArray<string>>('HKEYS', `${keyPrefix(queue)}${key}`),
     ).pipe(Effect.map((fields) => [...fields].sort()));
 
   test('are not there for jobs that complete the first time', (queue) =>

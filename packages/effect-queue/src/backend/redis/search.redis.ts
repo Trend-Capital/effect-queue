@@ -21,6 +21,7 @@ const PRIORITY_BATCH = 1_000;
 const searchScript = Redis.script(
   (prefix: string, options: RecordSearch, place: ReadonlyArray<string>, tags: ReadonlyArray<string>) => [
     prefix,
+    prefix,
     options.state ?? '',
     options.order === 'desc' ? '1' : '0',
     options.createdAfter ?? '',
@@ -32,7 +33,7 @@ const searchScript = Redis.script(
     ...tags,
   ],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${READ_JOB}
 local state, isDescending = ARGV[2], ARGV[3] == '1'
 local createdAfter, createdBefore = tonumber(ARGV[4]), tonumber(ARGV[5])
@@ -212,8 +213,8 @@ return result
  * ARGV: prefix, the lowest priority to count, how many to count. Returns a priority and its count in turn, for as many
  * priorities. The scores of a priority go from the lowest sequence given out to the highest, around priority * 2^32.
  */
-const countByPriorityScript = Redis.script((prefix: string, from: number) => [prefix, from, PRIORITY_BATCH], {
-  numberOfKeys: 0,
+const countByPriorityScript = Redis.script((prefix: string, from: number) => [prefix, prefix, from, PRIORITY_BATCH], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}
 local result = {}
 local from = tonumber(ARGV[2])

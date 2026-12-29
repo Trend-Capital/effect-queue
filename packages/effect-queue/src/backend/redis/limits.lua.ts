@@ -43,7 +43,7 @@ local function wakeFreed()
     return
   end
   local nextDue = redis.call('ZRANGE', key('delayed'), 0, 0, 'WITHSCORES')[2]
-  if redis.call('ZCARD', key('ready')) > 0 or nextDue and (nextDue ~= meta[2] or tonumber(nextDue) <= now) then
+  if redis.call('ZCARD', key('ready')) > 0 or nextDue and (textOf(nextDue) ~= meta[2] or tonumber(nextDue) <= now) then
     wake()
   end
 end

@@ -5,10 +5,9 @@ import { SqlClient } from 'effect/sql';
 import type { WorkerReport } from '../../src/backend/contract/workers.type.ts';
 import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import * as RedisBackend from '../../src/backend/redis.backend.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { POSTGRES_CLIENT } from '../support/postgres.util.ts';
-import { REDIS_CLIENTS } from '../support/redis.util.ts';
+import { keyPrefix, REDIS_CLIENTS, redisBackend } from '../support/redis.util.ts';
 
 const TTL = 30_000;
 
@@ -29,7 +28,7 @@ function report(id: string, overrides: Partial<WorkerReport> = {}): WorkerReport
 for (const [name, makeClient] of Object.entries(REDIS_CLIENTS)) {
   it.live(`nothing is left of dead workers in Redis with ${name}`, () =>
     runTest(
-      RedisBackend.layer().pipe(Layer.provideMerge(makeClient())),
+      redisBackend().pipe(Layer.provideMerge(makeClient())),
       Effect.gen(function* () {
         const backend = yield* QueueBackend;
         const redis = yield* Redis.Redis;
@@ -38,9 +37,9 @@ for (const [name, makeClient] of Object.entries(REDIS_CLIENTS)) {
         yield* backend.reportWorker(queue, report('dying'), 400);
         yield* Effect.sleep('70 millis');
         yield* backend.reportWorker(queue, report('dying'), 400);
-        expect(yield* redis.send('HLEN', `eq:{${queue}}:workers`)).toBe(1);
+        expect(yield* redis.send('HLEN', `${keyPrefix(queue)}workers`)).toBe(1);
         yield* Effect.sleep('450 millis');
-        expect(yield* redis.send('KEYS', `eq:{${queue}}:worker*`)).toEqual([]);
+        expect(yield* redis.send('KEYS', `${keyPrefix(queue)}worker*`)).toEqual([]);
       }),
     ),
   );

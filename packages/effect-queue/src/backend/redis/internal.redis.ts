@@ -5,6 +5,7 @@ import type { JobTags } from '../../job/job-metadata.util.ts';
 import { packJobOptions, unpackJobOptions } from '../../job/job-options-codec.util.ts';
 import type { ChildWait, JobRecord, Retention, StoredJobOptions } from '../../job/job.type.ts';
 import { JobState } from '../../job/job.type.ts';
+import { slotOf } from '../../redis/hash-slot.util.ts';
 import { dueCode } from '../backend.util.ts';
 import { QueueBackendError } from '../queue-backend.service.ts';
 import type { NewJob } from '../queue-backend.service.ts';
@@ -13,12 +14,54 @@ import type { RetentionArgs } from '../redis.lua.ts';
 /** Between a job's options and its tags. */
 export const TAGS = ';tags=';
 
+/** Where the keys of queues are on a server that lets a script touch those of one hash slot only. */
+export type RedisLayout = {
+  readonly isCluster: boolean;
+  readonly hashTag: ((queue: string) => string | undefined) | undefined;
+};
+
 export type RedisInternals = ReturnType<typeof makeRedisInternals>;
 
 /** What the backend and its slices are built from. The Lua they share is in `redis.lua.ts`. */
-export function makeRedisInternals(redis: Redis.Redis['Service'], rootPrefix: string) {
-  // The braces form a hash tag, so a queue's keys would share a slot on a cluster.
-  const prefixOf = (queue: string) => `${rootPrefix}:{${queue}}:`;
+export function makeRedisInternals(
+  redis: Redis.Redis['Service'],
+  { hashTag, isCluster, rootPrefix }: RedisLayout & { readonly rootPrefix: string },
+) {
+  // On a cluster, the first braces in a key decide its slot. So all keys of a queue are in one, and queues with the same
+  // hash tag share it.
+  const prefixOf = (queue: string) => {
+    const tag = hashTag?.(queue);
+    if (tag === undefined) {
+      return `${rootPrefix}:{${queue}}:`;
+    }
+    if (tag === '' || /[{}]/.test(tag)) {
+      throw new Error(`The hash tag of queue "${queue}" is empty or has a brace: "${tag}"`);
+    }
+    return `${rootPrefix}:{${tag}}{${queue}}:`;
+  };
+
+  /** Fails if a script cannot reach the keys of all these queues, before anything is written. */
+  const checkTogether = (queues: ReadonlyArray<string>): Effect.Effect<void, QueueBackendError> => {
+    const [first, ...others] = hashTag === undefined && !isCluster ? [] : new Set(queues);
+    if (first === undefined) {
+      return Effect.void;
+    }
+    const prefix = prefixOf(first);
+    const stranger = others.find((queue) => {
+      const other = prefixOf(queue);
+      // A script makes the prefix of another queue from its own, by the name in the last braces.
+      return rootOf(other) !== rootOf(prefix) || (isCluster && slotOf(other) !== slotOf(prefix));
+    });
+    return stranger === undefined
+      ? Effect.void
+      : Effect.fail(
+          new QueueBackendError({
+            message:
+              `The queues "${first}" and "${stranger}" are in different hash slots, so a flow cannot have jobs on both. ` +
+              'Give them the same tag with the `hashTag` option of RedisBackend.layer',
+          }),
+        );
+  };
 
   function run<A, R>(
     effect: Effect.Effect<A, Redis.RedisError, R>,
@@ -30,7 +73,11 @@ export function makeRedisInternals(redis: Redis.Redis['Service'], rootPrefix: st
     );
   }
 
-  return { redis, rootPrefix, prefixOf, run };
+  return { redis, rootPrefix, isCluster, prefixOf, checkTogether, run };
+}
+
+function rootOf(prefix: string): string {
+  return prefix.slice(0, prefix.lastIndexOf('{'));
 }
 
 /**

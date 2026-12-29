@@ -5,11 +5,10 @@ import { SqlClient } from 'effect/sql';
 import type { EndedCounts } from '../../src/backend/contract/counts.type.ts';
 import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import * as RedisBackend from '../../src/backend/redis.backend.ts';
 import { finish, newJob } from '../support/backend-test.util.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { POSTGRES_CLIENT } from '../support/postgres.util.ts';
-import { REDIS_CLIENTS } from '../support/redis.util.ts';
+import { keyPrefix, REDIS_CLIENTS, redisBackend } from '../support/redis.util.ts';
 
 const HOUR = 3_600_000;
 const NONE: EndedCounts = { completed: 0, failed: 0, cancelled: 0 };
@@ -41,7 +40,7 @@ function add(queue: string, ...ids: ReadonlyArray<string>) {
 
 for (const [name, makeClient] of Object.entries(REDIS_CLIENTS)) {
   describe(`counts per minute stored in Redis with ${name}`, () => {
-    const layer = RedisBackend.layer().pipe(Layer.provideMerge(makeClient()));
+    const layer = redisBackend().pipe(Layer.provideMerge(makeClient()));
 
     it.live('leaves no trace of them where they are not kept', () =>
       runTest(
@@ -50,7 +49,7 @@ for (const [name, makeClient] of Object.entries(REDIS_CLIENTS)) {
           const backend = yield* QueueBackend;
           const redis = yield* Redis.Redis;
           const queue = uniqueQueueName();
-          const countKeys = redis.send<ReadonlyArray<string>>('KEYS', `eq:{${queue}}:count*`);
+          const countKeys = redis.send<ReadonlyArray<string>>('KEYS', `${keyPrefix(queue)}count*`);
           yield* add(queue, 'a', 'b');
           yield* finish(queue, 'a', {});
           expect(yield* countKeys).toEqual([]);
@@ -59,7 +58,7 @@ for (const [name, makeClient] of Object.entries(REDIS_CLIENTS)) {
           expect((yield* countKeys).length).toBe(2);
           yield* backend.keepMinuteCounts(queue, undefined);
           expect(yield* countKeys).toEqual([]);
-          expect(yield* redis.send('HGET', `eq:{${queue}}:meta`, 'keepCounts')).toBeNull();
+          expect(yield* redis.send('HGET', `${keyPrefix(queue)}meta`, 'keepCounts')).toBeNull();
         }),
       ),
     );
@@ -75,7 +74,7 @@ for (const [name, makeClient] of Object.entries(REDIS_CLIENTS)) {
           yield* add(queue, 'a');
           yield* finish(queue, 'a', {});
           const now = (yield* read(queue))?.now ?? 0;
-          const hour = `eq:{${queue}}:counts:${Math.floor(now / HOUR)}`;
+          const hour = `${keyPrefix(queue)}counts:${Math.floor(now / HOUR)}`;
           const endsIn = HOUR - (now % HOUR);
           const ttl = yield* redis.send<number>('PTTL', hour);
           expect(Math.abs(ttl - endsIn - 10 * HOUR)).toBeLessThan(5_000);
@@ -92,7 +91,7 @@ for (const [name, makeClient] of Object.entries(REDIS_CLIENTS)) {
           const backend = yield* QueueBackend;
           const redis = yield* Redis.Redis;
           const queue = uniqueQueueName();
-          const prefix = `eq:{${queue}}:`;
+          const prefix = keyPrefix(queue);
           yield* backend.keepMinuteCounts(queue, 48 * HOUR);
           const now = (yield* read(queue))?.now ?? 0;
           const minute = Math.floor(now / 60_000);

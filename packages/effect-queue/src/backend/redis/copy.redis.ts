@@ -5,8 +5,8 @@ import { ADD_JOBS, PRELUDE } from '../redis.lua.ts';
 import type { RedisInternals } from './internal.redis.ts';
 
 /** ARGV: prefix, the id of the job, the id of its copy. Returns 1 if it was added, 0 for a duplicate, -1 without a job. */
-const copyScript = Redis.script((prefix: string, id: string, newId: string) => [prefix, id, newId], {
-  numberOfKeys: 0,
+const copyScript = Redis.script((prefix: string, id: string, newId: string) => [prefix, prefix, id, newId], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}${ADD_JOBS}
 local job = redis.call('HMGET', jobKey(ARGV[2]), 'meta', 'data')
 if not job[1] then

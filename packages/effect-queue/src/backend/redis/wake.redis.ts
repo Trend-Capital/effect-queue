@@ -5,8 +5,8 @@ import { PRELUDE } from '../redis.lua.ts';
 import type { RedisInternals } from './internal.redis.ts';
 
 /** ARGV: prefix. */
-const wakeScript = Redis.script((prefix: string) => [prefix], {
-  numberOfKeys: 0,
+const wakeScript = Redis.script((prefix: string) => [prefix, prefix], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}
 if redis.call('EXISTS', key('ready'), key('delayed')) > 0 then
   wake()

@@ -19,12 +19,13 @@ end
 const setLimitsScript = Redis.script(
   (prefix: string, { concurrency, rate }: StoredLimits) => [
     prefix,
+    prefix,
     concurrency === undefined ? '' : Math.floor(concurrency),
     rate === undefined ? '' : Math.floor(rate.max),
     rate === undefined ? '' : Math.max(1, whole(rate.durationMs)),
   ],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${LIMITS}${WAKE_ANY}
 local limits = ARGV[2] .. ';' .. ARGV[3] .. ';' .. ARGV[4]
 if ARGV[3] == '' then
@@ -42,24 +43,24 @@ wakeAny()
 );
 
 /** ARGV: prefix, duration (ms). */
-const rateLimitScript = Redis.script((prefix: string, durationMs: number) => [prefix, durationMs], {
-  numberOfKeys: 0,
+const rateLimitScript = Redis.script((prefix: string, durationMs: number) => [prefix, prefix, durationMs], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}${LIMITS}
 stopClaims(tonumber(ARGV[2]))
 `,
 });
 
 /** ARGV: prefix. Returns milliseconds. */
-const getRateLimitDelayScript = Redis.script((prefix: string) => [prefix], {
-  numberOfKeys: 0,
+const getRateLimitDelayScript = Redis.script((prefix: string) => [prefix, prefix], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}${LIMITS}
 return int((rateIn(redis.call('HGET', key('meta'), 'limits') or ';;')))
 `,
 }).withReturnType<string>();
 
 /** ARGV: prefix. */
-const clearRateLimitScript = Redis.script((prefix: string) => [prefix], {
-  numberOfKeys: 0,
+const clearRateLimitScript = Redis.script((prefix: string) => [prefix, prefix], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}${WAKE_ANY}
 redis.call('HDEL', key('meta'), 'stoppedUntil', 'rateStartedAt', 'rateCount')
 if redis.call('HGET', key('meta'), 'limits') == ';;' then

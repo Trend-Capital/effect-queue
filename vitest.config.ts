@@ -11,6 +11,9 @@ const isBaseline = process.env['UPSTREAM_ENGINE'] === 'effect';
 
 const LIBRARY = 'packages/effect-queue';
 const WORKFLOW_SPECS = `${LIBRARY}/test/workflow/**/*.spec.ts`;
+/** They stop and start servers, so `bun run test:redis-systems` runs them, in containers of their own. */
+const SYSTEM_SPECS = `${LIBRARY}/test/redis-system/**/*.spec.ts`;
+const hasOwnServers = process.env['REDIS_SYSTEM_CONTAINER'] !== undefined;
 
 export default defineConfig({
   test: {
@@ -22,7 +25,7 @@ export default defineConfig({
         test: {
           name: 'effect-queue',
           include: [`${LIBRARY}/{src,test}/**/*.spec.ts`],
-          exclude: [WORKFLOW_SPECS],
+          exclude: [WORKFLOW_SPECS, ...(hasOwnServers ? [] : [SYSTEM_SPECS])],
           // One file at a time: several of these tests measure short real intervals (a 200 ms lock, a 100 ms
           // retention age) against a shared Redis and Postgres, and fail now and then when other files load the
           // machine.

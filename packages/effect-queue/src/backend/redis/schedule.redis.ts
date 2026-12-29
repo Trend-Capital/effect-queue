@@ -76,9 +76,11 @@ end
  * ARGV: prefix, group (or empty), ids. Returns the time, the group's version (or empty), the ids in it, then the fields
  * and values of each schedule, or nothing when there is none.
  */
-const getScript = Redis.script((prefix: string, group: string, ids: ReadonlyArray<string>) => [prefix, group, ...ids], {
-  numberOfKeys: 0,
-  lua: `${PRELUDE}${SCHEDULES}
+const getScript = Redis.script(
+  (prefix: string, group: string, ids: ReadonlyArray<string>) => [prefix, prefix, group, ...ids],
+  {
+    numberOfKeys: 1,
+    lua: `${PRELUDE}${SCHEDULES}
 local result = { int(now), '', {} }
 if ARGV[2] ~= '' then
   result[2] = redis.call('HGET', key('schedule-groups'), ARGV[2]) or ''
@@ -89,13 +91,14 @@ for i = 3, #ARGV do
 end
 return result
 `,
-}).withReturnType<readonly [string, string, ReadonlyArray<string>, ...Array<ReadonlyArray<string>>]>();
+  },
+).withReturnType<readonly [string, string, ReadonlyArray<string>, ...Array<ReadonlyArray<string>>]>();
 
 /** ARGV: prefix, group (or empty), the id to start after (or empty), limit. Returns id, fields and values in turn. */
 const listScript = Redis.script(
-  (prefix: string, group: string, after: string, limit: number) => [prefix, group, after, limit],
+  (prefix: string, group: string, after: string, limit: number) => [prefix, prefix, group, after, limit],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${SCHEDULES}
 local list = ARGV[2] == '' and key('schedules') or groupKey(ARGV[2])
 local ids = redis.call('ZRANGEBYLEX', list, ARGV[3] == '' and '-' or '(' .. ARGV[3], '+', 'LIMIT', 0, ARGV[4])
@@ -119,11 +122,12 @@ const PUT_ARGS = 14;
 const putScript = Redis.script(
   (prefix: string, group: ReadonlyArray<string | number>, puts: ReadonlyArray<string | number>) => [
     prefix,
+    prefix,
     ...group,
     ...puts,
   ],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${SCHEDULES}
 local isGroup, group, version = ARGV[2] == '1', ARGV[3], ARGV[4]
 local stored = isGroup and redis.call('HGET', key('schedule-groups'), group) or ''
@@ -200,9 +204,11 @@ return removed
 ).withReturnType<'conflict' | 'outdated' | ReadonlyArray<string>>();
 
 /** ARGV: prefix, id, '1' to pause it or '0' to remove it. Returns 1, or 0 when there is none. */
-const stopScript = Redis.script((prefix: string, id: string, isPause: boolean) => [prefix, id, isPause ? '1' : '0'], {
-  numberOfKeys: 0,
-  lua: `${PRELUDE}${SCHEDULES}
+const stopScript = Redis.script(
+  (prefix: string, id: string, isPause: boolean) => [prefix, prefix, id, isPause ? '1' : '0'],
+  {
+    numberOfKeys: 1,
+    lua: `${PRELUDE}${SCHEDULES}
 if redis.call('EXISTS', scheduleKey(ARGV[2])) == 0 then
   return 0
 end
@@ -215,13 +221,14 @@ end
 noteDue()
 return 1
 `,
-}).withReturnType<number>();
+  },
+).withReturnType<number>();
 
 /** ARGV: prefix, id, the id as job options hold it, the job's id. Returns what `addJob` does, or nothing. */
 const triggerScript = Redis.script(
-  (prefix: string, id: string, encodedId: string, jobId: string) => [prefix, id, encodedId, jobId],
+  (prefix: string, id: string, encodedId: string, jobId: string) => [prefix, prefix, id, encodedId, jobId],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${SCHEDULES}${RUN_SCHEDULES}
 local schedule = redis.call('HMGET', scheduleKey(ARGV[2]), unpack(TEMPLATE))
 if not schedule[1] then
@@ -237,8 +244,8 @@ return { standsFor, isDuplicate }
 ).withReturnType<readonly [] | readonly [string, number]>();
 
 /** ARGV: prefix, limit, spread. Returns the time, ms until one is due or -1, then six values per schedule. */
-const dueScript = Redis.script((prefix: string, limit: number, spread: number) => [prefix, limit, spread], {
-  numberOfKeys: 0,
+const dueScript = Redis.script((prefix: string, limit: number, spread: number) => [prefix, prefix, limit, spread], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}${SCHEDULES}
 local limit = tonumber(ARGV[2])
 local count = redis.call('ZCOUNT', key('due-schedules'), '-inf', int(now))
@@ -268,9 +275,11 @@ const FIRING_ARGS = 6;
  * ARGV: prefix, then for each firing: id, revision, dueAt, nextAt (or empty), '1' to skip the run, the id as job options
  * hold it. Returns ms until one is due or -1, then a `FiringOutcome` per firing.
  */
-const fireScript = Redis.script((prefix: string, firings: ReadonlyArray<string | number>) => [prefix, ...firings], {
-  numberOfKeys: 0,
-  lua: `${PRELUDE}${SCHEDULES}${RUN_SCHEDULES}
+const fireScript = Redis.script(
+  (prefix: string, firings: ReadonlyArray<string | number>) => [prefix, prefix, ...firings],
+  {
+    numberOfKeys: 1,
+    lua: `${PRELUDE}${SCHEDULES}${RUN_SCHEDULES}
 local result = { '' }
 local hasNew = false
 for i = 2, #ARGV, ${FIRING_ARGS} do
@@ -297,7 +306,8 @@ end
 result[1] = noteDue()
 return result
 `,
-}).withReturnType<readonly [string | number, ...Array<FiringOutcome>]>();
+  },
+).withReturnType<readonly [string | number, ...Array<FiringOutcome>]>();
 
 export function scheduleOperations({ prefixOf, redis, run }: RedisInternals): ScheduleOperations {
   const get = redis.eval(getScript);

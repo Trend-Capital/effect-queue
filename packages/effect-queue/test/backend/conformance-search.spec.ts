@@ -5,11 +5,10 @@ import { SqlClient } from 'effect/sql';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
 import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import * as RedisBackend from '../../src/backend/redis.backend.ts';
 import { searchConformance } from '../../src/testing/conformance/search.conformance.ts';
 import { makeSuite } from '../../src/testing/conformance/suite.util.ts';
 import { POSTGRES_CLIENT } from '../support/postgres.util.ts';
-import { REDIS_CLIENTS } from '../support/redis.util.ts';
+import { keyPrefix, REDIS_CLIENTS, redisBackend } from '../support/redis.util.ts';
 
 type Store = {
   readonly layer: Layer.Layer<QueueBackend | Redis.Redis | SqlClient.SqlClient, unknown>;
@@ -23,7 +22,7 @@ const STORES = {
   ...Object.fromEntries(
     Object.entries(REDIS_CLIENTS).map(([name, makeClient]) => [
       name,
-      { layer: RedisBackend.layer().pipe(Layer.provideMerge(makeClient())), countEntries: countRedisEntries },
+      { layer: redisBackend().pipe(Layer.provideMerge(makeClient())), countEntries: countRedisEntries },
     ]),
   ),
   postgres: {
@@ -38,7 +37,7 @@ for (const [name, { countEntries, layer }] of Object.entries(STORES)) {
 
 function indexKeys(queue: string) {
   return Effect.flatMap(Effect.service(Redis.Redis), (redis) =>
-    redis.send<ReadonlyArray<string>>('KEYS', `eq:{${queue}}:index:*`),
+    redis.send<ReadonlyArray<string>>('KEYS', `${keyPrefix(queue)}index:*`),
   );
 }
 

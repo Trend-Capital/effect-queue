@@ -5,20 +5,97 @@ import { Redis } from 'effect/persistence';
 import { connect, createServer } from 'node:net';
 import type { AddressInfo, Socket } from 'node:net';
 import * as RedisBackend from '../../src/backend/redis.backend.ts';
+import type { ConnectRedis } from '../../src/redis/node.redis.ts';
+import * as RedisCluster from '../../src/redis/redis-cluster.service.ts';
+import * as RedisSentinel from '../../src/redis/redis-sentinel.service.ts';
 
 export const REDIS_URL = process.env['REDIS_URL'] ?? 'redis://localhost:56390';
 
-/** The same backend over each Redis client, to prove the client is swappable. */
-export const REDIS_BACKENDS = {
-  BunRedis: RedisBackend.layer().pipe(Layer.provide(BunRedis.layer({ url: REDIS_URL }))),
-  NodeRedis: RedisBackend.layer().pipe(Layer.provide(NodeRedis.layer({ url: REDIS_URL }))),
-} as const;
+/** What `REDIS_URL` is one server of, when `scripts/redis-systems.ts` runs these tests on another system than plain Redis. */
+export const REDIS_TOPOLOGY = process.env['REDIS_TOPOLOGY'] ?? 'single';
+
+export const isCluster = REDIS_TOPOLOGY === 'cluster';
+/** Whether a script can only use keys of one hash slot. That is so on Dragonfly too, as we advise to run it. */
+export const hasSlots = isCluster || process.env['REDIS_HAS_SLOTS'] === '1';
+/** Whether tests can put a proxy before the server, or use a numbered database. */
+export const hasOneRedis = REDIS_TOPOLOGY === 'single';
+
+/** The same clients for a server by its address, as `RedisCluster` and `RedisSentinel` take them. */
+export const REDIS_CONNECTORS: Record<string, ConnectRedis> = {
+  BunRedis: ({ host, port }) => BunRedis.layer({ url: `redis://${host}:${port}` }),
+  NodeRedis: ({ host, port }) => NodeRedis.layer({ url: `redis://${host}:${port}` }),
+};
 
 /** Each Redis client on its own, for tests that build a backend themselves or need `Redis.Redis` next to it. */
 export const REDIS_CLIENTS: Record<string, (url?: string) => Layer.Layer<Redis.Redis, unknown>> = {
-  BunRedis: (url = REDIS_URL) => BunRedis.layer({ url }),
-  NodeRedis: (url = REDIS_URL) => NodeRedis.layer({ url }),
+  BunRedis: (url) => clientOf('BunRedis', url),
+  NodeRedis: (url) => clientOf('NodeRedis', url),
 };
+
+/** Dies when a script declares no key: a cluster would not know which server to send it to. */
+const declaring = (client: Layer.Layer<Redis.Redis, unknown>) => {
+  const check = <C extends Pick<Redis.Connection, 'eval'>>(redis: C): C => ({
+    ...redis,
+    eval: ((script: Parameters<C['eval']>[0]) => {
+      const run = redis.eval(script);
+      return (...params: Parameters<typeof run>) =>
+        script.numberOfKeys(...params) > 0
+          ? run(...params)
+          : Effect.die(new Error(`Declare the prefix as the key of this script:\n${script.lua.slice(-500)}`));
+    }) as C['eval'],
+  });
+  return Layer.effect(
+    Redis.Redis,
+    Effect.map(Effect.service(Redis.Redis), (redis) => ({
+      ...check(redis),
+      reserve: Effect.map(redis.reserve, check),
+    })),
+  ).pipe(Layer.provideMerge(client));
+};
+
+function clientOf(name: 'BunRedis' | 'NodeRedis', url?: string): Layer.Layer<Redis.Redis, unknown> {
+  return declaring(connectTo(name, url));
+}
+
+function connectTo(name: 'BunRedis' | 'NodeRedis', url = REDIS_URL): Layer.Layer<Redis.Redis, unknown> {
+  // A test with a URL of its own is about the connection to one server.
+  if (url === REDIS_URL) {
+    const connect = REDIS_CONNECTORS[name]!;
+    const { host } = new URL(url);
+    switch (REDIS_TOPOLOGY) {
+      case 'cluster':
+        return RedisCluster.layer({ nodes: [host], connect });
+      case 'sentinel':
+        return RedisSentinel.layer({ sentinels: [host], name: 'main', connect });
+      default:
+    }
+  }
+  return name === 'BunRedis' ? BunRedis.layer({ url }) : NodeRedis.layer({ url });
+}
+
+/** Where scripts can only use one slot, the queues of a test share one, because of the flows between them. */
+export const redisBackend = (options: RedisBackend.RedisBackendOptions = {}) =>
+  RedisBackend.layer({ ...options, ...(hasSlots ? { hashTag: tagOf, isCluster: true } : {}) });
+
+const backendOver = (client: Layer.Layer<Redis.Redis, unknown>) => redisBackend().pipe(Layer.provide(client));
+
+/** What the keys of a queue begin with. */
+export const keyPrefix = (queue: string, prefix = 'eq') =>
+  hasSlots ? `${prefix}:{${tagOf(queue)}}{${queue}}:` : `${prefix}:{${queue}}:`;
+
+/**
+ * `uniqueQueueName` puts a UUID in the name, and queues that are named after another one have the same. The flows of some
+ * specs are over queues with nothing in common, so those run with one tag for all.
+ */
+function tagOf(queue: string): string {
+  return process.env['REDIS_HASH_TAG'] ?? /[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/.exec(queue)?.[0] ?? 'test';
+}
+
+/** The same backend over each Redis client, to prove the client is swappable. */
+export const REDIS_BACKENDS = {
+  BunRedis: backendOver(clientOf('BunRedis')),
+  NodeRedis: backendOver(clientOf('NodeRedis')),
+} as const;
 
 /** Counts the scripts a backend runs, and can hold one up or fail it. */
 export type Probe = {
@@ -41,7 +118,7 @@ export function probedBackend(client: Layer.Layer<Redis.Redis, unknown>, probe: 
       }) as typeof redis.eval,
     })),
   );
-  return RedisBackend.layer().pipe(Layer.provide(probed), Layer.provide(client));
+  return redisBackend().pipe(Layer.provide(probed), Layer.provide(client));
 }
 
 /**
@@ -89,8 +166,11 @@ export const makeRedisProxy = Effect.acquireRelease(
       redis.on('error', () => client.destroy());
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const proxied = new URL(target);
+    proxied.hostname = '127.0.0.1';
+    proxied.port = String((server.address() as AddressInfo).port);
     return {
-      url: `redis://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      url: proxied.href,
       /** Silences every open connection but the first `except`. Returns how many. */
       silence: (except: number): number => {
         const silenced = [...open].slice(except);

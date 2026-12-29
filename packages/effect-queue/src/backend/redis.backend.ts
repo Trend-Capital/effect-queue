@@ -3,6 +3,7 @@ import type { Fiber } from 'effect';
 import { Redis } from 'effect/persistence';
 import type { QueueEvent, QueueEventType } from '../job/job.type.ts';
 import { JobState } from '../job/job.type.ts';
+import { IsRedisCluster } from '../redis/cluster-mode.service.ts';
 import { stalledReason } from './backend.util.ts';
 import type { AttemptNote } from './contract/history.type.ts';
 import type { ResultOperations } from './contract/results.type.ts';
@@ -21,6 +22,7 @@ import { jobArgs, makeRedisInternals, parseJob, retentionArgs, toFieldMap, whole
 import type { RedisInternals } from './redis/internal.redis.ts';
 import { limitOperations } from './redis/limits.redis.ts';
 import { overviewOperations } from './redis/overview.redis.ts';
+import { registerQueues } from './redis/register.redis.ts';
 import { resultOperations } from './redis/results.redis.ts';
 import { scheduleOperations } from './redis/schedule.redis.ts';
 import { searchOperations } from './redis/search.redis.ts';
@@ -45,8 +47,19 @@ const REPLY_GRACE_MS = 5_000;
 const EVENT_ID = /^\d+(-\d+)?$/;
 
 export type RedisBackendOptions = {
-  /** Prepended to every key. Defaults to `eq`. */
+  /** Prepended to every key. Defaults to `eq`. With a hash tag in it, as `{eq}`, all queues are in one slot of a cluster. */
   readonly prefix?: string | undefined;
+  /**
+   * Puts queues in one hash slot of a cluster by giving them the same tag, or undefined to leave a queue in its own. The jobs
+   * of a flow have to be on queues in one slot. The tag is part of the keys, so every process has to use the same ones, and
+   * a queue that gets another one starts out empty.
+   */
+  readonly hashTag?: ((queue: string) => string | undefined) | undefined;
+  /**
+   * Whether scripts can only touch the keys of one hash slot. `RedisCluster.layer` tells the backend so itself. Set it for a
+   * cluster client of your own, and for Dragonfly with `--lock_on_hashtags`.
+   */
+  readonly isCluster?: boolean | undefined;
 };
 
 /**
@@ -61,8 +74,12 @@ export function layer(options: RedisBackendOptions = {}): Layer.Layer<QueueBacke
   return Layer.effect(
     QueueBackend,
     Effect.gen(function* () {
-      const internals = makeRedisInternals(yield* Redis.Redis, options.prefix ?? 'eq');
-      return { ...makeRedisBackend(internals), ...(yield* resultOperations(internals)) };
+      const internals = makeRedisInternals(yield* Redis.Redis, {
+        rootPrefix: options.prefix ?? 'eq',
+        hashTag: options.hashTag,
+        isCluster: options.isCluster ?? (yield* IsRedisCluster),
+      });
+      return registerQueues({ ...makeRedisBackend(internals), ...(yield* resultOperations(internals)) }, internals);
     }),
   );
 }

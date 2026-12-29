@@ -85,6 +85,9 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - **Tests of your own code**, `effect-queue/testing`: `TestQueue` is a store with a clock that the test moves. It lists what was
   dispatched, runs the jobs through the real handler until none is left, with every delay and retry passing at once, and makes
   the store fail. For any test runner, and with workflows and NestJS too.
+- **Redis Cluster, Sentinel and addresses that fail over**: `RedisCluster`, `RedisSentinel` and `RedisEndpoint` make a client out of
+  `BunRedis` or `NodeRedis`, for queues and the relay. `RedisBackend.layer({ hashTag })` puts queues in one hash slot, which
+  flows between them need on a cluster. The README has what was tested, with Valkey and Dragonfly, and what a failover can lose.
 - **A conformance suite for backends of your own**, `effect-queue/testing/conformance`: the one that ours pass, for Vitest, Bun,
   Jest and Node.
 - **Your own migrations on Postgres**: `PostgresBackend.schemaSql()` is the schema as SQL for any migration tool, `schemaVersion` its

@@ -72,6 +72,7 @@ local function setExpiry(name, ms)
   realRedis.call('ZADD', expiries, string.format('%.0f', virtualNow + tonumber(ms)), name)
 end
 local redis = {
+  pcall = realRedis.pcall,
   call = function(command, ...)
     local args = { ... }
     if command == 'TIME' then

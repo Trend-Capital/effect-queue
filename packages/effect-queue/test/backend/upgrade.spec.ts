@@ -7,7 +7,6 @@ import { readFileSync } from 'node:fs';
 import type { RecordSearch } from '../../src/backend/contract/search.type.ts';
 import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import * as RedisBackend from '../../src/backend/redis.backend.ts';
 import { AttemptOutcome } from '../../src/job/job-history.type.ts';
 import { JobState } from '../../src/job/job.type.ts';
 import {
@@ -23,7 +22,7 @@ import {
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { NO_JOBS } from '../support/job-test.util.ts';
 import { POSTGRES_CLIENT, restoreFirstVersion } from '../support/postgres.util.ts';
-import { REDIS_CLIENTS } from '../support/redis.util.ts';
+import { keyPrefix, REDIS_CLIENTS, redisBackend } from '../support/redis.util.ts';
 import { awaitingEnd } from '../support/results-test.util.ts';
 
 // What 7e11945 stored: the version before the first optional job option and cancelling. Every later version has to go on
@@ -47,7 +46,7 @@ function restoreRedis(queue: string) {
     const redis = yield* Redis.Redis;
     const fixture = readFixture('redis-7e11945.fixture.json').replaceAll('"legacy"', JSON.stringify(queue));
     for (const [name, { hash, set, zset }] of Object.entries(JSON.parse(fixture) as RedisFixture)) {
-      const key = `eq:{${queue}}:${name}`;
+      const key = `${keyPrefix(queue)}${name}`;
       if (hash !== undefined) {
         yield* redis.send('HSET', key, ...Object.entries(hash).flat());
       } else if (set !== undefined) {
@@ -236,7 +235,7 @@ function controlJobs(queue: string) {
 
 for (const [client, makeClient] of Object.entries(REDIS_CLIENTS)) {
   describe(`a Redis store of 7e11945 over ${client}`, () => {
-    const layer = RedisBackend.layer().pipe(Layer.provideMerge(makeClient()));
+    const layer = redisBackend().pipe(Layer.provideMerge(makeClient()));
     function test(title: string, body: (queue: string) => Effect.Effect<void, unknown, QueueBackend | Redis.Redis>) {
       it.live(title, () => runTest(layer, body(uniqueQueueName('upgrade'))));
     }
@@ -253,7 +252,7 @@ for (const [client, makeClient] of Object.entries(REDIS_CLIENTS)) {
         const backend = yield* QueueBackend;
         const redis = yield* Redis.Redis;
         yield* backend.add(queue, [{ id: 'plain', data: '{}', options: OPTIONS, priority: 0, delayMs: 0 }]);
-        const [data, meta, ...rest] = yield* redis.send<ReadonlyArray<string>>('HVALS', `eq:{${queue}}:job:plain`);
+        const [data, meta, ...rest] = yield* redis.send<ReadonlyArray<string>>('HVALS', `${keyPrefix(queue)}job:plain`);
         expect(data).toBe('{}');
         expect(meta).toMatch(/^0;1;\d{13};3;f10;;;0;0$/);
         expect(rest).toEqual([]);

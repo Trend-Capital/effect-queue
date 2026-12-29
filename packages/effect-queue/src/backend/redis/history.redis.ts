@@ -11,6 +11,7 @@ import type { RedisInternals } from './internal.redis.ts';
 const appendLogsScript = Redis.script(
   (prefix: string, id: string, token: string, keep: number, skipped: number, lines: ReadonlyArray<string>) => [
     prefix,
+    prefix,
     id,
     token,
     keep,
@@ -18,7 +19,7 @@ const appendLogsScript = Redis.script(
     ...lines,
   ],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}
 local id, keep, skipped = ARGV[2], tonumber(ARGV[4]), tonumber(ARGV[5])
 if not holds(id, ARGV[3]) then
@@ -52,9 +53,9 @@ return 1
 
 /** ARGV: prefix, id, offset, limit. Returns the number of lines, how many were dropped, and the page. */
 const getLogsScript = Redis.script(
-  (prefix: string, id: string, offset: number, limit: number) => [prefix, id, offset, limit],
+  (prefix: string, id: string, offset: number, limit: number) => [prefix, prefix, id, offset, limit],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}
 local list, first, limit = logsKey(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
 local total = redis.call('LLEN', list)
@@ -68,8 +69,8 @@ return { total, tonumber(redis.call('HGET', jobKey(ARGV[2]), 'logsDropped') or '
 ).withReturnType<readonly [total: number, dropped: number, lines: ReadonlyArray<string>]>();
 
 /** ARGV: prefix, id. */
-const clearLogsScript = Redis.script((prefix: string, id: string) => [prefix, id], {
-  numberOfKeys: 0,
+const clearLogsScript = Redis.script((prefix: string, id: string) => [prefix, prefix, id], {
+  numberOfKeys: 1,
   lua: `${PRELUDE}
 redis.call('DEL', logsKey(ARGV[2]))
 redis.call('HDEL', jobKey(ARGV[2]), 'logsDropped')

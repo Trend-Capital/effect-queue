@@ -54,9 +54,9 @@ end
 
 /** ARGV: prefix, mailbox, then the id and nonce of each wait. Returns what `awaitJob` returns, per wait. */
 const registerScript = Redis.script(
-  (prefix: string, mailbox: string, waits: ReadonlyArray<string | number>) => [prefix, mailbox, ...waits],
+  (prefix: string, mailbox: string, waits: ReadonlyArray<string | number>) => [prefix, prefix, mailbox, ...waits],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${AWAIT_JOB}
 local results = {}
 for i = 3, #ARGV, 2 do
@@ -74,12 +74,13 @@ return results
 const addAwaitedScript = Redis.script(
   (prefix: string, mailbox: string, nonce: number, job: ReadonlyArray<string | number>) => [
     prefix,
+    prefix,
     mailbox,
     nonce,
     ...job,
   ],
   {
-    numberOfKeys: 0,
+    numberOfKeys: 1,
     lua: `${PRELUDE}${ADD_JOBS}${AWAIT_JOB}
 local added = addJobs(4, #ARGV)
 return { added[1], added[2], awaitJob(added[1], ARGV[2], tonumber(ARGV[3])) }
@@ -133,9 +134,14 @@ export function resultOperations({ prefixOf, redis, rootPrefix, run }: RedisInte
       // One entry per job and process, which goes with the job.
       forget: () => {},
       close: (queues) =>
-        queues.length === 0
-          ? Effect.void
-          : Effect.asVoid(run(redis.send('DEL', ...queues.map(keyOf)), 'delete a mailbox')),
+        // One by one, as they can be in different slots of a cluster.
+        run(
+          Effect.forEach(queues, (queue) => redis.send('DEL', keyOf(queue)), {
+            concurrency: 'unbounded',
+            discard: true,
+          }),
+          'delete a mailbox',
+        ),
     };
   };
 

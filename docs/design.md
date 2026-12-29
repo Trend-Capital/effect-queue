@@ -41,7 +41,7 @@ Research behind these decisions: [`research/README.md`](../research/README.md).
 
 ## Non-goals (for now)
 
-- Redis Cluster. Bun's client doesn't support it.
+- Flows over several hash slots of a Redis Cluster, or over several stores. See "Redis on several servers" for what that needs.
 
 ## Architecture
 
@@ -110,6 +110,10 @@ The worker is split by what it does. `worker/job.worker.ts` puts the parts toget
 which `group.worker.ts` picks by the job's type; `history.worker.ts` sends what the handler logs; `settle.worker.ts` tells
 the store the job's outcome, `lock.worker.ts` keeps the locks, and `stalled.worker.ts` recovers other workers' jobs. What
 they share is in `internal.worker.ts`; options are in `job-worker.type.ts` and `worker-options.util.ts`.
+
+`redis/` has the clients for more than one server. `node.redis.ts` is what they share: a client per server, sending again what
+was refused, and a `Redis` service that finds the server for each command. `redis-cluster.service.ts` finds it by the hash slot
+(`hash-slot.util.ts`), and `redis-failover.redis.ts` for `redis-sentinel.service.ts` and `redis-endpoint.service.ts`.
 
 The relay is all in `relay/`: `relay-store.service.ts` is what a store has to do, and `relay-store.<store>.ts` do it, for
 Redis with the scripts in `relay.lua.ts`. On top are `publish.relay.ts`, `hub.relay.ts` and `lease.relay.ts`, which
@@ -1070,6 +1074,50 @@ runs; messages of 100 bytes, 100 published at a time):
 BullMQ on Postgres waits for the disk with every message, and the machine was busy, hence the spread. One publish after another on
 Redis is one round trip for both, and neither is faster. BullMQ checks that the process is still registered before it
 hands out a batch, which is the difference in latency.
+
+## Redis on several servers
+
+- **Every script declares one key: the prefix of its queue.** The keys that it uses depend on what it finds, so it cannot declare
+  them all, and most of the time that would cost bytes and time for nothing: a cluster only needs the slot, and all keys of a
+  queue share one. Without a declared key, a cluster does not know where to send a script, and Dragonfly either refuses it or
+  locks the whole store for it (`allow-undeclared-keys`: adding was about 20 times slower). `test/support/redis.util.ts` fails
+  every test whose script declares none.
+- **There is never a key of that name, and that is on purpose.** While a slot is moved key by key, both servers have some of the
+  queue's keys. A server that lacks a declared key answers `ASK`, so a script with a key that does not exist runs on neither of
+  them. With a key that does exist, it would run on half a queue and take the other half for deleted. The client sends the
+  script again until the slot has moved.
+- **The clients are made of the platform's own.** Bun's client and `NodeRedis.layer` know one server. Wrapping the cluster
+  clients of ioredis or node-redis would be a dependency for everybody, and work on one of the two. A layer that is given a
+  way to connect to an address needs neither, and keeps credentials, TLS and pools where they are.
+  - The state of the cluster comes from `CLUSTER INFO` once a second and `CLUSTER SLOTS` when its epoch has changed, a command
+    has failed or was sent elsewhere. Without the poll, nothing tells a worker that waits on a silent server.
+  - What waits for an answer of a server that was given up fails at once. Bun's client does not do that: commands to a server
+    that had died hung until our own timeout of 30 seconds, and with them the worker.
+  - Only replies that say that a command was not carried out are repeated: `MOVED`, `ASK`, `TRYAGAIN`, `CLUSTERDOWN`,
+    `LOADING`, `MASTERDOWN` and `READONLY`. A lost connection is an error for the caller, as it is on one server.
+- **A flow's queues share a slot by a tag, or the flow is refused.** Redis 7 does not stop a script that touches another slot which
+  happens to be on the same server, so it would work until somebody moves a slot. The backend compares the slots itself.
+- **The list of queues is a key of its own slot.** Scripts add to it where they can. On a cluster the process does that, once a
+  minute for a queue, before it writes.
+- **Scores become text in Lua with `textOf`.** Redis gives them to scripts as text, Dragonfly as numbers, which Lua prints with
+  14 digits.
+- **A flow over several slots, or stores, needs an outbox.** That is a protocol of its own, since no script can do both sides. What
+  there is to build on, and what is missing:
+  - Up: the script that ends a child writes `<parent queue>, <parent id>, <child id>, <outcome>` to an outbox in the child's
+    slot, if the parent is elsewhere. Workers of the child's queue pass entries on and delete them after. Receiving one twice
+    does no harm already: the parent's record has the state of each child, and only a pending one changes. The entry has to
+    have the result, as the child may be deleted by then.
+  - Down: a parent is added first, waiting for its children, with the list of those to add in an outbox of its own slot. An id that
+    exists counts as added. So `Conflict` can no longer mean that nothing was written, and the ids of all queues have to be
+    checked before, which another process can still get ahead of.
+  - The same way down for `cancel` and `remove` with children, `retryJob` of a parent, `detach`, the failure policies and
+    `obliterate`. Each is one step today, and others can see it half done then.
+  - Something has to find entries of a process that died: the stalled sweep, as for the parts of a big flow.
+  - `checkTogether` in `internal.redis.ts` is the place that refuses such flows now. A plain job must pay nothing: whether the parent
+    is elsewhere is known from its prefix.
+- **The failover specs are in `test/redis-system`** and stop, freeze and swap servers under load. Which jobs a replica has is
+  known from `WAIT` after a write: those must all survive. They run in containers, by `bun run test:redis-systems`, with the
+  rest of the Redis specs against the same system. `.github/workflows/redis-systems.yml` does that every week.
 
 ## Next
 

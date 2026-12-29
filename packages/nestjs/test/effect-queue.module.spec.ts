@@ -725,6 +725,77 @@ describe('EffectQueueModule', () => {
     ]);
   });
 
+  it('lets a processor add children to its job, and gives it their results when it is processed again', async () => {
+    const Campaign = JobType.define({ name: 'campaign', payload: Schema.Array(Schema.Int), result: Schema.String });
+    const work = JobQueue.group({ name: `nest-${crypto.randomUUID()}`, jobs: [Campaign, LeadProcess] });
+    @Injectable()
+    @Processor(Campaign)
+    class CampaignProcessor implements JobProcessor<typeof Campaign> {
+      constructor(
+        @Inject(LOG) private readonly log: Log,
+        @Inject(FlowService) private readonly flows: FlowService,
+      ) {}
+
+      public async process(job: ProcessorJob<typeof Campaign>): Promise<string> {
+        this.log.push(`campaign attempt ${job.attempt}`);
+        const sold: ReadonlyArray<string> = await this.flows.runChildren(
+          job,
+          'leads',
+          job.payload.map((leadId) => JobFlow.job(work.producer(LeadProcess), { leadId })),
+        );
+        await this.flows.waitForChildren(job, 'all');
+        const { children, counts } = await this.flows.getChildrenPage(work, job.id, work, { limit: 1 });
+        return [...sold, children.length, counts.completed].join(', ');
+      }
+    }
+    // One slot, which the campaign must not keep while it waits.
+    const worker = EffectQueueModule.worker(work, {
+      processors: [CampaignProcessor, LeadProcessor],
+      ...FAST,
+      concurrency: 1,
+    });
+    const { app, log } = await startApp({
+      imports: [EffectQueueModule.forFeature([work]), worker],
+      providers: [CampaignProcessor],
+    });
+    const queue = app.get<PromiseQueue<typeof work>>(getQueueToken(work), { strict: false });
+    expect(await queue.execute(Campaign, [1, 2], { jobId: 'c' })).toBe('sold 1, sold 2, 1, 2');
+    expect(log.filter((line) => line.startsWith('campaign'))).toEqual(Array(3).fill('campaign attempt 1'));
+    const flow = await app.get(FlowService, { strict: false }).getFlow(work, 'c');
+    expect(flow).toMatchObject({
+      id: 'c',
+      children: [{ outcome: { state: 'completed' } }, {}],
+      counts: { completed: 2 },
+    });
+  });
+
+  it('dispatches many flows, detaches a child and removes the others, with the injected FlowService', async () => {
+    const work = makeWork();
+    const { app, queueOf } = await startApp({ imports: [EffectQueueModule.forFeature([work])] });
+    const queue = queueOf(work);
+    const flows = app.get(FlowService, { strict: false });
+    const flow = (jobId: string) =>
+      JobFlow.job(
+        work.producer(ClickCheck),
+        { clickId: jobId },
+        {
+          options: { jobId },
+          children: [1, 2].map((leadId) =>
+            JobFlow.job(work.producer(LeadProcess), { leadId }, { options: { jobId: `${jobId}-${leadId}` } }),
+          ),
+        },
+      );
+    expect(await flows.dispatchMany([flow('a'), flow('b')])).toEqual([
+      { id: 'a', isDuplicate: false },
+      { id: 'b', isDuplicate: false },
+    ]);
+    expect(await flows.detach(work, 'a-1')).toBe('detached');
+    expect(await flows.removeUnprocessedChildren(work, 'a')).toBe(1);
+    expect((await queue.getJob('a'))?.state).toBe(JobState.WAITING);
+    expect((await flows.getFlow(work, 'a'))?.children).toEqual([]);
+    expect(await flows.getFlow(work, 'nobody')).toBeUndefined();
+  });
+
   it('takes its backend from a factory with injected providers', async () => {
     const URL = Symbol('url');
     class ConfigModule {}

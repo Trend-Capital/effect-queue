@@ -12,7 +12,7 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - Jobs in Redis and Postgres stay as they are and are read as before. A Postgres database gets its new tables and columns on
   the next start.
 - Upgrade every process of a queue before you use what its older ones do not know: `cancel`, `setLimits` and `rateLimit`,
-  `awaitResult` and `execute`, an `index`, `at`, `order: 'lifo'` and, on Redis, attempts and job logs. The README says for
+  `awaitResult` and `execute`, an `index`, `at`, `order: 'lifo'`, `runChildren`, `detach`, `onFailure: 'continue'` or `'remove'` and, on Redis, attempts and job logs. The README says for
   each what goes wrong otherwise. Without them, what is stored is what the older version reads and writes. Old and new
   processes side by side have not been tested.
 - Upgrade every process of a queue before you use what its older ones do not know: `cancel`, `awaitResult`, `setLimits` and `rateLimit`, an
@@ -56,6 +56,10 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - **Stored schedules**, which the queue's workers run: `JobScheduler.upsert`, `sync` for those declared in code, `get`, `list`,
   `trigger`, `pause`, `resume` and `remove`, also from NestJS. A due time gives one job, whatever crashes when.
   `JobScheduler.run` and `layer`, which store nothing, stay.
+- **Children from a handler**: `JobFlow.runChildren(job, key, children)` adds children to the job that runs, frees its slot
+  until they are done, and returns their results. Also from NestJS and in a sandbox.
+- **More on flows**: `onFailure: 'continue'` and `'remove'`, `JobFlow.dispatchMany`, `getFlow`, `getChildrenPage`,
+  `streamChildren`, `detach` and `removeUnprocessedChildren`.
 - **A relay between processes**, `effect-queue/relay`: typed topics to publish and subscribe to, retained values, and leases with
   fencing tokens. On Redis (7 or later), on Postgres and in memory. A subscriber that missed something is told.
 - **Worker options** `name`, `startPaused`, `maxAttemptsStarted`, `removeOnComplete` and `removeOnFail`.

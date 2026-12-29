@@ -1,4 +1,5 @@
 import { Effect, Schema } from 'effect';
+import * as JobFlow from '../../src/flow/job-flow.definition.ts';
 import { RateLimitedError, RetryLaterError, UnrecoverableError } from '../../src/job/job.error.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import type { JobContext } from '../../src/worker/job.worker.ts';
@@ -47,7 +48,7 @@ export const SANDBOX_QUEUE = JobQueue.define({
 let cleanups = 0;
 
 /** Behaves according to `kind`, so one entry file can exercise every outcome. */
-export function handleTask({ log, payload, record, updateProgress }: JobContext<typeof Task.Type>) {
+export function handleTask({ attempt, id, log, payload, queue, record, updateProgress }: JobContext<typeof Task.Type>) {
   if (payload.kind === 'throw') {
     // Thrown before any Effect exists, as plain code at the top of a handler would.
     throw new Error('thrown before the effect');
@@ -97,6 +98,13 @@ export function handleTask({ log, payload, record, updateProgress }: JobContext<
           return yield* Effect.fail(new Error('task failed in the sandbox'));
         }
         return yield* new RetryLaterError({ delay: '1 minute' });
+      case 'children': {
+        // Its queue goes by another name in the worker than here.
+        const own = JobQueue.define({ name: queue, payload: Task, result: TaskResult, error: RejectedError });
+        const child = JobFlow.job(own, { kind: 'ok' }, { options: { jobId: `${id}-child` } });
+        yield* JobFlow.runChildren({ id, queue, record }, 'one', [child], { mode: 'discard' });
+        return { ...result(), greeting: `waited ${record.waits?.length} time(s), attempt ${attempt}` };
+      }
       case 'interrupt':
         if (record.attemptsStarted === 1) {
           return yield* Effect.interrupt;

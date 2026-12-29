@@ -494,6 +494,14 @@ do cannot wait for each other.
   crash, a retry or `retryJob` finds the key and reads the results. BullMQ has the handler store a step in the job's data
   and call `moveToWaitingChildren` in a loop. There, adding the children, noting the step and waiting are three calls, and
   each gap between them is the handler's to deal with.
+- **`runChildren` fails the handler with a typed error, and the worker settles it.** So it works wherever a handler's error
+  is taken: in a plain worker, a group, a lease, a sandbox thread (the error is JSON) and a Nest processor (a rejection).
+  The alternative was to park the handler's fiber and go on where it stopped, which needs a slot or a second handler
+  function for what comes after. A handler that starts again and reads what is done is what workflows do here too, with
+  the difference that only waits are remembered: everything else in the handler runs again.
+- **A child whose id is taken fails the attempt.** That job may belong to another parent or have ended long ago, so there is
+  no outcome to wait for. The store refuses the whole suspension and the job stays held, so the worker settles it as any
+  failed attempt.
 - **A wait counts neither as an attempt nor for `maxAttemptsStarted`.** Both are there for jobs that do not get on, and a
   job that has waited did. `attemptsStarted` does count each run, as it is what tells one claim from the next, so the
   limit is compared with the runs that did not end in a wait.

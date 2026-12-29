@@ -24,7 +24,7 @@ import { describeCause } from '../job/job-failure.util.ts';
 import { DEFAULT_KEEP_LOGS } from '../job/job-history.type.ts';
 import type { JobError } from '../job/job-history.type.ts';
 import { toMillis } from '../job/job-options.util.ts';
-import { RateLimitedError, RetryLaterError, UnrecoverableError } from '../job/job.error.ts';
+import { RateLimitedError, RetryLaterError, UnrecoverableError, WaitForChildrenError } from '../job/job.error.ts';
 import type { JobRecord } from '../job/job.type.ts';
 import type { JobQueue } from '../queue/job-queue.definition.ts';
 import { capturingLogs, makeLineBuffer, SkippedLines } from '../worker/history.worker.ts';
@@ -44,13 +44,22 @@ export class SandboxError extends Data.TaggedError('SandboxError')<{
 class SandboxJobError extends Schema.TaggedError<SandboxJobError, { readonly brand: unique symbol }>()(
   'SandboxJobError',
   {
-    kind: Schema.Literals(['retryable', 'unrecoverable', 'retryLater', 'rateLimited', 'interrupted']),
+    kind: Schema.Literals([
+      'retryable',
+      'unrecoverable',
+      'retryLater',
+      'rateLimited',
+      'waitForChildren',
+      'interrupted',
+    ]),
     /** The failure, or the cause of an `UnrecoverableError`, as JSON, if the queue's `error` schema fits it. */
     error: Schema.optional(Schema.String),
     message: Schema.String,
     delayMs: Schema.optional(Schema.Finite),
     /** The reason of a `RetryLaterError` or `RateLimitedError`, if it has one. */
     reason: Schema.optional(Schema.String),
+    /** The key and the children of a `WaitForChildrenError`, as JSON. */
+    wait: Schema.optional(Schema.String),
     /** What the handler failed with in the thread, as JSON: a `JobError`, for `getAttempts`. */
     description: Schema.optional(Schema.String),
   },
@@ -70,7 +79,7 @@ type ThreadEvent = Exclude<SandboxEvent, { _tag: 'Logs' }> | LogsWaiting;
 /** The protocol between a worker and its sandbox threads. Streams progress and log lines, then the encoded result. */
 export const SandboxRpcs = RpcGroup.make(
   Rpc.make('Process', {
-    payload: { record: Schema.String },
+    payload: { queue: Schema.String, record: Schema.String },
     success: SandboxEvent,
     error: SandboxJobError,
     stream: true,
@@ -270,7 +279,7 @@ export function handler<P extends Schema.Constraint, Res extends Schema.Constrai
   JobHandler<
     P['Type'],
     Res['Type'],
-    Err['Type'] | SandboxError | UnrecoverableError | RetryLaterError | RateLimitedError,
+    Err['Type'] | SandboxError | UnrecoverableError | RetryLaterError | RateLimitedError | WaitForChildrenError,
     Res['DecodingServices'] | Err['DecodingServices']
   >,
   never,
@@ -279,7 +288,7 @@ export function handler<P extends Schema.Constraint, Res extends Schema.Constrai
   return Effect.map(
     RpcClient.make(SandboxRpcs),
     (client) => (context: JobContext<P['Type']>) =>
-      client.Process({ record: JSON.stringify(context.record) }).pipe(
+      client.Process({ queue: context.queue, record: JSON.stringify(context.record) }).pipe(
         Stream.runFoldEffect(
           () => Option.none<string>(),
           (result, event: SandboxEvent) =>
@@ -361,14 +370,14 @@ export function serve<P extends Schema.Constraint, Res extends Schema.Constraint
         R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
       >();
       return SandboxRpcs.of({
-        Process: ({ record }) =>
+        Process: ({ queue: queueName, record }) =>
           Stream.suspend(() => {
             const job = JSON.parse(record) as JobRecord;
             const log = makeLineBuffer(job.options.keepLogs ?? DEFAULT_KEEP_LOGS);
             return Stream.callback<ThreadEvent, SandboxJobError>(
               (output) =>
                 // Every requirement is in `context`; TypeScript cannot reduce the Exclude over a generic R.
-                processInSandbox(queue, handle, options, job, log, output).pipe(
+                processInSandbox(queue, handle, options, queueName, job, log, output).pipe(
                   Effect.provideContext(context),
                 ) as Effect.Effect<void>,
             ).pipe(Stream.map((event) => (event._tag === 'LogsWaiting' ? { _tag: 'Logs', ...log.take() } : event)));
@@ -393,6 +402,7 @@ function processInSandbox<
   queue: JobQueue<P, Res, Err>,
   handle: JobHandler<P['Type'], Res['Type'], E, R>,
   { captureLogs = false }: Pick<JobWorkerOptions, 'captureLogs'>,
+  queueName: string,
   record: JobRecord,
   waiting: LineBuffer,
   output: Queue.Queue<ThreadEvent, SandboxJobError | Cause.Done>,
@@ -423,6 +433,7 @@ function processInSandbox<
     };
     const context: JobContext<P['Type']> = {
       id: record.id,
+      queue: queueName,
       payload: payload.value,
       attempt: record.attemptsMade + 1,
       maxAttempts: record.options.attempts,
@@ -487,6 +498,10 @@ function toSandboxJobError(cause: Cause.Cause<unknown>, typed: string | undefine
       reason: error.reason,
     });
   }
+  if (error instanceof WaitForChildrenError) {
+    const wait = JSON.stringify({ key: error.key, children: error.children });
+    return new SandboxJobError({ kind: 'waitForChildren', message: error.message, wait });
+  }
   const description = packError(cause);
   if (error instanceof UnrecoverableError) {
     return new SandboxJobError({ kind: 'unrecoverable', message: error.message, error: typed, description });
@@ -511,10 +526,10 @@ function packError(cause: Cause.Cause<unknown>): string | undefined {
 
 function fromSandboxJobError<Err extends Schema.Constraint>(
   queue: Pick<JobQueue<Schema.Constraint, Schema.Constraint, Err>, 'decodeError'>,
-  { delayMs, description, error, kind, message, reason }: SandboxJobError,
+  { delayMs, description, error, kind, message, reason, wait }: SandboxJobError,
 ): Effect.Effect<
   never,
-  Err['Type'] | SandboxError | UnrecoverableError | RetryLaterError | RateLimitedError,
+  Err['Type'] | SandboxError | UnrecoverableError | RetryLaterError | RateLimitedError | WaitForChildrenError,
   Err['DecodingServices']
 > {
   if (kind === 'interrupted') {
@@ -525,6 +540,10 @@ function fromSandboxJobError<Err extends Schema.Constraint>(
   }
   if (kind === 'rateLimited') {
     return Effect.fail(new RateLimitedError({ delay: Duration.millis(delayMs ?? 0), reason }));
+  }
+  if (wait !== undefined) {
+    const { children, key } = JSON.parse(wait) as Pick<WaitForChildrenError, 'key' | 'children'>;
+    return Effect.fail(new WaitForChildrenError({ message, key, children }));
   }
   return Effect.gen(function* () {
     const typed = error === undefined ? Option.none<Err['Type']>() : yield* queue.decodeError(error);

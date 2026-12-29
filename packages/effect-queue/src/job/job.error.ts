@@ -1,5 +1,6 @@
 import { Data } from 'effect';
 import type { Duration } from 'effect';
+import type { PreparedFlow } from '../flow/prepared-flow.util.ts';
 
 /** Fail a handler with this to fail the job at once, without spending its remaining attempts. */
 export class UnrecoverableError extends Data.TaggedError('UnrecoverableError')<{
@@ -24,6 +25,17 @@ export class RetryLaterError extends Data.TaggedError('RetryLaterError')<{
 export class RateLimitedError extends Data.TaggedError('RateLimitedError')<{
   readonly delay: Duration.Input;
   readonly reason?: string | undefined;
+}> {}
+
+/**
+ * `JobFlow.runChildren` and `JobFlow.waitForChildren` fail a handler with this to end its run. The worker adds the children
+ * and has the job wait for them, without counting an attempt. So let it through, where a handler catches errors.
+ */
+export class WaitForChildrenError extends Data.TaggedError('WaitForChildrenError')<{
+  readonly message: string;
+  /** The key of the wait. */
+  readonly key: string;
+  readonly children: ReadonlyArray<PreparedFlow>;
 }> {}
 
 /** `awaitResult`: the job failed for good, with an error that the `error` schema of its definition does not have. */

@@ -216,17 +216,18 @@ Layer.launch(EmailWorker.pipe(Layer.provide(Backend))).pipe(BunRuntime.runMain);
 
 What the handler's outcome does to the job:
 
-| Outcome                                    | Job                                                                                          |
-| ------------------------------------------ | -------------------------------------------------------------------------------------------- |
-| success                                    | completed; the result is encoded with the result schema and stored                           |
-| `UnrecoverableError`                       | failed at once                                                                               |
-| a failure that `retryable` turns down      | failed at once                                                                               |
-| `RetryLaterError({ delay })`               | put back after `delay` **without counting the attempt** (rate limits, open circuit breakers) |
-| `RateLimitedError({ delay })`              | put back like that, and **no worker starts a job of the queue** for `delay`                  |
-| interrupted (shutdown, `Effect.interrupt`) | put back at once without counting the attempt                                                |
-| anything, after `cancel`                   | cancelled                                                                                    |
-| a payload or result its schema rejects     | failed at once                                                                               |
-| any other failure, defect, or `timeout`    | retried with backoff; failed once `attempts` are used up                                     |
+| Outcome                                                                          | Job                                                                                          |
+| -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| success                                                                          | completed; the result is encoded with the result schema and stored                           |
+| `UnrecoverableError`                                                             | failed at once                                                                               |
+| a failure that `retryable` turns down                                            | failed at once                                                                               |
+| `RetryLaterError({ delay })`                                                     | put back after `delay` **without counting the attempt** (rate limits, open circuit breakers) |
+| `WaitForChildrenError`, by [`JobFlow.runChildren`](#add-children-from-a-handler) | put aside until its children are done, **without counting the attempt**                      |
+| `RateLimitedError({ delay })`                                                    | put back like that, and **no worker starts a job of the queue** for `delay`                  |
+| interrupted (shutdown, `Effect.interrupt`)                                       | put back at once without counting the attempt                                                |
+| anything, after `cancel`                                                         | cancelled                                                                                    |
+| a payload or result its schema rejects                                           | failed at once                                                                               |
+| any other failure, defect, or `timeout`                                          | retried with backoff; failed once `attempts` are used up                                     |
 
 `JobWorker.run` is the same worker as an Effect that runs until interrupted, and `JobWorker.make` starts it in the current
 scope and returns a [handle](#control-a-running-worker). Whichever it is, shutdown is graceful:
@@ -378,7 +379,7 @@ JobWorker.layer(EmailQueue, handler, {
 
 Return `undefined` to use the job's own `backoff`. That is also what happens, with an error logged, if the function
 throws or returns an invalid delay. It is only asked about attempts that will be retried, so not after the last one, nor
-for `UnrecoverableError`, `RetryLaterError` or `RateLimitedError`. With sandboxed handlers `error` is a `SandboxError`,
+for `UnrecoverableError`, `RetryLaterError`, `RateLimitedError` or `WaitForChildrenError`. With sandboxed handlers `error` is a `SandboxError`,
 unless it fits the queue's `error` schema: other errors stay in their thread.
 
 ## Several job types in one queue
@@ -458,8 +459,16 @@ const handleReport = (job: JobContext<Report>) =>
 - The parent is in the state `waiting-children` until every child has finished. Then its own `delay` starts, or it is put
   in line. Children can have children of their own. For a job type of a group, use `Work.producer(LeadProcess)`.
 - **When a child fails for good**, its parent fails at once, without running, and so does the parent's parent. The other
-  children carry on. With `onFailure: 'ignore'` the parent still runs, and finds the failure among its children. A child
-  that is [cancelled](#cancel), or removed before it finished, counts as failed.
+  children carry on. A child that is [cancelled](#cancel), or removed before it finished, counts as failed. `onFailure` on
+  a child says otherwise:
+
+  | `onFailure`      | when the child fails for good                                                                   |
+  | ---------------- | ----------------------------------------------------------------------------------------------- |
+  | `fail` (default) | the parent fails at once. If it runs just then, it fails when it next waits for children        |
+  | `ignore`         | the parent runs once every child has finished, and finds the failure among them                 |
+  | `continue`       | the parent runs at once, while its other children go on                                         |
+  | `remove`         | the parent forgets the child: it runs once the others have finished, and does not find this one |
+
 - **To retry a flow, retry the child that failed** (`ExportQueue.retryJob(id)`): the parents that failed because of it wait
   again. `retryJob` on such a parent answers `'failed-by-child'`.
 - A completed child can be retried too. A parent that still waits, or has finished, gets the new outcome in place of the
@@ -467,10 +476,67 @@ const handleReport = (job: JobContext<Report>) =>
 - The children's results are stored with the parent, so they are there even if the children themselves are deleted.
 - Dispatching a flow whose root id exists is a no-op with `isDuplicate: true`. If only a child's id exists, nothing is
   added and the dispatch fails with `InvalidJobOptionsError`.
+- `JobFlow.dispatchMany(flows)` adds many flows in one step, or none of them if one conflicts like that.
 - Removing a parent does not remove its children, unless you say `remove(id, { children: true })`. That removes nothing if
   one of them is running. `cancel(id, { children: true })` stops a whole flow, running or not.
 
-A flow is a fixed tree. For steps that depend on earlier results, loops, timers or signals, use a [workflow](#workflows).
+### Add children from a handler
+
+A handler that only knows at runtime what has to be done adds the children itself:
+
+```ts
+const handleOrder = (job: JobContext<Order>) =>
+  Effect.gen(function* () {
+    const [stock, price] = yield* JobFlow.runChildren(job, 'check', [
+      JobFlow.job(StockQueue, { sku: job.payload.sku }),
+      JobFlow.job(PriceQueue, { sku: job.payload.sku }),
+    ]);
+    const labels = yield* JobFlow.runChildren(
+      job,
+      'ship',
+      stock.parcels.map((parcel) => JobFlow.job(LabelQueue, { parcel, price })),
+    );
+    return { labels };
+  });
+```
+
+- **`runChildren` waits by ending the run.** The first time it fails the handler with `WaitForChildrenError`. The worker then
+  adds the children and puts the job aside, in one atomic step. While it waits the job takes no slot, so a queue with
+  `concurrency: 1` can run a parent and its children. Once they are done the handler runs again **from its start**, and
+  the call returns their results.
+- So what comes before a call runs again: keep it short and safe to repeat, or make it a child of its own. And do not
+  catch `WaitForChildrenError` where the handler catches errors.
+- **The key names the wait.** It tells which children were added already, so a retry, a crash or `retryJob` adds none twice.
+  Give each call of a handler its own, and the same children in every run. `job.record.waits` lists the waits so far.
+- A wait does not count as an attempt, nor for the worker's `maxAttemptsStarted`.
+- The results are typed by position. If a child has none, because its failure was ignored or it was removed, the call fails
+  with `JobFlow.ChildResultMissingError`. `{ mode: 'outcomes' }` returns how each child ended instead.
+- For thousands of children use `{ mode: 'discard' }`, which returns nothing, and `JobFlow.streamChildren` to read them.
+- `JobFlow.waitForChildren(job, key)` waits without adding any. A parent that runs because a child with
+  `onFailure: 'continue'` failed can wait for the others with it.
+- If the id of a child exists already, no child is added and the attempt fails. A deduplication key is refused.
+- With `JobWorker.take`, pass the error to `lease.fail(error)`.
+
+For timers, signals, or steps too costly to run again, use a [workflow](#workflows).
+
+### Read and change a flow
+
+```ts
+yield* JobFlow.getFlow(ReportQueue, id, { depth: 3, maxChildren: 50 }); // Option of { id, queue, job, outcome, counts, children }
+yield* JobFlow.getChildrenPage(ReportQueue, id, ExportQueue, { limit: 100 }); // { children, next, counts }
+JobFlow.streamChildren(ReportQueue, id, ExportQueue); // a Stream of all of them
+yield* JobFlow.detach(ExportQueue, childId); // 'detached' | 'no-parent' | 'not-found'
+yield* JobFlow.removeUnprocessedChildren(ReportQueue, id); // how many were removed
+```
+
+- `getFlow` reads at most 10 levels, 20 children per job and 1,000 jobs unless you say otherwise. `counts` tells how many
+  children a job really has.
+- A detached child goes on as a job of its own. Its parent forgets it, and runs if it waited for nothing else.
+- `removeUnprocessedChildren` leaves the children alone that run, have finished, or have a running job below them.
+- **Size.** What a child costs as it ends does not depend on how many siblings it has. On Redis, `cancel` and `remove` with
+  `children: true` are one script each: 10,000 children stop the server for 0.15 to 0.3 seconds.
+- Upgrade every process before you use `runChildren`, `detach` or the policies `continue` and `remove`: an older worker treats
+  these two as `ignore`.
 
 ## Sandboxed handlers
 
@@ -496,9 +562,11 @@ const Worker = Sandbox.layer(EmailQueue, { size: 4, timeout: '1 minute' }).pipe(
 
 The sandbox behaves like an inline handler:
 
-- progress, log lines, `RetryLaterError`, `RateLimitedError`, `UnrecoverableError` and failures that fit the `error`
-  schema cross the boundary, and so do the tag, stack and causes of any error, for `getAttempts`. To capture `Effect.log`,
+- progress, log lines, `RetryLaterError`, `RateLimitedError`, `UnrecoverableError`, `JobFlow.runChildren` and failures that
+  fit the `error` schema cross the boundary, and so do the tag, stack and causes of any error, for `getAttempts`. To capture `Effect.log`,
   use `Sandbox.serve(queue, handler, { captureLogs: true })`;
+- `runChildren` reads the results of the children from the store, so the thread needs a `QueueBackend` layer of its own. With
+  `{ mode: 'discard' }` it needs none;
 - a handler that dies fails only its own job;
 - a thread that crashes or exits (`process.exit`) fails its job's attempt and is replaced, on Bun and Node alike;
 - an interrupted handler (worker `timeout`, `cancel`, lost lock, shutdown) runs its finalizers and keeps its thread. If it has not
@@ -688,7 +756,7 @@ yield* EmailQueue.getAttempts(id);
 - **Every run that did not complete is recorded**, in the same atomic step that ends it: `retried` and `failed` (also by a
   `timeout`, with the tag `JobTimeoutError`), `released` (`RetryLaterError`, `RateLimitedError`, a shutdown), `stalled` and `cancelled`. A job
   that completes the first time stores nothing. The option `recordAttempts: 'all'` also records completed runs, and
-  `'none'` records nothing.
+  the `suspended` ones that ended in a wait for children, and `'none'` records nothing.
 - `number` counts the job's runs from 1, and goes on after `retryJob`. Something that ends a job while it is not running
   (`cancel`, a failed child) is not a run, so it is not listed.
 - The last 20 are kept. Runs that are released one after another are one entry with a `count`, so a job that is rate
@@ -826,14 +894,14 @@ dispatcher's trace instead. Sandboxed handlers inherit the span over RPC.
 
 **Metrics** (`JobMetric`), each with a `queue` attribute:
 
-| Metric                               | Type      | Attributes                                                           |
-| ------------------------------------ | --------- | -------------------------------------------------------------------- |
-| `effect_queue_jobs_dispatched_total` | counter   | duplicates are not counted                                           |
-| `effect_queue_jobs_settled_total`    | counter   | `outcome`: `completed`, `retried`, `released`, `failed`, `cancelled` |
-| `effect_queue_jobs_stalled_total`    | counter   | `outcome`: `requeued`, `failed`, `cancelled`                         |
-| `effect_queue_jobs_cancelled_total`  | counter   | jobs that `cancel` ended while they were not running                 |
-| `effect_queue_job_duration_ms`       | histogram | handler run time per attempt                                         |
-| `effect_queue_job_wait_ms`           | histogram | time from a job becoming due to its first claim (queueing delay)     |
+| Metric                               | Type      | Attributes                                                                                                      |
+| ------------------------------------ | --------- | --------------------------------------------------------------------------------------------------------------- |
+| `effect_queue_jobs_dispatched_total` | counter   | duplicates are not counted                                                                                      |
+| `effect_queue_jobs_settled_total`    | counter   | `outcome`: `completed`, `retried`, `released`, `suspended` (waits for children it added), `failed`, `cancelled` |
+| `effect_queue_jobs_stalled_total`    | counter   | `outcome`: `requeued`, `failed`, `cancelled`                                                                    |
+| `effect_queue_jobs_cancelled_total`  | counter   | jobs that `cancel` ended while they were not running                                                            |
+| `effect_queue_job_duration_ms`       | histogram | handler run time per attempt                                                                                    |
+| `effect_queue_job_wait_ms`           | histogram | time from a job becoming due to its first claim (queueing delay)                                                |
 
 **Error reporting.** When a job fails for good (attempts used up, `UnrecoverableError`, an invalid payload or result,
 or the stalled sweep giving up on it), the worker passes the cause to `ErrorReporter.report`. Install a reporter to

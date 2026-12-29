@@ -106,6 +106,14 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
         expect(job.attemptsStarted).toBe(2);
       }));
 
+    test('lets a sandboxed handler add children and wait for them', (queue) =>
+      Effect.gen(function* () {
+        const { id } = yield* queue.dispatch({ kind: 'children' }, { attempts: 1 });
+        const job = yield* awaitState(queue, id, JobState.COMPLETED);
+        expect(job).toMatchObject({ attemptsStarted: 2, result: { greeting: 'waited 1 time(s), attempt 1' } });
+        expect((yield* awaitState(queue, `${id}-child`, JobState.COMPLETED)).parent).toEqual({ queue: queue.name, id });
+      }));
+
     test('carries RateLimitedError across the boundary, which stops the queue', (queue) =>
       Effect.gen(function* () {
         const { id } = yield* queue.dispatch({ kind: 'rate-limited' });

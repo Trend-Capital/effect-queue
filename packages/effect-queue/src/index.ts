@@ -16,7 +16,11 @@ export type { QueueLimits, StoredQueueLimits } from './queue/limits.queue.ts';
 export type { JobSearch, JobSearchPage } from './queue/search.queue.ts';
 export type { AwaitResultError, AwaitResultOptions, ExecuteOptions } from './queue/results.queue.ts';
 export * as JobFlow from './flow/job-flow.definition.ts';
-export type { FlowChild, FlowJobOptions } from './flow/job-flow.definition.ts';
+export type { FlowChild, FlowChildPage, FlowChildPageOptions, OutcomeDecoder } from './flow/child.flow.ts';
+export type { FlowJobOptions } from './flow/job-flow.definition.ts';
+export type { PreparedFlow } from './flow/prepared-flow.util.ts';
+export type { ChildOutcome, RunChildrenMode, RunChildrenOptions, RunChildrenOutput } from './flow/run.flow.ts';
+export type { FlowTree, FlowTreeOptions } from './flow/tree.flow.ts';
 export type { MetadataOf } from './job/job-definition.util.ts';
 export * as JobType from './job/job-type.definition.ts';
 export type { JobTypeDefaults } from './job/job-type.definition.ts';
@@ -56,6 +60,14 @@ export type { ScheduleTimes } from './scheduler/schedule-timing.util.ts';
 export * as JobMetric from './job/job.metric.ts';
 export * as MemoryBackend from './backend/memory.backend.ts';
 export type { CancelOptions, CancelResult } from './backend/contract/cancel.type.ts';
+export type {
+  AddFlowsResult,
+  ChildCounts,
+  ChildEntry,
+  ChildPage,
+  DetachResult,
+  SuspendResult,
+} from './backend/contract/flow.type.ts';
 export type { AttemptNote, LogPageOptions } from './backend/contract/history.type.ts';
 export type { StoredLimits } from './backend/contract/limits.type.ts';
 export type {
@@ -106,6 +118,7 @@ export {
   RateLimitedError,
   RetryLaterError,
   UnrecoverableError,
+  WaitForChildrenError,
 } from './job/job.error.ts';
 export { AttemptOutcome } from './job/job-history.type.ts';
 export type { AttemptRecording, JobAttempt, JobError, JobLogLine, JobLogPage } from './job/job-history.type.ts';
@@ -113,6 +126,7 @@ export { JobState, QueueEventType } from './job/job.type.ts';
 export type {
   Backoff,
   ChildFailurePolicy,
+  ChildWait,
   Deduplication,
   DispatchOptions,
   Job,

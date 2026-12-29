@@ -8,6 +8,7 @@ import {
   descendantsOf,
   detach,
   detachAll,
+  detachJobs,
   dropKept,
   emit,
   findParent,
@@ -186,9 +187,9 @@ export function controlOperations({ queueState, withQueue }: MemoryInternals): C
         if (jobs.some((each) => each.job.state === JobState.ACTIVE)) {
           return 'active';
         }
+        detachJobs(jobs);
         // From the top, so that a parent is not failed by the children that are removed with it.
         for (const each of jobs) {
-          detach(each.state, each.job);
           remove(each.state, each.job, now);
         }
         return 'removed';

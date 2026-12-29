@@ -89,6 +89,7 @@ describe('public API', () => {
       'RateLimitedError',
       'RetryLaterError',
       'UnrecoverableError',
+      'WaitForChildrenError',
     ]);
     expect(Object.keys(RedisApi).sort()).toEqual(['RedisBackend', 'RedisRelay']);
     expect(Object.keys(PostgresApi).sort()).toEqual(['PostgresBackend', 'PostgresRelay']);

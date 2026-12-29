@@ -898,6 +898,16 @@ export function detach(state: MemoryQueue, job: StoredJob): void {
 }
 
 /** Removes jobs from whichever collections hold them, for the price of one. */
+/** `detach` for the jobs of a flow, in one pass over each queue however many they are. */
+export function detachJobs(jobs: ReadonlyArray<{ readonly state: MemoryQueue; readonly job: StoredJob }>): void {
+  const idsOf = new Map<MemoryQueue, Set<string>>();
+  for (const { job, state } of jobs) {
+    const ids = idsOf.get(state) ?? new Set();
+    idsOf.set(state, ids.add(job.id));
+  }
+  idsOf.forEach((ids, state) => detachAll(state, ids));
+}
+
 export function detachAll(state: MemoryQueue, ids: ReadonlySet<string>): void {
   const isOtherJob = (stored: StoredJob) => !ids.has(stored.id);
   const isOther = (id: string) => !ids.has(id);

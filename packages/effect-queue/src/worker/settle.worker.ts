@@ -2,15 +2,17 @@ import { Cause, Effect, ErrorReporter, Exit, Formatter, Option, Random, Schedule
 import type { Schema } from 'effect';
 import type { AttemptNote } from '../backend/contract/history.type.ts';
 import { LockLostError, QueueBackendError } from '../backend/queue-backend.service.ts';
+import { countDispatched, toNewChildren } from '../flow/prepared-flow.util.ts';
 import { backoffDelay } from '../job/backoff.util.ts';
 import { describeFailure, errorOf } from '../job/job-error.util.ts';
 import { describeCause } from '../job/job-failure.util.ts';
 import type { JobError } from '../job/job-history.type.ts';
 import { toMillis } from '../job/job-options.util.ts';
-import { RateLimitedError, RetryLaterError, UnrecoverableError } from '../job/job.error.ts';
+import { RateLimitedError, RetryLaterError, UnrecoverableError, WaitForChildrenError } from '../job/job.error.ts';
 import { JobOutcome } from '../job/job.metric.ts';
 import { DEFAULT_JOB_OPTIONS, JobState } from '../job/job.type.ts';
-import type { JobRecord, Retention } from '../job/job.type.ts';
+import type { JobRecord, JobReference, Retention } from '../job/job.type.ts';
+import { InvalidJobOptionsError } from '../queue/job-queue.definition.ts';
 import type { JobQueue } from '../queue/job-queue.definition.ts';
 import { MAX_RATE_LIMIT_MS } from '../queue/limits.queue.ts';
 import type { InFlight, WorkerInternals } from './internal.worker.ts';
@@ -25,6 +27,8 @@ const SETTLED_STATES: Readonly<Record<JobOutcome, ReadonlyArray<JobState>>> = {
   [JobOutcome.FAILED]: [JobState.FAILED],
   [JobOutcome.RETRIED]: [JobState.WAITING, JobState.DELAYED],
   [JobOutcome.RELEASED]: [JobState.WAITING, JobState.DELAYED],
+  // Not waiting if all its children are done, and failed if one that counts has failed.
+  [JobOutcome.SUSPENDED]: [JobState.WAITING_CHILDREN, JobState.WAITING, JobState.FAILED],
   [JobOutcome.CANCELLED]: [JobState.CANCELLED],
 };
 
@@ -85,6 +89,10 @@ export function makeSettlement<
   const noteOf = ({ record }: InFlight, describe: () => JobError | undefined): AttemptNote | undefined =>
     record.options.recordAttempts === 'none' ? undefined : { worker: workerId, error: describe() };
 
+  /** The same for a run that did what it was to do, which is only recorded if the job asks for all of them. */
+  const noteOfSuccess = ({ record }: InFlight): AttemptNote | undefined =>
+    record.options.recordAttempts === 'all' ? { worker: workerId } : undefined;
+
   const settle: Settlement<P['Type'], Res['EncodingServices'] | Err['EncodingServices']>['settle'] = (
     job,
     exit,
@@ -112,6 +120,18 @@ export function makeSettlement<
         rateLimitMs: Math.min(toMillis(error.delay) ?? 0, MAX_RATE_LIMIT_MS),
       });
     }
+    return error instanceof WaitForChildrenError
+      ? suspend(job, error, context)
+      : failAttempt(job, error, cause, context);
+  };
+
+  /** Fails a job, or retries it if it has attempts left and the failure is worth another one. */
+  const failAttempt = (
+    job: InFlight,
+    error: unknown,
+    cause: Cause.Cause<unknown>,
+    context: JobContext<P['Type']> | undefined,
+  ): Effect.Effect<JobState, QueueBackendError | LockLostError, Err['EncodingServices']> => {
     const attempt = job.record.attemptsMade + 1;
     const isLast = error instanceof UnrecoverableError || attempt >= job.record.options.attempts;
     const failure = failureOf(job, error);
@@ -150,7 +170,7 @@ export function makeSettlement<
           token: job.token,
           result,
           retention: retentionOf(job, 'removeOnComplete'),
-          note: job.record.options.recordAttempts === 'all' ? { worker: workerId } : undefined,
+          note: noteOfSuccess(job),
         }),
       onSent,
     );
@@ -192,6 +212,46 @@ export function makeSettlement<
         note: noteOf(job, () => ((reason ?? tag) === undefined ? undefined : errorOf(reason ?? '', tag))),
       }),
     );
+
+  /**
+   * Adds the children a handler asked for, and ends its claim until they are done. If one of their ids exists the job is
+   * still held, and the attempt fails.
+   */
+  const suspend = (
+    job: InFlight,
+    { children, key }: WaitForChildrenError,
+    context: JobContext<P['Type']> | undefined,
+  ) => {
+    let conflict: JobReference | undefined;
+    const suspension = send(JobOutcome.SUSPENDED, job, () =>
+      Effect.flatMap(
+        backend.suspend(queue.name, {
+          id: job.id,
+          token: job.token,
+          key,
+          children: toNewChildren(children),
+          note: noteOfSuccess(job),
+        }),
+        (result): Effect.Effect<JobState | undefined> => {
+          if (result._tag === 'Settled') {
+            return Effect.succeed(result.state);
+          }
+          conflict = result;
+          return Effect.undefined;
+        },
+      ),
+    );
+    return Effect.flatMap(suspension, (state) => {
+      if (state !== undefined) {
+        const isAdded = state === JobState.WAITING_CHILDREN || state === JobState.WAITING;
+        return Effect.as(isAdded ? countDispatched(children) : Effect.void, state);
+      }
+      const error = new InvalidJobOptionsError({
+        message: `the child job ${conflict?.id} on ${conflict?.queue} exists already`,
+      });
+      return failAttempt(job, error, Cause.fail(error), context);
+    });
+  };
 
   const releaseUnknown = (job: InFlight, jobName: string) =>
     Effect.logWarning('No handler for this type of job; putting it back').pipe(
@@ -247,14 +307,15 @@ export function makeSettlement<
 
   /**
    * Tells the store what became of a job, and tries again if that fails. The job is still tracked meanwhile, so its lock
-   * keeps being renewed. A job that is not settled in the end is left to the stalled sweep, which runs it again.
+   * keeps being renewed. A job that is not settled in the end is left to the stalled sweep, which runs it again. A
+   * settlement that gives undefined was refused, and the job is still held.
    */
-  const send = (
+  const send = <Answer extends JobState | undefined>(
     outcome: JobOutcome,
     job: InFlight,
-    settlement: () => Effect.Effect<JobState, QueueBackendError | LockLostError>,
+    settlement: () => Effect.Effect<JobState | Answer, QueueBackendError | LockLostError>,
     onSent?: () => void,
-  ): Settled =>
+  ): Effect.Effect<JobState | Answer, QueueBackendError | LockLostError> =>
     Effect.suspend(() => {
       if (job.isLockLost) {
         return Effect.fail(new LockLostError({ jobId: job.id }));
@@ -282,10 +343,13 @@ export function makeSettlement<
       const attempts = job.isAnswerMissing ? tryAgain() : Effect.catchTag(attempt, 'QueueBackendError', tryAgain);
       // The last lines of its log first, while its lock is still held.
       const call = job.log === undefined || job.log.isStored() ? attempts : Effect.andThen(job.log.flush, attempts);
-      return Effect.flatMap(callStore(job, call, onSent), (answer): Settled => {
+      return Effect.flatMap(callStore(job, call, onSent), (answer) => {
         if (Option.isSome(answer)) {
-          metricsOf(job.name).settledAs(FINISHED_OUTCOMES[answer.value] ?? outcome);
-          return Effect.succeed(answer.value);
+          const state = answer.value;
+          if (state !== undefined) {
+            metricsOf(job.name).settledAs(FINISHED_OUTCOMES[state] ?? outcome);
+          }
+          return Effect.succeed(state);
         }
         return Effect.fail(
           job.isLockLost

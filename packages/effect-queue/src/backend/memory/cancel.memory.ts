@@ -1,6 +1,6 @@
 import { JobState } from '../../job/job.type.ts';
 import type { CancelOperations, CancelResult } from '../contract/cancel.type.ts';
-import { cancelJob, descendantsOf, detach, liveKey } from './internal.memory.ts';
+import { cancelJob, descendantsOf, detach, detachJobs, liveKey } from './internal.memory.ts';
 import type { MemoryInternals, MemoryQueue, StoredJob } from './internal.memory.ts';
 
 export function cancelOperations({ withQueue }: MemoryInternals): CancelOperations {
@@ -12,12 +12,10 @@ export function cancelOperations({ withQueue }: MemoryInternals): CancelOperatio
           return 'not-found';
         }
         // The jobs below it are found first: cancelling a job may delete it.
-        const below = children ? descendantsOf(state, job) : [];
+        const jobs = [{ state, job }, ...(children ? descendantsOf(state, job) : [])];
+        detachJobs(jobs.filter((each) => isIdle(each.job)));
         // From the top, so that a parent is not failed by the children that are cancelled with it.
-        const result = cancel(state, job, reason, now);
-        for (const descendant of below) {
-          cancel(descendant.state, descendant.job, reason, now);
-        }
+        const [result = 'not-found'] = jobs.map((each) => cancel(each.state, each.job, reason, now));
         return result;
       }),
 
@@ -25,7 +23,13 @@ export function cancelOperations({ withQueue }: MemoryInternals): CancelOperatio
       withQueue(name, (state, now) => {
         const job = state.jobs.get(liveKey(state, key, now)?.jobId ?? '');
         // A throttle key outlives its job, whose id may belong to another job by now.
-        return job?.deduplicationId === key ? cancel(state, job, reason, now) : 'not-found';
+        if (job?.deduplicationId !== key) {
+          return 'not-found';
+        }
+        if (isIdle(job)) {
+          detach(state, job);
+        }
+        return cancel(state, job, reason, now);
       }),
 
     getCancelRequests: (name) =>
@@ -33,6 +37,12 @@ export function cancelOperations({ withQueue }: MemoryInternals): CancelOperatio
   };
 }
 
+/** Whether a cancellation ends the job at once. */
+function isIdle(job: StoredJob): boolean {
+  return job.finishedAt === undefined && job.state !== JobState.ACTIVE;
+}
+
+/** Cancels a job, which is in no list any more if it is idle. */
 function cancel(state: MemoryQueue, job: StoredJob, reason: string | undefined, now: number): CancelResult {
   if (job.finishedAt !== undefined) {
     return 'finished';
@@ -41,7 +51,6 @@ function cancel(state: MemoryQueue, job: StoredJob, reason: string | undefined, 
     job.cancelReason ??= reason ?? '';
     return 'requested';
   }
-  detach(state, job);
   cancelJob(state, job, reason ?? '', now);
   return 'cancelled';
 }

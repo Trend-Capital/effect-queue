@@ -1,7 +1,25 @@
+import { Option } from 'effect';
+import type { Effect } from 'effect';
 import { JobFlow } from 'effect-queue';
-import type { AddResult, FlowChild, JobQueueGroup } from 'effect-queue';
-import type { AnyJobType } from './job-processor.type.ts';
+import type {
+  AddResult,
+  DetachResult,
+  FlowChild,
+  FlowChildPage,
+  FlowChildPageOptions,
+  FlowTree,
+  FlowTreeOptions,
+  JobQueueGroup,
+  QueueBackend,
+  RunChildrenMode,
+  RunChildrenOptions,
+  RunChildrenOutput,
+} from 'effect-queue';
+import type { AnyJobType, ProcessorJob } from './job-processor.type.ts';
 import type { QueueRuntime } from './queue-runtime.service.ts';
+
+/** A flow job whose schemas need no Effect services. */
+type SelfContainedFlow = JobFlow.JobFlow<never, unknown, unknown, never>;
 
 /** `JobFlow` with promises. `EffectQueueModule.forRoot` makes it injectable everywhere. */
 export class FlowService {
@@ -10,6 +28,44 @@ export class FlowService {
   /** Adds every job of a flow made with `JobFlow.job(Work.producer(LeadProcess), ...)`, or none of them. */
   public async dispatch(flow: JobFlow.JobFlow): Promise<AddResult> {
     return await this.runtime.run(JobFlow.dispatch(flow));
+  }
+
+  /** Adds many flows, all of them or none. */
+  public async dispatchMany(flows: ReadonlyArray<JobFlow.JobFlow>): Promise<ReadonlyArray<AddResult>> {
+    return await this.runtime.run(JobFlow.dispatchMany(flows));
+  }
+
+  /**
+   * Adds children to the job that a processor runs for, waits until they are done, and resolves to their results. It
+   * waits by ending the run: the first time it rejects with `WaitForChildrenError`, which the processor must not catch.
+   * Once the children are done the job is processed again from the start, and the call with the same `key` resolves. So
+   * what comes before it has to be safe to repeat. See `JobFlow.runChildren`.
+   */
+  public async runChildren<
+    const Children extends ReadonlyArray<SelfContainedFlow>,
+    const Mode extends RunChildrenMode = 'results',
+  >(
+    job: Pick<ProcessorJob<AnyJobType>, 'id' | 'queue' | 'record'>,
+    key: string,
+    children: Children,
+    options?: RunChildrenOptions<Mode>,
+  ): Promise<RunChildrenOutput<Children, Mode>> {
+    // Such children need no services, which TypeScript cannot see through the mode.
+    // oxlint-disable-next-line effecttsgo/unsafe-effect-type-assertion
+    const run = JobFlow.runChildren(job, key, children, options) as Effect.Effect<
+      RunChildrenOutput<Children, Mode>,
+      unknown,
+      QueueBackend
+    >;
+    return await this.runtime.run(run);
+  }
+
+  /** Waits, in the way of `runChildren`, until no child of the processor's job is pending. */
+  public async waitForChildren(
+    job: Pick<ProcessorJob<AnyJobType>, 'id' | 'queue' | 'record'>,
+    key: string,
+  ): Promise<void> {
+    await this.runtime.run(JobFlow.waitForChildren(job, key));
   }
 
   /**
@@ -24,5 +80,34 @@ export class FlowService {
     ReadonlyArray<FlowChild<JobQueueGroup<T>['queue']['result']['Type'], JobQueueGroup<T>['queue']['error']['Type']>>
   > {
     return await this.runtime.run(JobFlow.getChildren(parent, parentId, child.queue));
+  }
+
+  /** A page of `getChildren`, with the number of children in each state. Go on with `next` until it is undefined. */
+  public async getChildrenPage<T extends AnyJobType>(
+    parent: { readonly name: string },
+    parentId: string,
+    child: JobQueueGroup<T>,
+    options?: FlowChildPageOptions,
+  ): Promise<FlowChildPage<JobQueueGroup<T>['queue']['result']['Type'], JobQueueGroup<T>['queue']['error']['Type']>> {
+    return await this.runtime.run(JobFlow.getChildrenPage(parent, parentId, child.queue, options));
+  }
+
+  /** A job with those below it, as they are stored, or undefined if it does not exist. */
+  public async getFlow(
+    queue: { readonly name: string },
+    id: string,
+    options?: FlowTreeOptions,
+  ): Promise<FlowTree | undefined> {
+    return Option.getOrUndefined(await this.runtime.run(JobFlow.getFlow(queue, id, options)));
+  }
+
+  /** Makes a job independent of its parent, which forgets it. */
+  public async detach(queue: { readonly name: string }, id: string): Promise<DetachResult> {
+    return await this.runtime.run(JobFlow.detach(queue, id));
+  }
+
+  /** Removes the children of a job that no worker has started, and resolves to how many there were. */
+  public async removeUnprocessedChildren(parent: { readonly name: string }, parentId: string): Promise<number> {
+    return await this.runtime.run(JobFlow.removeUnprocessedChildren(parent, parentId));
   }
 }

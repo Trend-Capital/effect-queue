@@ -9,7 +9,7 @@ import {
   answerWaiters,
   cancelIfAsked,
   descendantsOf,
-  detach,
+  detachJobs,
   emit,
   failByChild,
   forgetChild,
@@ -130,23 +130,21 @@ export function flowOperations({ queueState, queues, withLock, withQueue }: Memo
     removePendingChildren: (name, id) =>
       withQueue(name, (parentState, now) => {
         const parent = parentState.jobs.get(id);
-        let count = 0;
-        for (const { job, state } of parent === undefined ? [] : childrenOf(parentState, parent)) {
-          const jobs = [{ job, state }, ...descendantsOf(state, job)];
-          if (jobs.every((each) => each.job.state !== JobState.ACTIVE)) {
-            // From the top, so that nothing is settled for the jobs that go away with it.
-            forgetChild(state, job, now);
-            for (const each of jobs) {
-              detach(each.state, each.job);
-              settleKey(each.state, each.job, now, true);
-              answerWaiters(each.job, { state: 'removed' });
-              each.state.jobs.delete(each.job.id);
-              emit(each.state, QueueEventType.REMOVED, each.job.id, undefined, now);
-            }
-            count += 1;
+        const trees = (parent === undefined ? [] : childrenOf(parentState, parent))
+          .map((child) => [child, ...descendantsOf(child.state, child.job)])
+          .filter((jobs) => jobs.every(({ job }) => job.state !== JobState.ACTIVE));
+        detachJobs(trees.flat());
+        for (const jobs of trees) {
+          // From the top, so that nothing is settled for the jobs that go away with it.
+          jobs.slice(0, 1).forEach(({ job, state }) => forgetChild(state, job, now));
+          for (const each of jobs) {
+            settleKey(each.state, each.job, now, true);
+            answerWaiters(each.job, { state: 'removed' });
+            each.state.jobs.delete(each.job.id);
+            emit(each.state, QueueEventType.REMOVED, each.job.id, undefined, now);
           }
         }
-        return count;
+        return trees.length;
       }),
   };
 }

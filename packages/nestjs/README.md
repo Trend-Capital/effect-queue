@@ -188,7 +188,25 @@ await this.flows.dispatch(
 const leads = await this.flows.getChildren(Work, job.id, Work);
 ```
 
-The library's README describes what happens when a child fails.
+A processor that only knows at runtime what has to be done adds the children itself, and waits for them:
+
+```ts
+async process(job: ProcessorJob<typeof OrderShip>) {
+  const labels = await this.flows.runChildren(
+    job,
+    'labels',
+    job.payload.parcels.map((parcel) => JobFlow.job(Work.producer(LabelPrint), { parcel })),
+  );
+  return { labels };
+}
+```
+
+`runChildren` waits by ending the run: the first time it throws `WaitForChildrenError`, which the processor must not catch.
+The job then takes no slot. Once the children are done `process` runs again **from its start**, and the call with this key
+returns their results. So what comes before it has to be safe to repeat.
+
+`FlowService` also has `dispatchMany`, `waitForChildren`, `getChildrenPage`, `getFlow`, `detach` and
+`removeUnprocessedChildren`. The library's README describes them, and what happens when a child fails.
 
 ## Schedules
 

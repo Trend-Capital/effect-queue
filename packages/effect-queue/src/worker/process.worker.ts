@@ -45,6 +45,7 @@ export function makeOpenJob<P extends Schema.Constraint, Res extends Schema.Cons
     const log = logOf(internals, job);
     return {
       id: job.id,
+      queue: queue.name,
       payload,
       attempt: job.record.attemptsMade + 1,
       maxAttempts: job.record.options.attempts,
@@ -81,7 +82,8 @@ export function makeOpenJob<P extends Schema.Constraint, Res extends Schema.Cons
       onSuccess: (payload) => {
         job.name = naming?.nameOf(payload);
         countWait(job);
-        if (job.record.attemptsStarted > config.maxAttemptsStarted) {
+        // Each of its waits ended a run in which the job got on.
+        if (job.record.attemptsStarted - (job.record.waits?.length ?? 0) > config.maxAttemptsStarted) {
           const error = new UnrecoverableError({
             message: `job was started more than ${config.maxAttemptsStarted} time(s)`,
           });

@@ -9,6 +9,8 @@ export enum JobOutcome {
   RETRIED = 'retried',
   /** Put back without counting an attempt: `RetryLaterError` or interruption. */
   RELEASED = 'released',
+  /** Put aside until the children that its handler added are done. */
+  SUSPENDED = 'suspended',
   FAILED = 'failed',
   /** Ended because it was asked to be cancelled while it ran, whatever its handler came to. */
   CANCELLED = 'cancelled',

@@ -1,59 +1,64 @@
-import { Effect, Option } from 'effect';
+import { Effect } from 'effect';
 import type { Schema } from 'effect';
-import { flattenFlow } from '../backend/backend.util.ts';
 import { QueueBackend } from '../backend/queue-backend.service.ts';
-import type { AddResult, NewFlow, QueueBackendError } from '../backend/queue-backend.service.ts';
-import { count } from '../job/job-metric.util.ts';
-import { jobsDispatched } from '../job/job.metric.ts';
+import type { AddResult, QueueBackendError } from '../backend/queue-backend.service.ts';
 import type { ChildFailurePolicy, DispatchOptions } from '../job/job.type.ts';
 import { InvalidJobOptionsError } from '../queue/job-queue.definition.ts';
-import type { JobProducer, JobQueue, PreparedJob } from '../queue/job-queue.definition.ts';
+import type { JobProducer } from '../queue/job-queue.definition.ts';
+import type { OutcomeDecoder } from './child.flow.ts';
+import { countDispatched, flowsIn, repeatedId, toNewFlow } from './prepared-flow.util.ts';
+import type { PreparedFlow } from './prepared-flow.util.ts';
+
+export { detach, getChildren, getChildrenPage, removeUnprocessedChildren, streamChildren } from './child.flow.ts';
+export { ChildResultMissingError, runChildren, waitForChildren } from './run.flow.ts';
+export { getFlow } from './tree.flow.ts';
 
 /** Options of a job in a flow. Its `delay` starts once its children have finished. */
 export type FlowJobOptions = Omit<DispatchOptions, 'deduplication'>;
 
-type PreparedFlow = PreparedJob & {
-  readonly onFailure: ChildFailurePolicy;
-  readonly children: ReadonlyArray<PreparedFlow>;
-};
-
-/** A job to dispatch together with the jobs it waits for. `R` is what encoding their payloads needs. */
-export type JobFlow<out R = never> = {
+/**
+ * A job to dispatch together with the jobs it waits for. `R` is what encoding their payloads needs. `Result`, `E` and
+ * `DecodeR` are the job's result and error, and what decoding them needs.
+ */
+export type JobFlow<out R = never, out Result = unknown, out E = unknown, out DecodeR = unknown> = {
   readonly prepare: Effect.Effect<PreparedFlow, Schema.SchemaError | InvalidJobOptionsError, R>;
+  readonly outcome: OutcomeDecoder<Result, E, DecodeR>;
 };
 
 type ServicesOf<Flow> = Flow extends JobFlow<infer R> ? R : never;
-
-/** What a parent knows of one of its children. */
-export type FlowChild<Result, E = never> = {
-  readonly id: string;
-  readonly onFailure: ChildFailurePolicy;
-} & (
-  | { readonly state: 'pending' }
-  | { readonly state: 'completed'; readonly result: Result }
-  /** It failed for good, was cancelled, or was removed before it finished. `error` is set if the `error` schema fits. */
-  | { readonly state: 'failed'; readonly failedReason: string; readonly error: E | undefined }
-);
 
 /**
  * Describes a job of a flow, on a queue or on a job type of a group (`Work.producer(LeadProcess)`). It is stored at
  * once, but no worker gets it before all of its `children` have finished. They can be on other queues, and can have
  * children of their own.
  *
- * `onFailure` says what this job's failure means for its parent: `fail` (the default) fails the parent at once, and
- * `ignore` lets it run, to find the failure in `getChildren`.
+ * `onFailure` says what this job's failure means for its parent, see `ChildFailurePolicy`. By default it fails the parent.
  */
-export function job<P extends Schema.Constraint, const Children extends ReadonlyArray<JobFlow<unknown>> = readonly []>(
-  target: Pick<JobProducer<P>, 'payload' | 'prepare'>,
+export function job<
+  P extends Schema.Constraint,
+  R extends Schema.Constraint,
+  E extends Schema.Constraint,
+  const Children extends ReadonlyArray<JobFlow<unknown>> = readonly [],
+>(
+  target: Pick<
+    JobProducer<P, R, E>,
+    'name' | 'payload' | 'result' | 'error' | 'prepare' | 'decodeResult' | 'decodeError'
+  >,
   payload: P['Type'],
   config: {
     readonly options?: FlowJobOptions | undefined;
     readonly children?: Children | undefined;
     readonly onFailure?: ChildFailurePolicy | undefined;
   } = {},
-): JobFlow<P['EncodingServices'] | ServicesOf<Children[number]>> {
+): JobFlow<
+  P['EncodingServices'] | ServicesOf<Children[number]>,
+  R['Type'],
+  E['Type'],
+  R['DecodingServices'] | E['DecodingServices']
+> {
   const children = (config.children ?? []) as ReadonlyArray<JobFlow<ServicesOf<Children[number]>>>;
   return {
+    outcome: target,
     prepare: Effect.gen(function* () {
       const prepared = yield* target.prepare(payload, config.options);
       if (prepared.job.deduplication !== undefined) {
@@ -76,87 +81,40 @@ export function job<P extends Schema.Constraint, const Children extends Readonly
 export function dispatch<R>(
   flow: JobFlow<R>,
 ): Effect.Effect<AddResult, QueueBackendError | Schema.SchemaError | InvalidJobOptionsError, QueueBackend | R> {
-  return Effect.gen(function* () {
-    const backend = yield* QueueBackend;
-    const root = yield* flow.prepare;
-    const newFlow = toNewFlow(root);
-    const entries = flattenFlow(newFlow);
-    yield* Effect.annotateCurrentSpan({ queue: root.queue, count: entries.length });
-    const seen = new Set<string>();
-    for (const entry of entries) {
-      const key = JSON.stringify([entry.queue, entry.job.id]);
-      if (seen.has(key)) {
-        return yield* new InvalidJobOptionsError({
-          message: `two jobs of the flow have the id ${entry.job.id} on ${entry.queue}`,
-        });
-      }
-      seen.add(key);
-    }
-    const result = yield* backend.addFlow(newFlow);
-    if (result._tag === 'Conflict') {
-      return yield* new InvalidJobOptionsError({
-        message: `the flow's job ${result.id} on ${result.queue} exists already`,
-      });
-    }
-    if (result._tag === 'Added') {
-      yield* countDispatched(root);
-    }
-    return { id: root.job.id, isDuplicate: result._tag === 'Duplicate' };
-  }).pipe(Effect.withSpan('effect-queue.dispatch', { kind: 'producer' }));
+  return Effect.map(dispatchMany([flow]), ([result]) => result as AddResult);
 }
 
 /**
- * The children of a job that are on one queue, in the order they were dispatched, with their results. A handler calls
- * it with its own job's id to read what it waited for. For a group, pass `Work.queue`: a result carries its type's
- * name. The outcomes are stored with the parent, so they are there even if the children have been deleted.
+ * Adds many flows in one atomic step, and returns the id of each root, in order. A flow whose root exists is left out, with
+ * `isDuplicate` true. If the id of a job below a new root exists, or two of the jobs have the same id, nothing at all is
+ * added and the dispatch fails.
  */
-export function getChildren<R extends Schema.Constraint, E extends Schema.Constraint>(
-  parent: { readonly name: string },
-  parentId: string,
-  child: Pick<JobQueue<Schema.Constraint, R, E>, 'name' | 'result' | 'error' | 'decodeResult' | 'decodeError'>,
+export function dispatchMany<R = never>(
+  flows: ReadonlyArray<JobFlow<R>>,
 ): Effect.Effect<
-  ReadonlyArray<FlowChild<R['Type'], E['Type']>>,
-  QueueBackendError | Schema.SchemaError,
-  QueueBackend | R['DecodingServices'] | E['DecodingServices']
+  ReadonlyArray<AddResult>,
+  QueueBackendError | Schema.SchemaError | InvalidJobOptionsError,
+  QueueBackend | R
 > {
   return Effect.gen(function* () {
     const backend = yield* QueueBackend;
-    const records = yield* backend.getChildren(parent.name, parentId);
-    return yield* Effect.forEach(
-      records.filter((record) => record.queue === child.name),
-      ({ error, failedReason, id, onFailure, result, state }) =>
-        Effect.gen(function* (): Effect.fn.Return<
-          FlowChild<R['Type'], E['Type']>,
-          Schema.SchemaError,
-          R['DecodingServices'] | E['DecodingServices']
-        > {
-          switch (state) {
-            case 'pending':
-              return { id, onFailure, state };
-            case 'completed':
-              return { id, onFailure, state, result: yield* child.decodeResult(result ?? 'null') };
-            case 'failed':
-              return {
-                id,
-                onFailure,
-                state,
-                failedReason: failedReason ?? '',
-                error: error === undefined ? undefined : Option.getOrUndefined(yield* child.decodeError(error)),
-              };
-          }
-        }),
-    );
-  });
-}
-
-function toNewFlow({ children, job, queue }: PreparedFlow): NewFlow {
-  return { queue, job, children: children.map((child) => ({ ...toNewFlow(child), onFailure: child.onFailure })) };
-}
-
-function countDispatched(flow: PreparedFlow): Effect.Effect<void> {
-  const { jobName, queue } = flow;
-  return Effect.andThen(
-    count(jobsDispatched, jobName === undefined ? { queue } : { queue, job: jobName }, 1),
-    Effect.forEach(flow.children, countDispatched, { discard: true }),
-  );
+    const roots = yield* Effect.forEach(flows, (flow) => flow.prepare);
+    if (roots.length === 0) {
+      return [];
+    }
+    yield* Effect.annotateCurrentSpan({ queue: roots[0]?.queue, count: flowsIn(roots).length });
+    const repeated = repeatedId(roots);
+    if (repeated !== undefined) {
+      return yield* new InvalidJobOptionsError({ message: repeated });
+    }
+    const added = yield* backend.addFlows(roots.map(toNewFlow));
+    if (added._tag === 'Conflict') {
+      return yield* new InvalidJobOptionsError({
+        message: `the flow's job ${added.id} on ${added.queue} exists already`,
+      });
+    }
+    const results = roots.map((root, i) => ({ id: root.job.id, isDuplicate: added.isDuplicate[i] === true }));
+    yield* countDispatched(roots.filter((_, i) => results[i]?.isDuplicate === false));
+    return results;
+  }).pipe(Effect.withSpan('effect-queue.dispatch', { kind: 'producer' }));
 }

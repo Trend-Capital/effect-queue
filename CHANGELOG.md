@@ -113,12 +113,16 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   the store fail. For any test runner, and with workflows and NestJS too.
 - **Redis Cluster, Sentinel and addresses that fail over**: `RedisCluster`, `RedisSentinel` and `RedisEndpoint` make a client out of
   `BunRedis` or `NodeRedis`, for queues and the relay. `RedisBackend.layer({ hashTag })` puts queues in one hash slot, which
-  flows between them need on a cluster; a flow over two slots goes over two stores. The README has what was tested, with Valkey and Dragonfly, and what a failover can lose.
+  flows between them need on a cluster; a flow over two slots goes over two stores. [Redis](docs/redis.md) has what was
+  tested, with Valkey and Dragonfly, and what a failover can lose.
 - **A conformance suite for backends of your own**, `effect-queue/testing/conformance`: the one that ours pass, for Vitest, Bun,
   Jest and Node.
 - **Your own migrations on Postgres**: `PostgresBackend.schemaSql()` is the schema as SQL for any migration tool, `schemaVersion` its
   version, and `layer({ migrate: false })` never changes a table and fails early if one is missing or old. `PostgresRelay` too.
 - **Compiled packages**: ESM JavaScript with declarations and source maps, for Node 22.19 and later and for Bun.
+- **Documentation**: the README is a guide with a page for each topic in [`docs/`](docs), among them a
+  [checklist for production](docs/production.md), a [comparison](docs/comparison.md), and how to come from
+  [BullMQ](docs/migrate-from-bullmq.md) or [effect-mq](docs/migrate-from-effect-mq.md). Every example is compiled by the lint.
 
 ### Changed
 

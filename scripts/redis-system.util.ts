@@ -18,11 +18,11 @@ export type RedisSystem = {
   readonly user?: string;
   /** Whether a script can only use keys of one slot, though it is a single server. */
   readonly hasSlots?: boolean;
-  /** Specs, below `packages/effect-queue/test`, that this system does not pass, with the reason in the README. */
+  /** Specs, below `packages/effect-queue/test`, that this system does not pass, with the reason in `docs/redis.md`. */
   readonly skips?: ReadonlyArray<string>;
 };
 
-/** What the README names as enough for the queue and the relay, but for the names of the keys. */
+/** What `docs/redis.md` names as enough for the queue and the relay, but for the names of the keys. */
 const LEAST_PERMISSIONS = '-@all +@read +@write +@blocking +@pubsub +@connection +@scripting +time -@dangerous'.split(
   ' ',
 );

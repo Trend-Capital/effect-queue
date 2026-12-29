@@ -10,6 +10,7 @@ import {
   JobWorker,
   MemoryBackend,
   QueueBackend,
+  QueueMonitor,
   QueueStore,
   StoreLink,
 } from '../../src/index.ts';
@@ -424,6 +425,17 @@ for (const [parentKind, childKind] of STORE_PAIRS) {
         expect(counts).toEqual({ ...NO_JOBS, completed: 51 });
         expect(yield* emails.getCounts()).toEqual({ ...NO_JOBS, completed: 500 });
         yield* linkIsIdle();
+      }));
+
+    test('shows what is on its way to the other store among the queues', ({ emails, orders }) =>
+      Effect.gen(function* () {
+        const child = JobFlow.job(emails, 'c', { options: { jobId: 'c' } });
+        yield* JobFlow.dispatch(JobFlow.job(orders, 'order', { options: { jobId: 'o' }, children: [child] }));
+        const overviews = yield* QueueMonitor.overviews();
+        const outbox = overviews.find(({ queue }) => queue === standInQueue('emails'));
+        // It stays until the child has ended.
+        const { active = 0, delayed = 0, waiting = 0 } = outbox?.counts ?? {};
+        expect(active + delayed + waiting).toBe(1);
       }));
 
     test('leaves nothing behind but reporters that go by themselves', (queues) =>

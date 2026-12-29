@@ -115,6 +115,10 @@ they share is in `internal.worker.ts`; options are in `job-worker.type.ts` and `
 was refused, and a `Redis` service that finds the server for each command. `redis-cluster.service.ts` finds it by the hash slot
 (`hash-slot.util.ts`), and `redis-failover.redis.ts` for `redis-sentinel.service.ts` and `redis-endpoint.service.ts`.
 
+`link/` takes flows from one store to another: `store-link.service.ts` is the layer, `delivery.link.ts` starts a `send.link.ts` and a
+`report.link.ts` for each two stores and looks after what crashes leave, `internal.link.ts` has the loop that both run in, and
+`stand-in.util.ts` says what is stored.
+
 The relay is all in `relay/`: `relay-store.service.ts` is what a store has to do, and `relay-store.<store>.ts` do it, for
 Redis with the scripts in `relay.lua.ts`. On top are `publish.relay.ts`, `hub.relay.ts` and `lease.relay.ts`, which
 `relay.service.ts` puts together. `relay-buffer.util.ts` decides what a slow or interrupted subscriber gets.
@@ -161,6 +165,10 @@ token first, and is refused with `LockLostError` if the lock has lapsed or belon
 | any                                      | `copyJob`                                                                                      | unchanged; a new job is `waiting`                      |
 | `completed`, `failed`, `cancelled`       | retention                                                                                      | (none)                                                 |
 | `active`                                 | any of these operations                                                                        | unchanged, and the answer says so                      |
+| stand-in, claimed before, not ended      | `cancel`                                                                                       | `waiting`, with the reason noted                       |
+| reporter, ended                          | its child is retried                                                                           | `waiting-children`                                     |
+
+The last two rows are for the jobs of a [link between stores](#flows-across-stores).
 
 A release can also stop the queue's claims for a time (`RateLimitedError`). That is part of the same step, also when the job
 is to be cancelled.
@@ -255,6 +263,7 @@ do cannot wait for each other.
   in a transaction of its own, in the order above. (Settling jobs of several kinds in one statement deadlocked before.)
   The keys of a `debounce` that it frees as it claims are the exception: only a dispatch holds one of those, and it does not wait for a job
   meanwhile.
+- No transaction is open in two stores. A link does one step in one store, then one in the other.
 - What was read before a lock is taken may be old once it is. So the statement that takes the lock has the condition in
   it (Postgres checks it again after the wait), or the transaction reads again.
 
@@ -1058,6 +1067,66 @@ What it showed:
   the database an empty queue now takes 1.4 ms, and deleting 200,000 jobs delays other clients by 4.2 ms at most.
 
 Not measured: hosts on different machines, and runs of more than half a minute.
+
+## Flows across stores
+
+What it promises is in the [README](../packages/effect-queue/README.md#flows-over-several-stores). No step can change two stores, so
+between them there is an outbox. It is made of what was there already: **the outbox is a queue, and an entry is a job of the flow.**
+
+| In the store of the parent P                                                                             | In the store of the child X                                                                  |
+| -------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| P waits for the **stand-in** of X, a job on `~to/<store of X>` that has X, and all below it, as its data | X has as its parent a **reporter**, a job on `~for/<store of P>` with the id of the stand-in |
+
+1. A dispatch adds P and the stand-in, in one step.
+2. A sender claims the stand-in, puts it off, and adds the reporter with X as its child, in one step there.
+3. X ends, however that is, which puts the reporter in line.
+4. A reporter's holder claims the stand-in and ends it as X has ended. In that step P learns of it. Then it ends the reporter.
+
+What follows from it:
+
+- **P is a parent like any other.** The four policies, `suspend`, cancelling, removing and retrying are what they are in one store,
+  in the same atomic steps, and the backends have no code for a second kind of child. There are three rules for stand-ins and
+  reporters, in `contract/link.type.ts`, and one more operation, `claimJobs`.
+- **The id of the stand-in is the incarnation.** It is random, with the queue and id of X behind it. So the outcome of X cannot get to a
+  later job with the id of X or of P. (effect-mq derives the id of the child from the parent's, and has nothing that
+  tells two uses of it apart.)
+- **X is added once because its reporter is.** A second attempt finds the reporter. A sender that stopped for so long that the
+  reporter has gone cannot add it either: `addFlows` takes a point in time after which the store refuses it (`notAfter`, a minute
+  after the claim), and the reporter is kept for ten.
+- **A stand-in is put off before X is sent, not after.** So the outcome of a fast child finds it free, and if the sender dies in between
+  it comes up again: after a minute, then two, up to 30. That second look costs one call that finds the reporter.
+- **Only what never came can be refused.** If X's id is taken, or P is cancelled, a reporter without a child is added in place of the
+  real one. If that finds the real one, X was sent after all. If not, nobody can send it any more.
+- **The stand-in of a child that is cancelled ends when that was passed on**, not when the child has ended. P is over by then.
+- **Nothing is claimed for a store that is down.** Each batch asks the other store for its time first. So the outbox waits in line,
+  untouched, and its length costs nothing: there is no scan, only claims. (effect-mq reads its outbox from the start on
+  each pass, those for a store that is down included.)
+- **Each store has an identity**, a random word that goes with its data. When the children's store has another one, all
+  that had not ended is sent again. When the parents' store has, the reporters of the new one get a queue of their own: those of
+  before stay on the old queue, for nobody. `obliterate` it if they bother you.
+- **Anyone delivers.** The queues have locks, waiters and the sweep, so there is no leader and nothing polls, apart from one look every
+  five seconds. The reporter is a parent, so no worker has to know that its job is to be reported. (With effect-mq a worker
+  that does not have the `flows` option leaves its reports to a sweep every 30 seconds.)
+- **No outcome goes with the child.** Reporters are not removed before they have ended, whatever becomes of X: its retention and
+  `obliterate` of its queue are ends like any other. (effect-mq adds a child again that it does not find, so one that was
+  removed before it was reported runs twice.)
+- **The dispatch cannot tell of an id that is taken**, as it would have to ask the other store. The failure comes later.
+- Left open: if a failed X is retried by hand in the few milliseconds between two calls of the one that reports the failure, and that
+  program dies just then, P stays failed until X is retried once more.
+
+`delivery-faults.spec.ts` has each call that a link makes go wrong in turn, in five ways: refused, answered and the answer
+lost, a store that goes down, a program that stops and goes on, and one that goes on after everything about it is forgotten.
+That is in memory. On Redis and Postgres it does so with the second and the fourth.
+`delivery-process.spec.ts` kills and stops real processes, and cuts connections.
+
+Measured (2026-12-28; one busy machine, Redis 7 and Postgres in containers, one program):
+
+| From, to           | Dispatch to start of the child, p50 / p99 | End of the child to start of the parent, p50 / p99 | The same in one store, p50 | 10,000 children in one flow | in one store |
+| ------------------ | ----------------------------------------- | -------------------------------------------------- | -------------------------- | --------------------------- | ------------ |
+| Redis, Redis       | 2.6 / 7.4 ms                              | 2.4 / 6.2 ms                                       | 0.7 ms                     | 3.0 s                       | 0.3 s        |
+| Postgres, Redis    | 11 / 121 ms                               | 12 / 69 ms                                         | 6.2 ms                     | 12 s                        | 4.8 s        |
+| Redis, Postgres    | 5.2 / 9.9 ms                              | 4.5 / 9.4 ms                                       | 0.6 ms                     | 12 s                        | 0.3 s        |
+| Postgres, Postgres | 11 / 20 ms                                | 9.8 / 24 ms                                        | 3.7 ms                     | 14 s                        | 5.1 s        |
 
 ## The relay
 

@@ -12,7 +12,7 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - Jobs in Redis and Postgres stay as they are and are read as before. A Postgres database gets its new tables and columns on
   the next start.
 - Upgrade every process of a queue before you use what its older ones do not know: `cancel`, `setLimits` and `rateLimit`,
-  `awaitResult` and `execute`, an `index`, `at`, `order: 'lifo'`, `runChildren`, `detach`, `onFailure: 'continue'` or
+  `awaitResult` and `execute`, an `index`, `at`, `order: 'lifo'`, `runChildren`, `detach`, `StoreLink`, `onFailure: 'continue'` or
   `'remove'`, `keepMinuteCounts` and, on Redis, attempts and job logs. The README says for each what goes wrong otherwise.
   Without them, what is stored is what the older version reads and writes. Old and new processes side by side have
   been tried on Postgres with plain jobs, and not on Redis.
@@ -70,6 +70,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   `JobScheduler.run` and `layer`, which store nothing, stay.
 - **Several stores in one program**: `QueueStore.named('emails')` is a store next to the default one, and `store: Emails` in a
   definition keeps a queue there. A layer that is missing is a type error.
+- **Flows over several stores**: a job in one store can wait for jobs in another, with a `StoreLink` between the two. Each child
+  is added once and each outcome counts once, whatever crashes in between.
 - **Children from a handler**: `JobFlow.runChildren(job, key, children)` adds children to the job that runs, frees its slot
   until they are done, and returns their results. Also from NestJS and in a sandbox.
 - **More on flows**: `onFailure: 'continue'` and `'remove'`, `JobFlow.dispatchMany`, `getFlow`, `getChildrenPage`,

@@ -21,7 +21,6 @@ import type { Services, World } from '../support/link-world.util.ts';
  * - `frozen`: the same, but for so long that the stores have forgotten all that tells of that work.
  */
 type Fault = 'refused' | 'unanswered' | 'outage' | 'paused' | 'frozen';
-const FAULTS: ReadonlyArray<Fault> = ['refused', 'unanswered', 'outage', 'paused', 'frozen'];
 const OUTAGE_MS = 60;
 
 /** The stores as a link sees them of which the call with the number `at` goes wrong, counted over both. */
@@ -249,16 +248,23 @@ const reportersOf = (world: World) =>
     (found) => found.flatMap((entry) => (entry === undefined ? [] : [`~for/${entry.value}`])),
   );
 
-const PAIRS: ReadonlyArray<readonly [StoreKind, StoreKind]> = [
-  ['memory', 'memory'],
-  ['postgres', 'redis'],
-  ['redis', 'postgres'],
+/**
+ * What the link does is the same for every store, so all of it is gone through in memory, in seconds. What a store adds is how its
+ * steps meet one that was done before, and one of another program.
+ */
+const PAIRS: ReadonlyArray<{
+  readonly kinds: readonly [StoreKind, StoreKind];
+  readonly faults: ReadonlyArray<Fault>;
+  /** Runs at once, each with two stores of its own and their connections. */
+  readonly lanes: number;
+}> = [
+  { kinds: ['memory', 'memory'], faults: ['refused', 'unanswered', 'outage', 'paused', 'frozen'], lanes: 16 },
+  { kinds: ['postgres', 'redis'], faults: ['unanswered', 'paused'], lanes: 5 },
+  { kinds: ['redis', 'postgres'], faults: ['unanswered', 'paused'], lanes: 5 },
 ];
-/** Runs at once, each with two stores of its own. */
-const LANES = 8;
 
-for (const [parentKind, childKind] of PAIRS) {
-  describe(`a link from ${parentKind} to ${childKind}`, () => {
+for (const { faults, kinds, lanes: laneCount } of PAIRS) {
+  describe(`a link from ${kinds.join(' to ')}`, () => {
     for (const [title, scenario] of Object.entries(SCENARIOS)) {
       it.live(
         `gets the right end whichever call goes wrong, for ${title}`,
@@ -266,8 +272,8 @@ for (const [parentKind, childKind] of PAIRS) {
           Effect.gen(function* () {
             const lanes = yield* Queue.unbounded<readonly [QueueBackendShape, QueueBackendShape]>();
             yield* Effect.forEach(
-              Array.from({ length: LANES }),
-              () => Effect.flatMap(buildStores([parentKind, childKind]), (stores) => Queue.offer(lanes, stores)),
+              Array.from({ length: laneCount }),
+              () => Effect.flatMap(buildStores(kinds), (stores) => Queue.offer(lanes, stores)),
               { concurrency: 4 },
             );
             const failures: Array<string> = [];
@@ -284,18 +290,20 @@ for (const [parentKind, childKind] of PAIRS) {
                 hits[fault] = (hits[fault] ?? 0) + (exit.value ? 1 : 0);
                 return exit.value;
               });
-            for (const fault of FAULTS) {
+            for (const fault of faults) {
               // Until a run is over before its call has come up.
-              for (let from = 1; ; from += LANES) {
-                const numbers = Array.from({ length: LANES }, (_, i) => from + i);
-                const areStruck = yield* Effect.forEach(numbers, (at) => playOnce(fault, at), { concurrency: LANES });
+              for (let from = 1; ; from += laneCount) {
+                const numbers = Array.from({ length: laneCount }, (_, i) => from + i);
+                const areStruck = yield* Effect.forEach(numbers, (at) => playOnce(fault, at), {
+                  concurrency: laneCount,
+                });
                 if (!areStruck.some(Boolean)) {
                   break;
                 }
               }
             }
             expect(failures).toEqual([]);
-            for (const fault of FAULTS) {
+            for (const fault of faults) {
               expect(hits[fault]).toBeGreaterThan(20);
             }
           }).pipe(Effect.scoped) as Effect.Effect<void, unknown>,

@@ -49,7 +49,7 @@ Research behind these decisions: [`research/README.md`](../research/README.md).
 JobQueue.define({ name, payload, result, defaults })  -- typed definition, no runtime state
   ├─ dispatch / dispatchMany / getJob / search / getCounts / pause / resume / remove / cancel / retryJob / events
   │    encode or decode with Schema, then call QueueBackend
-JobWorker.run(queue, handler, options)                -- scoped; JobWorker.layer wraps it
+JobWorker.make(queue, handler, options)               -- scoped; returns a handle; run and layer are made of it
   ├─ claim loop (one claim fills every free concurrency slot; blocking wait for work)
   ├─ lock renewal fiber (extends every held lock; interrupts a handler whose lock was lost)
   ├─ lock lapse fiber (interrupts a handler whose lock must have lapsed, when the store does not answer)
@@ -93,7 +93,8 @@ What the transitions of a backend share is in `backend/<store>/internal.<store>.
 `redis.lua.ts`. The `*.backend.ts` files have the core operations and spread the slices in.
 
 The worker is split by what it does. `worker/job.worker.ts` puts the parts together and shuts them down,
-`claim.worker.ts` claims and starts jobs, `slot.worker.ts` counts those that run, `process.worker.ts` runs one handler,
+`claim.worker.ts` claims and starts jobs, and is paused and resumed; `slot.worker.ts` counts those that run, for one worker
+or several; `process.worker.ts` reads one job and runs its handler, which `group.worker.ts` picks by the job's type;
 `settle.worker.ts` tells the store its outcome, `lock.worker.ts` keeps the locks, and `stalled.worker.ts` recovers other
 workers' jobs. What they share is in `internal.worker.ts`; options are in `job-worker.type.ts` and `worker-options.util.ts`.
 
@@ -208,6 +209,24 @@ do cannot wait for each other.
   that answer. At most `concurrency` completions are unconfirmed at a time; beyond that a job keeps its slot, so a slow
   store holds the worker up instead of piling up. Its lock is renewed until the answer is in, and a shutdown waits for
   it. Retried and failed jobs keep their slot until they are settled.
+- **A worker that is told of work and will not claim passes that on.** Redis wakes one worker per job, and a claim that
+  finds nothing tells one worker when the next delayed job is due. If that worker was paused, filled its shared slots
+  with another queue's jobs, or stops, nobody else would know until their `blockTimeout`. So it calls `wake`, which puts
+  the token back. Postgres tells every worker, so there `wake` does nothing. A paused worker also gives its blocking
+  connection back.
+- **`pause` lets the claim under way run its jobs**, and waits for it. The other way, putting them back, costs a write
+  per job and moves them in the order. Either way none is left behind locked.
+- **`awaitIdle` sends a claim to find out.** That nothing runs here says nothing about a job that was dispatched just
+  before. So an idle worker's wait is ended, and it is idle if a claim sent after the question finds nothing ready.
+- **A handler may close its own worker's scope.** The shutdown would wait for the handler, which waits for the shutdown.
+  So it leaves out the job that it is called from, which a fiber knows from its context (`CurrentRun`). That job's
+  outcome is settled as usual, by its own fiber, if it returns before its lock lapses: nothing renews it any more.
+- **Workers share a concurrency by sharing the count of free slots**, not by one loop over several queues. Each still has
+  its own claims, its own wait for work and its own lock renewal, so one queue's trouble does not hold up another's. They
+  stand in line for a free slot, and one that got it goes to the back.
+- **A worker's `removeOnComplete` is only a default.** The dispatch and the definition know the job better. Stored
+  options do not tell a chosen "keep all" from the library's own default, and to store the difference would cost every
+  job bytes; so a job that asks for exactly the default counts as not asking.
 - **Redis settles in batches, together with the next claim.** Settlements that arrive at about the same time go out in
   one script, and a claim sent meanwhile rides along at its end. So a worker with one slot runs one script per job, and
   one with twenty slots about one per twenty jobs. It is a detail of that backend: a settlement is still its own call

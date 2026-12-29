@@ -2,7 +2,7 @@ import { describe, expect, it } from '@effect/vitest';
 import { Effect, ErrorReporter, Exit, Logger, References, Schema, Scope } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import { RetryLaterError, UnrecoverableError } from '../../src/job/job.error.ts';
+import { RetryLaterError } from '../../src/job/job.error.ts';
 import { JobState } from '../../src/job/job.type.ts';
 import type { DispatchOptions, JobDefaults } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
@@ -53,7 +53,7 @@ for (const [backendName, layer] of Object.entries(ALL_BACKENDS)) {
           Effect.sync(() => reports.length),
           (count) => count === 1,
         );
-        expect(reports[0]).toBeInstanceOf(UnrecoverableError);
+        expect(String(reports[0])).toContain('job was started more than 3 time(s)');
       }),
     );
 

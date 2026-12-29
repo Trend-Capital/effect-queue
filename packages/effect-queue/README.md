@@ -174,12 +174,67 @@ What the handler's outcome does to the job:
 | a payload or result its schema rejects     | failed at once                                                                               |
 | any other failure, defect, or `timeout`    | retried with backoff; failed once `attempts` are used up                                     |
 
-`JobWorker.run` is the same worker as an Effect that runs until interrupted. Either way, shutdown is graceful:
+`JobWorker.run` is the same worker as an Effect that runs until interrupted, and `JobWorker.make` starts it in the current
+scope and returns a [handle](#control-a-running-worker). Whichever it is, shutdown is graceful:
 
 1. The worker stops claiming.
 2. In-flight jobs get `shutdownTimeout` (30 s) to finish, with their locks still renewed.
 3. Anything still running is then interrupted and put back. If the store does not answer within 5 seconds, the worker
    stops anyway, with a warning, and the stalled sweep recovers the jobs it left.
+
+### Control a running worker
+
+`JobWorker.make`, or `JobWorker.makeGroup` for [several job types](#several-job-types-in-one-queue), returns the worker as
+soon as it runs. It stops when the scope closes.
+
+```ts
+const worker = yield* JobWorker.make(EmailQueue, sendEmail, { name: 'emails', concurrency: 10 });
+
+yield* worker.pause; // claims nothing more; its jobs go on
+yield* worker.awaitIdle; // until they are done
+yield* worker.resume;
+yield* worker.setConcurrency(50);
+yield* worker.cancel(id); // `EmailQueue.cancel(id)`, but at once if the job runs here
+yield* worker.activeJobs; // [{ id, name, attempt, startedAt }]
+yield* worker.state; // { status: 'running', concurrency: 50, active: 3 }
+worker.changes; // the state as a Stream: now, and after every change until it has stopped
+```
+
+- `pause` is for this worker; `EmailQueue.pause()` stops every worker of the queue. When it returns, the worker has started
+  its last job: those of a claim that was under way still run. `startPaused: true` starts a worker that waits for `resume`.
+- A lower concurrency interrupts nothing: the jobs over it run to their end, and no new one starts before there is room.
+- `awaitIdle` returns once the worker runs nothing and has asked the store and found nothing ready. So after `dispatch`,
+  it waits until that job has run, with any retry that was due at once.
+- A handler may close the scope of its own worker. The worker then waits for its other jobs only.
+
+Several workers of one process can share their concurrency, whatever their queues. They take turns while they all have
+jobs waiting:
+
+```ts
+const concurrency = JobWorker.sharedConcurrency(20);
+yield* JobWorker.make(EmailQueue, sendEmail, { concurrency });
+yield* JobWorker.make(ReportQueue, makeReport, { concurrency });
+```
+
+### Worker options
+
+| Option                             | Default  |                                                                                                 |
+| ---------------------------------- | -------- | ----------------------------------------------------------------------------------------------- |
+| `name`                             |          | what to call the worker, as `workerName` in its logs                                            |
+| `concurrency`                      | 1        | jobs at once: a number, or a `sharedConcurrency`                                                |
+| `startPaused`                      | `false`  | claim nothing until `resume`                                                                    |
+| `timeout`                          | none     | longest that an attempt may run                                                                 |
+| `backoff`                          |          | see [Custom retry delays](#custom-retry-delays)                                                 |
+| `limiter`                          | none     | `{ max, duration }`: claims per window, across the queue's workers                              |
+| `maxAttemptsStarted`               | none     | fail a job that was started more often, also if it never failed: releases and stalls count here |
+| `removeOnComplete`, `removeOnFail` | keep all | for jobs whose dispatch and definition do not say (or say what the library does by default)     |
+| `lockDuration`                     | 30 s     | how long a job stays locked if its worker is gone                                               |
+| `lockRenewInterval`                | a third  | how often the locks are renewed                                                                 |
+| `stalledInterval`                  | 30 s     | how often the queue's workers look for jobs whose lock has lapsed                               |
+| `maxStalledCount`                  | 1        | how often a job may stall before it fails                                                       |
+| `shutdownTimeout`                  | 30 s     | how long a shutdown waits for jobs before it interrupts them                                    |
+| `blockTimeout`                     | 5 s      | longest wait before an idle worker asks again                                                   |
+| `trace`                            | `'link'` | see [Observability](#observability)                                                             |
 
 ### Typed errors
 

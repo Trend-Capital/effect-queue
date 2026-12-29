@@ -3,6 +3,7 @@ import { Effect, Fiber, Layer, Logger, Option, References, Schedule, Schema, Str
 import type { Scope } from 'effect';
 import { Redis } from 'effect/persistence';
 import { TestClock } from 'effect/testing';
+import type { RecordSearch } from '../../src/backend/contract/search.type.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import type { NewJob } from '../../src/backend/queue-backend.service.ts';
 import * as RedisBackend from '../../src/backend/redis.backend.ts';
@@ -85,6 +86,40 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         yield* backend.add(queue, [indexed]);
         yield* backend.obliterate(queue);
         expect(yield* keysUnder(prefix)).toEqual([]);
+      }));
+
+    test('searches jobs with a sequence below zero, as a last-in, first-out one has', (queue, prefix) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        yield* send('HSET', `${prefix}meta`, 'sequence', '-3', 'lifo', '-3');
+        const tags = { metadata: { tenant: 'acme' }, index: ['tenant'] };
+        yield* backend.add(queue, [
+          ...['a', 'b', 'c', 'd'].map((id) => newJob(id, tags)),
+          ...['e', 'f'].map((id) => newJob(id, { ...tags, priority: 1 })),
+        ]);
+        yield* send('HSET', `${prefix}meta`, 'sequence', '-3');
+        yield* backend.add(queue, [newJob('g', { ...tags, priority: 1 })]);
+        const find = (options: Pick<RecordSearch, 'state' | 'metadata'>, order: 'asc' | 'desc') =>
+          Effect.gen(function* () {
+            const found: Array<string> = [];
+            let cursor: string | undefined;
+            do {
+              const page = yield* backend.search(queue, { ...options, order, limit: 1, cursor });
+              found.push(...page.jobs.map((job) => job.id));
+              cursor = page.next;
+            } while (cursor !== undefined);
+            return found;
+          });
+        const inLine = ['a', 'b', 'c', 'd', 'g', 'e', 'f'];
+        expect((yield* find({ metadata: tags.metadata }, 'desc')).toSorted()).toEqual(inLine.toSorted());
+        expect(yield* find({ state: JobState.WAITING }, 'asc')).toEqual(inLine);
+        expect(yield* find({ state: JobState.WAITING }, 'desc')).toEqual(inLine.toReversed());
+        expect(yield* backend.getCountsByPriority(queue)).toEqual([
+          { priority: 0, count: 4 },
+          { priority: 1, count: 3 },
+        ]);
+        yield* backend.claim(queue, { token: 't', lockMs: LOCK_MS, count: 7 });
+        expect(yield* find({ state: JobState.ACTIVE }, 'asc')).toEqual(inLine);
       }));
 
     test('drops the index entries of jobs that a worker without indexes deleted', (queue, prefix) =>

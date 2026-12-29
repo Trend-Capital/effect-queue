@@ -17,8 +17,8 @@ export function searchOperations({ withQueue }: MemoryInternals): SearchOperatio
         return yield* withQueue(name, (state) => {
           const { createdAfter = -Infinity, createdBefore = Infinity, limit, order } = options;
           const values = Object.entries(searchedValues(options));
-          // A map keeps the order of insertion, which is that of creation.
-          const all = by === 'created' ? [...state.jobs.values()] : jobsIn(state, by);
+          const byPlace = (a: StoredJob, b: StoredJob) => comparePlaces(placeOf(a, by), placeOf(b, by));
+          const all = by === 'created' ? [...state.jobs.values()].toSorted(byPlace) : jobsIn(state, by);
           const sign = order === 'asc' ? 1 : -1;
           const jobs = (by === 'created' || defaultOrder(by) === 'asc') === (order === 'asc') ? all : all.toReversed();
           const found = jobs.filter(

@@ -340,7 +340,7 @@ for (const [name, { countEntries, layer }] of Object.entries(STORES)) {
           'created:1',
           'created:x:1',
           other,
-          `${next.split(':')[0]}:-1:1`,
+          `${next.split(':')[0]}:1.5:1`,
         ]) {
           yield* refused({ ...by, cursor });
         }

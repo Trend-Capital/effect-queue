@@ -59,7 +59,7 @@ local function matches(meta, jobState)
   if state ~= '' and (jobState or 'waiting') ~= state then
     return false
   end
-  local createdAt = tonumber(string.match(meta, '^%d+;%d+;(%d+);'))
+  local createdAt = tonumber(string.match(meta, '^%d+;%-?%d+;(%d+);'))
   if createdAfter and createdAt < createdAfter or createdBefore and createdAt >= createdBefore then
     return false
   end
@@ -178,7 +178,7 @@ if #ARGV < 10 then
   if state == 'active' then
     -- They are in no order, so all are read, as for getJobs. There are no more than the workers have slots.
     searchAmong(redis.call('SMEMBERS', list), function(id, meta, processedAt)
-      return string.format('%016.0f', tonumber(scoreIn(meta))), processedAt or '0'
+      return string.format('%016.0f', tonumber(scoreIn(meta)) + 4294967296), processedAt or '0'
     end)
   else
     searchThrough(list)
@@ -210,22 +210,24 @@ return result
 
 /**
  * ARGV: prefix, the lowest priority to count, how many to count. Returns a priority and its count in turn, for as many
- * priorities.
+ * priorities. The scores of a priority go from the lowest sequence given out to the highest, around priority * 2^32.
  */
 const countByPriorityScript = Redis.script((prefix: string, from: number) => [prefix, from, PRIORITY_BATCH], {
   numberOfKeys: 0,
   lua: `${PRELUDE}
 local result = {}
 local from = tonumber(ARGV[2])
+local lowest = tonumber(redis.call('HGET', key('meta'), 'lifo') or '0')
 for _ = 1, tonumber(ARGV[3]) do
-  local first = redis.call('ZRANGEBYSCORE', key('ready'), int(from * 4294967296), '+inf', 'WITHSCORES', 'LIMIT', 0, 1)
+  local first = redis.call('ZRANGEBYSCORE', key('ready'), int(from * 4294967296 + lowest), '+inf', 'WITHSCORES', 'LIMIT', 0, 1)
   if not first[2] then
     break
   end
-  local priority = math.floor(tonumber(first[2]) / 4294967296)
+  local priority = math.floor((tonumber(first[2]) - lowest) / 4294967296)
   from = priority + 1
   result[#result + 1] = priority
-  result[#result + 1] = redis.call('ZCOUNT', key('ready'), int(priority * 4294967296), '(' .. int(from * 4294967296))
+  result[#result + 1] = redis.call(
+    'ZCOUNT', key('ready'), int(priority * 4294967296 + lowest), '(' .. int(from * 4294967296 + lowest))
 end
 return result
 `,

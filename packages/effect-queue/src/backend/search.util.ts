@@ -43,7 +43,7 @@ export function decodeCursor(
     kind === order &&
     parts.length >= length &&
     place.at(-1) !== '' &&
-    numbers.every((part) => /^\d+$/.test(part) && Number.isSafeInteger(Number(part)));
+    numbers.every((part) => /^-?\d+$/.test(part) && Number.isSafeInteger(Number(part)));
   return isValid
     ? Effect.succeed(place)
     : Effect.fail(new InvalidSearchError({ message: `not a cursor of this search: ${cursor}` }));

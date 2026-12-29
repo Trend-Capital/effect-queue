@@ -112,7 +112,6 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
       'finds decoded jobs by an indexed field, the newest first, a page at a time',
       Effect.gen(function* () {
         const queue = makeQueue();
-        const before = yield* DateTime.now;
         const added = yield* queue.dispatchMany(
           ['acme', 'other', 'acme', 'acme'].map((tenantId, i) => ({
             payload: { tenantId, ...(i === 3 ? { region: 'eu' } : {}) },
@@ -129,11 +128,12 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         expect(idsOf(yield* queue.search({ state: JobState.WAITING }))).toEqual(added.map(({ id }) => id));
 
         // Each way to write a time.
-        const { epochMilliseconds } = before;
-        for (const time of [before, new Date(epochMilliseconds), epochMilliseconds, DateTime.formatIso(before)]) {
+        const { createdAt } = Option.getOrThrow(yield* queue.getJob(first ?? ''));
+        const time = DateTime.makeUnsafe(createdAt);
+        for (const input of [time, new Date(createdAt), createdAt, DateTime.formatIso(time)]) {
           const by = { metadata: { tenant: 'acme' } };
-          expect(idsOf(yield* queue.search({ ...by, createdAfter: time }))).toHaveLength(3);
-          expect(idsOf(yield* queue.search({ ...by, createdBefore: time }))).toEqual([]);
+          expect(idsOf(yield* queue.search({ ...by, createdAfter: input }))).toHaveLength(3);
+          expect(idsOf(yield* queue.search({ ...by, createdBefore: input }))).toEqual([]);
         }
       }),
     );

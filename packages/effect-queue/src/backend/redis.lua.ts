@@ -31,7 +31,7 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *   cancelled  zset    same, for cancelled jobs
  *   cancels    set     active jobs that are to be cancelled
  *   index:<field>:<value> zset  the jobs with that value in a field that is indexed, scored by creation time (ms). A member
- *                      is the job's sequence in ten digits, then its id. An empty field holds the job's name
+ *                      is the job's sequence plus 2^32 in ten digits, then its id. An empty field holds the job's name
  *   meta       hash    `hasIndex` once a job was indexed, paused flag, sequence counter, score of the last job to finish, the due time that the last
  *                      worker with nothing to claim was told to wait for, and `hasCancels` while `cancels` has any
  *   marker     list    at most one wake-up token for idle workers
@@ -87,7 +87,7 @@ end
 
 -- A job's place in line: by priority, then in the order jobs were added.
 local function scoreIn(meta)
-  local priority, sequence = string.match(meta, '^(%d+);(%d+);')
+  local priority, sequence = string.match(meta, '^(%d+);(%-?%d+);')
   return int(tonumber(priority) * 4294967296 + tonumber(sequence))
 end
 
@@ -120,10 +120,11 @@ local function isIndexed()
   return hasIndex[prefix]
 end
 
--- A job in an index. Jobs created in one millisecond are in the order of their members.
+-- A job in an index. Jobs created in one millisecond are in the order of their members, so the sequence, which can be
+-- below zero, is written as ten digits.
 local function indexMember(id, meta)
-  local sequence, createdAt = string.match(meta, '^%d+;(%d+);(%d+);')
-  return string.rep('0', 10 - #sequence) .. sequence .. id, createdAt
+  local sequence, createdAt = string.match(meta, '^%d+;(%-?%d+);(%d+);')
+  return string.format('%010.0f', tonumber(sequence) + 4294967296) .. id, createdAt
 end
 
 -- Calls f with the name of each index a job is in, by what its meta says.

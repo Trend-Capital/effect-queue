@@ -159,9 +159,9 @@ async function runPrograms(project: string, runtime: 'node' | 'bun', store: stri
   };
   await Promise.all([
     queue(),
-    ...['sandbox', 'workflow', 'nest'].map(async (name) => await run(project, program(name), on(name))),
+    ...['sandbox', 'workflow', 'nest', 'dashboard'].map(async (name) => await run(project, program(name), on(name))),
   ]);
-  say(`  ${runtime} on ${store}: producer and worker, sandbox, workflow, NestJS`);
+  say(`  ${runtime} on ${store}: producer and worker, sandbox, workflow, NestJS, dashboard`);
 }
 
 /** Checks what an app gets that uses only a part of the library, unbundled and bundled. */
@@ -169,7 +169,7 @@ async function checkParts(project: string) {
   const loaded = async (name: string) =>
     new Set((await run(project, ['node', path.join(project, 'build/loaded.js'), name])).trim().split('\n'));
   const effect = await loaded('effect');
-  for (const name of ['effect-queue', '@effect-queue/nestjs']) {
+  for (const name of ['effect-queue', '@effect-queue/nestjs', '@effect-queue/dashboard']) {
     const files = await loaded(name);
     const extra = [...files].filter(
       (file) =>

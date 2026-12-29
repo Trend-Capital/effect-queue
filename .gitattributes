@@ -1,2 +1,4 @@
 # Branches that each add a line are both right.
 CHANGELOG.md merge=union
+# Made from `packages/dashboard/page/` by `bun run --cwd packages/dashboard page`. On a conflict, make it again.
+packages/dashboard/src/page.asset.ts linguist-generated -diff -merge

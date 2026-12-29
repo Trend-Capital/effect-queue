@@ -8,10 +8,11 @@ An Effect-native job queue and durable workflow engine on Redis or Postgres.
 - **Relay**: typed publish and subscribe between processes, with retained values and leases.
 - **Workflows**: `effect/workflow` programs that survive restarts, with steps that can run as jobs on your queues.
 
-| Package                                             | What it is                                                           |
-| --------------------------------------------------- | -------------------------------------------------------------------- |
-| [`effect-queue`](packages/effect-queue/README.md)   | The library: queues, flows, workers, schedules, sandboxes, workflows |
-| [`@effect-queue/nestjs`](packages/nestjs/README.md) | NestJS adapter: injectable queues, processor classes and lifecycle   |
+| Package                                                   | What it is                                                           |
+| --------------------------------------------------------- | -------------------------------------------------------------------- |
+| [`effect-queue`](packages/effect-queue/README.md)         | The library: queues, flows, workers, schedules, sandboxes, workflows |
+| [`@effect-queue/dashboard`](packages/dashboard/README.md) | Web dashboard: see and control the queues of a store, in any server  |
+| [`@effect-queue/nestjs`](packages/nestjs/README.md)       | NestJS adapter: injectable queues, processor classes and lifecycle   |
 
 ## Development
 
@@ -30,6 +31,8 @@ bun run bench:workflow          # the workflow engine across hosts (containers),
 bun packages/effect-queue/examples/email/main.ts [--sandbox]
 bun packages/effect-queue/examples/report/main.ts          # a flow: a job that waits for others
 bun packages/effect-queue/examples/order/main.ts           # a durable workflow; stop it mid-way and start it again
+bun packages/dashboard/examples/main.ts                    # the dashboard on localhost:4000, over an app in memory
+bun run --cwd packages/dashboard page                      # after a change in packages/dashboard/page
 ```
 
 Design notes: [`docs/design.md`](docs/design.md). Background research: [`research/README.md`](research/README.md).

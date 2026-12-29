@@ -41,6 +41,14 @@ export default defineConfig({
       },
       {
         extends: true,
+        test: {
+          name: 'dashboard',
+          include: ['packages/dashboard/{src,test}/**/*.spec.ts'],
+          sequence: { groupOrder: 1 },
+        },
+      },
+      {
+        extends: true,
         test: { name: 'lint', include: ['{lint,scripts}/**/*.spec.ts'], sequence: { groupOrder: 1 } },
       },
       {

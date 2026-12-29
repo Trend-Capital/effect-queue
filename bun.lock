@@ -20,6 +20,7 @@
     "consumer": {
       "name": "effect-queue-consumer",
       "dependencies": {
+        "@effect-queue/dashboard": "workspace:*",
         "@effect-queue/nestjs": "workspace:*",
         "@effect/platform-bun": "4.2.2",
         "@effect/platform-node": "4.2.2",
@@ -31,6 +32,23 @@
         "redis": "^6.3.1",
         "reflect-metadata": "^0.2.2",
         "rxjs": "^7.8.2",
+      },
+    },
+    "packages/dashboard": {
+      "name": "@effect-queue/dashboard",
+      "version": "0.0.0",
+      "devDependencies": {
+        "@effect/platform-bun": "4.2.2",
+        "@effect/platform-node": "4.2.2",
+        "@effect/sql-pg": "4.2.2",
+        "effect": "^4.2.2",
+        "effect-queue": "workspace:*",
+        "hono": "^4.10.0",
+        "redis": "^6.3.1",
+      },
+      "peerDependencies": {
+        "effect": "^4.2.0",
+        "effect-queue": "workspace:^",
       },
     },
     "packages/effect-queue": {
@@ -75,6 +93,8 @@
   },
   "packages": {
     "@borewit/text-codec": ["@borewit/text-codec@0.2.3", "", {}, "sha512-49CycTz1aAZmvFcwkeFyhud1HUmRIB5Tabf7ALV+VA4Iu85MTfz2cUwzPagMFAdVBvrWdkCxG67I30tUwwpKsw=="],
+
+    "@effect-queue/dashboard": ["@effect-queue/dashboard@workspace:packages/dashboard"],
 
     "@effect-queue/nestjs": ["@effect-queue/nestjs@workspace:packages/nestjs"],
 
@@ -347,6 +367,8 @@
     "file-type": ["file-type@22.3.0", "", { "dependencies": { "@tokenizer/inflate": "^0.6.0", "strtok3": "^10.6.3", "token-types": "^6.1.2", "uint8array-extras": "^1.6.0" } }, "sha512-PrPedgnnWl5bWz3JHgar0QSzRvzeyFh7dZ9JpYOgcPZu4KALS9zw4MMa6qXRYyjeBsAlpaWB2boLuG991+0HIQ=="],
 
     "fsevents": ["fsevents@2.3.3", "", { "os": "darwin", "hasInstallScript": true }, "sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw=="],
+
+    "hono": ["hono@4.13.28", "", {}, "sha512-LasKPaq2ZPkVTAOZj374th7lD1UXJx3Pl6dBmGzMi1KAoLd9JIiRABP8mlA3oKKF5JQmVD3EtBMUjVY6CtCwtw=="],
 
     "ieee754": ["ieee754@1.2.1", "", {}, "sha512-dcyqhDvX1C46lXZcVqCpK+FtMRQVdIMN6/Df5js2zouUsqG7I6sFxitIC+7KYK29KdXOLHdu9zL4sFnoVQnqaA=="],
 

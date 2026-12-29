@@ -1,7 +1,7 @@
 # effect-queue
 
 An Effect-native job queue with swappable backends and processor runtimes. A Bun workspace: the library is in
-`packages/effect-queue`, its NestJS adapter in `packages/nestjs`; tooling, tests' config and docs are shared at the root,
+`packages/effect-queue`, its NestJS adapter in `packages/nestjs`, its web dashboard in `packages/dashboard`; tooling, tests' config and docs are shared at the root,
 and every command runs from there. Read `packages/effect-queue/README.md` for the API, `docs/design.md` for the
 architecture and decisions, and `research/README.md` for the background research.
 
@@ -38,6 +38,11 @@ patches both in `node_modules`. `bun install` does that through the `prepare` sc
 - Rules that Oxlint lacks are in `lint/local-rules.ts`, each with passing and failing examples in its spec.
 - Warnings fail the lint. Silence one with `// oxlint-disable-next-line <rule>` and the reason.
 - Zed needs the Oxc and "Effect Language Service (tsgo)" extensions.
+
+## Dashboard
+
+The page's sources are in `packages/dashboard/page`. After a change there, run `bun run --cwd packages/dashboard page`, which bundles
+them into `src/page.asset.ts`, and commit both. A test fails if they differ. Never build HTML from strings there.
 
 ## Bun
 

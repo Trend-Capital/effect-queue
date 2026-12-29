@@ -1026,6 +1026,8 @@ counts?.total; // { completed, failed, cancelled } since counts.since
 - A queue that does not count pays nothing for it. One that does pays two writes per batch of settled jobs on Redis and
   at most 2 kB per hour; on Postgres it adds to a row in the statement that ends the job, and never waits for a lock.
 
+**A web page for all of this** is [`@effect-queue/dashboard`](../dashboard/README.md).
+
 **Every queue at once.** `QueueMonitor` reads the queues of a store by name, without their definitions, for a dashboard or a
 metrics endpoint:
 

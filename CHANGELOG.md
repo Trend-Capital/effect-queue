@@ -1,6 +1,6 @@
 # Changelog
 
-What changes for those who use `effect-queue` and `@effect-queue/nestjs`. Both have the same version. How versions are
+What changes for those who use `effect-queue`, `@effect-queue/nestjs` and `@effect-queue/dashboard`. They have the same version. How versions are
 numbered and how a release is made is in [`docs/release.md`](docs/release.md).
 
 ## Unreleased
@@ -80,6 +80,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   until they are done, and returns their results. Also from NestJS and in a sandbox.
 - **More on flows**: `onFailure: 'continue'` and `'remove'`, `JobFlow.dispatchMany`, `getFlow`, `getChildrenPage`,
   `streamChildren`, `detach` and `removeUnprocessedChildren`.
+- **A dashboard**, `@effect-queue/dashboard`: a web page to see every queue, job, schedule and worker of a store and to act on
+  them, as one web handler for any server. It requires an `authorize` function.
 - **A relay between processes**, `effect-queue/relay`: typed topics to publish and subscribe to, retained values, and leases with
   fencing tokens. On Redis (7 or later), on Postgres and in memory. A subscriber that missed something is told.
 - **Sandboxes for groups**: `Sandbox.layerGroup`, `makeGroup`, `handlerGroup` and `serveGroup`. `Sandbox.make` returns the worker's

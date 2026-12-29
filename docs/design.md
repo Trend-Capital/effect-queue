@@ -115,6 +115,10 @@ The relay is all in `relay/`: `relay-store.service.ts` is what a store has to do
 Redis with the scripts in `relay.lua.ts`. On top are `publish.relay.ts`, `hub.relay.ts` and `lease.relay.ts`, which
 `relay.service.ts` puts together. `relay-buffer.util.ts` decides what a slow or interrupted subscriber gets.
 
+The dashboard is a package of its own, `packages/dashboard`. `src/dashboard.definition.ts` has the handler, `read.api.ts` and
+`action.api.ts` what it answers, and `api.type.ts` the shapes that the page is compiled against. The page is in `page/`, one
+`*.view.ts` for each view, and `page/build.ts` bundles it into `src/page.asset.ts`.
+
 ### State transitions
 
 Every row is one atomic step of the store. A job is held by the token of its claim. Whatever settles it checks that
@@ -150,6 +154,7 @@ token first, and is refused with `LockLostError` if the lock has lapsed or belon
 | `failed`, by one child only              | that child is retried                                                                          | `waiting-children`                                     |
 | `waiting`; with `delayed` also `delayed` | `drain`                                                                                        | (none)                                                 |
 | any but `active`                         | `remove`, `removeMany`, `clean`                                                                | (none)                                                 |
+| any                                      | `copyJob`                                                                                      | unchanged; a new job is `waiting`                      |
 | `completed`, `failed`, `cancelled`       | retention                                                                                      | (none)                                                 |
 | `active`                                 | any of these operations                                                                        | unchanged, and the answer says so                      |
 
@@ -838,6 +843,29 @@ do cannot wait for each other.
   well: `runChildren` reads what the job waited for, and would otherwise look in the default store, where another job
   may have that queue and id. A worker never provides its own store as `QueueBackend`, as a handler that dispatches to
   a queue of the default store has to reach that one.
+- **The dashboard is a web handler over `QueueBackend`**, `(request) => Promise<Response>`, because that is the one shape that Bun,
+  Hono, Elysia, Effect and, with a small translation, Node's servers all take. It knows queues by name only, so it sees every
+  queue of the store, and shows stored values and not decoded ones.
+- **It finds its path by itself.** The API is what follows the last `/api/` of the path, and names of queues and jobs are only in the
+  query, so it does not matter where it is mounted or whether the framework takes the prefix off. The page's own places are after
+  the `#`, which a server never sees.
+- **No dashboard is open by mistake.** `authorize` is required and has to say `true` or give a `DashboardAccess`; an object with any
+  other field is refused, as all fields of `DashboardAccess` are optional and a session would pass for one. BullMQ's boards leave this
+  to the reader of their documentation.
+- **All browsers share one read** (`shared-read.util.ts`): a result is given to whoever asks for the same within the interval, and one
+  that took long is kept for ten times as long. A failure is shared too. Polling was chosen over a stream: a stream needs every
+  proxy in between not to buffer, holds a connection for each tab, and would save nothing, as the store is asked just as often.
+  What is shared is read for everyone alike, and what somebody may not see is taken out for each answer.
+- **The page is bundled ahead and committed**, as a TypeScript module with the document in a string. So the packages still build
+  with `tsc` alone, there are no files to find at run time (which bundlers of apps break), and `Bun.build` is the only tool. The page
+  has no framework: some functions that make DOM nodes, and `morph`, which brings what is there up to date and so
+  keeps focus, selection and scroll position. `test/page.spec.ts` compares a digest of the sources, not the bundle, which differs
+  between versions of Bun.
+- **Script in a job cannot run, by two means that do not depend on each other.** The page only makes text nodes, and the browser is
+  told to run one script by its hash and to refuse HTML from strings (Trusted Types). `test/browser.spec.ts` puts markup in every
+  text that a job, a schedule or a worker can have, and looks at every view with a real Chrome.
+- **`copyJob` is an operation of the backend.** A dashboard has no definition to dispatch with, and what it shows is redacted and
+  decoded, so the copy is made where the stored job is.
 - **Defaults** (the library's call; override per queue or per job):
   - `attempts: 3`;
   - exponential backoff from 1 s, capped at 5 min, with jitter;

@@ -1,0 +1,10 @@
+{
+  "extends": ["./tsconfig.json", "../../tsconfig.build.json"],
+  "compilerOptions": {
+    // Checked against the build of the library, as an installed copy is.
+    "paths": {
+      "effect-queue": ["../effect-queue/dist/index.d.ts"],
+      "effect-queue/*": ["../effect-queue/dist/*.d.ts"]
+    }
+  }
+}

@@ -12,5 +12,12 @@
     "newlinesBetween": false
   },
   "overrides": [{ "files": ["**/*.md"], "options": { "embeddedLanguageFormatting": "off" } }],
-  "ignorePatterns": ["dist/", "research/", "bun.lock", "packages/*/bench/result/", "packages/*/test/upstream/effect/"]
+  "ignorePatterns": [
+    "dist/",
+    "research/",
+    "bun.lock",
+    "packages/*/bench/result/",
+    "packages/*/test/upstream/effect/",
+    "packages/dashboard/src/page.asset.ts"
+  ]
 }

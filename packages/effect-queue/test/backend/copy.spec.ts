@@ -15,10 +15,7 @@ function essence({ data, metadata, options, priority }: JobRecord) {
 
 for (const [backendName, layer] of Object.entries(ALL_BACKENDS)) {
   describe(`copying a job, on ${backendName}`, () => {
-    function test(
-      title: string,
-      body: (queue: string) => Effect.Effect<void, unknown, QueueBackend | Scope.Scope>,
-    ) {
+    function test(title: string, body: (queue: string) => Effect.Effect<void, unknown, QueueBackend | Scope.Scope>) {
       it.live(title, () => runTest(layer, body(uniqueQueueName('copy'))), 15_000);
     }
 

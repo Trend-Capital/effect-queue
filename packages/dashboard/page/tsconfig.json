@@ -1,0 +1,8 @@
+{
+  // What runs in the browser, and the script that bundles it.
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2024", "DOM", "DOM.Iterable"]
+  },
+  "include": ["."]
+}

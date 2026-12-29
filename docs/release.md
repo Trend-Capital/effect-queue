@@ -41,7 +41,7 @@ A new package needs a `tsconfig.build.json`, and a new subpath only its line in 
 
 ## The changelog
 
-[`CHANGELOG.md`](../CHANGELOG.md) is written by hand, for users, and both packages contain it. A change that they notice adds a line under
+[`CHANGELOG.md`](../CHANGELOG.md) is written by hand, for users, and every package contains it. A change that they notice adds a line under
 "Unreleased" in the same commit: what they can do now, or must do, not how it works inside. Put it under "Before you upgrade" if
 it needs an order of steps, "Breaking" if working code has to change, else "Added", "Changed" or "Fixed". Only what was in
 a release can be fixed: a bug that came and went between two of them has no line. To see what may be missing:
@@ -58,5 +58,6 @@ A person does this; nothing in the repo or in CI publishes.
    the date.
 2. Commit, and wait until CI is green on that commit. Tag it `v<version>` and push the tag: the READMEs on npm link to files at that tag.
 3. `bun run check:package`. It leaves the tarballs that it checked in `out/`.
-4. `npm publish ./out/effect-queue-<version>.tgz`, then the same for `./out/effect-queue-nestjs-<version>.tgz`, which needs the first. npm asks
+4. `npm publish ./out/effect-queue-<version>.tgz`, then the same for `./out/effect-queue-nestjs-<version>.tgz` and
+   `./out/effect-queue-dashboard-<version>.tgz`, which need the first. npm asks
    for the one-time password.

@@ -8,7 +8,13 @@ export default defineConfig({
   jsPlugins: ['./lint/local-rules.ts'],
   options: { typeAware: true, denyWarnings: true },
   categories: { correctness: 'error' },
-  ignorePatterns: ['dist/', 'node_modules/', 'research/', 'packages/*/test/upstream/effect/'],
+  ignorePatterns: [
+    'dist/',
+    'node_modules/',
+    'research/',
+    'packages/*/test/upstream/effect/',
+    'packages/dashboard/src/page.asset.ts',
+  ],
   rules: {
     // A handler may fail with anything, so `unknown` errors are part of this library's contract.
     'effecttsgo/any-unknown-in-error-context': 'off',

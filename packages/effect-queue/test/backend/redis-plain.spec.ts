@@ -17,9 +17,13 @@ const STEPS = 60;
 
 /** Makes a script take the time from a key, so that both versions run at the same one. An expiry is always 7 ms away. */
 function atFixedTime(lua: string): string {
-  return lua
-    .replaceAll(/(?:redis\.)?call\('TIME'\)/g, "redis.call('HMGET', 'clock', 'seconds', 'micros')")
-    .replaceAll(/redis\.call\('PTTL', key\('limiter'\)\)/g, '7');
+  return (
+    lua
+      .replaceAll(/(?:redis\.)?call\('TIME'\)/g, "redis.call('HMGET', 'clock', 'seconds', 'micros')")
+      .replaceAll(/redis\.call\('PTTL', key\('limiter'\)\)/g, '7')
+      // The rates of lanes would otherwise expire by the time that really goes by.
+      .replaceAll(/('PEXPIRE', (?:rates|ends)), int\(endsAt - now\)/g, '$1, 60000')
+  );
 }
 
 const PLAIN_FIRST = { add: atFixedTime(add.lua), settle: atFixedTime(settleAndClaim.lua) };
@@ -133,7 +137,7 @@ async function compare(seed: number): Promise<{ readonly claims: number }> {
       return [
         id,
         JSON.stringify({ id, pad: 'x'.repeat(random.below(80)) }),
-        packJobOptions(DEFAULT_JOB_OPTIONS) + tags,
+        packJobOptions({ ...DEFAULT_JOB_OPTIONS, lane: odd(0.2) ? random.pick(['x', 'y;%']) : undefined }) + tags,
         odd(0.1) ? -1 - random.below(3) : odd(0.5) ? random.below(3) : 0,
         odd(0.2) ? random.below(30) : 0,
         odd(0.2) ? '00-trace' : '',
@@ -185,7 +189,7 @@ async function compare(seed: number): Promise<{ readonly claims: number }> {
   const disturb = async (): Promise<void> => {
     const meta = `${PREFIX}meta`;
     const job = held.length === 0 ? undefined : `${PREFIX}job:${random.pick(held).id}`;
-    switch (random.below(8)) {
+    switch (random.below(9)) {
       case 0:
         await both('HSET', meta, 'paused', random.below(2));
         break;
@@ -205,6 +209,9 @@ async function compare(seed: number): Promise<{ readonly claims: number }> {
       case 6:
         await both('DEL', `${PREFIX}limiter`);
         break;
+      case 7:
+        await both('HSET', meta, 'laneLimits', random.pick(['1;;', ';2;30', ';;']));
+        break;
       default:
         if (job !== undefined) {
           await disturbJob(job);
@@ -214,12 +221,17 @@ async function compare(seed: number): Promise<{ readonly claims: number }> {
 
   /** The same for a job that is running: somebody waits for it, its lock lapses, or it is the child of another. */
   const disturbJob = async (job: string): Promise<void> => {
-    switch (random.below(3)) {
+    switch (random.below(4)) {
       case 0:
         await both('HSETNX', job, 'awaited', `box:1:${START_MS}`);
         break;
       case 1:
         await both('DEL', job.replace(':job:', ':lock:'));
+        break;
+      case 2:
+        await both('HSETNX', job, 'cancel', 'no longer needed');
+        await both('SADD', `${PREFIX}cancels`, job.slice(`${PREFIX}job:`.length));
+        await both('HSET', `${PREFIX}meta`, 'hasCancels', 1);
         break;
       default: {
         const sequence = 1_000_000 + nextId;

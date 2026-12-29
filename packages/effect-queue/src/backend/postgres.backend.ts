@@ -162,6 +162,7 @@ export function layer(
     Effect.gen(function* () {
       const client = yield* SqlClient.SqlClient;
       const sql = client.withoutTransforms();
+      yield* requireReadCommitted(sql);
       yield* options.migrate === false
         ? requireSchema(sql, queueSchema(names))
         : run(migrateSchema(sql, queueSchema(names)), 'create its tables');
@@ -175,6 +176,27 @@ export function layer(
         ...(yield* resultOperations(internals, addTogether, listen, pollMs)),
       });
     }),
+  );
+}
+
+/**
+ * Every transaction here goes by what others have committed by the time it has a lock. With a snapshot from its start instead
+ * it fails whenever two workers meet, so a database that is set up like that is refused before anything runs.
+ */
+function requireReadCommitted(sql: SqlClient.SqlClient): Effect.Effect<void, QueueBackendError> {
+  return run(
+    sql<{ readonly level: string }>`SELECT current_setting('default_transaction_isolation') AS level`,
+    'read the isolation level',
+  ).pipe(
+    Effect.flatMap(([{ level } = { level: '' }]) =>
+      level === 'read committed' || level === 'read uncommitted'
+        ? Effect.void
+        : Effect.fail(
+            new QueueBackendError({
+              message: `Postgres backend: transactions here are ${level} by default, and it needs them to be read committed. Give the role it connects as \`ALTER ROLE ... SET default_transaction_isolation = 'read committed'\`.`,
+            }),
+          ),
+    ),
   );
 }
 
@@ -1041,34 +1063,37 @@ function makePostgresBackend(
     recoverStalled: (queue, { intervalMs, maxStalledCount }) => {
       const max = Math.max(0, Math.floor(maxStalledCount));
       const reason = stalledReason(maxStalledCount);
-      const recover = sql.withTransaction(
-        Effect.gen(function* (): Effect.fn.Return<
-          Omit<StalledResult, 'cancelled'> & { readonly alone: ReadonlyArray<string> },
-          SqlError.SqlError
-        > {
-          const at = yield* begin;
-          // Claims the sweep for this interval; another worker's sweep within it leaves no row to return.
-          const sweep = yield* sql`
+      const recover = (isFirst: boolean) =>
+        sql.withTransaction(
+          Effect.gen(function* (): Effect.fn.Return<
+            Omit<StalledResult, 'cancelled'> & { readonly alone: ReadonlyArray<string> },
+            SqlError.SqlError
+          > {
+            const at = yield* begin;
+            // Claims the sweep for this interval; another worker's sweep within it leaves no row to return.
+            const sweep = !isFirst
+              ? [true]
+              : yield* sql`
               INSERT INTO ${queueTable} AS q (name, next_stalled_sweep_at)
               VALUES (${queue}, ${at + Math.max(1, whole(intervalMs))})
               ON CONFLICT (name) DO UPDATE SET next_stalled_sweep_at = EXCLUDED.next_stalled_sweep_at
               WHERE q.next_stalled_sweep_at <= ${at}
               RETURNING name
             `;
-          if (sweep.length === 0) {
-            return { requeued: [], failed: [], alone: [] };
-          }
-          const isOverLimit = sql`j.stalled_count + 1 > ${max}`;
-          // Failing or cancelling a job locks its parents, up to the root. Doing so to several in one transaction could lock
-          // two paths that meet in the order opposite to another transaction's, so each of these gets its own.
-          const alone = yield* sql<{ readonly id: string }>`
+            if (sweep.length === 0) {
+              return { requeued: [], failed: [], alone: [] };
+            }
+            const isOverLimit = sql`j.stalled_count + 1 > ${max}`;
+            // Failing or cancelling a job locks its parents, up to the root. Doing so to several in one transaction could lock
+            // two paths that meet in the order opposite to another transaction's, so each of these gets its own.
+            const alone = yield* sql<{ readonly id: string }>`
               SELECT id FROM ${jobTable} AS j
               WHERE queue = ${queue} AND state = 'active' AND lock_expires_at <= ${at}
               AND (cancel_reason IS NOT NULL OR (parent_id IS NOT NULL AND ${isOverLimit}))
               ORDER BY lock_expires_at
               LIMIT ${BATCH}
             `;
-          const stalled = yield* sql<FailableRow & Pick<JobRow, 'state'>>`
+            const stalled = yield* sql<FailableRow & Pick<JobRow, 'state'>>`
               UPDATE ${jobTable} AS j
               SET stalled_count = j.stalled_count + 1, lock_token = NULL, lock_expires_at = NULL,
                 attempts = ${withAttempt(AttemptOutcome.STALLED, at)},
@@ -1087,36 +1112,47 @@ function makePostgresBackend(
               ))
               RETURNING j.id, j.state, j.options, j.deduplication_id, j.parent_queue, j.parent_id, j.child_position, j.is_awaited
             `;
-          const failed = stalled.filter((job) => job.state === JobState.FAILED);
-          const requeued = stalled.filter((job) => job.state !== JobState.FAILED).map((job) => job.id);
-          yield* emit(
-            queue,
-            at,
-            stalled.flatMap((job): ReadonlyArray<NewEvent> => [
-              { type: QueueEventType.STALLED, jobId: job.id },
-              ...(job.state === JobState.FAILED
-                ? [{ type: QueueEventType.FAILED, jobId: job.id, detail: reason }]
-                : []),
-            ]),
-          );
-          yield* lockKeys(queue, failed);
-          yield* Effect.forEach(failed, (job) => settleEnded(queue, job, JobState.FAILED, reason, at), {
-            discard: true,
-          });
-          if (requeued.length > 0) {
-            yield* wake(queue);
-          } else if (failed.length > 0) {
-            yield* wakeFreed(queue, at);
-          }
-          return { requeued, failed: failed.map((job) => job.id), alone: alone.map((job) => job.id) };
-        }),
-      );
+            const failed = stalled.filter((job) => job.state === JobState.FAILED);
+            const requeued = stalled.filter((job) => job.state !== JobState.FAILED).map((job) => job.id);
+            yield* emit(
+              queue,
+              at,
+              stalled.flatMap((job): ReadonlyArray<NewEvent> => [
+                { type: QueueEventType.STALLED, jobId: job.id },
+                ...(job.state === JobState.FAILED
+                  ? [{ type: QueueEventType.FAILED, jobId: job.id, detail: reason }]
+                  : []),
+              ]),
+            );
+            yield* lockKeys(queue, failed);
+            yield* Effect.forEach(failed, (job) => settleEnded(queue, job, JobState.FAILED, reason, at), {
+              discard: true,
+            });
+            if (requeued.length > 0) {
+              yield* wake(queue);
+            } else if (failed.length > 0) {
+              yield* wakeFreed(queue, at);
+            }
+            return { requeued, failed: failed.map((job) => job.id), alone: alone.map((job) => job.id) };
+          }),
+        );
       return run(
         Effect.gen(function* () {
-          const { alone, failed, requeued } = yield* recover;
-          const ends = yield* Effect.forEach(alone, (id) =>
-            Effect.map(sql.withTransaction(endStalled(queue, id, reason)), (state) => ({ id, state })),
-          );
+          const ends: Array<{ readonly id: string; readonly state: JobState | undefined }> = [];
+          const failed: Array<string> = [];
+          const requeued: Array<string> = [];
+          for (let isFirst = true; ; isFirst = false) {
+            const found = yield* recover(isFirst);
+            failed.push(...found.failed);
+            requeued.push(...found.requeued);
+            for (const id of found.alone) {
+              ends.push({ id, state: yield* sql.withTransaction(endStalled(queue, id, reason)) });
+            }
+            // A worker that dies can leave more than one batch, and the next sweep is an interval away.
+            if (Math.max(found.alone.length, found.failed.length + found.requeued.length) < BATCH) {
+              break;
+            }
+          }
           const endedAs = (state: JobState) => ends.filter((end) => end.state === state).map((end) => end.id);
           return {
             requeued,

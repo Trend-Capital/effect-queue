@@ -1823,6 +1823,10 @@ yield* sql.withTransaction(
   not come. Dispatch in the transaction and wait after it.
 - A failing `dispatch` aborts your transaction, as any failing statement does in Postgres. Wrap it in a nested
   `withTransaction` (a savepoint) if you want to recover from that.
+- The backend needs transactions to be `READ COMMITTED` unless they say otherwise, which is how Postgres comes. Where a role or
+  database has another `default_transaction_isolation` the layer fails to build. Your own transactions can be `REPEATABLE READ` or
+  `SERIALIZABLE`. A dispatch with a deduplication key, or a `putState`, then fails when another one was there first, and you
+  run the transaction again, as you do for your own statements.
 - The tables (`eq_job`, `eq_queue`, `eq_event` and others; change the prefix with `PostgresBackend.layer({ prefix })`) are
   created when the layer is built, and a database of an earlier version is brought up to date. That works while older
   processes run. If you run migrations yourself, see [below](#postgres-migrations).

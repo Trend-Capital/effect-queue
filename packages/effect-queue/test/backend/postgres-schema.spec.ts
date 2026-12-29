@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Effect, Fiber, Ref } from 'effect';
+import { Effect, Fiber, Layer, Ref } from 'effect';
 import type { Scope } from 'effect';
 import { SqlClient } from 'effect/sql';
 import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
@@ -11,6 +11,7 @@ import { runTest } from '../support/effect-test.util.ts';
 import { eventually } from '../support/job-test.util.ts';
 import {
   dropTablesAfterwards,
+  namedPostgresClient,
   POSTGRES_CLIENT,
   POSTGRES_URL,
   restoreFirstVersion,
@@ -195,4 +196,25 @@ describe('postgres schema', () => {
       expect(yield* describeSchema(sql, prefix)).toEqual(scripted);
       expect(scripted).toContain(`relation relay_counter ru effect-queue-relay schema ${PostgresRelay.schemaVersion}`);
     }));
+
+  it.live('is refused where transactions keep the snapshot of their start', () =>
+    runTest(
+      POSTGRES_CLIENT,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const role = uniquePrefix('role');
+        yield* Effect.acquireRelease(sql`CREATE ROLE ${sql(role)} SUPERUSER LOGIN PASSWORD 'test'`, () =>
+          Effect.orDie(sql`DROP ROLE ${sql(role)}`),
+        );
+        yield* sql`ALTER ROLE ${sql(role)} SET default_transaction_isolation = 'repeatable read'`;
+        const url = new URL(POSTGRES_URL);
+        url.username = role;
+        url.password = 'test';
+        const layer = PostgresBackend.layer().pipe(Layer.provide(namedPostgresClient('isolation', url.href)));
+        const error = yield* Effect.flip(Effect.scoped(Layer.build(layer)));
+        expect(error).toBeInstanceOf(QueueBackendError);
+        expect(error.message).toContain('repeatable read by default');
+      }),
+    ),
+  );
 });

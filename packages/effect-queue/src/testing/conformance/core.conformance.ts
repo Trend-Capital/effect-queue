@@ -508,6 +508,25 @@ export function coreConformance({ describe, it, name }: Suite): void {
           expect(job.failedReason).toContain('stalled');
         }));
 
+      test(
+        'recovers all that a fleet left behind in one sweep',
+        (queue) =>
+          Effect.gen(function* () {
+            const backend = yield* QueueBackend;
+            const count = 2_100;
+            yield* backend.add(
+              queue,
+              Array.from({ length: count }, (_, i) => newJob(`j${i}`)),
+            );
+            expect(expectClaimedMany(yield* claimMany(queue, 'gone', count, 1)).length).toBe(count);
+            yield* Effect.sleep('10 millis');
+            const { requeued } = yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 60_000 });
+            expect(new Set(requeued).size).toBe(count);
+            expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, waiting: count });
+          }),
+        30_000,
+      );
+
       test('runs the stalled sweep at most once per interval', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;

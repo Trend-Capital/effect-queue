@@ -355,6 +355,32 @@ export function flowConformance({ describe, it, name }: Suite): void {
           expect(expectClaimed(yield* claim(queue, 'again')).waits).toEqual([{ key: 'first', from: 0, count: 2 }]);
         }));
 
+      test('does not keep the parent from being retried once it is gone', (queue, children) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* startParent(queue, [child(children, 'a'), child(children, 'b'), child(children, 'c')]);
+          yield* finish(children, 'a', {});
+          yield* failWith(children, 'b', 'no B');
+          yield* failWith(children, 'c', 'no C');
+          expect(yield* backend.remove(children, 'b', { children: false })).toBe('removed');
+          expect(yield* backend.retryJob(queue, 'parent')).toBe('failed-by-child');
+          expect(yield* backend.remove(children, 'c', { children: false })).toBe('removed');
+          // It has the id, but nothing to do with the parent.
+          yield* backend.add(children, [newJob('b')]);
+          expect(yield* backend.retryJobs(queue, { state: JobState.FAILED })).toBe(0);
+          expect(yield* backend.retryJob(queue, 'parent')).toBe('retried');
+          expectClaimed(yield* claim(queue, 'again'));
+          const { children: records, counts } = yield* readChildren(queue, 'parent');
+          expect(counts).toEqual({ pending: 0, completed: 1, failed: 2 });
+          expect(records).toMatchObject([
+            { record: { state: 'completed' } },
+            { record: { state: 'failed', onFailure: 'ignore', failedReason: 'no B' } },
+            { record: { state: 'failed', onFailure: 'ignore', failedReason: 'no C' } },
+          ]);
+          yield* backend.fail(queue, { id: 'parent', token: 'again', reason: 'oops', retention: false });
+          expect(yield* backend.retryJob(queue, 'parent')).toBe('retried');
+        }));
+
       test('with continue lets the parent run at once, while the others go on', (queue, children) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;

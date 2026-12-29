@@ -14,7 +14,8 @@ export type EditResult = 'changed' | 'active' | 'finished' | 'not-found';
 
 /**
  * - `unfinished`: it waits for its turn already, or it runs.
- * - `failed-by-child`: a child whose failure fails it has failed. Retry that child, and the job waits for it again.
+ * - `failed-by-child`: a child whose failure fails it has failed. Retry that child, and the job waits for it again. If no
+ *   such child is there any more, the job is retried, and finds their failures as if they had been added with `ignore`.
  */
 export type RetryResult = 'retried' | 'unfinished' | 'failed-by-child' | 'not-found';
 

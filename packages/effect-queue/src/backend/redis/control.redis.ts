@@ -115,8 +115,35 @@ local function reopenParent(id)
   end)
 end
 
--- Returns a RetryResult. The caller wakes the workers.
-local function retryJob(id)
+-- Lets a job run although children have failed it, if none of those is there any more to be retried. Returns false if one
+-- is. It finds their failures among the outcomes then, as if they had been added with 'ignore'.
+local function excuseGoneChildren(id)
+  local children = childrenKey(id)
+  local _, own = splitPrefix()
+  local excused = {}
+  for place = 0, tonumber(redis.call('HGET', children, 'count')) - 1 do
+    local child = redis.call('HMGET', children, 's:' .. place, 'p:' .. place, 'q:' .. place, 'j:' .. place)
+    if child[1] == 'failed' and child[2] == 'fail' then
+      local isThere = string.sub(child[3], 1, 4) == '~to/'
+      within(child[3], function()
+        local link = parentOf(child[4])
+        isThere = isThere or (link[1] == own and link[2] == id)
+      end)
+      if isThere then
+        return false
+      end
+      excused[#excused + 1] = place
+    end
+  end
+  for _, place in ipairs(excused) do
+    redis.call('HSET', children, 'p:' .. place, 'ignore')
+  end
+  redis.call('HSET', children, 'failed', 0)
+  return true
+end
+
+-- Returns a RetryResult. The caller wakes the workers. Without isByHand, a job that a child has failed stays as it is.
+local function retryJob(id, isByHand)
   local state = stateOf(id)
   if not state then
     return 'not-found'
@@ -124,7 +151,7 @@ local function retryJob(id)
     return 'unfinished'
   end
   local children = redis.call('HMGET', childrenKey(id), 'pending', 'failed')
-  if children[2] and children[2] ~= '0' then
+  if children[2] and children[2] ~= '0' and not (isByHand and excuseGoneChildren(id)) then
     return 'failed-by-child'
   end
   reset(id, state)
@@ -293,7 +320,7 @@ return results
 const retryJobScript = Redis.script((prefix: string, id: string) => [prefix, prefix, id], {
   numberOfKeys: 1,
   lua: `${PRELUDE}${STATE_OF}${RETRY_JOB}
-local result = retryJob(ARGV[2])
+local result = retryJob(ARGV[2], true)
 if result == 'retried' then
   wake()
 end

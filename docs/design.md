@@ -630,7 +630,9 @@ do cannot wait for each other.
 - **A child is what gets retried, not its parent.** A parent waits only while a child is pending, and every pending child
   exists. If a failed parent could be put back to waiting for a child that had failed, and that child was then removed
   by its retention, it would wait for ever. So `retryJob` on the child reopens the parents above it, and on a parent
-  that a child failed it does nothing and answers `failed-by-child`.
+  that a child failed it does nothing and answers `failed-by-child`. Only once every such child is gone can the parent be
+  retried itself. Its record of them then says `ignore`, so its handler sees the failures and nobody takes them for results.
+  A retry of many leaves such parents out: whoever asks for one knows that its children are gone, and here nobody would.
 - **A handler adds children by ending its run**, and runs again when they are done. It could also have kept its slot while
   it waits, but then a queue whose parents and children share their slots stops once every slot has a parent. So a
   suspension is a settlement like the others: one step checks the token, adds the children, records them with the

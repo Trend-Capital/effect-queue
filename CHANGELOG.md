@@ -157,6 +157,7 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - A claim that never got an answer, on a connection that had gone silent without closing, held its worker up for good. The
   worker now claims again after `lockDuration`, and puts back what the lost claim got if its answer comes after all.
 - `RedisEndpoint`, `RedisSentinel` and `RedisCluster` replace a connection that has gone silent.
+- A parent that a child had failed could never be retried once that child was removed. `retryJob` retries it then.
 - On Postgres, idle workers held one pooled connection each. As many of them as the pool has connections, ten by default, and
   everything in the program hung. They now share one.
 - Behind PgBouncer in transaction mode workers heard of no job for seconds. They notice, log a warning and poll.

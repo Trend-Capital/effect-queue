@@ -46,10 +46,13 @@ export type ControlMethods<Store = QueueBackend> = {
   /**
    * Moves a finished job back to waiting, as if it had never run. In a flow, a parent that still waits for its children
    * waits for this one again, and so does a parent that its failure had failed. A parent that a child failed is
-   * `'failed-by-child'`: retry the child.
+   * `'failed-by-child'`: retry the child. If that is gone, the parent is retried, and finds the failure among its children.
    */
   readonly retryJob: (id: string) => Control<RetryResult, Store>;
-  /** `retryJob` for the jobs that are in a state now, or the first `limit` of them to have ended. Returns how many. */
+  /**
+   * `retryJob` for the jobs that are in a state now, or the first `limit` of them to have ended. Returns how many. It leaves out
+   * every job that a child failed, also if the child is gone.
+   */
   readonly retryJobs: (options: {
     readonly state: FinishedState;
     readonly limit?: number | undefined;

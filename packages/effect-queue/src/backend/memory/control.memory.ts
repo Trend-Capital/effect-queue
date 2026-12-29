@@ -3,7 +3,7 @@ import { indexedValues } from '../../job/job-metadata.util.ts';
 import { JobState, QueueEventType } from '../../job/job.type.ts';
 import { sumBatches } from '../backend.util.ts';
 import type { ControlOperations, EditResult, RemoveResult, RetryResult } from '../contract/control.type.ts';
-import { isReporterQueue } from '../link.util.ts';
+import { isReporterQueue, isStandInQueue } from '../link.util.ts';
 import {
   answerWaiters,
   descendantsOf,
@@ -216,7 +216,7 @@ export function controlOperations({ queueState, withQueue }: MemoryInternals): C
         if (job.finishedAt === undefined) {
           return 'unfinished';
         }
-        if (job.childCounts.fatal > 0) {
+        if (job.childCounts.fatal > 0 && !excuseGoneChildren(state, job)) {
           return 'failed-by-child';
         }
         detach(state, job, now);
@@ -370,6 +370,26 @@ function reset(job: StoredJob): void {
   job.result = undefined;
   job.error = undefined;
   job.cancelReason = undefined;
+}
+
+/**
+ * Lets a job run although children have failed it, if none of those is there any more to be retried. Returns false if one is.
+ * It finds their failures among the outcomes then, as if they had been added with `ignore`.
+ */
+function excuseGoneChildren(state: MemoryQueue, job: StoredJob): boolean {
+  const failed = job.children.flatMap((child) => (child !== undefined && isFailure(child) ? [child] : []));
+  const isThere = ({ id, queue }: { readonly id: string; readonly queue: string }) => {
+    const link = state.queues.get(queue)?.jobs.get(id)?.parent;
+    return isStandInQueue(queue) || (link?.id === job.id && link.queue === state.name);
+  };
+  if (failed.some(isThere)) {
+    return false;
+  }
+  for (const child of failed) {
+    Object.assign(child, { onFailure: 'ignore' });
+  }
+  job.childCounts.fatal = 0;
+  return true;
 }
 
 /** Makes the parent of a finished job that is retried wait for it again. */

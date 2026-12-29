@@ -9,7 +9,7 @@ import type {
   RemoveResult,
   RetryResult,
 } from '../contract/control.type.ts';
-import { isReporterQueue } from '../link.util.ts';
+import { isReporterQueue, STAND_IN_PREFIX } from '../link.util.ts';
 import type { QueueBackendError } from '../queue-backend.service.ts';
 import { inStoredState, parseNext, retryGrown, run, stateOf, storedStates, tagColumns } from './internal.postgres.ts';
 import type {
@@ -168,6 +168,29 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
     });
   }
 
+  /**
+   * Lets a job that is locked run although children have failed it, if none of those is there any more to be retried.
+   * Returns false if one is. It finds their failures among the outcomes then, as if they had been added with `ignore`.
+   */
+  function excuseGoneChildren({ id, queue }: LockedJob): Effect.Effect<boolean, SqlError.SqlError> {
+    const isCause = sql`c.parent_queue = ${queue} AND c.parent_id = ${id} AND c.state = 'failed' AND c.on_failure = 'fail'`;
+    return Effect.gen(function* () {
+      const excused = yield* sql`
+        UPDATE ${childTable} AS c SET on_failure = 'ignore'
+        WHERE ${isCause} AND NOT EXISTS (
+          SELECT 1 FROM ${childTable} AS c LEFT JOIN ${jobTable} AS j
+            ON j.queue = c.queue AND j.id = c.id AND j.parent_queue = c.parent_queue AND j.parent_id = c.parent_id
+          WHERE ${isCause} AND (j.id IS NOT NULL OR starts_with(c.queue, ${STAND_IN_PREFIX}))
+        )
+        RETURNING c.position
+      `;
+      if (excused.length > 0) {
+        yield* sql`UPDATE ${jobTable} SET failed_children = 0 WHERE queue = ${queue} AND id = ${id}`;
+      }
+      return excused.length > 0;
+    });
+  }
+
   function retryJob(queue: string, id: string): Effect.Effect<RetryResult, SqlError.SqlError> {
     return sql.withTransaction(
       Effect.gen(function* (): Effect.fn.Return<RetryResult, SqlError.SqlError> {
@@ -180,7 +203,7 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
           yield* wakeAfter(job);
           return 'unfinished';
         }
-        if (Number(job.failed_children) > 0) {
+        if (Number(job.failed_children) > 0 && !(yield* excuseGoneChildren(job))) {
           return 'failed-by-child';
         }
         yield* reopen(queue, job, at);

@@ -7,7 +7,7 @@ export const DEFAULT_STORE = 'default';
  * Queues that only `StoreLink` uses, for the edges of flows between two stores. The stores have a few rules for the jobs on
  * them, see `contract/link.type.ts`. A queue of the application cannot have such a name.
  */
-const STAND_IN_PREFIX = '~to/';
+export const STAND_IN_PREFIX = '~to/';
 const REPORTER_PREFIX = '~for/';
 
 /** The queue in a parent's store for the children that are kept in the store called `store`. */

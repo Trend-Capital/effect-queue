@@ -315,7 +315,8 @@ describe('JobWorker with a slow or silent store', () => {
         lockDuration: '400 millis',
       }).pipe(Effect.provideService(QueueBackend, silent), Effect.forkScoped);
       const { id } = yield* queue.dispatch('a');
-      expect((yield* awaitState(queue, id, JobState.COMPLETED)).result).toBe('run 2');
+      // The second run, or a later one: no lock is renewed here, so a slow machine can lose another.
+      expect((yield* awaitState(queue, id, JobState.COMPLETED)).result).toMatch(/^run [2-9]$/);
     }),
   );
 

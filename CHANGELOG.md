@@ -16,7 +16,7 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   `'remove'`, `keepMinuteCounts` and, on Redis, attempts and job logs. `docs/production.md` says for each what goes wrong
   otherwise. Without them, what is stored is what the older version reads and writes.
 - Tests read what commit `7e11945` stored, jobs and workflows, on Redis and on Postgres. Old and new processes side by side were
-  tried by hand, with plain jobs on Postgres and with workflows, and not with plain jobs on Redis.
+  tried by hand, with plain jobs, keys and flows on both stores while processes were killed, and with workflows.
 
 ### Breaking
 

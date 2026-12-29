@@ -1085,6 +1085,9 @@ do cannot wait for each other.
   batches are sent together, and have to come to the same as one by one in memory. It runs 40 seeds per store; to look for
   longer, set `DIFFERENTIAL_SEEDS`. An operation that is added to the contract belongs in `differential-step.util.ts`.
   What the contract leaves open is kept out of it, with the reason there: mostly the order in which one step changes many jobs.
+- **The same random operations also run at once**, in `concurrent.spec.ts`, on Redis and Postgres: eight callers on two queues with a few jobs. Answers
+  cannot be compared then. So it asks that no call fails, a deadlock above all, and that jobs, flows, lanes and counts agree in
+  the end.
 - **The index is tested with a model.** The `search` part runs random operations on every backend, counts the index entries
   against a scan of all jobs, and compares what searches find with the same scan. An operation that adds, replaces or
   deletes jobs belongs in its list.

@@ -554,6 +554,7 @@ function runModel(
       Effect.flatMap(anyId, (id) => backend.remove(queue, id)),
       Effect.flatMap(anyId, (id) => backend.cancel(queue, id, { children: true })),
       Effect.flatMap(anyId, (id) => backend.retryJob(queue, id)),
+      Effect.flatMap(Effect.replicateEffect(anyId, 2), ([id = '', newId = '']) => backend.copyJob(queue, id, newId)),
       Effect.gen(function* () {
         const { data, index, metadata, name } = yield* makeJob;
         yield* backend.updatePayload(queue, yield* anyId, data, { index, metadata, name });

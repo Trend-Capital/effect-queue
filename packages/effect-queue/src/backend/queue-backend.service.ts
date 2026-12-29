@@ -14,6 +14,7 @@ import type {
 } from '../job/job.type.ts';
 import type { CancelOperations } from './contract/cancel.type.ts';
 import type { ControlOperations } from './contract/control.type.ts';
+import type { CopyOperations } from './contract/copy.type.ts';
 import type { CountOperations } from './contract/counts.type.ts';
 import type { FlowOperations } from './contract/flow.type.ts';
 import type { AttemptNote, HistoryOperations } from './contract/history.type.ts';
@@ -209,6 +210,7 @@ export type Waiter = {
 export type QueueBackendShape = CoreOperations &
   CancelOperations &
   ControlOperations &
+  CopyOperations &
   FlowOperations &
   HistoryOperations &
   CountOperations &

@@ -13,6 +13,7 @@ import { MINUTE_MS, NO_ENDED } from './counts.util.ts';
 import { packNote } from './history.util.ts';
 import { cancelOperations } from './postgres/cancel.postgres.ts';
 import { controlOperations } from './postgres/control.postgres.ts';
+import { copyOperations } from './postgres/copy.postgres.ts';
 import { countOperations } from './postgres/counts.postgres.ts';
 import { flowOperations } from './postgres/flow.postgres.ts';
 import { historyOperations } from './postgres/history.postgres.ts';
@@ -1328,6 +1329,7 @@ function makePostgresBackend(
     ...cancelOperations(internals),
     ...searchOperations(internals),
     ...limitOperations(internals),
+    ...copyOperations(internals, addJobs),
     ...countOperations(internals),
     ...workerOperations(internals),
     ...overviewOperations(internals),

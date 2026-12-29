@@ -6,6 +6,7 @@ import { flattenFlow, stalledReason } from './backend.util.ts';
 import { roomFor, rateLimitDelay, windowAt } from './limits.util.ts';
 import { cancelOperations } from './memory/cancel.memory.ts';
 import { controlOperations } from './memory/control.memory.ts';
+import { copyOperations } from './memory/copy.memory.ts';
 import { countOperations } from './memory/counts.memory.ts';
 import { flowOperations } from './memory/flow.memory.ts';
 import { historyOperations } from './memory/history.memory.ts';
@@ -384,6 +385,7 @@ function makeMemoryBackend(): QueueBackendShape {
     ...cancelOperations(internals),
     ...searchOperations(internals),
     ...limitOperations(internals),
+    ...copyOperations(internals),
     ...countOperations(internals),
     ...workerOperations(internals),
     ...overviewOperations(internals),

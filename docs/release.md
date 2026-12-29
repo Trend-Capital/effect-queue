@@ -9,7 +9,7 @@
 - **Stored data is part of the promise.** A version reads the jobs of every version before it since the last major one (before 1.0:
   of the last minor one), and upgrades a Postgres database itself. If it stores something that older workers cannot handle, the changelog
   says to upgrade all processes first, and it is only stored once the feature is used.
-- **Peer ranges are tested at both ends.** CI installs the packages with the lowest versions that they allow and with the newest.
+- **Peer ranges are tested at both ends.** `bun run check:package` installs the packages with the lowest versions that they allow and with the newest.
   Raising the lowest one is a minor version.
 
 ### Which Effect
@@ -52,11 +52,11 @@ git log --oneline "$(git log -1 --format=%h -- CHANGELOG.md)"..HEAD -- packages/
 
 ## Making a release
 
-A person does this; nothing in the repo or in CI publishes.
+A person does this; nothing in the repo publishes.
 
 1. Set the new version in every `packages/*/package.json` and in `packages/effect-queue/src/version.util.ts` (a test compares them), run `bun install`, and rename "Unreleased" in the changelog to the version and
    the date.
-2. Commit, and wait until CI is green on that commit. Tag it `v<version>` and push the tag: the READMEs on npm link to files at that tag.
+2. Commit, and run all checks of `CLAUDE.md` on that commit. Tag it `v<version>` and push the tag: the READMEs on npm link to files at that tag.
 3. `bun run check:package`. It leaves the tarballs that it checked in `out/`.
 4. `npm publish ./out/effect-queue-<version>.tgz`, then the same for `./out/effect-queue-nestjs-<version>.tgz` and
    `./out/effect-queue-dashboard-<version>.tgz`, which need the first. npm asks

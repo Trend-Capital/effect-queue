@@ -1409,14 +1409,13 @@ stored finish score, which keeps the order when the clock is set back.
   an error, the child fails with it. Any other error is tried again.
 - **The failover specs are in `test/redis-system`** and stop, freeze and swap servers under load. Which jobs a replica has is
   known from `WAIT` after a write: those must all survive. They run in containers, by `bun run test:redis-systems`, with the
-  rest of the Redis specs against the same system. `.github/workflows/redis-systems.yml` does that every week.
+  rest of the Redis specs against the same system.
 
 ## Next
 
 A first release. The packages are compiled and checked, and not published: [`release.md`](release.md). Before it:
 
-- Speed next to BullMQ and effect-mq, measured in one go on one machine, for the marked place in
-  [`comparison.md`](comparison.md).
+- Checks that run by themselves on GitHub. The branch `github-actions` has the workflows; none has run yet.
 
 Left for later, as each would be a feature and nothing depends on it:
 

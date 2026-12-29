@@ -46,11 +46,13 @@ import type {
 } from './postgres/internal.postgres.ts';
 import { limitOperations, makeAdmission } from './postgres/limits.postgres.ts';
 import type { Admission, LimitRow } from './postgres/limits.postgres.ts';
+import { overviewOperations } from './postgres/overview.postgres.ts';
 import { resultOperations } from './postgres/results.postgres.ts';
 import type { AddJobs, Listen } from './postgres/results.postgres.ts';
 import { scheduleOperations } from './postgres/schedule.postgres.ts';
 import { placeColumns, searchOperations } from './postgres/search.postgres.ts';
 import { wakeOperations } from './postgres/wake.postgres.ts';
+import { workerOperations } from './postgres/workers.postgres.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
 import type {
   AddResult,
@@ -105,6 +107,7 @@ const ADDED_QUEUE_COLUMNS = {
   counts_keep_ms: 'bigint',
   counts_since: 'bigint',
   counts_complete_from: 'bigint',
+  version: 'text',
 } as const;
 
 /** The same for the state table. Groups written before it was added are listed last. */
@@ -196,6 +199,7 @@ function makePostgresBackend(
     scheduleGroupTable,
     scheduleDue,
     countTable,
+    workerTable,
     counting,
     sequence,
     now,
@@ -1281,6 +1285,8 @@ function makePostgresBackend(
     ...searchOperations(internals),
     ...limitOperations(internals),
     ...countOperations(internals),
+    ...workerOperations(internals),
+    ...overviewOperations(internals),
     ...controlOperations(internals),
     ...flowOperations(internals),
     ...wakeOperations(),
@@ -1323,6 +1329,7 @@ function makePostgresBackend(
               yield* deleteLogs(logged);
               yield* sql`DELETE FROM ${indexTable} WHERE queue = ${queue}`;
               yield* sql`DELETE FROM ${countTable} WHERE queue = ${queue}`;
+              yield* sql`DELETE FROM ${workerTable} WHERE queue = ${queue}`;
               yield* sql`DELETE FROM ${childTable} WHERE parent_queue = ${queue}`;
               yield* sql`DELETE FROM ${keyTable} WHERE queue = ${queue}`;
               yield* sql`DELETE FROM ${stateTable} WHERE queue = ${queue}`;
@@ -1358,6 +1365,7 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
     names.wait,
     names.mailbox,
     names.count,
+    names.worker,
     ...Object.values(names.indexes),
   ];
   const job = sql(names.job);
@@ -1700,6 +1708,19 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
       CREATE INDEX IF NOT EXISTS ${sql(index.jobCancelRequested)} ON ${job} (queue) WHERE cancel_reason IS NOT NULL
     `.unprepared,
     );
+    yield* step(
+      sql`
+      CREATE TABLE IF NOT EXISTS ${sql(names.worker)} (
+        queue text NOT NULL,
+        id text NOT NULL,
+        report text NOT NULL,
+        started_at bigint NOT NULL,
+        seen_at bigint NOT NULL,
+        expires_at bigint NOT NULL,
+        PRIMARY KEY (queue, id)
+      )
+    `.unprepared,
+    );
     // Half of each page is left free, so that adding to a count seldom writes to the indexes.
     yield* step(
       sql`
@@ -1744,6 +1765,7 @@ function tableNames(prefix: string): Names {
     wait: `${prefix}wait`,
     mailbox: `${prefix}mailbox`,
     count: `${prefix}count`,
+    worker: `${prefix}worker`,
     indexes: {
       jobWaiting: `${prefix}job_waiting`,
       jobDelayed: `${prefix}job_delayed`,

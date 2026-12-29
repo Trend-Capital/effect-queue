@@ -54,7 +54,7 @@ git log --oneline "$(git log -1 --format=%h -- CHANGELOG.md)"..HEAD -- packages/
 
 A person does this; nothing in the repo or in CI publishes.
 
-1. Set the new version in every `packages/*/package.json`, run `bun install`, and rename "Unreleased" in the changelog to the version and
+1. Set the new version in every `packages/*/package.json` and in `packages/effect-queue/src/version.util.ts` (a test compares them), run `bun install`, and rename "Unreleased" in the changelog to the version and
    the date.
 2. Commit, and wait until CI is green on that commit. Tag it `v<version>` and push the tag: the READMEs on npm link to files at that tag.
 3. `bun run check:package`. It leaves the tarballs that it checked in `out/`.

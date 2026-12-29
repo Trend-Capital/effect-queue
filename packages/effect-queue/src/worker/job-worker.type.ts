@@ -59,6 +59,11 @@ export type JobWorkerOptions<Payload = unknown> = {
    * where it can be changed. Both hold.
    */
   readonly limiter?: { readonly max: number; readonly duration: Duration.Input } | undefined;
+  /**
+   * How often the worker tells the store that it is alive, for `getWorkers`. If it dies, it is listed for up to three times
+   * as long. Defaults to 10 seconds. `false` keeps it off the list.
+   */
+  readonly heartbeatInterval?: Duration.Input | false | undefined;
   /** Longest idle wait before polling again. Defaults to 5 seconds. */
   readonly blockTimeout?: Duration.Input | undefined;
   /** How long shutdown waits for in-flight jobs before interrupting them. Defaults to 30 seconds. */

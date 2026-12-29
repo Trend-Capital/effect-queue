@@ -86,6 +86,7 @@ describe('public API', () => {
       'QueueBackend',
       'QueueBackendError',
       'QueueEventType',
+      'QueueMonitor',
       'RateLimitedError',
       'RetryLaterError',
       'UnrecoverableError',
@@ -170,6 +171,10 @@ describe('public API', () => {
       'jobsDispatched',
       'jobsSettled',
       'jobsStalled',
+      'liveWorkers',
+      'oldestWaitingJobAge',
+      'queuePaused',
+      'storedJobs',
     ]);
   });
 
@@ -189,6 +194,7 @@ describe('public API', () => {
       'added',
       'cancelled',
       'completed',
+      'custom',
       'deduplicated',
       'delayed',
       'failed',

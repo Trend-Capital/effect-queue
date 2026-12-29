@@ -152,6 +152,7 @@ export type QueueWorkflowEngineOptions = {
         | 'lockDuration'
         | 'lockRenewInterval'
         | 'stalledInterval'
+        | 'heartbeatInterval'
         | 'maxStalledCount'
         | 'blockTimeout'
         | 'shutdownTimeout'

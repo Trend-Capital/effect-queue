@@ -381,6 +381,7 @@ function dropTablesAfterwards(sql: SqlClient.SqlClient, prefix: string) {
         'wait',
         'mailbox',
         'count',
+        'worker',
       ]) {
         yield* sql`DROP TABLE IF EXISTS ${sql(`${prefix}${table}`)}`.unprepared;
       }
@@ -1355,6 +1356,7 @@ describe('postgres backend schema', () => {
     'sequence',
     'state',
     'wait',
+    'worker',
   ];
 
   function test(title: string, body: Effect.Effect<void, unknown, SqlClient.SqlClient | Scope.Scope>) {

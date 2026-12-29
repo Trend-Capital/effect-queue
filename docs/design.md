@@ -98,7 +98,8 @@ example to copy:
 | `worker/cancel.worker.ts`             | what a worker does for it, if anything                   |
 | `test/backend/cancel.spec.ts`         | the behaviour of the operations, once for every backend  |
 
-`limits`, `flow` and `counts` are laid out in the same way. What the transitions of a backend share is in
+`limits`, `flow`, `counts`, `workers` and `overview` are laid out in the same way (`worker/registry.worker.ts` is the heartbeat).
+`monitor/` reads many queues at once and turns that into metrics. What the transitions of a backend share is in
 `backend/<store>/internal.<store>.ts`, and for Redis in the `PRELUDE` of `redis.lua.ts`. The
 `*.backend.ts` files have the core operations and spread the slices in.
 
@@ -606,6 +607,22 @@ do cannot wait for each other.
     the total (minute 0), and deletes what is too old. The parts of the statement that count are only sent for queues that
     this process has seen counting; as each settlement returns the setting, the one that finds out counts in a statement
     of its own, in the same transaction.
+- **Workers say that they are alive with a heartbeat of their own**, every 10 seconds, and are dead after three missed ones by
+  the store's clock. BullMQ names its Redis connections and reads `CLIENT LIST`, which shows the clients of a proxy instead
+  of the workers, is refused by some hosts, and has no equal on Postgres. The renewal of locks could carry it, but an idle
+  worker holds none. The heartbeat is not part of the claims, so it costs the same however many jobs there are. A failure to
+  report is logged once per outage and stops nothing. What is left of dead workers goes with the next report on the queue, or
+  expires (Redis).
+- **A store keeps a list of its queues.** On Redis a queue is added in the step that gives out its first sequence number, or
+  first sets something, so an `add` later on pays only a comparison. Queues from before the list are found with one scan per
+  store. On Postgres the list is the table of queues.
+- **The oldest waiting job is searched for, not stored.** The line is sorted by priority and sequence, and a job that was put back
+  keeps its place, so the first one has not always waited the longest. An overview looks at jobs from the front of each
+  priority until one was created after the best so far began to wait, which is the second one unless jobs were retried or delayed.
+  Redis stops after 1,000 jobs, because a script blocks it, and Postgres after 1,000 for each of 20 priorities.
+- **Metrics about the store have other names than those about a process.** `effect_queue_finished_jobs_total` is what the store
+  counted over all workers, and `effect_queue_jobs_settled_total` what one process did, so that adding up either is right on its own and
+  nobody adds the two.
 - **Postgres `add` joins the caller's transaction.** It is one statement on the `SqlClient` in context, with
   `pg_notify` for the wake-up, so a dispatch inside `sql.withTransaction` is committed or rolled back with the
   caller's writes, and workers are only woken on commit. It never locks the queue row, so a long caller transaction

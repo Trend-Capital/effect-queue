@@ -25,6 +25,7 @@ import type {
 } from '../queue-backend.service.ts';
 import { countEnded } from './counts.memory.ts';
 import type { MemoryCounts } from './counts.memory.ts';
+import type { StoredWorker } from './workers.memory.ts';
 
 const PRIORITY_SHIFT = 2 ** 32;
 const MAX_EVENTS = 10_000;
@@ -135,6 +136,9 @@ export type MemoryQueue = {
   scheduleDue: number | undefined;
   /** The jobs that ended, by the minute, if the queue counts them. */
   counts: MemoryCounts | undefined;
+  readonly workers: Map<string, StoredWorker>;
+  /** Of the worker that started last. */
+  version: string | undefined;
 };
 
 export type MemoryInternals = ReturnType<typeof makeMemoryInternals>;
@@ -183,6 +187,8 @@ export function makeMemoryInternals() {
         scheduleRevision: 0,
         scheduleDue: undefined,
         counts: undefined,
+        workers: new Map(),
+        version: undefined,
       };
       queues.set(name, state);
       return state;

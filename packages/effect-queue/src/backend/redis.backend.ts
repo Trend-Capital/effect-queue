@@ -19,10 +19,12 @@ import { historyOperations } from './redis/history.redis.ts';
 import { jobArgs, makeRedisInternals, parseJob, retentionArgs, toFieldMap, whole } from './redis/internal.redis.ts';
 import type { RedisInternals } from './redis/internal.redis.ts';
 import { limitOperations } from './redis/limits.redis.ts';
+import { overviewOperations } from './redis/overview.redis.ts';
 import { resultOperations } from './redis/results.redis.ts';
 import { scheduleOperations } from './redis/schedule.redis.ts';
 import { searchOperations } from './redis/search.redis.ts';
 import { wakeOperations } from './redis/wake.redis.ts';
+import { workerOperations } from './redis/workers.redis.ts';
 import { defaultOrder } from './search.util.ts';
 
 const EVENT_BLOCK_MS = 5_000;
@@ -483,6 +485,8 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
     ...cancelOperations(internals),
     ...limitOperations(internals),
     ...countOperations(internals),
+    ...workerOperations(internals),
+    ...overviewOperations(internals),
     ...searchOperations(internals),
     ...controlOperations(internals),
     ...flows.operations,

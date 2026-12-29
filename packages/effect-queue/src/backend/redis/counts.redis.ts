@@ -26,6 +26,7 @@ if not ARGV[2] then
 elseif not old then
   redis.call('HSET', key('counts'), 'since', int(now), 'completeFrom', int(now))
   redis.call('HSET', key('meta'), 'keepCounts', ARGV[2])
+  register()
 else
   eachCounted(function(startsAt, hour)
     redis.call('PEXPIREAT', hour, int(startsAt + 3600000 + tonumber(ARGV[2])))
@@ -119,7 +120,7 @@ export function countOperations({ prefixOf, redis, run }: RedisInternals): Count
   };
 }
 
-function endedIn(fields: ReadonlyMap<string, string>, place: string): EndedCounts {
+export function endedIn(fields: ReadonlyMap<string, string>, place: string): EndedCounts {
   const amount = (outcome: string) => Number(fields.get(place + outcome) ?? 0);
   return {
     completed: amount(OUTCOMES.completed),

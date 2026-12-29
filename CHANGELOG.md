@@ -48,6 +48,10 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - **Search** jobs by state, name, creation time and indexed metadata, with stable pages. `getCountsByPriority`, and `order` for
   `getJobs`.
 - **Counts per minute** of the jobs that end, kept by the store for as long as you say: `keepMinuteCounts`, `getMinuteCounts`.
+- **See every queue**: `QueueMonitor` lists the queues of a store and reads their counts, settings, longest wait and workers, also
+  as text for Prometheus. `getOverview` and `getWorkers` do so for one queue, and `MonitorService` from NestJS.
+- **Live workers**: each worker tells the store every 10 seconds that it is alive. `heartbeatInterval` changes that or stops it.
+- **Events of your own** among those of a queue: `publishEvent`.
 - **Typed errors**: an `error` schema on a queue or a job type stores what a handler failed with and gives it back decoded.
   `retryable` decides which of them are worth another attempt.
 - **Wait for a result**: `execute` dispatches and waits, `awaitResult` waits for a job by its id, from any process and also from

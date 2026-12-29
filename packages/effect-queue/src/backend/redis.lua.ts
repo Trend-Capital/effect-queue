@@ -47,10 +47,12 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *                      last job to finish, the due time that the last worker with nothing to claim was told to wait for,
  *                      `hasCancels` while `cancels` has any, `hasIndex` once a job was indexed, `hasHistory` once one had
  *                      an `attempts` or `logs` key, the queue's own limits as in `LIMITS`, `scheduleDue`, when the first
- *                      schedule is due, and the last revision of a schedule
+ *                      schedule is due, `version` of the worker that started last, and the last revision of a schedule
  *   counts     hash    if jobs that end are counted, by `keepCounts` in meta (ms): `since` when, `completeFrom`, and the
  *                      totals `c` (completed), `f` (failed) and `x` (cancelled)
  *   counts:<hour> hash the counts of an hour since the epoch: `<minute><c, f or x>`. It expires
+ *   workers    hash    the workers that are alive: `<started>;<last seen>;<report as JSON>` (ms) by id
+ *   worker-expiry zset their ids, scored by when they count as dead (ms)
  *   marker     list    at most one wake-up token for idle workers
  *   limiter    string  claims in the current window of the workers' `limiter`
  *   stalled-check string  throttles the stalled sweep across workers
@@ -76,6 +78,10 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *   schedule-groups hash the declared groups of schedules, with the version that wrote them last, or nothing
  *   schedule-group:<name> zset the ids of a group's schedules, like schedules
  *   groups     zset    the state groups, scored by when they were first written (microseconds, each unique)
+ *
+ * Keys of the store, with the root of the prefix only:
+ *   queues     set     the names of the queues that have had anything stored
+ *   queues-complete string  there once the queues from before that set are in it
  */
 export const PRELUDE = `
 local prefix = ARGV[1]
@@ -393,6 +399,17 @@ local function enqueue(id, due)
   end
 end
 
+-- The root of every queue's keys, and this queue's name. Neither a queue name nor what follows it has a brace.
+local function splitPrefix()
+  return string.match(prefix, '^(.*){([^{}]*)}:$')
+end
+
+-- Adds the queue to the list of those in the store. Whatever can be the first thing to be stored of a queue calls this.
+local function register()
+  local root, name = splitPrefix()
+  redis.call('SADD', root .. 'queues', name)
+end
+
 -- Stores a new job in no list yet, and returns its place in line. The caller has checked that the id is free. A
 -- priority below zero is that of a last-in, first-out job, as priorityCode writes it.
 local function createJob(id, data, options, priority, trace, dedup)
@@ -402,6 +419,9 @@ local function createJob(id, data, options, priority, trace, dedup)
     sequence = redis.call('HINCRBY', key('meta'), 'lifo', -1)
   else
     sequence = redis.call('HINCRBY', key('meta'), 'sequence', 1)
+  end
+  if sequence == 1 or sequence == -1 then
+    register()
   end
   local meta = int(priority) .. ';' .. int(sequence) .. ';' .. int(now) .. ';' .. options
   local fields = { 'data', data, 'meta', meta }
@@ -503,11 +523,6 @@ local function settleKey(id, dedup, isRemoved)
   if entry[1] == id and (isRemoved or entry[2] ~= 'throttle') then
     addNext(dedup, false)
   end
-end
-
--- The root of every queue's keys, and this queue's name. Neither a queue name nor what follows it has a brace.
-local function splitPrefix()
-  return string.match(prefix, '^(.*){([^{}]*)}:$')
 end
 
 -- Runs f with the keys of another queue.
@@ -1466,6 +1481,7 @@ export const setPaused = Redis.script((prefix: string, isPaused: boolean) => [pr
   numberOfKeys: 0,
   lua: `${PRELUDE}
 redis.call('HSET', key('meta'), 'paused', ARGV[2])
+register()
 if ARGV[2] == '1' then
   emit('paused', nil, nil)
 else
@@ -1626,7 +1642,8 @@ for _, group in ipairs(redis.call('HKEYS', key('schedule-groups'))) do
   redis.call('UNLINK', key('schedule-group:' .. group))
 end
 dropCounts()
-redis.call('UNLINK', key('cancels'), key('kept'), key('spawns'), key('meta'), key('marker'), key('limiter'), key('stalled-check'), key('events'),
+redis.call('SREM', splitPrefix() .. 'queues', own)
+redis.call('UNLINK', key('workers'), key('worker-expiry'), key('cancels'), key('kept'), key('spawns'), key('meta'), key('marker'), key('limiter'), key('stalled-check'), key('events'),
   key('due-schedules'), key('schedule-groups'))
 return 1
 `,

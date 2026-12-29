@@ -34,6 +34,7 @@ if limits == ';;' and tonumber(redis.call('HGET', key('meta'), 'stoppedUntil') o
   redis.call('HDEL', key('meta'), 'limits', 'stoppedUntil')
 else
   redis.call('HSET', key('meta'), 'limits', limits)
+  register()
 end
 wakeAny()
 `,
@@ -86,7 +87,7 @@ export function limitOperations({ prefixOf, redis, run }: RedisInternals): Limit
   };
 }
 
-function parseLimits(limits: string): StoredLimits {
+export function parseLimits(limits: string): StoredLimits {
   const [concurrency = '', max = '', durationMs = ''] = limits.split(';');
   return {
     ...(concurrency === '' ? {} : { concurrency: Number(concurrency) }),

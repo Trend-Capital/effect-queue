@@ -18,10 +18,12 @@ import type { CountOperations } from './contract/counts.type.ts';
 import type { FlowOperations } from './contract/flow.type.ts';
 import type { AttemptNote, HistoryOperations } from './contract/history.type.ts';
 import type { LimitOperations } from './contract/limits.type.ts';
+import type { OverviewOperations } from './contract/overview.type.ts';
 import type { ResultOperations } from './contract/results.type.ts';
 import type { ScheduleOperations } from './contract/schedule.type.ts';
 import type { SearchOperations } from './contract/search.type.ts';
 import type { WakeOperations } from './contract/wake.type.ts';
+import type { WorkerOperations } from './contract/workers.type.ts';
 
 export class QueueBackendError extends Schema.TaggedError<QueueBackendError, { readonly brand: unique symbol }>()(
   'QueueBackendError',
@@ -204,6 +206,8 @@ export type QueueBackendShape = CoreOperations &
   FlowOperations &
   HistoryOperations &
   CountOperations &
+  OverviewOperations &
+  WorkerOperations &
   LimitOperations &
   SearchOperations &
   WakeOperations &

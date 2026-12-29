@@ -11,6 +11,8 @@ export type ResolvedOptions = {
   readonly lockMs: number;
   readonly renewInterval: Duration.Duration;
   readonly stalledInterval: Duration.Duration;
+  /** Undefined: the worker is not listed. */
+  readonly heartbeatInterval: Duration.Duration | undefined;
   readonly maxStalledCount: number;
   readonly maxAttemptsStarted: number;
   readonly limiter: Limiter | undefined;
@@ -35,6 +37,10 @@ export function resolveOptions<Payload>(options: JobWorkerOptions<Payload>): Res
     lockMs,
     renewInterval: Duration.millis(millisOption('lockRenewInterval', options.lockRenewInterval, Math.ceil(lockMs / 3))),
     stalledInterval: Duration.millis(millisOption('stalledInterval', options.stalledInterval, 30_000)),
+    heartbeatInterval:
+      options.heartbeatInterval === false
+        ? undefined
+        : Duration.millis(millisOption('heartbeatInterval', options.heartbeatInterval, 10_000)),
     maxStalledCount: integerOption('maxStalledCount', options.maxStalledCount ?? 1, 0),
     maxAttemptsStarted:
       options.maxAttemptsStarted === undefined

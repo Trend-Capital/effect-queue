@@ -8,10 +8,10 @@ import type { Int, NewEvent, PostgresInternals } from './internal.postgres.ts';
 /** Minutes folded or deleted at once. */
 const TIDY_BATCH = 1_000;
 
-type CountRow = { readonly completed: Int; readonly failed: Int; readonly cancelled: Int };
+export type CountRow = { readonly completed: Int; readonly failed: Int; readonly cancelled: Int };
 
 /** A count is wanted when the queue's row has `counts_keep_ms`. What a statement reads to know: null if it has none. */
-type Counting = { readonly counts_keep_ms: Int | null };
+type Counting = { readonly counts_keep_ms?: Int | null };
 
 export type CountTables = { readonly countTable: Statement.Identifier; readonly queueTable: Statement.Identifier };
 
@@ -205,9 +205,9 @@ export function countOperations({ begin, countTable, now, queueTable, sql }: Pos
   };
 }
 
-const SUMS = `COALESCE(sum(completed), 0) AS completed, COALESCE(sum(failed), 0) AS failed,
+export const SUMS = `COALESCE(sum(completed), 0) AS completed, COALESCE(sum(failed), 0) AS failed,
   COALESCE(sum(cancelled), 0) AS cancelled`;
 
-function endedIn({ cancelled, completed, failed }: CountRow): EndedCounts {
+export function endedIn({ cancelled, completed, failed }: CountRow): EndedCounts {
   return { completed: Number(completed), failed: Number(failed), cancelled: Number(cancelled) };
 }

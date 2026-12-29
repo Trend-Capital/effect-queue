@@ -5,6 +5,7 @@ import type { Layer } from 'effect';
 import type { JobQueueGroup, QueueBackend } from 'effect-queue';
 import { FlowService } from './flow.service.ts';
 import type { AnyJobType } from './job-processor.type.ts';
+import { MonitorService } from './monitor.service.ts';
 import { getQueueToken, makePromiseQueue } from './promise-queue.service.ts';
 import { getWorkerToken } from './promise-worker.service.ts';
 import { QueueRuntime } from './queue-runtime.service.ts';
@@ -46,12 +47,17 @@ export class EffectQueueModule {
       inject: [QueueRuntime],
       useFactory: (queueRuntime: QueueRuntime) => new FlowService(queueRuntime),
     };
+    const monitor: Provider = {
+      provide: MonitorService,
+      inject: [QueueRuntime],
+      useFactory: (queueRuntime: QueueRuntime) => new MonitorService(queueRuntime),
+    };
     return {
       module: EffectQueueModule,
       global: true,
       imports,
-      providers: [runtime, flows],
-      exports: [QueueRuntime, FlowService],
+      providers: [runtime, flows, monitor],
+      exports: [QueueRuntime, FlowService, MonitorService],
     };
   }
 

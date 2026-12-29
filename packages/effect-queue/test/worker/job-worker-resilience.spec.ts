@@ -342,6 +342,7 @@ describe('JobWorker options', () => {
     ['a negative maxStalledCount', { maxStalledCount: -1 }],
     ['a fractional maxStalledCount', { maxStalledCount: 0.5 }],
     ['a NaN maxStalledCount', { maxStalledCount: Number.NaN }],
+    ['a zero heartbeatInterval', { heartbeatInterval: 0 }],
     ['a zero stalledInterval', { stalledInterval: 0 }],
     ['a negative stalledInterval', { stalledInterval: -100 }],
     ['an unparseable stalledInterval', { stalledInterval: 'often' as never }],

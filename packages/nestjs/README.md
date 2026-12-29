@@ -232,6 +232,31 @@ export class Schedules implements OnApplicationBootstrap {
 `removeSchedule` are for schedules that come from users or an admin page. A processor finds the time that its run was
 due in `job.schedule`. The library's README has the options and what happens to missed runs.
 
+## Observe
+
+`queue.getOverview()`, `getWorkers()`, `keepMinuteCounts()` and `getMinuteCounts()` are about one queue. `MonitorService` is
+injectable everywhere and reads all queues in the store, or those you name:
+
+```ts
+@Controller()
+export class MetricsController {
+  constructor(private readonly monitor: MonitorService) {}
+
+  @Get('metrics')
+  @Header('content-type', QueueMonitor.PROMETHEUS_CONTENT_TYPE) // from 'effect-queue'
+  public async metrics(): Promise<string> {
+    return await this.monitor.prometheus();
+  }
+
+  @Get('queues')
+  public async queues(): Promise<ReadonlyArray<QueueOverview>> {
+    return await this.monitor.getOverviews(); // also getQueues, getWorkers and getMinuteCounts(name)
+  }
+}
+```
+
+The library's README lists the metrics and says what each number means.
+
 ## Shutdown
 
 Call `app.enableShutdownHooks()` for this to happen on a signal. The app's workers are the first thing to stop, all at

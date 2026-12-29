@@ -19,7 +19,15 @@ import {
 } from 'effect-queue';
 import type { JobQueueGroup } from 'effect-queue';
 import { RedisBackend } from 'effect-queue/redis';
-import { EffectQueueModule, FlowService, getQueueToken, InjectQueue, InjectWorker, Processor } from '../src/index.ts';
+import {
+  EffectQueueModule,
+  FlowService,
+  getQueueToken,
+  InjectQueue,
+  InjectWorker,
+  MonitorService,
+  Processor,
+} from '../src/index.ts';
 import type { AnyJobType, JobProcessor, JobWrapper, ProcessorJob, PromiseQueue, PromiseWorker } from '../src/index.ts';
 
 class LeadRejectedError extends Schema.TaggedError<LeadRejectedError>()('LeadRejectedError', {
@@ -319,6 +327,44 @@ for (const [backendName, backend] of Object.entries(BACKENDS)) {
       expect((await queue.getJob(id))?.state).toBe(JobState.WAITING);
       await queue.clearRateLimit();
       expect((await settled(queue, id))?.state).toBe(JobState.COMPLETED);
+    });
+
+    it('tells what a queue has and did, and who works on it', async () => {
+      const { app, queue, work } = await start({ name: 'leads', concurrency: 2 });
+      const monitor = app.get(MonitorService, { strict: false });
+      await queue.keepMinuteCounts('1 hour');
+      await expect(queue.getMinuteCounts({ last: '9999 days' })).rejects.toBeInstanceOf(
+        JobQueue.InvalidMinuteCountsError,
+      );
+      const { id } = await queue.dispatch(ClickCheck, { clickId: 'c' });
+      await settled(queue, id);
+
+      expect((await queue.getMinuteCounts())?.total).toEqual({ completed: 1, failed: 0, cancelled: 0 });
+      const [worker] = await vi.waitFor(async () => {
+        const workers = await queue.getWorkers();
+        expect(workers).toHaveLength(1);
+        return workers;
+      });
+      expect(worker).toMatchObject({ queue: work.name, name: 'leads', concurrency: 2, status: 'running' });
+      const overview = await queue.getOverview();
+      expect(overview).toMatchObject({ queue: work.name, counts: { completed: 1 }, isPaused: false });
+
+      const queues = [work.name];
+      expect(await monitor.getQueues()).toContain(work.name);
+      expect(await monitor.getOverviews({ queues })).toEqual([overview]);
+      expect((await monitor.getWorkers({ queues })).map((found) => found.id)).toEqual([worker?.id]);
+      expect((await monitor.getMinuteCounts(work.name))?.total.completed).toBe(1);
+      expect(await monitor.prometheus({ queues })).toContain(`effect_queue_workers{queue="${work.name}"} 1\n`);
+    });
+
+    it('publishes events of its own', async () => {
+      const { queue } = await start();
+      const events = queue.events()[Symbol.asyncIterator]();
+      const next = events.next();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      await queue.publishEvent('imported', { jobId: 'a' });
+      expect((await next).value).toMatchObject({ type: 'custom', detail: 'imported', jobId: 'a' });
+      await events.return?.();
     });
 
     it('waits for the job in progress when the app closes, before anything it uses is destroyed', async () => {

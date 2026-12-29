@@ -70,3 +70,26 @@ export const jobWait = Metric.histogram('effect_queue_job_wait_seconds', {
   boundaries: SECONDS_BOUNDARIES,
   attributes: SECONDS,
 });
+
+// What `QueueMonitor.record` and `QueueMonitor.prometheus` say of a queue in the store, whichever process looks.
+
+/** Jobs in the store, by `queue` and `state`. */
+export const storedJobs = Metric.gauge('effect_queue_stored_jobs', {
+  description: 'Jobs in the store, by state',
+});
+
+/** How long the job has waited that has done so the longest, in seconds, by `queue`. */
+export const oldestWaitingJobAge = Metric.gauge('effect_queue_oldest_waiting_job_age_seconds', {
+  description: 'How long the job has waited that has done so the longest, 0 if none waits',
+  attributes: SECONDS,
+});
+
+/** Whether a queue is paused, 1 or 0, by `queue`. */
+export const queuePaused = Metric.gauge('effect_queue_paused', {
+  description: 'Whether the queue is paused, 1 or 0',
+});
+
+/** Workers that are alive, in every process, by `queue`. */
+export const liveWorkers = Metric.gauge('effect_queue_workers', {
+  description: 'Workers that are alive, in every process',
+});

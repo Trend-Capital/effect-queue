@@ -13,6 +13,7 @@ export type {
   PreparedJob,
 } from './queue/job-queue.definition.ts';
 export type { MinuteCount, MinuteCounts } from './queue/counts.queue.ts';
+export type { QueueOverview } from './queue/overview.queue.ts';
 export type { QueueLimits, StoredQueueLimits } from './queue/limits.queue.ts';
 export type { JobSearch, JobSearchPage } from './queue/search.queue.ts';
 export type { AwaitResultError, AwaitResultOptions, ExecuteOptions } from './queue/results.queue.ts';
@@ -58,6 +59,8 @@ export type {
   UpsertResult,
 } from './scheduler/stored-schedule.scheduler.ts';
 export type { ScheduleTimes } from './scheduler/schedule-timing.util.ts';
+export * as QueueMonitor from './monitor/queue-monitor.definition.ts';
+export type { QueueSelection } from './monitor/queue-monitor.definition.ts';
 export * as JobMetric from './job/job.metric.ts';
 export * as MemoryBackend from './backend/memory.backend.ts';
 export type { CancelOptions, CancelResult } from './backend/contract/cancel.type.ts';
@@ -71,6 +74,8 @@ export type {
 } from './backend/contract/flow.type.ts';
 export type { AttemptNote, LogPageOptions } from './backend/contract/history.type.ts';
 export type { EndedCounts, StoredCounts } from './backend/contract/counts.type.ts';
+export type { StoredOverview } from './backend/contract/overview.type.ts';
+export type { LiveWorker, WorkerReport } from './backend/contract/workers.type.ts';
 export type { StoredLimits } from './backend/contract/limits.type.ts';
 export type {
   CleanableState,

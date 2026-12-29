@@ -62,10 +62,7 @@ export function limitMethods(queue: string): LimitMethods {
     getLimits: () =>
       Effect.map(
         withBackend((backend) => backend.getLimits(queue)),
-        ({ concurrency, rate }) => ({
-          ...(concurrency === undefined ? {} : { concurrency }),
-          ...(rate === undefined ? {} : { rate: { max: rate.max, duration: rate.durationMs } }),
-        }),
+        toQueueLimits,
       ),
     rateLimit: (duration) =>
       Effect.flatMap(resolveDuration('duration', duration), (durationMs) =>
@@ -73,6 +70,13 @@ export function limitMethods(queue: string): LimitMethods {
       ),
     getRateLimitDelay: () => withBackend((backend) => backend.getRateLimitDelay(queue)),
     clearRateLimit: () => withBackend((backend) => backend.clearRateLimit(queue)),
+  };
+}
+
+export function toQueueLimits({ concurrency, rate }: StoredLimits): StoredQueueLimits {
+  return {
+    ...(concurrency === undefined ? {} : { concurrency }),
+    ...(rate === undefined ? {} : { rate: { max: rate.max, duration: rate.durationMs } }),
   };
 }
 

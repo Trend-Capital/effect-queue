@@ -224,7 +224,7 @@ export function limitOperations(internals: PostgresInternals): LimitOperations {
   };
 }
 
-function limitsOf(row: Partial<LimitRow>): StoredLimits {
+export function limitsOf(row: Partial<LimitRow>): StoredLimits {
   const { concurrency = null, rate_duration: duration = null, rate_max: max = null } = row;
   return {
     ...(concurrency === null ? {} : { concurrency: Number(concurrency) }),

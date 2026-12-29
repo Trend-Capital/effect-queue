@@ -173,6 +173,7 @@ export type Names = {
   readonly wait: string;
   readonly mailbox: string;
   readonly count: string;
+  readonly worker: string;
   readonly indexes: {
     readonly jobWaiting: string;
     readonly jobDelayed: string;
@@ -225,6 +226,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
   const scheduleGroupTable = sql(names.scheduleGroup);
   const waitTable = sql(names.wait);
   const countTable = sql(names.count);
+  const workerTable = sql(names.worker);
   const counting = makeCounting(sql, { countTable, queueTable });
   const sequence = quoteIdentifier(names.sequence);
   const now = sql.literal(NOW_MS);
@@ -259,12 +261,12 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
       })),
     );
     const isCounted = events.some(({ type }) => isEnd(type));
-    return sql<{ readonly id: Int; readonly counts_keep_ms: Int | null }>`
+    return sql<{ readonly id: Int; readonly counts_keep_ms?: Int | null }>`
       INSERT INTO ${eventTable} (queue, type, job_id, detail, at)
       SELECT ${queue}, e.type, e.job_id, e.detail, ${at}
       FROM json_to_recordset(${input}::json) AS e(ord integer, type text, job_id text, detail text)
       ORDER BY e.ord
-      RETURNING id, ${isCounted ? counting.keepMs(queue) : sql`NULL::bigint`} AS counts_keep_ms
+      RETURNING id${isCounted ? sql`, ${counting.keepMs(queue)} AS counts_keep_ms` : sql``}
     `.pipe(
       Effect.flatMap((rows) =>
         Effect.andThen(counting.countEvents(queue, at, events, rows[0]), trimEventsAfter(queue, rows)),
@@ -1150,6 +1152,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     scheduleGroupTable,
     waitTable,
     countTable,
+    workerTable,
     counting,
     sequence,
     now,

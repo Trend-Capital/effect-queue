@@ -24,11 +24,14 @@ import type {
   JobQueueGroup,
   JobSearchPage,
   JobState,
+  LiveWorker,
+  MinuteCounts,
   PriorityCount,
   PromoteResult,
   QueueBackend,
   QueueEvent,
   QueueLimits,
+  QueueOverview,
   RemoveResult,
   RetryResult,
   StoredQueueLimits,
@@ -167,6 +170,21 @@ export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>,
   /** Ends what `rateLimit` or a `RateLimitedError` began, and starts the window of the queue's `rate` afresh. */
   readonly clearRateLimit: () => Promise<void>;
   /**
+   * Has the store count the jobs that end from now on, by the minute, and keep each minute for `keepFor`, up to 366 days.
+   * `false` stops it and deletes the counts.
+   */
+  readonly keepMinuteCounts: (keepFor: Duration.Input | false) => Promise<void>;
+  /** The counts of the `last` hour, or as long as you say. Undefined if the queue keeps none. */
+  readonly getMinuteCounts: (options?: {
+    readonly last?: Duration.Input | undefined;
+  }) => Promise<MinuteCounts | undefined>;
+  /** The queue's counts and settings, and how long its jobs wait. `MonitorService` reads many queues at once. */
+  readonly getOverview: () => Promise<QueueOverview>;
+  /** The workers of the queue that are alive, in every process. One that died is listed for up to 30 seconds. */
+  readonly getWorkers: () => Promise<ReadonlyArray<LiveWorker>>;
+  /** Sends an event of your own, of the type `custom`, to everyone who reads the queue's `events`. */
+  readonly publishEvent: (detail: string, options?: { readonly jobId?: string | undefined }) => Promise<void>;
+  /**
    * The queue's events from now on, or from after an event id. Leaving the `for await` loop ends the stream,
    * and closing the app ends the loop.
    */
@@ -253,6 +271,11 @@ export function makePromiseQueue<T extends AnyJobType, Field extends string, Nam
     triggerSchedule: async (id) => await run(Effect.map(JobScheduler.trigger(group, id), Option.getOrUndefined)),
     pauseSchedule: async (id) => await run(JobScheduler.pause(group, id)),
     resumeSchedule: async (id) => await run(JobScheduler.resume(group, id)),
+    keepMinuteCounts: async (keepFor) => await run(group.keepMinuteCounts(keepFor)),
+    getMinuteCounts: async (options) => await run(group.getMinuteCounts(options)),
+    getOverview: async () => await run(group.getOverview()),
+    getWorkers: async () => await run(group.getWorkers()),
+    publishEvent: async (detail, options) => await run(group.publishEvent(detail, options)),
     events: (options) => runtime.iterate(group.events(options)),
     obliterate: async () => await run(group.obliterate()),
   };

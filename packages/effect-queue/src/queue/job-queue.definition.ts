@@ -53,6 +53,8 @@ import type { HistoryMethods } from './history.queue.ts';
 import { InvalidJobOptionsError } from './invalid-job-options.error.ts';
 import { limitMethods } from './limits.queue.ts';
 import type { LimitMethods } from './limits.queue.ts';
+import { overviewMethods } from './overview.queue.ts';
+import type { OverviewMethods } from './overview.queue.ts';
 import { invalidQueueName } from './queue-name.util.ts';
 import { resultMethods } from './results.queue.ts';
 import type { AwaitResultError, AwaitResultOptions, ExecuteOptions, ResultMethods } from './results.queue.ts';
@@ -86,7 +88,13 @@ export type JobPageOptions = {
 };
 
 /** What a queue and a group both get from the slices of the store. */
-type SharedMethods = CancelMethods & ControlMethods & CountMethods & HistoryMethods & LimitMethods & SearchMethods;
+type SharedMethods = CancelMethods &
+  ControlMethods &
+  CountMethods &
+  HistoryMethods &
+  LimitMethods &
+  OverviewMethods &
+  SearchMethods;
 
 /** What a queue gets from them. */
 type QueueMethods<
@@ -531,6 +539,7 @@ function make<
     ...historyMethods(name),
     ...limitMethods(name),
     ...countMethods(name),
+    ...overviewMethods(name),
     ...searchMethods(name),
     ...controlMethods(name),
     ...resultMethods<P, R, E>({ name, decodeResult, decodeError, dispatchAwaited }),
@@ -851,6 +860,7 @@ export function group<
     ...historyMethods(name),
     ...limitMethods(name),
     ...countMethods(name),
+    ...overviewMethods(name),
     ...searchMethods(name),
     ...controlMethods(name),
     jobs: config.jobs,

@@ -40,10 +40,12 @@ import {
 } from './memory/internal.memory.ts';
 import type { EventListener } from './memory/internal.memory.ts';
 import { limitOperations } from './memory/limits.memory.ts';
+import { overviewOperations } from './memory/overview.memory.ts';
 import { resultOperations } from './memory/results.memory.ts';
 import { nextScheduleInMs, scheduleOperations } from './memory/schedule.memory.ts';
 import { searchOperations } from './memory/search.memory.ts';
 import { wakeOperations } from './memory/wake.memory.ts';
+import { workerOperations } from './memory/workers.memory.ts';
 import { QueueBackend, QueueBackendError } from './queue-backend.service.ts';
 import type { ClaimResult, QueueBackendShape, StalledResult, StateEntry } from './queue-backend.service.ts';
 import { defaultOrder } from './search.util.ts';
@@ -379,6 +381,8 @@ function makeMemoryBackend(): QueueBackendShape {
     ...searchOperations(internals),
     ...limitOperations(internals),
     ...countOperations(internals),
+    ...workerOperations(internals),
+    ...overviewOperations(internals),
     ...controlOperations(internals),
     ...flowOperations(internals),
     ...wakeOperations(internals),
@@ -413,6 +417,8 @@ function makeMemoryBackend(): QueueBackendShape {
         state.limiterWindowEndsAt = 0;
         state.limits = {};
         state.counts = undefined;
+        state.workers.clear();
+        state.version = undefined;
         state.rate = NO_RATE_STATE;
         state.nextStalledSweepAt = 0;
         state.events.length = 0;

@@ -23,6 +23,7 @@ import type {
 } from './job-worker.type.ts';
 import { holdLocks } from './lock.worker.ts';
 import { makeProcessJob } from './process.worker.ts';
+import { stayListed } from './registry.worker.ts';
 import { makeScheduleRunner } from './schedule.worker.ts';
 import { makeSettlement } from './settle.worker.ts';
 import { makeSlotPool } from './slot.worker.ts';
@@ -256,7 +257,9 @@ function start<P extends Schema.Constraint, Res extends Schema.Constraint, Err e
         };
       };
 
-      // Finalizers run in reverse order, so this runs before the lock renewal, stalled sweep and cancel checks stop:
+      yield* stayListed(internals, state);
+
+      // Finalizers run in reverse order, so this runs before the lock renewal, stalled sweep, cancel checks and heartbeat stop:
       // in-flight jobs get `shutdownTimeout` to finish, and to end once they are interrupted, with their locks still
       // renewed. Added to the scope as it is, for `shutDown` to see the context of whoever closes it.
       yield* Scope.addFinalizer(

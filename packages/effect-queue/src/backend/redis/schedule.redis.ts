@@ -138,6 +138,7 @@ for i = 5, #ARGV, ${PUT_ARGS} do
   end
 end
 
+register()
 local removed = {}
 if isGroup then
   local isNamed = {}

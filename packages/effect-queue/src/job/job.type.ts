@@ -231,6 +231,8 @@ export enum QueueEventType {
   /** A job waits for its children: it was dispatched in a flow, or a child that had failed is retried. */
   WAITING_CHILDREN = 'waiting-children',
   CANCELLED = 'cancelled',
+  /** One of the application's own, from `publishEvent`. `detail` is what it was published with. */
+  CUSTOM = 'custom',
 }
 
 export type QueueEvent = {

@@ -319,6 +319,7 @@ yield* step.pipe(Effect.tapError(Effect.logError), Effect.retry(Schedule.spaced(
 | `lockDuration`                     | 30 s     | how long a job stays locked if its worker is gone                                                           |
 | `lockRenewInterval`                | a third  | how often the locks are renewed                                                                             |
 | `stalledInterval`                  | 30 s     | how often the queue's workers look for jobs whose lock has lapsed                                           |
+| `heartbeatInterval`                | 10 s     | how often it tells the store that it is alive, for `getWorkers`; `false` keeps it off that list             |
 | `maxStalledCount`                  | 1        | how often a job may stall before it fails                                                                   |
 | `shutdownTimeout`                  | 30 s     | how long a shutdown waits for jobs before it interrupts them                                                |
 | `blockTimeout`                     | 5 s      | longest wait before an idle worker asks again                                                               |
@@ -580,6 +581,8 @@ yield* EmailQueue.getJob(id); // Option<Job>: decoded payload and result, state,
 yield* EmailQueue.getJobs(JobState.FAILED, { offset: 0, limit: 50, order: 'asc' }); // { jobs, unreadable }
 yield* EmailQueue.search({ state: JobState.FAILED, createdAfter: yesterday }); // see "Metadata and search"
 yield* EmailQueue.getCounts(); // { waiting, delayed, active, completed, failed, cancelled, 'waiting-children' }
+yield* EmailQueue.getOverview(); // the counts, settings and longest wait in one read: see "Observability"
+yield* EmailQueue.getWorkers(); // the workers that are alive, in every process
 yield* EmailQueue.getCountsByPriority(); // of the waiting jobs, the first to run first: [{ priority, count }]
 yield* EmailQueue.cancel(id, { reason: 'unsubscribed' }); // stops a job in any state: see below
 yield* EmailQueue.getAttempts(id); // each run that went wrong, with its error and stack: see below
@@ -598,6 +601,8 @@ yield* EmailQueue.events().pipe(Stream.runForEach(Effect.log)); // added, active
 - `failedReason` is the reason of the job's latest failed or released attempt. It stays on a job that later completes,
   so a completed job with `attemptsMade` above 1 still shows what its retries were for. It is the error's name and
   message, or its name, fields and cause if the message is empty, as in many tagged errors.
+- `publishEvent(detail, { jobId })` adds an event of your own to the stream, of the type `custom`. `detail` is any text, such as
+  JSON. Events are kept like the others: the store drops the oldest ones.
 - An `events()` stream that loses its connection logs the error, reconnects and resumes after the last event it
   delivered, so nothing is skipped or repeated. It fails only if the store cannot be reached when it starts, or for an
   `after` that is not an event id.
@@ -898,7 +903,7 @@ The names and attributes follow OpenTelemetry's semantic conventions for messagi
 | ------------------------------------------------------ | ---------------------------------------------- |
 | `messaging.system.name`                                | `effect_queue`                                 |
 | `messaging.operation.name`, `messaging.operation.type` | `send` or `process`                            |
-| `messaging.destination.name`                           | the queue; for a flow, its root's              |
+| `messaging.destination.name`                           | the queue; for flows, that of their roots      |
 | `messaging.message.id`                                 | the job's id, except for a batch or a flow     |
 | `messaging.batch.message_count`                        | the number of jobs in `dispatchMany` or a flow |
 | `effect_queue.job.attempt`                             | the attempt's number, from 1                   |
@@ -935,6 +940,50 @@ counts?.total; // { completed, failed, cancelled } since counts.since
 - Retried attempts are not counted. A job that you retry after it failed ends twice, and counts twice.
 - A queue that does not count pays nothing for it. One that does pays two writes per batch of settled jobs on Redis and
   at most 2 kB per hour; on Postgres it adds to a row in the statement that ends the job, and never waits for a lock.
+
+**Every queue at once.** `QueueMonitor` reads the queues of a store by name, without their definitions, for a dashboard or a
+metrics endpoint:
+
+```ts
+yield* QueueMonitor.queues; // the names of the queues in the store
+yield* QueueMonitor.overviews({ queues: ['email-send'] }); // or of every queue, without `queues`
+// [{ queue, counts, isPaused, limits, oldestWaitingMs, ended, version }]
+yield* QueueMonitor.workers();
+// [{ queue, id, name, host, processId, version, status, concurrency, active, startedAt, lastSeenAt }]
+yield* QueueMonitor.minuteCounts('email-send', { last: '6 hours' });
+```
+
+- `oldestWaitingMs` is how long the job has waited that has done so the longest: the best single number to alert on.
+- A worker reports every `heartbeatInterval`, also while it is idle or paused, so `status`, `active` and `concurrency` are up
+  to 10 seconds old. One that stops takes itself off the list. One that died is listed until it has missed three reports: 30
+  seconds, by the store's clock. That is one small write per worker and interval, however many jobs it runs.
+- A queue that only processes from before this feature use is listed once a newer worker starts on it. On Redis the first
+  `queues` ever also looks for older queues, with one `SCAN` of the database.
+- On Postgres an overview counts the rows of the queue: about 25 to 100 ms for 300,000 stored jobs. On Redis it does not
+  depend on how many there are.
+
+**Prometheus.** `QueueMonitor.prometheus({ queues })` is the text for a scrape, to serve from a route of your own:
+
+```ts
+const text = yield* QueueMonitor.prometheus();
+return HttpServerResponse.text(text, { contentType: QueueMonitor.PROMETHEUS_CONTENT_TYPE });
+```
+
+| Metric                                        | Type    | Labels besides `queue`                                                                 |
+| --------------------------------------------- | ------- | -------------------------------------------------------------------------------------- |
+| `effect_queue_stored_jobs`                    | gauge   | `state`                                                                                |
+| `effect_queue_oldest_waiting_job_age_seconds` | gauge   |                                                                                        |
+| `effect_queue_paused`                         | gauge   | 1 or 0                                                                                 |
+| `effect_queue_workers`                        | gauge   |                                                                                        |
+| `effect_queue_finished_jobs_total`            | counter | `outcome`: `completed`, `failed`, `cancelled`; only for queues that `keepMinuteCounts` |
+
+These are facts about the store, so every process that serves them says the same. Let Prometheus scrape one, or use `max`
+over the instances and not `sum`. The metrics further up are about one process and have other names, so both texts can go in one
+response: `(yield* PrometheusMetrics.format()) + (yield* QueueMonitor.prometheus())`.
+
+For another exporter, such as OTLP, `QueueMonitor.record()` sets the gauges of this table in Effect's own registry. Repeat it in
+one process: `QueueMonitor.record().pipe(Effect.repeat(Schedule.spaced('15 seconds')))`. That process should not add
+`prometheus()` to Effect's text as well, or the gauges are there twice.
 
 **Error reporting.** When a job fails for good (attempts used up, `UnrecoverableError`, an invalid payload or result,
 or the stalled sweep giving up on it), the worker passes the cause to `ErrorReporter.report`. Install a reporter to
@@ -1086,13 +1135,13 @@ every execution it rejects.
 
 **Options** (`QueueWorkflowEngine.layer(options)`)
 
-| Option           | Default    | Meaning                                                                                                                                                             |
-| ---------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`           | `workflow` | The engine's queue and state. Engines with one name on one backend share their executions.                                                                          |
-| `concurrency`    | 100        | Runs in progress at once in this process.                                                                                                                           |
-| `retention`      | forever    | How long a completed execution is kept. After that, executing the same payload starts over. A parent keeps its children's results itself.                           |
-| `defectAttempts` | 3          | Tries of a run that dies (see below) before the execution completes with the defect.                                                                                |
-| `worker`         |            | `lockDuration`, `lockRenewInterval`, `stalledInterval`, `maxStalledCount`, `blockTimeout`, `shutdownTimeout` of the worker. `maxStalledCount` defaults to no limit. |
+| Option           | Default    | Meaning                                                                                                                                                                                  |
+| ---------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`           | `workflow` | The engine's queue and state. Engines with one name on one backend share their executions.                                                                                               |
+| `concurrency`    | 100        | Runs in progress at once in this process.                                                                                                                                                |
+| `retention`      | forever    | How long a completed execution is kept. After that, executing the same payload starts over. A parent keeps its children's results itself.                                                |
+| `defectAttempts` | 3          | Tries of a run that dies (see below) before the execution completes with the defect.                                                                                                     |
+| `worker`         |            | `lockDuration`, `lockRenewInterval`, `stalledInterval`, `heartbeatInterval`, `maxStalledCount`, `blockTimeout`, `shutdownTimeout` of the worker. `maxStalledCount` defaults to no limit. |
 
 **What to know**
 

@@ -57,7 +57,8 @@ function idsIn(queue: TaskQueue, state: JobState) {
 }
 
 for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
-  describe(`JobWorker retention on ${backendName}`, () => {
+  // At once, as some wait for jobs to get old, and those have to be younger than that for as long as a busy machine takes.
+  describe.concurrent(`JobWorker retention on ${backendName}`, () => {
     function test(title: string, body: Effect.Effect<void, unknown, QueueBackend | Scope.Scope>, timeout = 15_000) {
       it.live(title, () => runTest(backendLayer, body), timeout);
     }
@@ -99,11 +100,11 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         test(
           'removes jobs older than the age when the next one finishes',
           Effect.gen(function* () {
-            const queue = makeQueue(withRetention({ age: 100 }));
+            const queue = makeQueue(withRetention({ age: 1_500 }));
             yield* startWorker(queue);
             const old = yield* finishMany(queue, outcome, 2);
             // Jobs are only removed when another one finishes, so both are still there.
-            yield* Effect.sleep('160 millis');
+            yield* Effect.sleep('1600 millis');
             expect((yield* queue.getCounts())[state]).toBe(2);
             const fresh = yield* finishOne(queue, outcome);
             expect(yield* idsIn(queue, state)).toEqual([fresh]);
@@ -116,12 +117,12 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         test(
           'applies an age and a count together',
           Effect.gen(function* () {
-            const queue = makeQueue(withRetention({ age: 100, count: 2 }));
+            const queue = makeQueue(withRetention({ age: 1_500, count: 2 }));
             yield* startWorker(queue);
             const ids = yield* finishMany(queue, outcome, 4);
             // All four are young enough, so only the count applies.
             expect(yield* idsIn(queue, state)).toEqual([ids[3] ?? '', ids[2] ?? '']);
-            yield* Effect.sleep('160 millis');
+            yield* Effect.sleep('1600 millis');
             const fresh = yield* finishOne(queue, outcome);
             // Now the two kept ones are too old, though the count would allow one of them.
             expect(yield* idsIn(queue, state)).toEqual([fresh]);

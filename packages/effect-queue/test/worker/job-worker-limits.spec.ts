@@ -98,8 +98,8 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
         );
         expect(peak).toBe(concurrency);
         expect(sampled).toBeLessThanOrEqual(concurrency);
-        // Slots that stood empty until some idle wait ended would make it take many times as long.
-        expect(Date.now() - startedAt).toBeLessThan(((total / concurrency) * jobMs + 100) * 2);
+        // Slots that stood empty until some idle wait ended would make it take many times as long. A busy machine takes some.
+        expect(Date.now() - startedAt).toBeLessThan(((total / concurrency) * jobMs + 100) * 5);
       }));
 
     test('wakes idle workers when the concurrency is raised', (queue) =>

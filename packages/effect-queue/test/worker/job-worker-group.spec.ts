@@ -237,7 +237,9 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           'effect_queue_job_duration_seconds',
           'effect_queue_job_wait_seconds',
         ]) {
-          expect([id, yield* total(id, 'lead-process'), yield* total(id, 'click-check')]).toEqual([id, 1, 2]);
+          // A worker counts a job once the store has said that it is done.
+          const totals = Effect.all([total(id, 'lead-process'), total(id, 'click-check')]);
+          expect([id, ...(yield* eventually(totals, ([lead, click]) => lead + click >= 3))]).toEqual([id, 1, 2]);
         }
         expect(spans.map((span) => span.attributes.get('effect_queue.job.name'))).toEqual([
           'click-check',

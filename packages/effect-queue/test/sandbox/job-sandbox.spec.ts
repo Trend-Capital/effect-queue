@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Effect, Fiber, Layer, Option, Schedule, Schema, Stream } from 'effect';
+import { Effect, Layer, Option, Schedule, Schema } from 'effect';
 import type { Scope } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
@@ -15,6 +15,7 @@ import * as JobWorker from '../../src/worker/job.worker.ts';
 import { FarStore, RejectedError, SANDBOX_QUEUE, TaskResult } from '../fixture/sandbox.fixture.ts';
 import { runTest, tracerLayer, uniqueQueueName } from '../support/effect-test.util.ts';
 import { eventually } from '../support/job-test.util.ts';
+import { collectEvents } from '../support/worker-test.util.ts';
 import { awaitState, makeQueue, PLATFORMS, sandboxLayer } from './sandbox-platform.util.ts';
 import type { TaskQueue } from './sandbox-platform.util.ts';
 
@@ -269,17 +270,14 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
 
     test('forwards every progress update in order', (queue) =>
       Effect.gen(function* () {
-        const progress = yield* queue.events().pipe(
-          Stream.filter((event) => event.type === QueueEventType.PROGRESS),
-          Stream.take(5),
-          Stream.runCollect,
-          Effect.forkChild,
-        );
-        yield* Effect.sleep('50 millis');
+        const seen = yield* collectEvents(queue);
         const { id } = yield* queue.dispatch({ kind: 'progress-many' });
         const job = yield* awaitState(queue, id, JobState.COMPLETED);
         expect(job.progress).toEqual({ step: 5 });
-        const events = yield* Fiber.join(progress).pipe(Effect.timeout('5 seconds'));
+        const events = yield* eventually(
+          Effect.sync(() => seen.filter((event) => event.type === QueueEventType.PROGRESS)),
+          ({ length }) => length >= 5,
+        );
         expect(events.map((event) => JSON.parse(event.detail ?? 'null') as unknown)).toEqual(
           [1, 2, 3, 4, 5].map((step) => ({ step })),
         );

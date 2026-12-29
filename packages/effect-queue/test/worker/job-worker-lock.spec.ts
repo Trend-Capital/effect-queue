@@ -352,8 +352,8 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           let runs = 0;
           yield* JobWorker.run(
             queue,
-            () => Effect.sync(() => runs++).pipe(Effect.andThen(Effect.sleep('650 millis')), Effect.as('finished')),
-            { ...FAST, lockDuration: '200 millis', shutdownTimeout: '5 seconds' },
+            () => Effect.sync(() => runs++).pipe(Effect.andThen(Effect.sleep('2500 millis')), Effect.as('finished')),
+            { ...FAST, lockDuration: '1 second', shutdownTimeout: '10 seconds' },
           ).pipe(Effect.forkIn(scope));
           const { id } = yield* queue.dispatch({ label: 'a' });
           yield* awaitState(queue, id, JobState.ACTIVE);

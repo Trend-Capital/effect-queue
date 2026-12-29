@@ -80,10 +80,17 @@ for (const [backendName, { at, url }] of Object.entries(NETWORKED)) {
       Effect.gen(function* () {
         const queue = makeQueue();
         let interruptedAt: number | undefined;
+        // The store has the job as active before the worker has the answer, which must not be lost.
+        let isRunning = false;
         const cutOff = yield* startCutOffWorker(
           queue,
           () =>
-            Effect.never.pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                isRunning = true;
+              }),
+              Effect.never,
+            ).pipe(
               Effect.onInterrupt(() =>
                 Effect.sync(() => {
                   interruptedAt = Date.now();
@@ -93,7 +100,7 @@ for (const [backendName, { at, url }] of Object.entries(NETWORKED)) {
           { lockDuration: '1 second', shutdownTimeout: 0 },
         );
         const { id } = yield* queue.dispatch('a');
-        yield* awaitState(queue, id, JobState.ACTIVE);
+        yield* until(() => isRunning);
         cutOff.proxy.silence();
 
         let takenOverAt: number | undefined;

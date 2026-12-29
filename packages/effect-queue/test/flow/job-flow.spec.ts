@@ -1,11 +1,12 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Duration, Effect, Fiber, Option, Ref, Schema, Stream } from 'effect';
+import { Duration, Effect, Option, Ref, Schema } from 'effect';
 import type { Scope } from 'effect';
 import { TestClock } from 'effect/testing';
 import { JobFlow, JobQueue, JobState, JobType, JobWorker, MemoryBackend, QueueBackend } from '../../src/index.ts';
 import type { ClaimResult, DispatchOptions, JobDefaults } from '../../src/index.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { ALL_BACKENDS, awaitState, eventually, FAST, NO_JOBS } from '../support/job-test.util.ts';
+import { collectEvents } from '../support/worker-test.util.ts';
 
 const LOCK_MS = 5_000;
 
@@ -197,17 +198,12 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
 
       test('emits an event when a job starts to wait and when it is put in line', (parent, child) =>
         Effect.gen(function* () {
-          const seen = yield* parent.events().pipe(
-            Stream.map((event) => event.type),
-            Stream.take(2),
-            Stream.runCollect,
-            Effect.forkChild,
-          );
-          yield* Effect.sleep('300 millis');
+          const seen = yield* collectEvents(parent);
           yield* JobFlow.dispatch(node(parent, 'p', { children: [node(child, 'a')] }));
           yield* claimAll(child);
           yield* complete(child, 'a');
-          expect(yield* Fiber.join(seen)).toEqual(['waiting-children', 'added']);
+          yield* eventually(Effect.succeed(seen), ({ length }) => length >= 2);
+          expect(seen.map(({ type }) => type)).toEqual(['waiting-children', 'added']);
         }));
     });
 

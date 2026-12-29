@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Effect, Fiber, Option, Schema, Stream } from 'effect';
+import { Effect, Option, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
@@ -7,7 +7,8 @@ import * as JobFlow from '../../src/flow/job-flow.definition.ts';
 import { JobState, QueueEventType } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, NO_JOBS } from '../support/job-test.util.ts';
+import { ALL_BACKENDS, eventually, NO_JOBS } from '../support/job-test.util.ts';
+import { collectEvents } from '../support/worker-test.util.ts';
 
 const Payload = Schema.Struct({ n: Schema.Number });
 const GENERATED_ID = /^[0-9A-Za-z]{22}$/;
@@ -173,15 +174,14 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
       Effect.gen(function* () {
         const queue = makeQueue();
         const startedAt = Date.now();
-        const live = yield* queue.events().pipe(Stream.take(5), Stream.runCollect, Effect.forkChild);
-        yield* Effect.sleep('150 millis');
+        const live = yield* collectEvents(queue);
         yield* queue.dispatch({ n: 1 }, { jobId: 'now' });
         yield* queue.dispatch({ n: 2 }, { jobId: 'later', delay: '1 minute' });
         yield* queue.pause();
         yield* queue.resume();
         yield* queue.remove('now');
 
-        const events = yield* Fiber.join(live).pipe(Effect.timeout('10 seconds'));
+        const events = yield* eventually(Effect.succeed(live), ({ length }) => length >= 5, '10 seconds');
         expect(events.map((event) => [event.type, event.jobId])).toEqual([
           [QueueEventType.ADDED, 'now'],
           [QueueEventType.DELAYED, 'later'],

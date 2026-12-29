@@ -1553,14 +1553,14 @@ export function coreConformance({ describe, it, name }: Suite): void {
       test('applies a retention age and count together', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;
-          const retention = { age: 150, count: 2 };
+          const retention = { age: 60_000, count: 2 };
           yield* backend.add(
             queue,
             ['a', 'b', 'c', 'd'].map((id) => newJob(id)),
           );
           yield* finish(queue, 'a', { retention });
-          yield* Effect.sleep('250 millis');
-          yield* finish(queue, 'b', { retention });
+          yield* Effect.sleep('20 millis');
+          yield* finish(queue, 'b', { retention: { ...retention, age: 10 } });
           // `a` is over the age; the count alone would have kept it.
           expect(yield* idsIn(queue, JobState.COMPLETED)).toEqual(['b']);
           yield* finish(queue, 'c', { retention });

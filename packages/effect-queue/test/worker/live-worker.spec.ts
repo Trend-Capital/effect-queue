@@ -87,15 +87,20 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
         }),
         Effect.gen(function* () {
           const queue = makeQueue();
-          yield* Effect.scoped(
+          // From before its one report to when it is gone.
+          const [tookMs] = yield* timed(
             Effect.andThen(
-              JobWorker.make(queue, () => Effect.void, { ...BEATING, heartbeatInterval: '200 millis' }),
-              eventually(queue.getWorkers(), (workers) => workers.length === 1),
+              Effect.scoped(
+                Effect.andThen(
+                  JobWorker.make(queue, () => Effect.void, { ...BEATING, heartbeatInterval: '500 millis' }),
+                  eventually(queue.getWorkers(), (workers) => workers.length === 1),
+                ),
+              ),
+              eventually(queue.getWorkers(), (workers) => workers.length === 0),
             ),
           );
-          const [tookMs] = yield* timed(eventually(queue.getWorkers(), (workers) => workers.length === 0));
-          expect(tookMs).toBeGreaterThan(200);
-          expect(tookMs).toBeLessThan(1_000);
+          expect(tookMs).toBeGreaterThanOrEqual(1_490);
+          expect(tookMs).toBeLessThan(5_000);
         }),
       ),
     );

@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Effect, Fiber, Option, Schema, Stream } from 'effect';
+import { Effect, Option, Schema } from 'effect';
 import type { Scope } from 'effect';
 import { TestClock } from 'effect/testing';
 import { JobState, JobType, JobWorker, MemoryBackend, QueueBackend, QueueEventType } from '../../src/index.ts';
@@ -7,6 +7,7 @@ import type { Deduplication, DispatchOptions } from '../../src/index.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { ALL_BACKENDS, awaitState, eventually, FAST } from '../support/job-test.util.ts';
+import { collectEvents } from '../support/worker-test.util.ts';
 
 const LOCK_MS = 5_000;
 const HOLDING: ReadonlyArray<Deduplication> = [
@@ -175,16 +176,14 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
 
       test('emits an event naming the job that stands for the dispatch, and the key', (queue) =>
         Effect.gen(function* () {
-          const events = yield* queue.events().pipe(
-            Stream.filter((event) => event.type === QueueEventType.DEDUPLICATED),
-            Stream.take(1),
-            Stream.runCollect,
-            Effect.forkChild,
-          );
-          yield* Effect.sleep('100 millis');
+          const events = yield* collectEvents(queue);
           const { id } = yield* queue.dispatch('one', { deduplication: { id: 'key' } });
           yield* queue.dispatch('two', { deduplication: { id: 'key' } });
-          expect((yield* Fiber.join(events)).map((event) => [event.jobId, event.detail])).toEqual([[id, 'key']]);
+          yield* eventually(Effect.succeed(events), ({ length }) => length >= 2);
+          expect(events.map((event) => [event.type, event.jobId, event.detail])).toEqual([
+            [QueueEventType.ADDED, id, undefined],
+            [QueueEventType.DEDUPLICATED, id, 'key'],
+          ]);
         }));
     });
 

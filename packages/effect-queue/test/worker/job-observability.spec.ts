@@ -209,7 +209,11 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
           yield* awaitState(queue, id, id === 'broken' ? JobState.FAILED : JobState.COMPLETED);
         }
 
-        const snapshots = yield* Metric.snapshot;
+        // A worker counts a run once the store has said that it is over.
+        const snapshots = yield* eventually(
+          Metric.snapshot,
+          (latest) => histogramCount(latest, 'effect_queue_job_duration_seconds', queue.name) >= 6,
+        );
         const settled = (outcome: string) =>
           counterValue(snapshots, 'effect_queue_jobs_settled_total', { queue: queue.name, outcome });
         expect(counterValue(snapshots, 'effect_queue_jobs_dispatched_total', { queue: queue.name })).toBe(4);
@@ -379,8 +383,9 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
         yield* JobWorker.run(queue, () => Effect.succeed('ok'), FAST).pipe(Effect.forkScoped);
         const { id } = yield* queue.dispatch({ kind: 'ok' });
         yield* awaitState(queue, id, JobState.COMPLETED);
-        const text = yield* PrometheusMetrics.format();
-        expect(text).toContain(`effect_queue_job_duration_seconds_count{queue="${queue.name}"} 1`);
+        yield* eventually(PrometheusMetrics.format(), (text) =>
+          text.includes(`effect_queue_job_duration_seconds_count{queue="${queue.name}"} 1`),
+        );
         const duration = (yield* Metric.snapshot).find(({ id: name }) => name === 'effect_queue_job_duration_seconds');
         expect(duration?.attributes?.['unit']).toBe('seconds');
       }).pipe(Effect.provideService(Metric.MetricRegistry, new Map())),
@@ -451,7 +456,12 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
 
         const stalled = (snapshots: ReadonlyArray<Metric.Metric.Snapshot>, outcome: string) =>
           counterValue(snapshots, 'effect_queue_jobs_stalled_total', { queue: queue.name, outcome });
-        const snapshots = yield* eventually(Metric.snapshot, (latest) => stalled(latest, 'failed') === 1);
+        const snapshots = yield* eventually(
+          Metric.snapshot,
+          (latest) =>
+            stalled(latest, 'failed') === 1 &&
+            histogramCount(latest, 'effect_queue_job_duration_seconds', queue.name) === 1,
+        );
         expect(stalled(snapshots, 'requeued')).toBe(1);
         expect(stalled(snapshots, 'failed')).toBe(1);
         const settled = (outcome: string) =>

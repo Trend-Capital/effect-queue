@@ -19,8 +19,8 @@ export function wrapBackend(
  * Collects the queue's events from now on into the returned array, until the scope closes. Returns once it has
  * subscribed, so events emitted after it are not missed.
  */
-export function collectEvents<P extends Schema.Constraint, R extends Schema.Constraint>(
-  queue: JobQueue<P, R>,
+export function collectEvents<P extends Schema.Constraint, R extends Schema.Constraint, E extends Schema.Constraint>(
+  queue: JobQueue<P, R, E>,
 ): Effect.Effect<ReadonlyArray<QueueEvent>, QueueBackendError, QueueBackend | Scope.Scope> {
   return Effect.gen(function* () {
     const events: Array<QueueEvent> = [];

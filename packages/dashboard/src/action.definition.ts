@@ -52,7 +52,7 @@ export type DashboardAction = keyof typeof FIELDS;
 
 export const DASHBOARD_ACTIONS = Object.keys(FIELDS) as ReadonlyArray<DashboardAction>;
 
-/** The body of `POST api/action`. */
+/** The body of `POST queue-api/action`. */
 export type ActionRequest = {
   [Name in DashboardAction]: { readonly action: Name; readonly queue: string } & Schema.Struct<
     (typeof FIELDS)[Name]

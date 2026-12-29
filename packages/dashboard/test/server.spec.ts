@@ -121,7 +121,7 @@ for (const [name, start] of Object.entries(SERVERS)) {
     });
 
     const act = async (body: object, headers: Record<string, string>) =>
-      await fetch(`${running.url}/api/action`, {
+      await fetch(`${running.url}/queue-api/action`, {
         method: 'POST',
         headers: { ...COOKIE, 'content-type': 'application/json', ...headers },
         body: JSON.stringify(body),
@@ -141,14 +141,14 @@ for (const [name, start] of Object.entries(SERVERS)) {
 
     it('asks `authorize` with what the browser sent', async () => {
       expect((await fetch(running.url)).status).toBe(403);
-      expect((await fetch(`${running.url}/api/overview`)).status).toBe(403);
+      expect((await fetch(`${running.url}/queue-api/overview`)).status).toBe(403);
     });
 
     it('answers the API', async () => {
-      const response = await fetch(`${running.url}/api/overview?filter=ma`, { headers: COOKIE });
+      const response = await fetch(`${running.url}/queue-api/overview?filter=ma`, { headers: COOKIE });
       const { queues } = (await response.json()) as OverviewResponse;
       expect(queues).toMatchObject([{ name: 'mail', counts: { waiting: 1 } }]);
-      expect((await fetch(`${running.url}/api/nope`, { headers: COOKIE })).status).toBe(404);
+      expect((await fetch(`${running.url}/queue-api/nope`, { headers: COOKIE })).status).toBe(404);
     });
 
     it('takes a change from its own page, and from no other', async () => {

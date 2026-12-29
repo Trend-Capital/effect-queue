@@ -40,11 +40,11 @@ export function readRequest(
   const query = new URLSearchParams(
     Object.entries(fields).map(([field, value]): [string, string] => [field, String(value)]),
   );
-  return new Request(`${BASE}/api/${name}?${query.toString()}`, { headers });
+  return new Request(`${BASE}/queue-api/${name}?${query.toString()}`, { headers });
 }
 
 export function actionRequest(body: unknown, headers: Readonly<Record<string, string>> = {}): Request {
-  return new Request(`${BASE}/api/action`, {
+  return new Request(`${BASE}/queue-api/action`, {
     method: 'POST',
     headers: { origin: ORIGIN, host: 'ops.example.com', 'content-type': 'application/json', ...headers },
     body: JSON.stringify(body),

@@ -30,7 +30,7 @@ export type QueueRow = {
   readonly version: string | undefined;
 };
 
-/** `GET api/config` */
+/** `GET queue-api/config` */
 export type ConfigResponse = {
   readonly title: string;
   /** How often the page should ask again. */
@@ -39,7 +39,7 @@ export type ConfigResponse = {
   readonly actions: ReadonlyArray<DashboardAction>;
 };
 
-/** `GET api/overview?filter=` */
+/** `GET queue-api/overview?filter=` */
 export type OverviewResponse = {
   readonly now: number;
   readonly queues: ReadonlyArray<QueueRow>;
@@ -60,7 +60,7 @@ export type ActivitySeries = {
   readonly countedFrom: number;
 };
 
-/** `GET api/activity`: the last hour of all queues together, and in short of each. */
+/** `GET queue-api/activity`: the last hour of all queues together, and in short of each. */
 export type ActivityResponse = {
   readonly total: ActivitySeries | undefined;
   readonly queues: Readonly<Record<string, ReadonlyArray<Bucket>>>;
@@ -68,7 +68,7 @@ export type ActivityResponse = {
   readonly omitted: number;
 };
 
-/** `GET api/queue?queue=&minutes=` */
+/** `GET queue-api/queue?queue=&minutes=` */
 export type QueueResponse = {
   readonly now: number;
   readonly queue: QueueRow;
@@ -100,7 +100,7 @@ export type JobRow = {
   readonly preview: string;
 };
 
-/** `GET api/jobs?queue=&state=&name=&metadata=&after=&before=&order=&cursor=` */
+/** `GET queue-api/jobs?queue=&state=&name=&metadata=&after=&before=&order=&cursor=` */
 export type JobsResponse = {
   readonly now: number;
   readonly jobs: ReadonlyArray<JobRow>;
@@ -141,7 +141,7 @@ export type LogsView = {
   readonly dropped: number;
 };
 
-/** `GET api/job?queue=&id=` */
+/** `GET queue-api/job?queue=&id=` */
 export type JobResponse = {
   readonly now: number;
   readonly job: Omit<JobRow, 'preview' | 'progress'> & {
@@ -187,7 +187,7 @@ export type FlowNode = {
   readonly omitted: number;
 };
 
-/** `GET api/flow?queue=&id=`: the whole flow that a job is part of, from its root. */
+/** `GET queue-api/flow?queue=&id=`: the whole flow that a job is part of, from its root. */
 export type FlowResponse = {
   readonly root: FlowNode;
   /** The parent of `root` was deleted, or there were too many levels above it. */
@@ -212,7 +212,7 @@ export type ScheduleRow = {
   readonly preview: string;
 };
 
-/** `GET api/schedules?queue=&cursor=` */
+/** `GET queue-api/schedules?queue=&cursor=` */
 export type SchedulesResponse = {
   readonly now: number;
   readonly schedules: ReadonlyArray<ScheduleRow>;
@@ -226,14 +226,14 @@ export type WorkflowRow = {
   readonly startedAt: number | undefined;
 };
 
-/** `GET api/workflows?queue=&cursor=` */
+/** `GET queue-api/workflows?queue=&cursor=` */
 export type WorkflowsResponse = {
   readonly now: number;
   readonly executions: ReadonlyArray<WorkflowRow>;
   readonly next: string | undefined;
 };
 
-/** `POST api/action` */
+/** `POST queue-api/action` */
 export type ActionResponse = {
   /** What the operation answered: a word for one job, or how many jobs it was for. */
   readonly result: string | number;

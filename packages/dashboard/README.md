@@ -36,7 +36,7 @@ app.all('/queues/*', (context) => dashboard.fetch(context.req.raw));
 app.mount('/queues', dashboard.fetch);
 ```
 
-Node's own server, Express and NestJS have another kind of request. `toNodeHandler` translates, with or without a body parser
+Node's own server and Express have another kind of request. `toNodeHandler` translates, with or without a body parser
 in front:
 
 ```ts
@@ -47,11 +47,9 @@ http.createServer(toNodeHandler(dashboard.fetch)).listen(3000);
 
 // Express
 app.use('/queues', toNodeHandler(dashboard.fetch));
-
-// NestJS on Express, in main.ts. Guards do not run for it, so `authorize` has to decide.
-const app = await NestFactory.create(AppModule);
-app.use('/queues', toNodeHandler(dashboard.fetch));
 ```
+
+In a NestJS app it is a [module](../nestjs/README.md#dashboard), `DashboardModule`, on Express or Fastify and behind the guards of the app.
 
 In an Effect app it is a layer of routes. It uses the `QueueBackend` that the app has, and `authorize` may use its services:
 
@@ -171,4 +169,4 @@ Two things to know:
 
 The page is one document of 53 kB (19 kB compressed; the handler does not compress it, your server or proxy can). It has a dark
 and a light look, works on a phone and with the keyboard, names everything for screen readers, and asks nobody but your server. The JSON under
-`api/` is for the page and can change with any version.
+`queue-api/` is for the page and can change with any version.

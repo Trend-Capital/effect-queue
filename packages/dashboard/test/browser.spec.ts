@@ -106,7 +106,7 @@ describe.skipIf(CHROME === undefined)('the page in a browser', () => {
     const server = Bun.serve({ port: 0, routes: { '/ops/*': dashboard.fetch } });
     running.push({ dashboard, server });
     const url = `http://localhost:${server.port}/ops/queues`;
-    const overview = async () => (await (await fetch(`${url}/api/overview`)).json()) as OverviewResponse;
+    const overview = async () => (await (await fetch(`${url}/queue-api/overview`)).json()) as OverviewResponse;
     const countsOf = async (queue: string) => (await overview()).queues.find(({ name }) => name === queue)?.counts;
     return { url, countsOf };
   }
@@ -138,7 +138,7 @@ describe.skipIf(CHROME === undefined)('the page in a browser', () => {
           hacked: globalThis.hacked ?? null,
           images: document.querySelectorAll('img, iframe, object, main script, main style').length,
           handlers: [...document.querySelectorAll('*')].filter((each) => [...each.attributes].some(({ name }) => name.startsWith('on'))).length,
-          addresses: [...document.querySelectorAll('[href]')].filter((each) => !/^(#|\\/ops\\/queues\\/api\\/|data:,$)/.test(each.getAttribute('href'))).length,
+          addresses: [...document.querySelectorAll('[href]')].filter((each) => !/^(#|\\/ops\\/queues\\/queue-api\\/|data:,$)/.test(each.getAttribute('href'))).length,
           elsewhere: performance.getEntriesByType('resource').filter((each) => !each.name.startsWith(location.origin)).length,
           overflow: Math.max(0, document.documentElement.scrollWidth - innerWidth),
         })`);

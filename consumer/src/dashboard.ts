@@ -39,13 +39,19 @@ assert.ok(script.length > 10_000, 'the page has its script');
 const hash = createHash('sha256').update(script).digest('base64');
 assert.ok(page.headers.get('content-security-policy')?.includes(`script-src 'sha256-${hash}'`), 'which is let in');
 
-const jobs = (await answerOf(await ask(`/api/jobs?${query}&state=waiting`))) as { jobs: ReadonlyArray<object> };
+const jobs = (await answerOf(await ask(`/queue-api/jobs?${query}&state=waiting`))) as { jobs: ReadonlyArray<object> };
 assert.equal(jobs.jobs.length, 1);
 // Loads `effect-queue/workflow`, which nothing else here does.
-assert.deepEqual(((await answerOf(await ask(`/api/workflows?${query}`))) as { executions: unknown }).executions, []);
-assert.deepEqual(await answerOf(await ask('/api/action', { action: 'drain', queue: Report.name, delayed: true })), {
-  result: 1,
-});
+assert.deepEqual(
+  ((await answerOf(await ask(`/queue-api/workflows?${query}`))) as { executions: unknown }).executions,
+  [],
+);
+assert.deepEqual(
+  await answerOf(await ask('/queue-api/action', { action: 'drain', queue: Report.name, delayed: true })),
+  {
+    result: 1,
+  },
+);
 assert.equal((await fetch(`${origin}/queues`, { headers: { connection: 'close' } })).status, 403);
 
 await Effect.runPromise(Report.obliterate().pipe(Effect.provide(Store)));

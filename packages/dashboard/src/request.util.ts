@@ -10,12 +10,12 @@ export class RefusedError extends Data.TaggedError('RefusedError')<{
 }> {}
 
 /**
- * The name after the last `/api/` of a path, or undefined for the page. The page asks for everything relative to its own
+ * The name after the last `/queue-api/` of a path, or undefined for the page. The page asks for everything relative to its own
  * address, and names of queues and jobs are never in the path. So the dashboard works under any path, whether or not what
  * it is mounted in takes that path off, and there is nothing to configure.
  */
 export function apiName(pathname: string): string | undefined {
-  return /(?:^|\/)api\/([\w-]*)\/?$/.exec(pathname)?.[1];
+  return /(?:^|\/)queue-api\/([\w-]*)\/?$/.exec(pathname)?.[1];
 }
 
 /**

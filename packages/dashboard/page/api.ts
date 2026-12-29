@@ -27,7 +27,7 @@ export function url(
     }
   }
   const query = parameters.toString();
-  return `${base}/api/${name}${query === '' ? '' : `?${query}`}`;
+  return `${base}/queue-api/${name}${query === '' ? '' : `?${query}`}`;
 }
 
 async function answerOf(response: Response): Promise<unknown> {

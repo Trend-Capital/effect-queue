@@ -1,7 +1,7 @@
 import { describe, expect, it } from '@effect/vitest';
 import { apiName, crossOriginReason, queryOf, readJson } from './request.util.ts';
 
-const URL_OF_ACTIONS = 'http://localhost:3000/queues/api/action';
+const URL_OF_ACTIONS = 'http://localhost:3000/queues/queue-api/action';
 
 function post(headers: Record<string, string>, body = '{}') {
   return new Request(URL_OF_ACTIONS, { method: 'POST', headers, body });
@@ -12,12 +12,15 @@ describe('the path of a request', () => {
     ['/', undefined],
     ['/queues', undefined],
     ['/queues/', undefined],
-    ['/queues/api/jobs', 'jobs'],
-    ['/api/jobs/', 'jobs'],
-    ['/api/v1/admin/api/jobs', 'jobs'],
+    ['/queues/queue-api/jobs', 'jobs'],
+    ['/queue-api/jobs/', 'jobs'],
+    ['/api/v1/admin/queue-api/jobs', 'jobs'],
     ['/api/admin/queues', undefined],
-    ['/queues/xapi/jobs', undefined],
-    ['/queues/api/', ''],
+    // Below the prefix that many apps have, at a path that is also the name of something in the API.
+    ['/api/queues', undefined],
+    ['/api/jobs', undefined],
+    ['/queues/my-queue-api/jobs', undefined],
+    ['/queues/queue-api/', ''],
   ])('%s', (path, name) => {
     expect(apiName(path)).toBe(name);
   });

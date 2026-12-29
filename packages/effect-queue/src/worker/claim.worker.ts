@@ -256,7 +256,10 @@ export function makeClaimer(
           return yield* waitForWork(Math.min(config.blockTimeoutMs, result.nextDelayedInMs ?? Infinity));
       }
     }).pipe(
-      Effect.forever,
+      // Others who share the slots get a turn after each round. With a single slot the line is fair by itself, and the
+      // yield would send every claim one turn of the event loop later.
+      Effect.andThen(Effect.suspend(() => (slots.concurrency() > 1 ? Effect.yieldNow : Effect.void))),
+      Effect.forever({ disableYield: true }),
       Effect.onExit(() =>
         Effect.sync(() => {
           isClaiming = false;

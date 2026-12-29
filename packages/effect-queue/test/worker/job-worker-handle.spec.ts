@@ -359,45 +359,47 @@ for (const [backendName, layer] of Object.entries(ALL_BACKENDS)) {
       }),
     );
 
-    test(
-      'shares one concurrency between queues, turn by turn',
-      Effect.gen(function* () {
-        const concurrency = JobWorker.sharedConcurrency(3);
-        const queues = [makeQueue(), makeQueue()] as const;
-        let running = 0;
-        let most = 0;
-        const order: Array<number> = [];
-        const handler = (index: number) => () =>
-          Effect.gen(function* () {
-            order.push(index);
-            most = Math.max(most, ++running);
-            yield* Effect.sleep('10 millis');
-            running--;
-            return 'ok';
-          });
-        for (const queue of queues) {
-          yield* queue.dispatchMany(Array.from({ length: 30 }, () => ({ payload: 'x' })));
-        }
-        const workers = yield* Effect.forEach(queues, (queue, index) =>
-          JobWorker.make(queue, handler(index), { ...PATIENT, concurrency }),
-        );
-        yield* Effect.forEach(workers, (worker) => worker.awaitIdle, { concurrency: 'unbounded' });
-        expect(
-          yield* Effect.forEach(queues, (queue) => Effect.map(queue.getCounts(), (counts) => counts.completed)),
-        ).toEqual([30, 30]);
-        expect(most).toBe(3);
-        // Neither queue had to wait for the other to run dry.
-        expect(order.slice(0, 30)).toContain(1);
-        expect(order.slice(0, 30)).toContain(0);
+    for (const shared of [1, 3]) {
+      test(
+        `shares a concurrency of ${shared} between queues, turn by turn`,
+        Effect.gen(function* () {
+          const concurrency = JobWorker.sharedConcurrency(shared);
+          const queues = [makeQueue(), makeQueue()] as const;
+          let running = 0;
+          let most = 0;
+          const order: Array<number> = [];
+          const handler = (index: number) => () =>
+            Effect.gen(function* () {
+              order.push(index);
+              most = Math.max(most, ++running);
+              yield* Effect.sleep('10 millis');
+              running--;
+              return 'ok';
+            });
+          for (const queue of queues) {
+            yield* queue.dispatchMany(Array.from({ length: 30 }, () => ({ payload: 'x' })));
+          }
+          const workers = yield* Effect.forEach(queues, (queue, index) =>
+            JobWorker.make(queue, handler(index), { ...PATIENT, concurrency }),
+          );
+          yield* Effect.forEach(workers, (worker) => worker.awaitIdle, { concurrency: 'unbounded' });
+          expect(
+            yield* Effect.forEach(queues, (queue) => Effect.map(queue.getCounts(), (counts) => counts.completed)),
+          ).toEqual([30, 30]);
+          expect(most).toBe(shared);
+          // Neither queue had to wait for the other to run dry.
+          expect(order.slice(0, 30)).toContain(1);
+          expect(order.slice(0, 30)).toContain(0);
 
-        // One that is paused or gone holds no slot.
-        yield* workers[0]?.pause ?? Effect.void;
-        most = 0;
-        yield* queues[1].dispatchMany(Array.from({ length: 9 }, () => ({ payload: 'x' })));
-        yield* workers[1]?.awaitIdle ?? Effect.void;
-        expect(most).toBe(3);
-      }),
-    );
+          // One that is paused or gone holds no slot.
+          yield* workers[0]?.pause ?? Effect.void;
+          most = 0;
+          yield* queues[1].dispatchMany(Array.from({ length: 9 }, () => ({ payload: 'x' })));
+          yield* workers[1]?.awaitIdle ?? Effect.void;
+          expect(most).toBe(shared);
+        }),
+      );
+    }
   });
 }
 

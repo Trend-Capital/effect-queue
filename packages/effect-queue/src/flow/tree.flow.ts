@@ -1,9 +1,11 @@
 import { Effect, Option } from 'effect';
-import type { ChildCounts } from '../backend/contract/flow.type.ts';
+import type { ChildCounts, ChildEntry } from '../backend/contract/flow.type.ts';
 import type { ChildRecord, QueueBackend, QueueBackendError } from '../backend/queue-backend.service.ts';
-import { storeOf } from '../backend/queue-store.definition.ts';
+import { nameOf, storeOf } from '../backend/queue-store.definition.ts';
 import type { QueueAddress } from '../backend/queue-store.definition.ts';
 import type { JobRecord } from '../job/job.type.ts';
+import { childOf } from '../link/stand-in.util.ts';
+import { StoreLink } from '../link/store-link.service.ts';
 import { MAX_PAGE } from './child.flow.ts';
 
 const DEFAULT_DEPTH = 10;
@@ -23,9 +25,11 @@ export type FlowTreeOptions = {
 
 /** A job of a flow as it is stored, with those below it. */
 export type FlowTree = {
+  /** The name of the store that it is in. */
+  readonly store: string;
   readonly queue: string;
   readonly id: string;
-  /** Undefined if the job has been deleted. */
+  /** Undefined if the job has been deleted, is still to be added in another store, or is in one that is out of reach. */
   readonly job: JobRecord | undefined;
   /** What its parent knows of it, also once the job is deleted. Undefined for the job that was asked for. */
   readonly outcome: ChildRecord | undefined;
@@ -40,6 +44,8 @@ type Node = Omit<FlowTree, 'children' | 'counts'> & { children: Array<Node>; cou
  * A job with the jobs below it, or None if it does not exist. The ends of `depth`, `maxChildren` and `maxJobs` show in the
  * `counts` of a job. To read a flow from its root, follow `job.record.parent` up first. It is not one moment's view: the
  * flow goes on while it is read.
+ *
+ * With `StoreLink.layer` it goes on into the other stores. Without, the jobs there have an `outcome` but no `job`.
  */
 export function getFlow<Store = QueueBackend>(
   queue: QueueAddress<Store>,
@@ -48,6 +54,9 @@ export function getFlow<Store = QueueBackend>(
 ): Effect.Effect<Option.Option<FlowTree>, QueueBackendError, Store> {
   return Effect.gen(function* () {
     const backend = yield* Effect.service(storeOf(queue));
+    const store = nameOf(storeOf(queue));
+    const linked = Option.getOrUndefined(yield* Effect.serviceOption(StoreLink))?.backends;
+    const backendOf = (name: string) => (name === store ? backend : linked?.get(name));
     const job = Option.getOrUndefined(yield* backend.getJob(queue.name, id));
     if (job === undefined) {
       return Option.none();
@@ -58,15 +67,35 @@ export function getFlow<Store = QueueBackend>(
 
     /** Reads the children of a job, of which there is no room for more than `limit`. Without any it still counts them. */
     const readChildren = (parent: Node, limit: number) =>
-      Effect.map(
-        backend.getChildPage(parent.queue, parent.id, { from: 0, limit: Math.max(1, limit), withJobs: limit > 0 }),
-        ({ children, counts }) => {
-          parent.counts = counts;
-          return children.slice(0, limit).map((child) => nodeOf(child.record, child.job));
-        },
-      );
+      Effect.gen(function* () {
+        const own = backendOf(parent.store);
+        if (own === undefined) {
+          return [];
+        }
+        const page = { from: 0, limit: Math.max(1, limit), withJobs: limit > 0 };
+        const { children, counts } = yield* own.getChildPage(parent.queue, parent.id, page);
+        parent.counts = counts;
+        return yield* Effect.forEach(children.slice(0, limit), (child) => toNode(parent.store, child), {
+          concurrency: READ_CONCURRENCY,
+        });
+      });
 
-    const root: Node = { queue: queue.name, id, job, outcome: undefined, children: [], counts: NO_CHILDREN };
+    const toNode = (parentStore: string, { job: stored, record }: ChildEntry) => {
+      const place = childOf(parentStore, record);
+      const node = (childJob: JobRecord | undefined): Node => ({
+        ...place,
+        job: childJob,
+        outcome: { ...record, queue: place.queue, id: place.id },
+        children: [],
+        counts: NO_CHILDREN,
+      });
+      const other = place.store === parentStore ? undefined : backendOf(place.store);
+      return other === undefined
+        ? Effect.succeed(node(place.store === parentStore ? stored : undefined))
+        : Effect.map(other.getJob(place.queue, place.id), (found) => node(Option.getOrUndefined(found)));
+    };
+
+    const root: Node = { store, queue: queue.name, id, job, outcome: undefined, children: [], counts: NO_CHILDREN };
     let level = [root];
     for (let below = 0; level.length > 0; below += 1) {
       const next: Array<Node> = [];
@@ -90,7 +119,3 @@ export function getFlow<Store = QueueBackend>(
 }
 
 const NO_CHILDREN: ChildCounts = { pending: 0, completed: 0, failed: 0 };
-
-function nodeOf(outcome: ChildRecord, job: JobRecord | undefined): Node {
-  return { queue: outcome.queue, id: outcome.id, job, outcome, children: [], counts: NO_CHILDREN };
-}

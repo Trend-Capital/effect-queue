@@ -2,7 +2,8 @@ import { Cause, Effect, ErrorReporter, Exit, Formatter, Option, Random, Schedule
 import type { Schema } from 'effect';
 import type { AttemptNote } from '../backend/contract/history.type.ts';
 import { LockLostError, QueueBackendError } from '../backend/queue-backend.service.ts';
-import { countDispatched, toNewChildren } from '../flow/prepared-flow.util.ts';
+import { nameOf } from '../backend/queue-store.definition.ts';
+import { countDispatched } from '../flow/prepared-flow.util.ts';
 import { backoffDelay } from '../job/backoff.util.ts';
 import { describeFailure, errorOf } from '../job/job-error.util.ts';
 import { describeCause } from '../job/job-failure.util.ts';
@@ -12,6 +13,7 @@ import { RateLimitedError, RetryLaterError, UnrecoverableError, WaitForChildrenE
 import { JobOutcome } from '../job/job.metric.ts';
 import { DEFAULT_JOB_OPTIONS, JobState } from '../job/job.type.ts';
 import type { JobRecord, JobReference, Retention } from '../job/job.type.ts';
+import { toNewChildren } from '../link/stand-in.util.ts';
 import { InvalidJobOptionsError } from '../queue/job-queue.definition.ts';
 import type { JobQueue } from '../queue/job-queue.definition.ts';
 import { MAX_RATE_LIMIT_MS } from '../queue/limits.queue.ts';
@@ -224,13 +226,15 @@ export function makeSettlement<
     context: SettledJobContext<P['Type']> | undefined,
   ) => {
     let conflict: JobReference | undefined;
+    // Once, because a stand-in for a child in another store gets a new id each time.
+    const newChildren = toNewChildren(nameOf(queue.store), children);
     const suspension = send(JobOutcome.SUSPENDED, job, () =>
       Effect.flatMap(
         backend.suspend(queue.name, {
           id: job.id,
           token: job.token,
           key,
-          children: toNewChildren(children),
+          children: newChildren,
           note: noteOfSuccess(job),
         }),
         (result): Effect.Effect<JobState | undefined> => {

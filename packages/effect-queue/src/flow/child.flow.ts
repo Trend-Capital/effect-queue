@@ -2,9 +2,10 @@ import { Effect, Option, Stream } from 'effect';
 import type { Schema } from 'effect';
 import type { ChildCounts, DetachResult } from '../backend/contract/flow.type.ts';
 import type { ChildRecord, QueueBackend, QueueBackendError } from '../backend/queue-backend.service.ts';
-import { storeOf } from '../backend/queue-store.definition.ts';
-import type { QueueAddress } from '../backend/queue-store.definition.ts';
+import { nameOf, storeOf } from '../backend/queue-store.definition.ts';
+import type { QueueAddress, QueueStore } from '../backend/queue-store.definition.ts';
 import type { ChildFailurePolicy } from '../job/job.type.ts';
+import { childOf } from '../link/stand-in.util.ts';
 import type { JobQueue } from '../queue/job-queue.definition.ts';
 
 const DEFAULT_PAGE = 100;
@@ -47,7 +48,19 @@ export type OutcomeDecoder<Result, E, R> = {
 type ChildQueue<R extends Schema.Constraint, E extends Schema.Constraint> = Pick<
   JobQueue<Schema.Constraint, R, E>,
   'name' | 'result' | 'error' | 'decodeResult' | 'decodeError'
->;
+> & { readonly store: QueueStore<unknown> };
+
+/** Of what a parent in `parent` knows of its children, those on a queue, as the jobs that they are there. */
+function onQueue(
+  parent: QueueStore<unknown>,
+  { name, store }: { readonly name: string; readonly store: QueueStore<unknown> },
+  records: ReadonlyArray<ChildRecord>,
+): ReadonlyArray<ChildRecord> {
+  return records.flatMap((record) => {
+    const child = childOf(nameOf(parent), record);
+    return child.queue === name && child.store === nameOf(store) ? [{ ...record, id: child.id }] : [];
+  });
+}
 
 export function decodeChild<Result, E, R>(
   decoder: Omit<OutcomeDecoder<Result, E, R>, 'name'>,
@@ -89,10 +102,7 @@ export function getChildren<R extends Schema.Constraint, E extends Schema.Constr
   return Effect.gen(function* () {
     const backend = yield* Effect.service(storeOf(parent));
     const records = yield* backend.getChildren(parent.name, parentId);
-    return yield* Effect.forEach(
-      records.filter((record) => record.queue === child.name),
-      (record) => decodeChild(child, record),
-    );
+    return yield* Effect.forEach(onQueue(storeOf(parent), child, records), (record) => decodeChild(child, record));
   });
 }
 
@@ -118,8 +128,12 @@ export function getChildrenPage<R extends Schema.Constraint, E extends Schema.Co
     });
     return {
       children: yield* Effect.forEach(
-        page.children.filter(({ record }) => record.queue === child.name),
-        ({ record }) => decodeChild(child, record),
+        onQueue(
+          storeOf(parent),
+          child,
+          page.children.map(({ record }) => record),
+        ),
+        (record) => decodeChild(child, record),
       ),
       next: page.next,
       counts: page.counts,

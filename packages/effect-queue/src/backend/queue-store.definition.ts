@@ -1,10 +1,10 @@
 import { Context, Effect, Layer } from 'effect';
+import { DEFAULT_STORE } from './link.util.ts';
 import { QueueBackend } from './queue-backend.service.ts';
 import type { QueueBackendShape } from './queue-backend.service.ts';
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const KEY_PREFIX = 'effect-queue/QueueStore/';
-const DEFAULT_NAME = 'default';
 
 /** What an Effect requires to reach the store with this name. Only a type: there is no such value. */
 export type Named<out Name extends string> = { readonly '~effect-queue/QueueStore': Name };
@@ -38,9 +38,9 @@ export type QueueAddress<Id = QueueBackend> = {
  * Throws a RangeError for a name that is `default`, or not 1 to 64 letters, digits, dots, dashes and underscores.
  */
 export function named<const Name extends string>(name: Name): Context.Service<Named<Name>, QueueBackendShape> {
-  if (!NAME.test(name) || name === DEFAULT_NAME) {
+  if (!NAME.test(name) || name === DEFAULT_STORE) {
     throw new RangeError(
-      `QueueStore.named: a name must have 1 to 64 letters, digits, dots, dashes or underscores, and not be ${DEFAULT_NAME}, got ${JSON.stringify(name)}`,
+      `QueueStore.named: a name must have 1 to 64 letters, digits, dots, dashes or underscores, and not be ${DEFAULT_STORE}, got ${JSON.stringify(name)}`,
     );
   }
   return Context.Service<Named<Name>, QueueBackendShape>(KEY_PREFIX + name);
@@ -57,7 +57,7 @@ export function layer<Id, E, R>(
 
 /** The name of a store: `default`, or what it was given. */
 export function nameOf(store: Pick<QueueStore<unknown>, 'key'>): string {
-  return store.key.startsWith(KEY_PREFIX) ? store.key.slice(KEY_PREFIX.length) : DEFAULT_NAME;
+  return store.key.startsWith(KEY_PREFIX) ? store.key.slice(KEY_PREFIX.length) : DEFAULT_STORE;
 }
 
 /** The store of a queue: `QueueBackend` if it does not say. */

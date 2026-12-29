@@ -1,5 +1,6 @@
 import { Effect } from 'effect';
 import type { Schema } from 'effect';
+import { DEFAULT_STORE } from '../backend/link.util.ts';
 import type {
   AddResult,
   QueueBackend,
@@ -9,10 +10,12 @@ import type {
 import { nameOf } from '../backend/queue-store.definition.ts';
 import type { ChildFailurePolicy, DispatchOptions } from '../job/job.type.ts';
 import { sendAttributes, spanName } from '../job/messaging-span.util.ts';
+import { toNewFlow } from '../link/stand-in.util.ts';
+import type { StoreLink } from '../link/store-link.service.ts';
 import { InvalidJobOptionsError } from '../queue/job-queue.definition.ts';
 import type { JobProducer } from '../queue/job-queue.definition.ts';
 import type { OutcomeDecoder } from './child.flow.ts';
-import { checkStore, countDispatched, flowsIn, repeatedId, toNewFlow } from './prepared-flow.util.ts';
+import { countDispatched, flowsIn, prepareChildren, repeatedId } from './prepared-flow.util.ts';
 import type { PreparedFlow } from './prepared-flow.util.ts';
 
 export { detach, getChildren, getChildrenPage, removeUnprocessedChildren, streamChildren } from './child.flow.ts';
@@ -46,11 +49,22 @@ export type JobFlow<
 export type AnyJobFlow<R = unknown> = JobFlow<R, unknown, unknown, unknown, unknown>;
 
 type ServicesOf<Flow> = Flow extends AnyJobFlow<infer R> ? R : never;
+type StoreOf<Flow> = Flow extends JobFlow<unknown, unknown, unknown, unknown, infer Store> ? Store : never;
+
+/**
+ * What it takes for a job in `Store` to have such children: a `StoreLink` if any of them is in another store. Nothing is
+ * asked for if `Store` is `never`, for a job that is not typed.
+ */
+export type LinkFor<Store, Children> = [Store] extends [never]
+  ? never
+  : [Exclude<StoreOf<Children>, Store>] extends [never]
+    ? never
+    : StoreLink;
 
 /**
  * Describes a job of a flow, on a queue or on a job type of a group (`Work.producer(LeadProcess)`). It is stored at
  * once, but no worker gets it before all of its `children` have finished. They can be on other queues, and can have
- * children of their own.
+ * children of their own. One that is in another store takes a `StoreLink`.
  *
  * `onFailure` says what this job's failure means for its parent, see `ChildFailurePolicy`. By default it fails the parent.
  */
@@ -72,7 +86,7 @@ export function job<
     readonly onFailure?: ChildFailurePolicy | undefined;
   } = {},
 ): JobFlow<
-  P['EncodingServices'] | ServicesOf<Children[number]>,
+  P['EncodingServices'] | ServicesOf<Children[number]> | LinkFor<Store, Children[number]>,
   R['Type'],
   E['Type'],
   R['DecodingServices'] | E['DecodingServices'],
@@ -90,11 +104,11 @@ export function job<
       if (prepared.job.deduplication !== undefined) {
         return yield* new InvalidJobOptionsError({ message: 'a job in a flow cannot have a deduplication key' });
       }
-      yield* checkStore(store, children);
       return {
         ...prepared,
+        ...(store === DEFAULT_STORE ? undefined : { store }),
         onFailure: config.onFailure ?? 'fail',
-        children: yield* Effect.forEach(children, (child) => child.prepare),
+        children: yield* prepareChildren(store, children),
       };
     }),
   };
@@ -104,6 +118,9 @@ export function job<
  * Adds every job of a flow in one atomic step, and returns the id of its root. If a job with the root's id exists,
  * nothing is added and `isDuplicate` is true. If only the id of a job below it exists, nothing is added and the
  * dispatch fails: that job may have finished already, or belong to another parent.
+ *
+ * A job in another store than its parent is added soon after, see `StoreLink`. If its id exists there, the dispatch does not
+ * fail: the job counts as failed then, as its `onFailure` says.
  */
 export function dispatch<R, Store = QueueBackend>(
   flow: JobFlow<R, unknown, unknown, unknown, Store>,
@@ -126,7 +143,12 @@ export function dispatchMany<R = never, Store = QueueBackend>(
     if (first === undefined) {
       return [];
     }
-    yield* checkStore(first.store, flows);
+    const other = flows.find((flow) => flow.store !== first.store);
+    if (other !== undefined) {
+      return yield* new InvalidJobOptionsError({
+        message: `the flow on ${other.queue} is in the store ${other.store}, and the first one in ${first.store}`,
+      });
+    }
     const backend = yield* first.backend;
     const roots = yield* Effect.forEach(flows, (flow) => flow.prepare);
     yield* Effect.annotateCurrentSpan(sendAttributes({ queue, count: flowsIn(roots).length }));
@@ -134,7 +156,7 @@ export function dispatchMany<R = never, Store = QueueBackend>(
     if (repeated !== undefined) {
       return yield* new InvalidJobOptionsError({ message: repeated });
     }
-    const added = yield* backend.addFlows(roots.map(toNewFlow));
+    const added = yield* backend.addFlows(roots.map((root) => toNewFlow(first.store, root)));
     if (added._tag === 'Conflict') {
       return yield* new InvalidJobOptionsError({
         message: `the flow's job ${added.id} on ${added.queue} exists already`,

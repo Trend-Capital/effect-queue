@@ -1,3 +1,6 @@
+/** What `QueueStore.nameOf` calls the store of `QueueBackend`. */
+export const DEFAULT_STORE = 'default';
+
 /**
  * Queues that only `StoreLink` uses, for the edges of flows between two stores. The stores have a few rules for the jobs on
  * them, see `contract/link.type.ts`. A queue of the application cannot have such a name.

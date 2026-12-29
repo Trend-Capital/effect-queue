@@ -4,12 +4,14 @@ import type { QueueBackend, QueueBackendError } from '../backend/queue-backend.s
 import { nameOf, storeOf } from '../backend/queue-store.definition.ts';
 import { WaitForChildrenError } from '../job/job.error.ts';
 import type { ChildWait, JobReference } from '../job/job.type.ts';
+import { childOf } from '../link/stand-in.util.ts';
+import type { RemoteReference } from '../link/stand-in.util.ts';
 import { InvalidJobOptionsError } from '../queue/job-queue.definition.ts';
 import type { JobContext } from '../worker/job-worker.type.ts';
 import { decodeChild, MAX_PAGE } from './child.flow.ts';
 import type { FlowChild, OutcomeDecoder } from './child.flow.ts';
-import type { AnyJobFlow, JobFlow } from './job-flow.definition.ts';
-import { checkStore, repeatedId } from './prepared-flow.util.ts';
+import type { AnyJobFlow, JobFlow, LinkFor } from './job-flow.definition.ts';
+import { prepareChildren, repeatedId } from './prepared-flow.util.ts';
 
 const MAX_KEY_LENGTH = 200;
 
@@ -108,7 +110,9 @@ export function runChildren<
   | Schema.SchemaError
   | (Mode extends 'discard' ? never : QueueBackendError)
   | (Mode extends 'results' ? ChildResultMissingError : never),
-  ServicesOf<Children[number]> | (Mode extends 'discard' ? never : Store | DecodingServicesOf<Children[number]>)
+  | ServicesOf<Children[number]>
+  | LinkFor<Store, Children[number]>
+  | (Mode extends 'discard' ? never : Store | DecodingServicesOf<Children[number]>)
 > {
   // Typed for the caller above. TypeScript cannot follow the mode through the body.
   return runAny(job, key, children, options.mode ?? 'results') as never;
@@ -130,8 +134,7 @@ function runAny<Store>(
       if (children.length === 0) {
         return mode === 'discard' ? undefined : [];
       }
-      yield* checkStore(nameOf(storeOf(job)), children);
-      const prepared = yield* Effect.forEach(children, (child) => child.prepare);
+      const prepared = yield* prepareChildren(nameOf(storeOf(job)), children);
       const repeated = repeatedId(prepared);
       if (repeated !== undefined) {
         return yield* new InvalidJobOptionsError({ message: repeated });
@@ -193,30 +196,34 @@ function readOutcomes<Store>(
 ) {
   return Effect.gen(function* () {
     const backend = yield* Effect.service(storeOf(job));
+    const store = nameOf(storeOf(job));
     const outcomes = Array.from({ length: count }, (): ReadOutcome => ({
       child: undefined,
       outcome: { state: 'removed' },
     }));
-    const byQueue = new Map(children.map(({ outcome }) => [outcome.name, outcome]));
-    const decoderFor = (place: number, queue: string): OutcomeDecoder<unknown, unknown, unknown> | undefined => {
-      const own = children[place]?.outcome;
-      return own?.name === queue ? own : byQueue.get(queue);
-    };
+    const isOn = (place: Pick<RemoteReference, 'queue' | 'store'>) => (child: AnyJobFlow | undefined) =>
+      child?.queue === place.queue && child.store === place.store;
+    const decoderFor = (
+      position: number,
+      place: RemoteReference,
+    ): OutcomeDecoder<unknown, unknown, unknown> | undefined =>
+      (isOn(place)(children[position]) ? children[position] : children.find(isOn(place)))?.outcome;
     for (let at = 0; at < count; at += MAX_PAGE) {
       const page = yield* backend.getChildPage(job.queue, job.id, {
         from: from + at,
         limit: Math.min(MAX_PAGE, count - at),
       });
       for (const { position, record } of page.children) {
-        const decoder = decoderFor(position - from, record.queue);
+        const child = childOf(store, record);
+        const decoder = decoderFor(position - from, child);
         if (decoder === undefined) {
           return yield* new InvalidJobOptionsError({
-            message: `the children under the key ${key} are not those of the run that added them: none is on ${record.queue}`,
+            message: `the children under the key ${key} are not those of the run that added them: none is on ${child.queue}`,
           });
         }
         outcomes[position - from] = {
-          child: { queue: record.queue, id: record.id },
-          outcome: yield* decodeChild(decoder, record),
+          child: { queue: child.queue, id: child.id },
+          outcome: yield* decodeChild(decoder, { ...record, id: child.id }),
         };
       }
     }

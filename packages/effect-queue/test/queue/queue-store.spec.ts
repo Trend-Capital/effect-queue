@@ -250,21 +250,18 @@ describe('a group in a named store', () => {
   });
 });
 
-describe('a flow over two stores', () => {
-  it.live('is refused, with nothing added', () => {
+describe('flows with their roots in two stores', () => {
+  it.live('are refused, with nothing added', () => {
     const { emails, main } = makeQueues();
     return runTest(
       Layer.merge(MemoryBackend.layer, QueueStore.layer(Emails, MemoryBackend.layer)),
       Effect.gen(function* () {
-        const flow = JobFlow.job(main, { n: 1 }, { children: [JobFlow.job(emails, { n: 2 })] });
-        const refusal = {
-          _tag: 'InvalidJobOptionsError',
-          message: `the job on ${emails.name} is in the store emails, and the flow in default`,
-        };
-        expect(yield* Effect.flip(JobFlow.dispatch(flow))).toMatchObject(refusal);
         const roots = [JobFlow.job(main, { n: 1 }), JobFlow.job(emails, { n: 2 })] as const;
         // @ts-expect-error -- the roots are to be added in one step
-        expect(yield* Effect.flip(JobFlow.dispatchMany(roots))).toMatchObject(refusal);
+        expect(yield* Effect.flip(JobFlow.dispatchMany(roots))).toMatchObject({
+          _tag: 'InvalidJobOptionsError',
+          message: `the flow on ${emails.name} is in the store emails, and the first one in default`,
+        });
         expect(yield* main.getCounts()).toMatchObject({ 'waiting-children': 0, waiting: 0 });
       }),
     );

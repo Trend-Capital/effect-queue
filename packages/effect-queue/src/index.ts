@@ -65,6 +65,8 @@ export type { QueueSelection } from './monitor/queue-monitor.definition.ts';
 export * as JobMetric from './job/job.metric.ts';
 export * as QueueStore from './backend/queue-store.definition.ts';
 export type { QueueAddress } from './backend/queue-store.definition.ts';
+export { StoreLink } from './link/store-link.service.ts';
+export type { StoreLinkShape } from './link/store-link.service.ts';
 export * as MemoryBackend from './backend/memory.backend.ts';
 export type { CancelOptions, CancelResult } from './backend/contract/cancel.type.ts';
 export type {

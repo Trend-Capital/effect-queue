@@ -13,14 +13,15 @@ import type {
   RunChildrenMode,
   RunChildrenOptions,
   RunChildrenOutput,
+  StoreLink,
 } from 'effect-queue';
 import type { AnyJobType, ProcessorJob } from './job-processor.type.ts';
 import type { QueueRuntime } from './queue-runtime.service.ts';
 import { storeNameOf } from './token.util.ts';
 import type { QueueReference } from './token.util.ts';
 
-/** A flow in any store. */
-type AnyFlow = JobFlow.JobFlow<never, unknown, unknown, unknown, unknown>;
+/** A flow in any store, or over several: `EffectQueueModule.link` is what that takes. */
+type AnyFlow = JobFlow.JobFlow<StoreLink, unknown, unknown, unknown, unknown>;
 
 /** What a processor is given, or as much of it as children need. */
 type RunningJob = Pick<ProcessorJob<AnyJobType>, 'id' | 'queue' | 'record' | 'store'>;

@@ -1,7 +1,7 @@
 import type { DynamicModule, InjectionToken, ModuleMetadata, Provider, Type } from '@nestjs/common';
 import { Module } from '@nestjs/common';
 import type { Layer } from 'effect';
-import { QueueStore } from 'effect-queue';
+import { QueueStore, StoreLink } from 'effect-queue';
 import type { JobQueueGroup, QueueBackend } from 'effect-queue';
 import type { AnyJobType } from './job-processor.type.ts';
 import type { Factory } from './module-options.type.ts';
@@ -91,6 +91,27 @@ export class EffectQueueModule {
     };
   }
 
+  /**
+   * Lets a job wait for jobs in another store: links the default store and `stores`, each with each. Import it once, next to
+   * the `forRoot` of each of them. Every app that has it takes children to the other stores and their outcomes back, also those
+   * of other apps, so any number may, and one has to run.
+   */
+  public static link(...stores: ReadonlyArray<QueueStore.QueueStore<unknown>>): DynamicModule {
+    const linked = [QueueStore.storeOf({}) as QueueStore.QueueStore<unknown>, ...stores];
+    return linkModule(
+      StoreLink.layer(linked),
+      linked.map((store) => describeStore(storeNameOf({ store }))),
+    );
+  }
+
+  /**
+   * `link` for an app that only dispatches such flows, and may not even reach `stores`, so that it needs no `forRoot` for them.
+   * Another app has to have `link` for them.
+   */
+  public static linkDispatchOnly(...stores: ReadonlyArray<QueueStore.QueueStore<unknown>>): DynamicModule {
+    return linkModule(StoreLink.layerDispatchOnly([QueueStore.storeOf({}), ...stores]), []);
+  }
+
   /** Makes each group's `PromiseQueue` injectable with `@InjectQueue(group)` in the importing module. */
   public static forFeature(groups: ReadonlyArray<AnyGroup>): DynamicModule {
     const providers = groups.map((group) => ({
@@ -152,6 +173,21 @@ export class EffectQueueModule {
       exports: [worker.provide],
     };
   }
+}
+
+/** `stores` are the tokens of those that have to be connected before. */
+function linkModule(link: Layer.Layer<StoreLink, never, unknown>, stores: ReadonlyArray<string>): DynamicModule {
+  return {
+    module: EffectQueueModule,
+    imports: [EffectQueueCoreModule],
+    providers: [
+      {
+        provide: 'EffectQueueModule.link',
+        inject: [QueueRuntime, ...stores],
+        useFactory: async (runtime: QueueRuntime) => await runtime.provide('EffectQueueModule.link()', link),
+      },
+    ],
+  };
 }
 
 function optionProviders(provide: string, config: EffectQueueAsyncOptions): ReadonlyArray<Provider> {

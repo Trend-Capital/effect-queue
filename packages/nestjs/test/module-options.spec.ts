@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from '@effect/vitest';
 import { Global, Inject, Injectable } from '@nestjs/common';
+import type { DynamicModule } from '@nestjs/common';
 import { ConditionalModule, ConfigModule, ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { Effect, Layer, Schema } from 'effect';
@@ -50,6 +51,40 @@ class EmailProcessor implements JobProcessor<typeof EmailSend> {
   public async process({ payload }: ProcessorJob<typeof EmailSend>): Promise<string> {
     return `sent ${payload}`;
   }
+}
+
+const OrderBundle = JobType.define({
+  name: 'order-bundle',
+  payload: Schema.String,
+  result: Schema.Array(Schema.String),
+});
+const makeBundles = () => JobQueue.group({ name: uniqueName(), jobs: [OrderBundle] });
+
+/** An app whose orders wait for emails, which are in another store. */
+async function startLinkedApp(...links: ReadonlyArray<DynamicModule>) {
+  const emails = makeEmails();
+  const orders = makeBundles();
+  @Injectable()
+  @Processor(OrderBundle)
+  class BundleProcessor implements JobProcessor<typeof OrderBundle> {
+    constructor(@Inject(FlowService) private readonly flows: FlowService) {}
+    public async process(job: ProcessorJob<typeof OrderBundle>): Promise<ReadonlyArray<string>> {
+      const [second] = await this.flows.runChildren(job, 'second', [JobFlow.job(emails.producer(EmailSend), 'second')]);
+      const [first] = await this.flows.getChildren(orders, job.id, emails);
+      return [first?.state === 'completed' ? first.result.result : 'nothing', second];
+    }
+  }
+  const app = await startApp({
+    imports: [
+      EffectQueueModule.forRoot({ store: Emails, backend: MemoryBackend.layer }),
+      ...links,
+      EffectQueueModule.forFeature([orders, emails]),
+      EffectQueueModule.worker(orders, FAST),
+      EffectQueueModule.worker(emails, FAST),
+    ],
+    providers: [BundleProcessor, EmailProcessor],
+  });
+  return { app, emails, orders };
 }
 
 /** A memory store that says when it is let go. */
@@ -194,6 +229,35 @@ describe('EffectQueueModule with several stores', () => {
     expect(await queueOf(app, emails).awaitResult(Letter, id)).toEqual(['sent later', '2 in all']);
     expect((await flows.getFlow(emails, id))?.children).toHaveLength(2);
     expect((await flows.getChildrenPage(emails, id, emails)).counts).toMatchObject({ completed: 2 });
+  });
+
+  it('runs a flow over two stores, from a dispatch and from a processor', async () => {
+    const { app, emails, orders } = await startLinkedApp(EffectQueueModule.link(Emails));
+    const flows = app.get(FlowService);
+    const { id } = await flows.dispatch(
+      JobFlow.job(orders.producer(OrderBundle), 'x', { children: [JobFlow.job(emails.producer(EmailSend), 'first')] }),
+    );
+    expect(await queueOf(app, orders).awaitResult(OrderBundle, id)).toEqual(['sent first', 'sent second']);
+    expect((await flows.getFlow(orders, id))?.children.map(({ store }) => store)).toEqual(['emails', 'emails']);
+  });
+
+  it('says so when a flow needs a link that the app does not have', async () => {
+    const { app, emails, orders } = await startLinkedApp();
+    const flow = JobFlow.job(orders.producer(OrderBundle), 'x', {
+      children: [JobFlow.job(emails.producer(EmailSend), 'first')],
+    });
+    await expect(app.get(FlowService).dispatch(flow)).rejects.toThrow(/in the store emails .*no StoreLink links/);
+  });
+
+  it('dispatches a flow into a store that the app does not reach', async () => {
+    const orders = makeBundles();
+    const app = await startApp({
+      imports: [EffectQueueModule.linkDispatchOnly(Emails), EffectQueueModule.forFeature([orders])],
+    });
+    const children = [JobFlow.job(makeEmails().producer(EmailSend), 'first')];
+    await app.get(FlowService).dispatch(JobFlow.job(orders.producer(OrderBundle), 'x', { children }));
+    expect(await queueOf(app, orders).getCounts()).toMatchObject({ 'waiting-children': 1 });
+    expect(await app.get(MonitorService).getQueues()).toEqual(['~to/emails', orders.name].sort());
   });
 
   it('does not take a queue in one store for one in another, whatever their names', async () => {

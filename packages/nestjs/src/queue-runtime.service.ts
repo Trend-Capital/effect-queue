@@ -96,7 +96,11 @@ export class QueueRuntime implements BeforeApplicationShutdown, OnApplicationShu
    * Builds a layer that every effect gets the services of, until the app closes. Rejects if it cannot, or if there is one of this
    * name already.
    */
-  public async provide(name: string, layer: Layer.Layer<never, unknown>, hint = 'Once is enough'): Promise<void> {
+  public async provide(
+    name: string,
+    layer: Layer.Layer<never, unknown, unknown>,
+    hint = 'Once is enough',
+  ): Promise<void> {
     await this.startUp(async () => {
       if (this.isClosed) {
         throw closedError();
@@ -107,6 +111,7 @@ export class QueueRuntime implements BeforeApplicationShutdown, OnApplicationShu
       const scope = Scope.makeUnsafe();
       this.layers.set(name, scope);
       const exit = await this.exitOf(
+        // What the layer asks for is in the context: what was provided before it.
         Layer.buildWithMemoMap(Layer.provideMerge(layer, Logger.layer([nestLogger])), this.memoMap, scope),
       );
       if (Exit.isFailure(exit)) {
@@ -240,7 +245,10 @@ export class QueueRuntime implements BeforeApplicationShutdown, OnApplicationShu
       await Effect.runPromise(Fiber.interruptAll(this.fibers));
       // Jobs that were taken by hand and not settled go back.
       await Promise.all([...this.scopes].map(closeScope));
-      await Promise.all([...this.layers.values()].map(closeScope));
+      // The last first: a link between stores ends before they do.
+      for (const scope of [...this.layers.values()].reverse()) {
+        await closeScope(scope);
+      }
     })();
     await this.closing;
   }

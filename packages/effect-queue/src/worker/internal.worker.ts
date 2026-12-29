@@ -1,0 +1,184 @@
+import { Duration, Effect, Exit, Fiber, Metric, Option } from 'effect';
+import type { Clock, Context } from 'effect';
+import type { QueueBackendError, QueueBackendShape } from '../backend/queue-backend.service.ts';
+import { generateJobId } from '../job/job-id.util.ts';
+import { jobDuration, jobsSettled, jobWait } from '../job/job.metric.ts';
+import type { JobOutcome } from '../job/job.metric.ts';
+import type { ResolvedOptions } from './worker-options.util.ts';
+
+export const BACKEND_RETRY_DELAY = Duration.seconds(1);
+/**
+ * How much longer than it should take the worker waits for a store that may have gone silent: a connection can stay
+ * open and never answer again. Only where waiting on would hold something up: a shutdown, or an idle worker's wait.
+ */
+export const STORE_GRACE_MS = 5_000;
+
+/** A job that this worker claimed, until its fiber ends. */
+export type InFlight = {
+  readonly id: string;
+  readonly token: string;
+  /** When its lock must have lapsed, by the monotonic clock, unless a renewal is confirmed before. */
+  lapsesAt: number;
+  /** Set when the lock was lost, so the job is abandoned rather than settled. */
+  isLockLost: boolean;
+  /** The handler is done with it, and the store is being told the outcome. */
+  isSettling: boolean;
+  /** Its slot is free for another job. */
+  hasLeftSlot: boolean;
+  /** It left its slot before the store confirmed its completion. */
+  isUnconfirmed: boolean;
+  /** The job type's name, once the payload is read. Undefined for a queue that is not a group. */
+  name: string | undefined;
+  fiber: Fiber.Fiber<unknown> | undefined;
+};
+
+/** A call to the store that is not interrupted, only given up. */
+type StoreCall = {
+  readonly startedAt: number;
+  /** Ends the wait for its answer. */
+  readonly giveUp: () => void;
+};
+
+export type WorkerInternals = ReturnType<typeof makeWorkerInternals>;
+
+/**
+ * What the parts of one worker share. What each job needs is called directly, without an Effect around it, which would
+ * cost more than the call.
+ */
+export function makeWorkerInternals(
+  backend: QueueBackendShape,
+  queue: string,
+  config: ResolvedOptions,
+  clock: Clock.Clock,
+  context: Context.Context<never>,
+) {
+  const inFlight = new Map<string, InFlight>();
+  /** The claim under way, by its token, and the settlements under way, by their job. */
+  const storeCalls = new Map<string | InFlight, StoreCall>();
+  const monotonicMillis = () => Number(clock.monotonicTimeNanosUnsafe()) / 1e6;
+
+  /**
+   * Runs a call that must not be interrupted, in a fiber of its own so that the wait for it can be given up, which
+   * returns None. Only for uninterruptible regions. `onSent` runs once the call is under way.
+   */
+  function callStore<A, E>(
+    key: string | InFlight,
+    call: Effect.Effect<A, E>,
+    onSent?: () => void,
+  ): Effect.Effect<Option.Option<A>, E> {
+    return Effect.withFiber((caller) =>
+      Effect.callback<Option.Option<A>, E>((resume) => {
+        const startedAt = monotonicMillis();
+        const fiber = Effect.runForkWith(caller.context)(call);
+        storeCalls.set(key, {
+          startedAt,
+          giveUp: () => {
+            storeCalls.delete(key);
+            resume(Effect.succeedNone);
+            fiber.interruptUnsafe();
+          },
+        });
+        fiber.addObserver((exit) => {
+          storeCalls.delete(key);
+          resume(Exit.map(exit, Option.some));
+        });
+        onSent?.();
+      }),
+    );
+  }
+
+  /** Gives up the calls that have been without an answer for too long since `since`. */
+  function giveUpOverdueCalls(since: number): void {
+    const now = monotonicMillis();
+    for (const call of [...storeCalls.values()]) {
+      if (now - Math.max(call.startedAt, since) >= STORE_GRACE_MS) {
+        call.giveUp();
+      }
+    }
+  }
+
+  /** Another worker may own the job by now: interrupts its handler, or stops waiting for its settlement. */
+  function loseLock(job: InFlight, message: string): Effect.Effect<void> {
+    return Effect.gen(function* () {
+      job.isLockLost = true;
+      storeCalls.get(job)?.giveUp();
+      if (job.isSettling) {
+        return;
+      }
+      yield* Effect.logWarning(message).pipe(Effect.annotateLogs({ jobId: job.id }));
+      if (job.fiber !== undefined) {
+        yield* Fiber.interrupt(job.fiber).pipe(Effect.forkDetach);
+      }
+    });
+  }
+
+  // Kept, because a metric looks up its series again for every new set of attributes.
+  const metricsOf = memoize((name: string | undefined) => {
+    const attributes = name === undefined ? { queue } : { queue, job: name };
+    const wait = Metric.withAttributes(jobWait, attributes);
+    const duration = Metric.withAttributes(jobDuration, attributes);
+    const settled = memoize((outcome: JobOutcome) => Metric.withAttributes(jobsSettled, { ...attributes, outcome }));
+    return {
+      waited: (millis: number) => wait.updateUnsafe(millis, context),
+      ran: (millis: number) => duration.updateUnsafe(millis, context),
+      settledAs: (outcome: JobOutcome) => settled(outcome).updateUnsafe(1, context),
+    };
+  });
+
+  return {
+    backend,
+    queue,
+    config,
+    workerId: generateJobId(),
+    inFlight,
+    currentTimeMillis: () => clock.currentTimeMillisUnsafe(),
+    monotonicMillis,
+    callStore,
+    giveUpOverdueCalls,
+    loseLock,
+    metricsOf,
+  };
+}
+
+/** Adds the job type's name, if it has one, to what `effect` logs. */
+export function annotateJobName(job: InFlight): <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R> {
+  return (effect) => (job.name === undefined ? effect : Effect.annotateLogs(effect, { jobName: job.name }));
+}
+
+export function logBackendError<A, R>(action: string) {
+  return (effect: Effect.Effect<A, QueueBackendError, R>): Effect.Effect<void, never, R> =>
+    effect.pipe(
+      Effect.asVoid,
+      Effect.catchTag('QueueBackendError', (error) => Effect.logError(`Failed to ${action}`, error)),
+    );
+}
+
+/**
+ * Runs a call to the store in a fiber of its own, so that whoever waits for it can be interrupted at once. Interrupting
+ * the call itself can take seconds, because a client may wait for the store there too. That goes on in the background.
+ */
+export function abandonable<A, E, R>(call: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
+  return Effect.uninterruptibleMask((restore) =>
+    Effect.flatMap(Effect.forkDetach(call, { startImmediately: true }), (fiber) =>
+      restore(
+        Effect.callback<A, E>((resume) => {
+          fiber.addObserver(resume);
+          return Effect.sync(() => fiber.interruptUnsafe());
+        }),
+      ),
+    ),
+  );
+}
+
+function memoize<Key, Value>(make: (key: Key) => Value): (key: Key) => Value {
+  const values = new Map<Key, Value>();
+  return (key) => {
+    const known = values.get(key);
+    if (known !== undefined) {
+      return known;
+    }
+    const value = make(key);
+    values.set(key, value);
+    return value;
+  };
+}

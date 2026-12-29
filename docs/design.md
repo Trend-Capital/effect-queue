@@ -92,6 +92,11 @@ example to copy:
 What the transitions of a backend share is in `backend/<store>/internal.<store>.ts`, and for Redis in the `PRELUDE` of
 `redis.lua.ts`. The `*.backend.ts` files have the core operations and spread the slices in.
 
+The worker is split by what it does. `worker/job.worker.ts` puts the parts together and shuts them down,
+`claim.worker.ts` claims and starts jobs, `slot.worker.ts` counts those that run, `process.worker.ts` runs one handler,
+`settle.worker.ts` tells the store its outcome, `lock.worker.ts` keeps the locks, and `stalled.worker.ts` recovers other
+workers' jobs. What they share is in `internal.worker.ts`; options are in `job-worker.type.ts` and `worker-options.util.ts`.
+
 ### State transitions
 
 Every row is one atomic step of the store. A job is held by the token of its claim. Whatever settles it checks that

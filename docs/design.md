@@ -497,6 +497,12 @@ do cannot wait for each other.
   of its calls fail, as each could have by itself.
 - **A worker with a single slot claims in the turn of the event loop in which it was answered.** With more slots, or slots
   shared by several workers, others get a turn first, which is what makes sharing fair.
+- **A worker has up to four claims under way at once.** The loop sends one and waits for its answer. Slots that get free meanwhile
+  are filled by another claim, as long as the last answer had a job for every slot. With one claim at a time such a slot waited
+  for that answer and then for its own, 1.5 round trips on average, and its job was settled by a script without a claim. At a
+  round trip of 2 ms, 20 slots and jobs of 1 ms, that made a worker 30% slower than one claim per job. It also halves the
+  scripts where jobs trickle in, as from a sandbox. Jobs that end together still share one claim. Any other answer than a full one
+  leaves it to the loop alone, which knows how to wait.
 - **A job on Redis is stored small.** A new job is a hash of two fields: its payload, and one string with its priority,
   sequence, creation time and packed options. Counters appear once they are not zero, a waiting job has no `state`,
   and ids are 22 characters instead of the 36 of a UUID, because Redis keeps each id in several places. That took a job

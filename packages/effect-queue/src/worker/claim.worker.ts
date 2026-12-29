@@ -63,6 +63,12 @@ export function sendClaim(
   });
 }
 
+/**
+ * The most claims that a worker has under way at once. Jobs seldom end together: with a single claim, a slot that gets free
+ * during one waits for its answer first, and then for that of the next.
+ */
+const MAX_CLAIMS = 4;
+
 /** The claim loop did not claim. */
 const NOT_NOW = 'not-now';
 
@@ -88,7 +94,15 @@ export function makeClaimer(
 
   /** How many claims were sent. The number is that of the latest. */
   let claims = 0;
-  let isClaiming = false;
+  /** Claims that have no answer yet. */
+  let underWay = 0;
+  /** The latest answer had a job for each slot, so there may be more. */
+  let hasMore = false;
+  /** Fibers that claim beside the loop. */
+  let extras = 0;
+  /** One of them is about to claim. */
+  let isExtraDue = false;
+  let isStopped = false;
   /** The latest claim that found nothing to run. */
   let emptyClaim = 0;
   /** The latest claim when the last job ended. */
@@ -156,13 +170,14 @@ export function makeClaimer(
    */
   const claim = Effect.uninterruptible(
     Effect.gen(function* () {
-      if (isPaused || !slots.hasFree()) {
+      if (isPaused || isStopped || !slots.hasFree()) {
         return NOT_NOW;
       }
       const count = slots.takeFree();
       const number = ++claims;
-      isClaiming = true;
+      underWay++;
       isCountedOn = false;
+      offerExtra();
       const token = `${workerId}:${number}`;
       const answer = yield* sendClaim(internals, token, count).pipe(
         Effect.catchTag('QueueBackendError', (error) =>
@@ -189,10 +204,14 @@ export function makeClaimer(
         startJob(record, token, lapsesAt);
       }
       if (result?._tag === 'Empty' || result?._tag === 'Paused') {
-        emptyClaim = number;
+        emptyClaim = Math.max(emptyClaim, number);
       }
-      isClaiming = false;
-      isCountedOn = result?._tag !== 'Claimed';
+      underWay--;
+      hasMore = jobs.length === count;
+      if (result?._tag !== 'Claimed') {
+        isCountedOn = true;
+      }
+      offerExtra();
       if (jobs.length < count) {
         slots.release(count - jobs.length);
       }
@@ -200,6 +219,39 @@ export function makeClaimer(
       return result;
     }),
   );
+
+  /** Takes the slots that get free while the loop waits for the answer to its claim, as long as there is much to do. */
+  function offerExtra(): void {
+    if (underWay === 0 || underWay >= MAX_CLAIMS || !hasMore || isExtraDue || slots.concurrency() === 1) {
+      slots.line.delete(claimExtra);
+    } else if (slots.line.size === 0) {
+      slots.line.add(claimExtra);
+      slots.callNext();
+    }
+  }
+
+  function claimExtra(): void {
+    if (isPaused || isStopped) {
+      slots.callNext();
+      return;
+    }
+    extras++;
+    isExtraDue = true;
+    // Its turn comes after that of the others that end now, as for the loop.
+    const extra = Effect.andThen(
+      Effect.yieldNow,
+      Effect.suspend(() => {
+        isExtraDue = false;
+        return claim;
+      }),
+    );
+    Effect.runForkWith(internals.context)(extra).addObserver(() => {
+      extras--;
+      // It may have found the worker paused.
+      slots.callNext();
+      notify();
+    });
+  }
 
   /** Lets another worker know of what the store told only this one, if it did. */
   const passOnWake = Effect.suspend(() => {
@@ -262,10 +314,11 @@ export function makeClaimer(
       Effect.forever({ disableYield: true }),
       Effect.onExit(() =>
         Effect.sync(() => {
-          isClaiming = false;
+          isStopped = true;
+          slots.line.delete(claimExtra);
           // It may have been called for a slot that it no longer takes.
           slots.callNext();
-        }),
+        }).pipe(Effect.andThen(until(() => extras === 0))),
       ),
     );
 
@@ -281,7 +334,7 @@ export function makeClaimer(
           slots.line.delete(lookAgain);
         }
         notify();
-        return until(() => !isClaiming);
+        return until(() => underWay === 0);
       }),
 
       resume: Effect.sync(() => {
@@ -305,7 +358,7 @@ export function makeClaimer(
         Effect.suspend(() => {
           const claimsBefore = claims;
           return until(() => {
-            if (isClaiming || inFlight.size + displaced.size > 0) {
+            if (underWay > 0 || inFlight.size + displaced.size > 0) {
               return false;
             }
             if (isPaused || isEnded() || emptyClaim > Math.max(claimsBefore, claimsAtLastEnd)) {

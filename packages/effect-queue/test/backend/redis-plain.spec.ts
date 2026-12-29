@@ -5,7 +5,7 @@ import { packStoredTags, retentionArgs } from '../../src/backend/redis/internal.
 import { packJobOptions } from '../../src/job/job-options-codec.util.ts';
 import { DEFAULT_JOB_OPTIONS } from '../../src/job/job.type.ts';
 import type { Retention } from '../../src/job/job.type.ts';
-import { REDIS_URL } from '../support/redis.util.ts';
+import { hasOneRedis, REDIS_URL } from '../support/redis.util.ts';
 
 /** Two logical databases that nothing else uses: the two versions of a script each work in one. */
 const DATABASES = [11, 12];
@@ -106,7 +106,7 @@ async function compare(seed: number): Promise<{ readonly claims: number }> {
     await both('HSET', 'clock', 'seconds', Math.floor(now / 1000), 'micros', (now % 1000) * 1000);
   const run = async (name: 'add' | 'settle', args: ReadonlyArray<string | number>) => {
     const send = async (client: Bun.RedisClient, lua: string): Promise<unknown> =>
-      await client.send('EVAL', [lua, '0', ...args.map(String)]);
+      await client.send('EVAL', [lua, '1', ...args.map(String)]);
     const [ours, reference] = await Promise.all([send(plain, PLAIN_FIRST[name]), send(whole, WHOLE[name])]);
     return { ours, reference };
   };
@@ -143,7 +143,7 @@ async function compare(seed: number): Promise<{ readonly claims: number }> {
         mode !== '' && random.chance(0.3) ? 1 : 0,
       ];
     });
-    const { ours, reference } = await run('add', [PREFIX, ...jobs.flat()]);
+    const { ours, reference } = await run('add', add.params(PREFIX, jobs.flat()).map(String));
     const expanded = (ours as ReadonlyArray<unknown>).length === 0 ? jobs.flatMap(([id]) => [id, 0]) : ours;
     expect(normalized(expanded)).toEqual(normalized(reference));
   };
@@ -262,7 +262,8 @@ async function compare(seed: number): Promise<{ readonly claims: number }> {
   }
 }
 
-describe('redis scripts for plain jobs', () => {
+// It compares two numbered databases.
+describe.skipIf(!hasOneRedis)('redis scripts for plain jobs', () => {
   it('leaves the same behind as the whole scripts', { timeout: 30_000 + SEEDS * 200 }, async () => {
     let claims = 0;
     for (let seed = FIRST_SEED; seed < FIRST_SEED + SEEDS; seed++) {

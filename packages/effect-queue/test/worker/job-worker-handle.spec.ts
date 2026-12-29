@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Deferred, Effect, Exit, Fiber, Layer, Option, Schema, Scope, Stream } from 'effect';
+import { Deferred, Effect, Exit, Fiber, Layer, Option, Queue, Schema, Scope, Stream } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import * as JobType from '../../src/job/job-type.definition.ts';
@@ -466,6 +466,72 @@ describe('JobWorker.make', () => {
       yield* Deferred.succeed(mayAnswer, undefined);
       yield* Effect.timeout(Fiber.join(closing), '2 seconds');
       expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, waiting: 1 });
+    }),
+  );
+
+  /**
+   * A worker with two slots whose first claim filled both. Both jobs have ended since, one after the other, and neither claim
+   * for the slots they left has an answer before `mayAnswer`.
+   */
+  const withTwoClaimsUnderWay = Effect.gen(function* () {
+    const queue = makeQueue();
+    const gate = yield* makeGate;
+    const mayAnswer = yield* Deferred.make<void>();
+    const sent = yield* Queue.unbounded<number>();
+    let isFirst = true;
+    const backend = yield* wrapBackend(({ claim }) => ({
+      claim: (name, options) => {
+        if (isFirst) {
+          isFirst = false;
+          return claim(name, options);
+        }
+        return Queue.offer(sent, options.count ?? 1).pipe(
+          Effect.andThen(Deferred.await(mayAnswer)),
+          Effect.andThen(claim(name, options)),
+        );
+      },
+    }));
+    yield* queue.dispatchMany(['a', 'b', 'c', 'd'].map((payload) => ({ payload })));
+    const scope = yield* Scope.make();
+    const worker = yield* JobWorker.make(queue, gate.handler, {
+      ...PATIENT,
+      concurrency: 2,
+      shutdownTimeout: '10 millis',
+    }).pipe(Effect.provideService(QueueBackend, backend), Scope.provide(scope));
+    yield* gate.open('a');
+    expect(yield* Queue.take(sent)).toBe(1);
+    yield* gate.open('b');
+    expect(yield* Queue.take(sent)).toBe(1);
+    return { gate, mayAnswer, queue, scope, worker };
+  });
+
+  test(
+    'claims for a slot that gets free while another claim is under way',
+    Effect.gen(function* () {
+      const { gate, mayAnswer, queue, worker } = yield* withTwoClaimsUnderWay;
+      const pausing = yield* Effect.forkChild(worker.pause);
+      yield* Effect.sleep('30 millis');
+      expect(pausing.pollUnsafe()).toBeUndefined();
+      yield* Deferred.succeed(mayAnswer, undefined);
+      yield* Fiber.join(pausing);
+      expect((yield* worker.activeJobs).length).toBe(2);
+      yield* gate.open('c');
+      yield* gate.open('d');
+      yield* worker.awaitIdle;
+      expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, completed: 4 });
+    }),
+  );
+
+  test(
+    'puts back the jobs of every claim that is under way when it shuts down',
+    Effect.gen(function* () {
+      const { mayAnswer, queue, scope } = yield* withTwoClaimsUnderWay;
+      const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
+      yield* Effect.sleep('50 millis');
+      expect(closing.pollUnsafe()).toBeUndefined();
+      yield* Deferred.succeed(mayAnswer, undefined);
+      yield* Effect.timeout(Fiber.join(closing), '2 seconds');
+      expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, completed: 2, waiting: 2 });
     }),
   );
 

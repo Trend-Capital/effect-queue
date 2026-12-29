@@ -475,7 +475,8 @@ yield* EmailQueue.events().pipe(Stream.runForEach(Effect.log)); // added, active
   of the two comes first: the run has the new payload, or the answer is `active`. Use `cancel` to stop it.
 - A retried job starts over: no attempts, no result. Fix the payload of a failed job with `updatePayload`, then retry it.
   On a group that is `updatePayload(type, id, payload)`. The job keeps its id, also one from an
-  `idempotencyKey`, and the metadata and type name that `search` finds it by.
+  `idempotencyKey`. `search` finds it by the new payload: the fields that the definition's `metadata` gives are replaced,
+  and other metadata stays.
 - The operations for many jobs return how many they changed. They go through the queue in short batches, so workers
   and dispatches carry on, and they deal with the jobs that were there when they began, each of them once: a job that
   fails again while `retryJobs` runs is not retried twice, and one that is dispatched while `drain` runs stays. If one is

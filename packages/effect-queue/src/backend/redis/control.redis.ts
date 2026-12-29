@@ -13,7 +13,7 @@ import type {
 import type { QueueBackendError } from '../queue-backend.service.ts';
 import { PLACE_DUE, PRELUDE, TREE } from '../redis.lua.ts';
 import type { RedisInternals } from './internal.redis.ts';
-import { whole } from './internal.redis.ts';
+import { packStoredTags, whole } from './internal.redis.ts';
 
 /** Jobs that one script changes: a few milliseconds of the server's time. */
 const BATCH = 250;
@@ -178,20 +178,31 @@ return 'changed'
 `,
 }).withReturnType<string>();
 
-/** ARGV: prefix, id, data. Returns an `EditResult`. */
-const updatePayloadScript = Redis.script((prefix: string, id: string, data: string) => [prefix, id, data], {
-  numberOfKeys: 0,
-  lua: `${PRELUDE}${STATE_OF}
-local state = stateOf(ARGV[2])
+/** ARGV: prefix, id, data, then what `packStoredTags` writes if the tags are to be replaced. Returns an `EditResult`. */
+const updatePayloadScript = Redis.script(
+  (prefix: string, id: string, data: string, tags: ReadonlyArray<string>) => [prefix, id, data, ...tags],
+  {
+    numberOfKeys: 0,
+    lua: `${PRELUDE}${STATE_OF}
+local state, old = stateOf(ARGV[2])
 if not state then
   return 'not-found'
 elseif state == 'active' then
   return 'active'
 end
 redis.call('HSET', jobKey(ARGV[2]), 'data', ARGV[3])
+if ARGV[4] then
+  local meta = string.gsub(old, ';tags=[^;]*', '') .. ARGV[4]
+  if meta ~= old then
+    unindexJob(ARGV[2], old)
+    indexJob(ARGV[2], meta)
+    redis.call('HSET', jobKey(ARGV[2]), 'meta', meta)
+  end
+end
 return 'changed'
 `,
-}).withReturnType<string>();
+  },
+).withReturnType<string>();
 
 /** ARGV: prefix, id, '1' to remove the jobs below it too. Returns a `RemoveResult`. */
 const removeScript = Redis.script(
@@ -525,10 +536,11 @@ export function controlOperations({ prefixOf, redis, run }: RedisInternals): Con
         Effect.map((result) => result as EditResult),
       ),
 
-    updatePayload: (queue, id, data) =>
-      run(updatePayload(prefixOf(queue), id, data), 'update the payload of a job').pipe(
-        Effect.map((result) => result as Exclude<EditResult, 'finished'>),
-      ),
+    updatePayload: (queue, id, data, tags) =>
+      run(
+        updatePayload(prefixOf(queue), id, data, tags === undefined ? [] : [packStoredTags(tags)]),
+        'update the payload of a job',
+      ).pipe(Effect.map((result) => result as Exclude<EditResult, 'finished'>)),
 
     remove: (queue, id, { children = false } = {}) =>
       run(remove(prefixOf(queue), id, children), 'remove a job').pipe(Effect.map((result) => result as RemoveResult)),

@@ -26,6 +26,7 @@ import type {
   Job,
   JobCounts,
   JobDefaults,
+  JobMetadata,
   JobOrder,
   JobPage,
   JobRecord,
@@ -163,7 +164,8 @@ export type JobQueue<
   readonly isPaused: () => Effect.Effect<boolean, QueueBackendError, QueueBackend>;
   /**
    * Replaces the payload of a job that is not running. That of a finished job is replaced too, for `retryJob`. `'changed'`
-   * means that its next run gets the new one, also if a worker is about to claim it. The job's id and metadata stay.
+   * means that its next run gets the new one, also if a worker is about to claim it. The job's id stays. The fields that
+   * the definition's `metadata` gives for the new payload replace the job's, and its other metadata stays.
    */
   readonly updatePayload: (
     id: string,
@@ -353,12 +355,13 @@ function make<
         traceContext,
       } satisfies NewJob;
       const hasTags = metadataOf !== undefined || options.metadata !== undefined || isNamed;
-      return hasTags ? { ...job, ...(yield* tagsOf(item)) } : job;
+      return hasTags
+        ? { ...job, ...(yield* tagsFor(item.payload, mergeMetadata(metadataOf?.(item.payload), options.metadata))) }
+        : job;
     });
 
   /** What a job is found by and shown with. */
-  const tagsOf = ({ options, payload }: DispatchItem<P['Type']>) => {
-    const metadata = mergeMetadata(metadataOf?.(payload), options?.metadata);
+  const tagsFor = (payload: P['Type'], metadata: JobMetadata | undefined) => {
     const invalid = metadata === undefined ? undefined : invalidMetadata(metadata);
     return invalid === undefined
       ? Effect.succeed({ metadata, index, ...(isNamed ? { name: jobNameOf(payload) } : {}) })
@@ -453,7 +456,19 @@ function make<
     resume: () => withBackend((backend) => backend.resume(name)),
     isPaused: () => withBackend((backend) => backend.isPaused(name)),
     updatePayload: (id, payload) =>
-      Effect.flatMap(toData(payload), (data) => withBackend((backend) => backend.updatePayload(name, id, data))),
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const data = yield* toData(payload);
+        if (metadataOf === undefined && !isNamed) {
+          return yield* backend.updatePayload(name, id, data);
+        }
+        const record = yield* backend.getJob(name, id);
+        if (Option.isNone(record)) {
+          return 'not-found' as const;
+        }
+        const tags = yield* tagsFor(payload, mergeMetadata({ ...record.value.metadata, ...metadataOf?.(payload) }));
+        return yield* backend.updatePayload(name, id, data, tags);
+      }),
     getDeduplicationJob: (id) =>
       Effect.map(
         withBackend((backend) => backend.getDeduplicationJob(name, id)),
@@ -569,7 +584,7 @@ export type JobQueueGroup<T extends AnyJobType, Field extends string = never, Na
     /** `dispatch` and `dispatchMany` for one job type, for `JobScheduler` or anything else that needs only that type. */
     readonly producer: <U extends T>(type: U) => JobProducer<U['payload'], U['result'], U['error']>;
 
-    /** `JobQueue.updatePayload`. The job is one of `type` from then on, but `search` finds it by the type it had. */
+    /** `JobQueue.updatePayload`. The job is one of `type` from then on. */
     readonly updatePayload: <U extends T>(
       type: U,
       id: string,

@@ -174,6 +174,32 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
     );
 
     test(
+      'finds a job by its new payload once that is updated, and keeps the metadata that came with its dispatch',
+      Effect.gen(function* () {
+        const queue = makeQueue();
+        const payload = { tenantId: 'acme', region: 'eu' };
+        const { id } = yield* queue.dispatch(payload, { metadata: { note: 'n' } });
+        expect(yield* queue.updatePayload(id, { tenantId: 'other' })).toBe('changed');
+        expect(Option.getOrThrow(yield* queue.getJob(id))).toMatchObject({
+          payload: { tenantId: 'other' },
+          metadata: { tenant: 'other', source: 'definition', note: 'n' },
+        });
+        expect(idsOf(yield* queue.search({ metadata: { tenant: 'other' } }))).toEqual([id]);
+        expect(idsOf(yield* queue.search({ metadata: { tenant: 'acme' } }))).toEqual([]);
+        expect(idsOf(yield* queue.search({ metadata: { region: 'eu' } }))).toEqual([]);
+        expect(yield* queue.updatePayload('nobody', payload)).toBe('not-found');
+        const tooLong = queue.updatePayload(id, { tenantId: 'x'.repeat(513) });
+        expect(yield* Effect.flip(tooLong)).toBeInstanceOf(InvalidJobOptionsError);
+
+        const work = makeGroup();
+        const mail = yield* work.dispatch(Mail, { to: 'a@x' });
+        expect(yield* work.updatePayload(Tick, mail.id, undefined)).toBe('changed');
+        expect(idsOf(yield* work.search({ name: 'mail' }))).toEqual([]);
+        expect(idsOf(yield* work.search({ name: 'tick' }))).toEqual([mail.id]);
+      }),
+    );
+
+    test(
       'lets a worker run a group that indexes names and metadata',
       Effect.gen(function* () {
         const work = makeGroup();

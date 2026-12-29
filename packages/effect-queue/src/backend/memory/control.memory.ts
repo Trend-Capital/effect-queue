@@ -1,4 +1,5 @@
 import { Clock, Effect } from 'effect';
+import { indexedValues } from '../../job/job-metadata.util.ts';
 import { JobState, QueueEventType } from '../../job/job.type.ts';
 import { sumBatches } from '../backend.util.ts';
 import type { ControlOperations, EditResult, RemoveResult, RetryResult } from '../contract/control.type.ts';
@@ -162,9 +163,13 @@ export function controlOperations({ queueState, withQueue }: MemoryInternals): C
         return 'changed';
       }),
 
-    updatePayload: (name, id, data) =>
+    updatePayload: (name, id, data, tags) =>
       edit(name, id, (_, job) => {
         job.data = data;
+        if (tags !== undefined) {
+          job.metadata = tags.metadata;
+          job.indexed = indexedValues(tags);
+        }
         return 'changed';
       }),
 

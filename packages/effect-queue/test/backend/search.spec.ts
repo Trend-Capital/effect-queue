@@ -440,6 +440,23 @@ for (const [name, { countEntries, layer }] of Object.entries(STORES)) {
         yield* expectEntries(queue, 0);
       }));
 
+    test('indexes a job by the tags that come with a new payload, and else by those it had', (queue) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        yield* add(queue, [tagged('a', { tenant: 'acme', kind: 'x' }, { name: 'mail' })]);
+        yield* finish(queue, 'a', {});
+        yield* backend.updatePayload(queue, 'a', '1');
+        yield* expectEntries(queue, 3);
+        const metadata = { tenant: 'other', kind: 'x', note: 'n' };
+        yield* backend.updatePayload(queue, 'a', '2', { metadata, index: INDEX });
+        yield* expectEntries(queue, 2);
+        expect(yield* findIds(queue, { metadata: { tenant: 'other', kind: 'x' } })).toEqual(['a']);
+        expect(yield* getJobOrFail(queue, 'a')).toMatchObject({ data: '2', metadata, options: OPTIONS });
+        yield* backend.updatePayload(queue, 'a', '3', {});
+        yield* expectEntries(queue, 0);
+        expect((yield* getJobOrFail(queue, 'a')).metadata).toBeUndefined();
+      }));
+
     test(
       'has an index entry for each value of each job, and no other, whatever happens',
       (queue) =>
@@ -494,6 +511,7 @@ function runModel(
         ...((yield* upTo(5)) === 0 ? { data: '{}' } : { metadata, index: INDEX, name }),
         priority: yield* upTo(3),
         delayMs: yield* pick([0, 0, 0, 1, 60_000]),
+        isLifo: yield* pick([true, false]),
         options: { ...OPTIONS, removeOnFail: yield* pick(RETENTIONS), removeOnCancel: yield* pick(RETENTIONS) },
         ...(key === undefined ? {} : { deduplication: { id: key, mode, ttlMs: 20 } }),
       });
@@ -536,6 +554,24 @@ function runModel(
       Effect.flatMap(anyId, (id) => backend.remove(queue, id)),
       Effect.flatMap(anyId, (id) => backend.cancel(queue, id, { children: true })),
       Effect.flatMap(anyId, (id) => backend.retryJob(queue, id)),
+      Effect.gen(function* () {
+        const { data, index, metadata, name } = yield* makeJob;
+        yield* backend.updatePayload(queue, yield* anyId, data, { index, metadata, name });
+      }),
+      Effect.flatMap(anyId, (id) => backend.changePriority(queue, id, made % 3)),
+      Effect.flatMap(anyId, (id) => backend.changeDelay(queue, id, (made % 2) * 60_000)),
+      Effect.flatMap(anyId, (id) => backend.promote(queue, id)),
+      Effect.flatMap(anyId, (id) => backend.remove(queue, id, { children: true })),
+      Effect.flatMap(Effect.replicateEffect(anyId, 3), (ids) => backend.removeMany(queue, ids)),
+      Effect.flatMap(pick([JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED] as const), (state) =>
+        backend.retryJobs(queue, { state, limit: 2 }),
+      ),
+      Effect.flatMap(
+        pick([JobState.WAITING, JobState.DELAYED, JobState.FAILED, JobState.COMPLETED] as const),
+        (state) => backend.clean(queue, { state, olderThanMs: 0, limit: 3 }),
+      ),
+      // Seldom, because it leaves little to compare.
+      Effect.flatMap(upTo(6), (i) => (i === 0 ? backend.drain(queue, { delayed: true }) : Effect.void)),
       Effect.flatMap(pick(['k1', 'k2']), (key) => backend.releaseDeduplication(queue, key)),
       Effect.andThen(Effect.sleep('2 millis'), backend.recoverStalled(queue, { intervalMs: 1, maxStalledCount: 0 })),
     ];

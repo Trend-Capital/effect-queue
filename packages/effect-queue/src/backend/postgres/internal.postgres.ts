@@ -1,6 +1,7 @@
 import { Effect, Option } from 'effect';
 import type { SqlClient, SqlError, Statement } from 'effect/sql';
 import { indexedValues } from '../../job/job-metadata.util.ts';
+import type { JobTags } from '../../job/job-metadata.util.ts';
 import type { JobMetadata, JobRecord, Retention, StoredJobOptions } from '../../job/job.type.ts';
 import { JobState, QueueEventType } from '../../job/job.type.ts';
 import { cancelledReason, childFailedReason, delayFrom, dueCode, REMOVED_REASON } from '../backend.util.ts';
@@ -934,7 +935,7 @@ export function storable(text: string): string {
 }
 
 /** What a job is found by and shown with, as its row has it: undefined, which JSON leaves out, for what it does not have. */
-export function tagColumns(job: NewJob): { readonly metadata?: string; readonly terms?: string } {
+export function tagColumns(job: JobTags): { readonly metadata?: string; readonly terms?: string } {
   const terms = indexedValues(job);
   return {
     ...(job.metadata === undefined ? {} : { metadata: JSON.stringify(job.metadata) }),

@@ -1,4 +1,5 @@
 import type { Effect } from 'effect';
+import type { JobTags } from '../../job/job-metadata.util.ts';
 import type { JobState } from '../../job/job.type.ts';
 import type { QueueBackendError } from '../queue-backend.service.ts';
 
@@ -49,12 +50,14 @@ export type ControlOperations = {
 
   /**
    * Replaces a job's data. A claim at the same moment either gets the new data, or the answer is `active`. That of a
-   * finished job is replaced too, for when it is retried.
+   * finished job is replaced too, for when it is retried. With `tags`, they replace all that the job had: its metadata, and
+   * what `search` finds it by.
    */
   readonly updatePayload: (
     queue: string,
     id: string,
     data: string,
+    tags?: JobTags,
   ) => Effect.Effect<Exclude<EditResult, 'finished'>, QueueBackendError>;
 
   /**

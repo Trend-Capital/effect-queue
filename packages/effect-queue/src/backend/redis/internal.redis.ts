@@ -1,6 +1,7 @@
 import { Effect } from 'effect';
 import type { Redis } from 'effect/persistence';
 import { packTags, unpackMetadata } from '../../job/job-metadata.util.ts';
+import type { JobTags } from '../../job/job-metadata.util.ts';
 import { packJobOptions, unpackJobOptions } from '../../job/job-options-codec.util.ts';
 import type { JobRecord, Retention, StoredJobOptions } from '../../job/job.type.ts';
 import { JobState } from '../../job/job.type.ts';
@@ -44,8 +45,11 @@ export function whole(value: number): number {
  * replaces a job, or keeps a dispatch for later, does so with both.
  */
 export function packStored(job: NewJob): string {
-  const options = packJobOptions(job.options);
-  return job.metadata === undefined && job.name === undefined ? options : `${options}${TAGS}${packTags(job)}`;
+  return packJobOptions(job.options) + packStoredTags(job);
+}
+
+export function packStoredTags(tags: JobTags): string {
+  return tags.metadata === undefined && tags.name === undefined ? '' : TAGS + packTags(tags);
 }
 
 /** A job's priority and whether it is last-in, first-out as one number, which is below zero for one that is. */

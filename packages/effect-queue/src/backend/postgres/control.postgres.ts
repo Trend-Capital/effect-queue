@@ -10,8 +10,8 @@ import type {
   RetryResult,
 } from '../contract/control.type.ts';
 import type { QueueBackendError } from '../queue-backend.service.ts';
-import { run, whole } from './internal.postgres.ts';
-import type { Int, LockedJob, ParentRow, PostgresInternals, TreeJob } from './internal.postgres.ts';
+import { run, tagColumns, whole } from './internal.postgres.ts';
+import type { IndexedRow, Int, LockedJob, ParentRow, PostgresInternals, TreeJob } from './internal.postgres.ts';
 
 /** Jobs changed by one transaction. */
 const CHUNK = 500;
@@ -50,6 +50,7 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
     changeRecord,
     deleteJobs,
     emit,
+    indexJobs,
     inIds,
     jobTable,
     keyTable,
@@ -64,6 +65,7 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
     sql,
     treeOf,
     trimEvents,
+    unindexJobs,
     wake,
   } = internals;
 
@@ -345,8 +347,22 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
         job.finished_at === null ? setOn(job, sql`priority = ${Math.floor(priority)}`) : Effect.succeed('finished'),
       ),
 
-    updatePayload: (queue, id, data) =>
-      edit(queue, id, 'update the payload of a job', (job) => setOn(job, sql`data = ${data}`)),
+    updatePayload: (queue, id, data, tags) =>
+      edit(queue, id, 'update the payload of a job', (job) =>
+        tags === undefined
+          ? setOn(job, sql`data = ${data}`)
+          : Effect.gen(function* () {
+              const { metadata = null, terms = null } = tagColumns(tags);
+              const [old] = yield* sql<IndexedRow>`
+                SELECT id, terms, created_at, sequence FROM ${jobTable} WHERE queue = ${queue} AND id = ${id}
+              `;
+              if (old !== undefined && old.terms !== terms) {
+                yield* unindexJobs(queue, [old]);
+                yield* indexJobs(queue, [{ ...old, terms }]);
+              }
+              return yield* setOn(job, sql`data = ${data}, metadata = ${metadata}, terms = ${terms}`);
+            }),
+      ),
 
     remove: (queue, id, { children = false } = {}) =>
       run(

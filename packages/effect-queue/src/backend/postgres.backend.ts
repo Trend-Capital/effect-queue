@@ -1432,34 +1432,41 @@ function makePostgresBackend(
           yield* sql.withTransaction(
             Effect.gen(function* () {
               yield* begin;
-              // First, as firing a schedule locks it before it adds the job.
+              // First, as firing a schedule locks it before it adds the job, and what writes state with a job does too.
               yield* sql`DELETE FROM ${scheduleGroupTable} WHERE queue = ${queue}`;
               yield* sql`DELETE FROM ${scheduleTable} WHERE queue = ${queue}`;
-              // In the order in which a worker that is still settling a job locks them: a child, its parent, and then
-              // what belongs to them. A flow's jobs are numbered from the root down.
+              yield* sql`DELETE FROM ${stateTable} WHERE queue = ${queue}`;
+              // Then the rest in the order that everything else has, because workers may still use the queue.
               yield* sql`
                 SELECT count(*) AS locked FROM (
-                  SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND (parent_id IS NOT NULL OR child_count > 0)
-                  ORDER BY abs(sequence) DESC
-                  FOR UPDATE
-                ) AS flow
+                  SELECT 1 FROM ${jobTable} WHERE queue = ${queue} ORDER BY abs(sequence) DESC FOR UPDATE
+                ) AS every
               `;
               // One was added or retried meanwhile.
               if ((yield* sql`SELECT 1 FROM ${jobTable} WHERE ${isAwaitedElsewhere} LIMIT 1`).length > 0) {
                 return yield* new TreeGrownError();
               }
+              yield* sql`
+                SELECT count(*) AS locked FROM (
+                  SELECT 1 FROM ${keyTable} WHERE queue = ${queue} ORDER BY id FOR UPDATE
+                ) AS every
+              `;
+              yield* sql`DELETE FROM ${keyTable} WHERE queue = ${queue}`;
+              yield* sql`DELETE FROM ${childTable} WHERE parent_queue = ${queue}`;
+              yield* sql`DELETE FROM ${indexTable} WHERE queue = ${queue}`;
+              yield* answerWhere(sql`queue = ${queue}`, { state: 'removed' });
+              yield* sql`DELETE FROM ${workerTable} WHERE queue = ${queue}`;
+              // Last, so that a job that is added meanwhile goes as well, or stays with all that is its own.
               const logged = yield* sql<{ readonly log_id: Int }>`
                 WITH deleted AS (DELETE FROM ${jobTable} WHERE queue = ${queue} RETURNING log_id)
                 SELECT log_id FROM deleted WHERE log_id IS NOT NULL
               `;
               yield* deleteLogs(logged);
-              yield* sql`DELETE FROM ${indexTable} WHERE queue = ${queue}`;
-              yield* sql`DELETE FROM ${countTable} WHERE queue = ${queue}`;
-              yield* sql`DELETE FROM ${workerTable} WHERE queue = ${queue}`;
-              yield* sql`DELETE FROM ${childTable} WHERE parent_queue = ${queue}`;
-              yield* sql`DELETE FROM ${keyTable} WHERE queue = ${queue}`;
-              yield* sql`DELETE FROM ${stateTable} WHERE queue = ${queue}`;
-              yield* sql`DELETE FROM ${eventTable} WHERE queue = ${queue}`;
+            }),
+          );
+          // Each by itself: a claim or a settlement can hold some of these while it waits for a job, or the other way round.
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
               yield* sql`DELETE FROM ${queueTable} WHERE name = ${queue}`;
               // Not what a job needs to be found by that another transaction has added meanwhile.
               for (const [table, name] of [
@@ -1472,10 +1479,15 @@ function makePostgresBackend(
                   )
                 `;
               }
-              yield* answerWhere(sql`queue = ${queue}`, { state: 'removed' });
             }),
           );
-        }).pipe(retryGrown),
+          yield* sql`DELETE FROM ${countTable} WHERE queue = ${queue}`;
+          yield* sql`DELETE FROM ${eventTable} WHERE queue = ${queue}`;
+        }).pipe(
+          retryGrown,
+          // A job that is added meanwhile is in no order. Everything here can be done again.
+          Effect.retry({ times: 5, while: (error) => error.reason._tag === 'DeadlockError' }),
+        ),
         'obliterate the queue',
       ),
   };

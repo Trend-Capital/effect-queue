@@ -263,6 +263,10 @@ do cannot wait for each other.
   in a transaction of its own, in the order above. (Settling jobs of several kinds in one statement deadlocked before.)
   The keys of a `debounce` that it frees as it claims are the exception: only a dispatch holds one of those, and it does not wait for a job
   meanwhile.
+- `obliterate` takes everything in this order too, and deletes the jobs last: what is added while it waits then goes as a
+  whole. The queue's row, its counts and its events have statements of their own after that, since a claim or a settlement can
+  hold one of them while it waits for a job. Jobs that are added while it deletes are in no order, so it starts over after a
+  deadlock.
 - No transaction is open in two stores. A link does one step in one store, then one in the other.
 - What was read before a lock is taken may be old once it is. So the statement that takes the lock has the condition in
   it (Postgres checks it again after the wait), or the transaction reads again.

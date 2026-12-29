@@ -2,6 +2,7 @@ import { PgClient } from '@effect/sql-pg';
 import { Deferred, Effect, Layer, Redacted } from 'effect';
 import { SqlClient } from 'effect/sql';
 import type { SqlError } from 'effect/sql';
+import { readFileSync } from 'node:fs';
 import Net from 'node:net';
 import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
 
@@ -129,28 +130,31 @@ export function uniquePrefix(label: string): string {
   return `eq_${label}_${crypto.randomUUID().slice(0, 8)}_`;
 }
 
-/** Drops what a backend created under `prefix` when the test ends. */
+/** Drops what is there under `prefix` when the test ends. */
 export function dropTablesAfterwards(sql: SqlClient.SqlClient, prefix: string) {
   return Effect.addFinalizer(() =>
     Effect.gen(function* () {
-      for (const table of [
-        'job',
-        'event',
-        'queue',
-        'state',
-        'deduplication',
-        'child',
-        'index',
-        'schedule',
-        'schedule_group',
-        'wait',
-        'mailbox',
-        'count',
-        'worker',
-      ]) {
-        yield* sql`DROP TABLE IF EXISTS ${sql(`${prefix}${table}`)}`.unprepared;
+      const relations = yield* sql<{ readonly name: string; readonly kind: string }>`
+        SELECT relname::text AS name, relkind::text AS kind FROM pg_class
+        WHERE starts_with(relname::text, ${prefix}) AND relkind IN ('r', 'S') ORDER BY relkind DESC
+      `;
+      for (const { kind, name } of relations) {
+        yield* kind === 'r'
+          ? sql`DROP TABLE IF EXISTS ${sql(name)}`.unprepared
+          : sql`DROP SEQUENCE IF EXISTS ${sql(name)}`.unprepared;
       }
-      yield* sql`DROP SEQUENCE IF EXISTS ${sql(`${prefix}sequence`)}`.unprepared;
     }).pipe(Effect.orDie),
   );
+}
+
+/** Makes the tables of 7e11945 with the jobs that it stored. See `upgrade.spec.ts`. */
+export function restoreFirstVersion(sql: SqlClient.SqlClient, prefix: string) {
+  return Effect.gen(function* () {
+    yield* dropTablesAfterwards(sql, prefix);
+    const file = new URL('../fixture/postgres-7e11945.fixture.sql', import.meta.url);
+    const script = readFileSync(file, 'utf8').replaceAll('legacy_', prefix);
+    for (const statement of script.split(/;\n/).filter((text) => text.trim() !== '')) {
+      yield* sql.unsafe(statement);
+    }
+  });
 }

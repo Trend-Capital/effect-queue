@@ -1,17 +1,12 @@
-import { Effect } from 'effect';
-import type { SqlClient, SqlError } from 'effect/sql';
-import { QueueBackendError } from '../queue-backend.service.ts';
-import { limitIdle } from './internal.postgres.ts';
-import type { Int, Names } from './internal.postgres.ts';
+import type { Names } from './internal.postgres.ts';
+import type { PostgresSchema } from './migration.postgres.ts';
 import { quoteIdentifier, quoteText } from './sql-text.util.ts';
 
 /**
- * The version of the tables, which is stored as the comment of the queue table. Raise it with every change of
- * `schemaStatements`, so that a database that was made before gets the change.
+ * The version of the tables. Raise it with every change of `schemaStatements`, so that a database that was made before gets
+ * the change.
  */
 export const SCHEMA_VERSION = 1;
-
-const VERSION_COMMENT = 'effect-queue schema ';
 
 /**
  * The columns of the job table. Those that never change come first and those that every job changes last: an update then
@@ -122,7 +117,7 @@ function addedColumns(
  * Makes the schema, or brings one of any earlier version up to date. Every statement can run again, and on tables in use.
  * One that needs a new table, column or index is added here, in a way that does nothing the second time.
  */
-export function schemaStatements(names: Names): ReadonlyArray<string> {
+function schemaStatements(names: Names): ReadonlyArray<string> {
   const { indexes } = names;
   const job = quoteIdentifier(names.job);
   const queue = quoteIdentifier(names.queue);
@@ -151,7 +146,7 @@ export function schemaStatements(names: Names): ReadonlyArray<string> {
     `CREATE TABLE IF NOT EXISTS ${job} (
 ${columnsOf(JOB_COLUMNS)},
   PRIMARY KEY (queue, id)
-)`,
+) WITH (fillfactor = 90)`,
     // Without a primary key, which nothing needs: every index is written with each event. And not in the log of the server,
     // where the events of a job were as much as the job. So a crash of the server empties this table.
     `CREATE UNLOGGED TABLE IF NOT EXISTS ${event} (
@@ -309,41 +304,22 @@ END $$`,
     indexOn(indexes.countMinute, `${count} (queue, minute)`),
     indexOn(indexes.eventRead, `${event} (queue, xid, id)`),
     `DROP INDEX IF EXISTS ${quoteIdentifier(`${names.prefix}event_trim`)}`,
-    // Last: whoever reads it finds all of the above.
-    `COMMENT ON TABLE ${queue} IS ${quoteText(`${VERSION_COMMENT}${SCHEMA_VERSION}`)}`,
   ];
 }
 
-/**
- * The statements as one script. Its first statement takes the locks of all tables together, or none, and tries again: a
- * migration tool may run the script in one transaction, which would otherwise wait for the next table while it keeps
- * running jobs from the one before, and end in a deadlock with them.
- */
-export function schemaScript(names: Names): string {
-  const tables = tablesOf(names).map((name) => quoteText(quoteIdentifier(name)));
-  const lock = `DO $$ DECLARE
-  tables text := (
-    SELECT string_agg(to_regclass(name)::text, ', ') FROM unnest(ARRAY[${tables.join(', ')}]) AS name
-    WHERE to_regclass(name) IS NOT NULL
-  );
-  patience text := current_setting('lock_timeout');
-BEGIN
-  PERFORM pg_advisory_xact_lock(hashtext('effect-queue'), hashtext(${quoteText(names.prefix)}));
-  FOR attempt IN 1..600 LOOP
-    EXIT WHEN tables IS NULL;
-    BEGIN
-      PERFORM set_config('lock_timeout', '200ms', true);
-      EXECUTE 'LOCK TABLE ' || tables || ' IN ACCESS EXCLUSIVE MODE';
-      EXIT;
-    EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
-      IF attempt = 600 THEN RAISE; END IF;
-      PERFORM pg_sleep(random() / 5);
-    END;
-  END LOOP;
-  PERFORM set_config('lock_timeout', patience, true);
-END $$`;
-  const title = `-- effect-queue, schema version ${SCHEMA_VERSION}. It creates what is missing and can run again.`;
-  return `${title}\n\n${[lock, ...schemaStatements(names)].join(';\n\n')};\n`;
+export function queueSchema(names: Names): PostgresSchema {
+  return {
+    kind: 'effect-queue',
+    prefix: names.prefix,
+    version: SCHEMA_VERSION,
+    versionTable: names.queue,
+    tables: tablesOf(names),
+    relations: [names.sequence, ...Object.values(names.indexes)],
+    columns: addedColumns(names).flatMap(([table, columns]) =>
+      Object.keys(columns).map((column) => ({ table, column })),
+    ),
+    statements: schemaStatements(names),
+  };
 }
 
 function tablesOf(names: Names): ReadonlyArray<string> {
@@ -363,99 +339,4 @@ function tablesOf(names: Names): ReadonlyArray<string> {
     names.worker,
     names.count,
   ];
-}
-
-/** What there is of the schema. */
-type Found = { readonly missing: ReadonlyArray<string>; readonly version: number };
-
-/** Looks for every table, index and column, not just for the version: a statement may have been left out of a migration. */
-function readSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<Found, SqlError.SqlError> {
-  const relations = [names.sequence, ...tablesOf(names), ...Object.values(names.indexes)];
-  const columns = addedColumns(names).flatMap(([table, added]) =>
-    Object.keys(added).map((column) => ({ table: quoteIdentifier(table), column })),
-  );
-  return Effect.map(
-    sql<{ readonly missing: string; readonly version: Int | null }>`
-      SELECT (
-        SELECT COALESCE(json_agg(name), '[]')::text FROM (
-          SELECT value AS name FROM json_array_elements_text(${JSON.stringify(relations)}::json)
-          WHERE to_regclass(quote_ident(value)) IS NULL
-          UNION ALL
-          SELECT i."table" || '.' || i."column" FROM json_to_recordset(${JSON.stringify(columns)}::json) AS i("table" text, "column" text)
-          WHERE to_regclass(i."table") IS NOT NULL AND NOT EXISTS (
-            SELECT 1 FROM pg_attribute
-            WHERE attrelid = to_regclass(i."table") AND attname = i."column" AND NOT attisdropped
-          )
-          UNION ALL
-          SELECT 'without the constraint ' || conname FROM pg_constraint
-          WHERE conrelid = to_regclass(quote_ident(${names.job})) AND contype = 'c'
-        ) AS found
-      ) AS missing,
-      substring(obj_description(to_regclass(quote_ident(${names.queue})), 'pg_class') FROM ${`^${VERSION_COMMENT}([0-9]+)$`})::integer
-        AS version
-    `,
-    ([row]) => ({
-      missing: JSON.parse(row?.missing ?? '[]') as ReadonlyArray<string>,
-      version: Number(row?.version ?? 0),
-    }),
-  );
-}
-
-/** A newer version is fine as long as it has everything: it may have been deployed before the last of the old processes. */
-function isUpToDate({ missing, version }: Found): boolean {
-  return missing.length === 0 && version >= SCHEMA_VERSION;
-}
-
-/**
- * Creates what is missing. It only takes locks when something is: `CREATE INDEX IF NOT EXISTS` locks its table against
- * writes even when the index exists, which would stall a running queue behind any long transaction.
- */
-export function migrateSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<void, SqlError.SqlError> {
-  const isDone = Effect.map(readSchema(sql, names), isUpToDate);
-  /**
-   * A transaction for each statement, because a running queue uses several tables in one: holding the lock of one table
-   * while waiting for the next would end in a deadlock with it. A start that is cut short leaves the rest to the next one.
-   */
-  const step = <A>(statement: Effect.Effect<A, SqlError.SqlError>) =>
-    sql.withTransaction(
-      Effect.gen(function* () {
-        // Serialises concurrent first starts, which would otherwise race on the catalog.
-        yield* sql`
-          SELECT ${yield* limitIdle(sql)} AS idle_limit
-          FROM (SELECT pg_advisory_xact_lock(hashtext('effect-queue'), hashtext(${names.prefix}))) AS lock
-        `;
-        return yield* statement;
-      }),
-    );
-  return Effect.gen(function* () {
-    // Again once it has its turn: another start may have done it all in the meantime.
-    if ((yield* isDone) || (yield* step(isDone))) {
-      return;
-    }
-    yield* Effect.forEach(schemaStatements(names), (statement) => step(sql.unsafe(statement).unprepared), {
-      discard: true,
-    });
-  });
-}
-
-/** Fails if the schema is not there or too old. It changes nothing. */
-export function checkSchema(
-  sql: SqlClient.SqlClient,
-  names: Names,
-): Effect.Effect<void, SqlError.SqlError | QueueBackendError> {
-  return Effect.flatMap(readSchema(sql, names), (found) => {
-    if (isUpToDate(found)) {
-      return Effect.void;
-    }
-    const isAbsent = found.missing.includes(names.job);
-    const state = isAbsent
-      ? `there are no tables with the prefix ${names.prefix}`
-      : `its schema has version ${found.version || 'unknown'}, and this library needs ${SCHEMA_VERSION}`;
-    const missing = isAbsent || found.missing.length === 0 ? '' : ` It misses ${found.missing.join(', ')}.`;
-    return Effect.fail(
-      new QueueBackendError({
-        message: `Postgres backend: ${state}.${missing} Run the SQL of PostgresBackend.schemaSql() as a migration, or leave out migrate: false.`,
-      }),
-    );
-  });
 }

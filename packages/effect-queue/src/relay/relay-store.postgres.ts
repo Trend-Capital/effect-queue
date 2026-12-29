@@ -2,6 +2,9 @@ import { Context, Effect, Formatter, Latch, Layer, Queue } from 'effect';
 import type { Duration, Scope } from 'effect';
 import { SqlClient } from 'effect/sql';
 import type { SqlError, Statement } from 'effect/sql';
+import { findSchemaProblem, migrateSchema, schemaScript } from '../backend/postgres/migration.postgres.ts';
+import type { PostgresSchema } from '../backend/postgres/migration.postgres.ts';
+import { quoteIdentifier } from '../backend/postgres/sql-text.util.ts';
 import { toMillis } from '../job/job-options.util.ts';
 import { logFailedBeat, makeSessions, timeoutAtOnce } from './relay-session.util.ts';
 import { RelayError, RelayStore } from './relay-store.service.ts';
@@ -15,6 +18,7 @@ import type {
 } from './relay-store.service.ts';
 import { literalPrefix, patternRegex, shapeOf } from './topic.util.ts';
 
+const DEFAULT_PREFIX = 'eq_';
 const DEFAULT_POLL_MS = 500;
 /** Postgres takes less than 8,000 bytes in a notification. This leaves room for the numbers in front. */
 const NOTIFY_BYTES = 7_900;
@@ -34,7 +38,20 @@ export type PostgresRelayOptions = {
   readonly prefix?: string | undefined;
   /** How often a process polls for messages when the client cannot `LISTEN`. Defaults to 500 milliseconds. */
   readonly pollInterval?: Duration.Input | undefined;
+  /**
+   * Whether to create the tables, and to bring them up to date, when the layer is built. Defaults to true. With false, the
+   * layer never changes the schema, and fails to build if that is missing or too old. Run `schemaSql()` as a migration.
+   */
+  readonly migrate?: boolean | undefined;
 };
+
+/** The version of the tables that this release needs, as `PostgresBackend.schemaVersion`. */
+export const schemaVersion: number = 1;
+
+/** The tables as SQL, as `PostgresBackend.schemaSql`. */
+export function schemaSql(options: Pick<PostgresRelayOptions, 'prefix'> = {}): string {
+  return schemaScript(relaySchema(tableNames(options.prefix ?? DEFAULT_PREFIX)));
+}
 
 type Int = string | number | bigint;
 type Listen = (channel: string) => Effect.Effect<Queue.Dequeue<unknown, unknown>, unknown, Scope.Scope>;
@@ -65,10 +82,20 @@ export function layer(options: PostgresRelayOptions = {}): Layer.Layer<RelayStor
     RelayStore,
     Effect.gen(function* () {
       const client = yield* SqlClient.SqlClient;
-      const names = tableNames(options.prefix ?? 'eq_');
+      const names = tableNames(options.prefix ?? DEFAULT_PREFIX);
       const sql = client.withoutTransforms();
       const scope = yield* Effect.scope;
-      yield* run(sql, createSchema(sql, names), 'create its tables');
+      const schema = relaySchema(names);
+      if (options.migrate === false) {
+        const problem = yield* run(sql, findSchemaProblem(sql, schema), 'read its schema');
+        if (problem !== undefined) {
+          return yield* new RelayError({
+            message: `The relay cannot use Postgres: ${problem}. Run the SQL of PostgresRelay.schemaSql() as a migration, or do without migrate: false.`,
+          });
+        }
+      } else {
+        yield* run(sql, migrateSchema(sql, schema), 'create its tables');
+      }
       return makePostgresStore(sql, names, listenOf(client), pollMs, scope);
     }),
   );
@@ -582,74 +609,60 @@ function hash(text: string): string {
 }
 
 /** The tables without a log are empty after a crash of the server, which costs the processes a `Gap` and saves the disk. */
-function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<void, SqlError.SqlError> {
-  const { prefix, ...relations } = names;
-  return Effect.gen(function* () {
-    const missing = yield* sql`
-      SELECT 1 FROM json_array_elements_text(${JSON.stringify(Object.values(relations))}::json)
-      WHERE to_regclass(quote_ident(value)) IS NULL
-    `;
-    if (missing.length === 0) {
-      return;
-    }
-    yield* sql.withTransaction(
-      Effect.gen(function* () {
-        // Serialises concurrent first starts, which would otherwise race on the catalog.
-        yield* sql`SELECT pg_advisory_xact_lock(hashtext('effect-queue-relay'), hashtext(${prefix}))`;
-        yield* sql`CREATE SEQUENCE IF NOT EXISTS ${sql(names.token)}`.unprepared;
-        yield* sql`
-          CREATE UNLOGGED TABLE IF NOT EXISTS ${sql(names.counter)} (
-            namespace text PRIMARY KEY,
-            last_id bigint NOT NULL
-          )
-        `.unprepared;
-        yield* sql`
-          CREATE UNLOGGED TABLE IF NOT EXISTS ${sql(names.message)} (
-            namespace text NOT NULL,
-            first_id bigint NOT NULL,
-            size integer NOT NULL,
-            at bigint NOT NULL,
-            body text NOT NULL,
-            PRIMARY KEY (namespace, first_id)
-          )
-        `.unprepared;
-        yield* sql`
-          CREATE TABLE IF NOT EXISTS ${sql(names.retained)} (
-            namespace text NOT NULL,
-            topic text COLLATE "C" NOT NULL,
-            id bigint NOT NULL,
-            at bigint NOT NULL,
-            expires_at bigint NOT NULL,
-            data text NOT NULL,
-            PRIMARY KEY (namespace, topic)
-          )
-        `.unprepared;
-        yield* sql`
-          CREATE UNLOGGED TABLE IF NOT EXISTS ${sql(names.node)} (
-            namespace text NOT NULL,
-            id text NOT NULL,
-            name text,
-            connected_at bigint NOT NULL,
-            resume_ms bigint NOT NULL,
-            seen_until bigint NOT NULL,
-            patterns text NOT NULL,
-            PRIMARY KEY (namespace, id)
-          )
-        `.unprepared;
-        yield* sql`
-          CREATE TABLE IF NOT EXISTS ${sql(names.lease)} (
-            namespace text NOT NULL,
-            name text NOT NULL,
-            token bigint NOT NULL,
-            owner text NOT NULL,
-            holder text,
-            expires_at bigint NOT NULL,
-            PRIMARY KEY (namespace, name)
-          )
-        `.unprepared;
-      }),
-    );
-  });
+function relaySchema(names: Names): PostgresSchema {
+  const { prefix, token, ...tables } = names;
+  return {
+    kind: 'effect-queue-relay',
+    prefix,
+    version: schemaVersion,
+    versionTable: names.counter,
+    tables: Object.values(tables),
+    relations: [token],
+    columns: [],
+    statements: [
+      `CREATE SEQUENCE IF NOT EXISTS ${quoteIdentifier(token)}`,
+      `CREATE UNLOGGED TABLE IF NOT EXISTS ${quoteIdentifier(names.counter)} (
+  namespace text PRIMARY KEY,
+  last_id bigint NOT NULL
+)`,
+      `CREATE UNLOGGED TABLE IF NOT EXISTS ${quoteIdentifier(names.message)} (
+  namespace text NOT NULL,
+  first_id bigint NOT NULL,
+  size integer NOT NULL,
+  at bigint NOT NULL,
+  body text NOT NULL,
+  PRIMARY KEY (namespace, first_id)
+)`,
+      `CREATE TABLE IF NOT EXISTS ${quoteIdentifier(names.retained)} (
+  namespace text NOT NULL,
+  topic text COLLATE "C" NOT NULL,
+  id bigint NOT NULL,
+  at bigint NOT NULL,
+  expires_at bigint NOT NULL,
+  data text NOT NULL,
+  PRIMARY KEY (namespace, topic)
+)`,
+      `CREATE UNLOGGED TABLE IF NOT EXISTS ${quoteIdentifier(names.node)} (
+  namespace text NOT NULL,
+  id text NOT NULL,
+  name text,
+  connected_at bigint NOT NULL,
+  resume_ms bigint NOT NULL,
+  seen_until bigint NOT NULL,
+  patterns text NOT NULL,
+  PRIMARY KEY (namespace, id)
+)`,
+      `CREATE TABLE IF NOT EXISTS ${quoteIdentifier(names.lease)} (
+  namespace text NOT NULL,
+  name text NOT NULL,
+  token bigint NOT NULL,
+  owner text NOT NULL,
+  holder text,
+  expires_at bigint NOT NULL,
+  PRIMARY KEY (namespace, name)
+)`,
+    ],
+  };
 }
 
 /** Runs outside of any transaction that the caller is in: what the relay does is there for others at once. */

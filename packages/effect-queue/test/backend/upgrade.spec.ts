@@ -22,7 +22,7 @@ import {
 } from '../support/backend-test.util.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { NO_JOBS } from '../support/job-test.util.ts';
-import { POSTGRES_CLIENT } from '../support/postgres.util.ts';
+import { POSTGRES_CLIENT, restoreFirstVersion } from '../support/postgres.util.ts';
 import { REDIS_CLIENTS } from '../support/redis.util.ts';
 import { awaitingEnd } from '../support/results-test.util.ts';
 
@@ -55,39 +55,6 @@ function restoreRedis(queue: string) {
       } else {
         yield* redis.send('ZADD', key, ...Object.entries(zset ?? {}).flatMap(([member, score]) => [score, member]));
       }
-    }
-  });
-}
-
-function restorePostgres(prefix: string) {
-  return Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    yield* Effect.addFinalizer(() =>
-      Effect.gen(function* () {
-        for (const table of [
-          'job',
-          'event',
-          'queue',
-          'state',
-          'deduplication',
-          'child',
-          'index',
-          'log',
-          'schedule',
-          'schedule_group',
-          'wait',
-          'mailbox',
-          'count',
-          'worker',
-        ]) {
-          yield* sql`DROP TABLE IF EXISTS ${sql(`${prefix}${table}`)}`.unprepared;
-        }
-        yield* sql`DROP SEQUENCE IF EXISTS ${sql(`${prefix}sequence`)}`.unprepared;
-      }).pipe(Effect.orDie),
-    );
-    const script = readFixture('postgres-7e11945.fixture.sql').replaceAll('legacy_', prefix);
-    for (const statement of script.split(/;\n/).filter((text) => text.trim() !== '')) {
-      yield* sql.unsafe(statement);
     }
   });
 }
@@ -303,7 +270,7 @@ describe('a Postgres store of 7e11945', () => {
     'is upgraded once, however many processes start together, and goes on with its jobs',
     Effect.gen(function* () {
       const prefix = `eq_upgrade_${crypto.randomUUID().slice(0, 8)}_`;
-      yield* restorePostgres(prefix);
+      yield* restoreFirstVersion(yield* SqlClient.SqlClient, prefix);
       const start = Effect.map(Layer.build(PostgresBackend.layer({ prefix })), Context.get(QueueBackend));
       const [backend] = yield* Effect.all([start, start, start], { concurrency: 'unbounded' });
       yield* checkJobs('legacy').pipe(Effect.provideService(QueueBackend, backend));
@@ -314,7 +281,7 @@ describe('a Postgres store of 7e11945', () => {
     'goes on with its flow',
     Effect.gen(function* () {
       const prefix = `eq_upgrade_${crypto.randomUUID().slice(0, 8)}_`;
-      yield* restorePostgres(prefix);
+      yield* restoreFirstVersion(yield* SqlClient.SqlClient, prefix);
       yield* checkFlows('legacy').pipe(Effect.provide(PostgresBackend.layer({ prefix })));
     }),
   );
@@ -323,7 +290,7 @@ describe('a Postgres store of 7e11945', () => {
     'takes limits',
     Effect.gen(function* () {
       const prefix = `eq_upgrade_${crypto.randomUUID().slice(0, 8)}_`;
-      yield* restorePostgres(prefix);
+      yield* restoreFirstVersion(yield* SqlClient.SqlClient, prefix);
       yield* checkLimits('legacy').pipe(Effect.provide(PostgresBackend.layer({ prefix })));
     }),
   );
@@ -332,7 +299,7 @@ describe('a Postgres store of 7e11945', () => {
     'has its jobs changed and removed',
     Effect.gen(function* () {
       const prefix = `eq_upgrade_${crypto.randomUUID().slice(0, 8)}_`;
-      yield* restorePostgres(prefix);
+      yield* restoreFirstVersion(yield* SqlClient.SqlClient, prefix);
       yield* controlJobs('legacy').pipe(Effect.provide(PostgresBackend.layer({ prefix })));
     }),
   );

@@ -48,11 +48,13 @@ import type {
 } from './postgres/internal.postgres.ts';
 import { limitOperations, makeAdmission } from './postgres/limits.postgres.ts';
 import type { Admission, LimitRow } from './postgres/limits.postgres.ts';
+import { findSchemaProblem, migrateSchema, schemaScript } from './postgres/migration.postgres.ts';
+import type { PostgresSchema } from './postgres/migration.postgres.ts';
 import { overviewOperations } from './postgres/overview.postgres.ts';
 import { resultOperations } from './postgres/results.postgres.ts';
 import type { AddJobs, Listen } from './postgres/results.postgres.ts';
 import { scheduleOperations } from './postgres/schedule.postgres.ts';
-import { checkSchema, migrateSchema, SCHEMA_VERSION, schemaScript } from './postgres/schema.postgres.ts';
+import { queueSchema, SCHEMA_VERSION } from './postgres/schema.postgres.ts';
 import { placeColumns, searchOperations } from './postgres/search.postgres.ts';
 import { wakeOperations } from './postgres/wake.postgres.ts';
 import { workerOperations } from './postgres/workers.postgres.ts';
@@ -84,20 +86,23 @@ export type PostgresBackendOptions = {
   readonly pollInterval?: Duration.Input | undefined;
   /**
    * Whether to create the tables, and to bring them up to date, when the layer is built. Defaults to true. With false, the
-   * library never changes the schema: it fails to start if that is missing or too old. Run `schemaSql()` as a migration.
+   * layer never changes the schema, and fails to build if that is missing or too old. Run `schemaSql()` as a migration.
    */
   readonly migrate?: boolean | undefined;
 };
 
-/** The version of the tables that this library needs. It goes up with every release that changes them. */
+/**
+ * The version of the tables that this release needs. It goes up with every release that changes them, which then needs
+ * another migration by whoever runs `schemaSql()`.
+ */
 export const schemaVersion: number = SCHEMA_VERSION;
 
 /**
- * The tables as SQL, for whoever runs their migrations with a tool of their own. The same script creates them and brings those of any earlier
- * version up to date, also while jobs run. Every release that raises `schemaVersion` needs a new migration with it.
+ * The tables as SQL, for whoever runs migrations with a tool of their own. The same script creates them and brings those of
+ * any earlier version up to date, also in one transaction and while jobs run. Use it with `migrate: false`.
  */
 export function schemaSql(options: Pick<PostgresBackendOptions, 'prefix'> = {}): string {
-  return schemaScript(tableNames(options.prefix ?? DEFAULT_PREFIX));
+  return schemaScript(queueSchema(tableNames(options.prefix ?? DEFAULT_PREFIX)));
 }
 
 /** Rolls back a dispatch that found the job it may have to replace locked. */
@@ -149,13 +154,25 @@ export function layer(
       const client = yield* SqlClient.SqlClient;
       const sql = client.withoutTransforms();
       yield* options.migrate === false
-        ? Effect.catchTag(checkSchema(sql, names), 'SqlError', (error) => run(Effect.fail(error), 'read its schema'))
-        : run(migrateSchema(sql, names), 'create its tables');
+        ? requireSchema(sql, queueSchema(names))
+        : run(migrateSchema(sql, queueSchema(names)), 'create its tables');
       const listen = listenOf(client);
       const internals = makePostgresInternals(sql, names);
       const { addJobs, ...backend } = makePostgresBackend(internals, names, listen, pollMs);
       return { ...backend, ...(yield* resultOperations(internals, addJobs, listen, pollMs)) };
     }),
+  );
+}
+
+function requireSchema(sql: SqlClient.SqlClient, schema: PostgresSchema): Effect.Effect<void, QueueBackendError> {
+  return Effect.flatMap(run(findSchemaProblem(sql, schema), 'read its schema'), (problem) =>
+    problem === undefined
+      ? Effect.void
+      : Effect.fail(
+          new QueueBackendError({
+            message: `Postgres backend: ${problem}. Run the SQL of PostgresBackend.schemaSql() as a migration, or do without migrate: false.`,
+          }),
+        ),
   );
 }
 

@@ -1109,6 +1109,23 @@ BullMQ on Postgres waits for the disk with every message, and the machine was bu
 Redis is one round trip for both, and neither is faster. BullMQ checks that the process is still registered before it
 hands out a batch, which is the difference in latency.
 
+## Speed on Postgres (2026-12-29)
+
+One process that runs 5,000 jobs of 1 kB, 20 at a time, on a Postgres 17 that waits for the disk (1 ms). Medians of three runs that took
+turns, on a busy machine, so only the comparison counts:
+
+| Per job                        | Ours, Node     | BullMQ 6.9.3, Node | effect-mq, Node | Ours, Bun      | BullMQ, Bun  | effect-mq, Bun |
+| ------------------------------ | -------------- | ------------------ | --------------- | -------------- | ------------ | -------------- |
+| Jobs run per second            | 5,418          | 720                | 517             | 3,340          | 811          | 557            |
+| Range of that                  | 4,045 to 5,479 | 591 to 1,156       | 394 to 1,004    | 2,103 to 4,197 | 440 to 1,103 | 508 to 792     |
+| CPU of the process, µs         | 63             | 143                | 639             | 98             | 180          | 779            |
+| Log written, bytes             | 1,206          | 4,050              | 4,513           | 1,204          | 3,915        | 4,512          |
+| Added per second, 500 a call   | 26,087         | 26,423             | 22,376          | 30,123         | 27,001       | 21,082         |
+| CPU to add one, µs             | 15.8           | 5.8                | 16.6            | 16.2           | 8.1          | 20.6           |
+| Stored for a job that waits, B | 1,955          | 1,737              | 1,814           | 1,955          | 1,738        | 1,814          |
+
+The CPU to add a job falls to 5 µs once the process is warm, after some 20,000 jobs.
+
 ## Redis on several servers
 
 - **Every script declares one key: the prefix of its queue.** The keys that it uses depend on what it finds, so it cannot declare

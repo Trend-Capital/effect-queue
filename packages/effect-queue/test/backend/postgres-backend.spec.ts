@@ -756,7 +756,11 @@ describe('postgres backend deduplication locks', () => {
           Effect.gen(function* () {
             const jobWithKey = (id: string) => newJob(id, { deduplication: { id, mode: 'throttle', ttlMs: 1 } });
             yield* backend.add(queue, [jobWithKey(token)]);
-            const claim = yield* backend.claim(queue, { token, lockMs: 60_000, count: 1 });
+            // Another claim may take this job, and that one's own may be too new for this claim to see.
+            const claim = yield* eventually(
+              backend.claim(queue, { token, lockMs: 60_000, count: 1 }),
+              (result) => result._tag === 'Claimed',
+            );
             const id = claim._tag === 'Claimed' ? claim.jobs[0].id : 'none';
             yield* Effect.sleep('3 millis');
             yield* Effect.all(

@@ -13,6 +13,7 @@
     "test:e2e": "bun run --bun vitest run --project effect-queue --project workflow packages/effect-queue/test",
     "test:upstream": "bun run --bun vitest run --project upstream",
     "test:upstream:baseline": "UPSTREAM_ENGINE=effect bun run --bun vitest run --project upstream",
+    "test:chaos": "NODE_ENV=test bun packages/effect-queue/test/chaos/chaos.entry.ts",
     "test:redis-systems": "bun scripts/redis-systems.ts",
     "test:watch": "bun run --bun vitest",
     "typecheck": "effect-tsgo tsc --noEmit && bun run --filter './packages/*' --filter './consumer' typecheck",

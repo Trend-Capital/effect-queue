@@ -130,7 +130,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   less than half as much to the log of the server, for tables made by this version.
 - Jobs that a process dispatches to Postgres one by one at about the same time share a statement and a commit: four times as
   many per second with ten fibers, and fifty times with a thousand. The same goes for `execute`.
-- Redis spends about a third less time on a plain job and on a workflow, and dispatches made at the same moment share one script.
+- Redis runs a third more jobs per second with 20 slots on Node and a quarter more on Bun, and spends a quarter less time on each. Dispatches made at the
+  same moment share one script.
 - A worker fills a slot that gets free while it waits for an answer from the store. With 20 slots, jobs of 1 ms and a store that is
   2 ms away it runs 40% more jobs, and sandboxed handlers on one machine up to twice as many.
 - The events in Postgres are in an `UNLOGGED` table: a crash of the server empties the history of events. Jobs are not affected.

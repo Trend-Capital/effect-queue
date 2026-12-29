@@ -1305,6 +1305,8 @@ hands out a batch, which is the difference in latency.
 
 ## Speed on Postgres (2026-12-29)
 
+The [comparison](comparison.md#speed) has the finished code, on a machine with nothing else to do. These are earlier, with larger jobs.
+
 One process that runs 5,000 jobs of 1 kB, 20 at a time, on a Postgres 17 that waits for the disk (1 ms). Medians of
 three runs that took turns, on a busy machine, so only the comparison counts:
 
@@ -1321,6 +1323,9 @@ three runs that took turns, on a busy machine, so only the comparison counts:
 The CPU to add a job falls to 5 µs once the process is warm, after some 20,000 jobs.
 
 ## Speed on Redis (2026-12-29)
+
+The numbers of the finished code, on a machine with nothing else to do, are in the [comparison](comparison.md#speed). Those below are from the
+development, and have what is not measured there.
 
 One process and Redis 7 in containers on one machine that was busy with other work, so only the comparison counts. Jobs have
 200 bytes of payload and a handler that does nothing, and the newest 1,000 are kept. Medians of three runs that took turns.
@@ -1350,9 +1355,12 @@ What a job takes in Redis, in bytes, as `MEMORY USAGE` counts all keys but the s
 | 200 bytes                 | 626, 884, 946                   | 748, 884, 1,178                   |
 | 200 bytes and two of tags | 666, 924, 985                   | 844, 980, 1,274                   |
 
-- **BullMQ is faster where a Node process does one thing at a time**: up to 15% with one slot, and 30 to 45% for dispatches that
+- **BullMQ is faster where a Node process does one thing at a time**: up to 15% with one slot here, 5% on the quiet machine, and 30 to 45% for dispatches that
   wait for each other. There is nothing to put in a batch then, and a round trip with node-redis takes 10 µs more than with BullMQ's
   ioredis. On Bun, whose own client is quicker, both are level. Redis itself has less to do with ours in every case.
+- **With two slots and empty jobs BullMQ is ahead on the quiet machine**, by 28% on Bun. Jobs that were claimed together end together, are
+  settled together, and so stay in step: one round trip for two jobs, where BullMQ has two under way. Two of our own would cost
+  more CPU here and in Redis, for jobs that do nothing only: with 1 ms of work ours runs 5% more. So it stays.
 - **A small waiting job takes 50 bytes more.** Ours wait in a sorted set, which has priorities, `lifo` and pages in order, at 114
   bytes each. BullMQ's wait in a list, at 4, and move to a sorted set with a priority.
 - **Over 64 bytes in one field, Redis stores a job as a hash table**, which takes about 150 bytes more. A payload of that size

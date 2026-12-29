@@ -3,6 +3,7 @@ import { Deferred, Effect, Fiber } from 'effect';
 import type { Scope } from 'effect';
 import { SqlClient } from 'effect/sql';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import type { QueueBackendShape } from '../../src/backend/queue-backend.service.ts';
 import { claimMany, expectClaimedMany, LOCK_MS, newJob } from '../support/backend-test.util.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { eventually } from '../support/job-test.util.ts';
@@ -56,8 +57,8 @@ function startWhileTaken<A, B>(
   });
 }
 
-describe('the first jobs of a queue with a lane, on Postgres', () => {
-  test('are added in one order of locks by every dispatch', (queue) =>
+describe('dispatches on Postgres that share ids', () => {
+  test('lock the row of the queue first for the first jobs with a lane', (queue) =>
     Effect.gen(function* () {
       const backend = yield* QueueBackend;
       const results = yield* startWhileTaken(
@@ -69,6 +70,30 @@ describe('the first jobs of a queue with a lane, on Postgres', () => {
       expect(results).toEqual([[{ id: 'same', isDuplicate: false }], { _tag: 'Duplicate' }]);
       expect(expectClaimedMany(yield* claimMany(queue, 't', 5)).map(({ id }) => id)).toEqual(['same']);
     }));
+
+  for (const [kind, add] of Object.entries<
+    (backend: QueueBackendShape, queue: string) => Effect.Effect<unknown, unknown>
+  >({
+    'a plain one': (backend, queue) => backend.add(queue, [newJob('a'), newJob('z')]),
+    'one of flows': (backend, queue) =>
+      backend.addFlows([
+        { queue, job: newJob('a'), children: [] },
+        { queue, job: newJob('z'), children: [] },
+      ]),
+  })) {
+    test(`all come through: ${kind}, and one with a key that has them the other way round`, (queue) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const deduplication = { id: 'key', mode: 'until-finished' } as const;
+        yield* startWhileTaken(
+          queue,
+          'a',
+          add(backend, queue),
+          backend.add(queue, [newJob('z', { deduplication }), newJob('a')]),
+        );
+        expect((yield* backend.getCounts(queue)).waiting).toBe(2);
+      }));
+  }
 });
 
 describe('a lane on Postgres', () => {

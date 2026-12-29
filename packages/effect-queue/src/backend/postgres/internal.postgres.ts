@@ -1,5 +1,6 @@
 import { Clock, Data, Deferred, Effect, Option } from 'effect';
-import type { SqlClient, SqlError, Statement } from 'effect/sql';
+import { SqlError } from 'effect/sql';
+import type { SqlClient, Statement } from 'effect/sql';
 import { AttemptOutcome, MAX_ATTEMPTS_KEPT } from '../../job/job-history.type.ts';
 import { indexedValues } from '../../job/job-metadata.util.ts';
 import type { JobTags } from '../../job/job-metadata.util.ts';
@@ -259,6 +260,25 @@ export function retryGrown<A, E, R>(
     Exclude<E, TreeGrownError>,
     R
   >;
+}
+
+/**
+ * Runs again what Postgres has rolled back to end a deadlock. For what adds jobs: dispatches that share ids come to them in
+ * the order of their keys, their queues or their ids, which cannot be one. In a transaction of the caller's all of that is to
+ * be done again, so there it fails.
+ */
+export function retryDeadlock<A, E, R>(
+  sql: SqlClient.SqlClient,
+  operation: Effect.Effect<A, E | SqlError.SqlError, R>,
+): Effect.Effect<A, E | SqlError.SqlError, R> {
+  return Effect.flatMap(Effect.serviceOption(sql.transactionService), (transaction) =>
+    Option.isSome(transaction)
+      ? operation
+      : Effect.retry(operation, {
+          times: 5,
+          while: (error) => SqlError.isSqlError(error) && error.reason._tag === 'DeadlockError',
+        }),
+  );
 }
 
 /**

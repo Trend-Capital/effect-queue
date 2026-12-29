@@ -12,6 +12,7 @@ import {
   LANED,
   pairKey,
   parseWaits,
+  retryDeadlock,
   retryGrown,
   run,
   tagColumns,
@@ -220,7 +221,7 @@ export function flowOperations(
         return flows.length === 1 ? Effect.succeed({ _tag: 'Added', isDuplicate: [true] } as const) : attempt;
       },
     );
-    return attempt;
+    return retryDeadlock(sql, attempt);
   };
 
   type SuspendedRow = ParentRow & { readonly queue: string; readonly child_count: Int };

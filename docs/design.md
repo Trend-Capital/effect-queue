@@ -220,8 +220,8 @@ do cannot wait for each other.
 
 1. **Schedules**: first the row of the group, then the schedules by id. Firing takes them with `SKIP LOCKED`, and adds its
    jobs after. Nothing that holds a queue, job, key or child ever takes a schedule.
-2. **The queue's row**, for a claim of a queue with limits or lanes, and for a release that stops the queue. **Rows of lanes** are locked only by who
-   holds it.
+2. **The queue's row**, for a claim of a queue with limits or lanes, for a release that stops the queue, and for the dispatch of the first
+   job with a lane. **Rows of lanes** are locked only by who holds it.
 3. **Jobs.** Several jobs of one flow by `abs(sequence)`, from the highest to the lowest. A child is always added after its
    parent, so that is from child to parent, which is also the order in which ending a child reaches its parents. The
    sequence of a LIFO job is negative, hence `abs`. What locks several jobs at once and is not a claim (which skips locked
@@ -241,6 +241,9 @@ do cannot wait for each other.
   transaction, or all of them are locked first, as `cancel` with `children: true` does.
 - A dispatch has its keys before it knows the job that holds one, so it goes the other way round. It takes that job with
   `SKIP LOCKED`, and rolls back and waits without its keys if it is locked.
+- Dispatches that share job ids insert them by id, but one with keys goes job by job and one of flows by queue first. Two of them
+  can wait for each other, so what adds jobs runs again if Postgres ends such a deadlock (`retryDeadlock`). In a transaction of
+  the caller's it fails, because all of that has to be done again.
 - The counts per minute take part in no order: what counts skips the rows that others have, and never waits.
 - Retention is the last step of a settlement: it deletes jobs in no order, and skips those that are locked, so nothing may
   be waited for after it.

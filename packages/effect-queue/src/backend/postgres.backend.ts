@@ -29,6 +29,7 @@ import {
   makePostgresInternals,
   pairKey,
   parseNext,
+  retryDeadlock,
   retryGrown,
   run,
   stateOf,
@@ -571,13 +572,13 @@ function makePostgresBackend(
     jobs: ReadonlyArray<NewRow>,
   ): Effect.Effect<ReadonlyArray<AddResult>, SqlError.SqlError> {
     if (jobs.every((job) => job.deduplication === undefined)) {
-      return insertJobs(queue, jobs);
+      return retryDeadlock(sql, insertJobs(queue, jobs));
     }
     const attempt = (lockedIds: ReadonlyArray<string>): Effect.Effect<ReadonlyArray<AddResult>, SqlError.SqlError> =>
       sql
         .withTransaction(Effect.andThen(awaitHolders(queue, lockedIds), addDeduplicated(queue, jobs)))
         .pipe(Effect.catchTag('HolderLockedError', ({ jobId }) => attempt([...lockedIds, jobId])));
-    return attempt([]);
+    return retryDeadlock(sql, attempt([]));
   }
 
   /** Waits for jobs that are locked, and keeps those locked that have not started. */
@@ -1522,7 +1523,7 @@ function makePostgresBackend(
         }).pipe(
           retryGrown,
           // A job that is added meanwhile is in no order. Everything here can be done again.
-          Effect.retry({ times: 5, while: (error) => error.reason._tag === 'DeadlockError' }),
+          (obliterating) => retryDeadlock(sql, obliterating),
         ),
         'obliterate the queue',
       ),

@@ -53,6 +53,31 @@ export function delayFrom(code: number, now: number): number {
   return code < 0 ? Math.max(0, -code - now) : code;
 }
 
+/** The most characters that jobs which end together bring to the store in one call, unless one of them alone has more. */
+const MAX_BATCH_SIZE = 1_000_000;
+
+/** `items` in order, in parts of at most `maxCount` that are not too large for one call. */
+export function splitBatch<A>(
+  items: ReadonlyArray<A>,
+  maxCount: number,
+  sizeOf: (item: A) => number,
+): ReadonlyArray<ReadonlyArray<A>> {
+  const parts: Array<Array<A>> = [];
+  let part: Array<A> = [];
+  let size = 0;
+  for (const item of items) {
+    const itemSize = sizeOf(item);
+    if (part.length === maxCount || (part.length > 0 && size + itemSize > MAX_BATCH_SIZE)) {
+      parts.push(part);
+      part = [];
+      size = 0;
+    }
+    part.push(item);
+    size += itemSize;
+  }
+  return part.length === 0 ? parts : [...parts, part];
+}
+
 /** Runs one batch after another until one is the last. Returns the sum of what they did. */
 export function sumBatches<E>(
   batch: (done: number) => Effect.Effect<{ readonly count: number; readonly isLast: boolean }, E>,

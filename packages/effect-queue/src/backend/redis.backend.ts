@@ -4,7 +4,7 @@ import { Redis } from 'effect/persistence';
 import type { QueueEvent, QueueEventType } from '../job/job.type.ts';
 import { JobState } from '../job/job.type.ts';
 import { IsRedisCluster } from '../redis/cluster-mode.service.ts';
-import { stalledReason, whole } from './backend.util.ts';
+import { splitBatch, stalledReason, whole } from './backend.util.ts';
 import type { AttemptNote } from './contract/history.type.ts';
 import type { ResultOperations } from './contract/results.type.ts';
 import { packNote } from './history.util.ts';
@@ -145,19 +145,17 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
     batch: ReadonlyArray<Settlement>,
     claim: PendingClaim | undefined,
   ): Effect.Effect<void> {
-    if (batch.length <= SETTLE_BATCH) {
+    if (splitBatch(batch, SETTLE_BATCH, sizeOf).length <= 1) {
       return sendScript(queue, batch, claim);
     }
     // The claim goes with the last ones, so that it finds what all of them left behind. Scripts can overtake each other on a
     // pool of connections, so the last ones are those that stop claims: none may get by before the stop.
-    const ordered = batch.toSorted((a, b) => rateLimitOf(a) - rateLimitOf(b));
-    const sends = Array.from({ length: Math.ceil(batch.length / SETTLE_BATCH) }, (_, i) =>
-      sendScript(
-        queue,
-        ordered.slice(i * SETTLE_BATCH, (i + 1) * SETTLE_BATCH),
-        (i + 1) * SETTLE_BATCH >= batch.length ? claim : undefined,
-      ),
+    const ordered = splitBatch(
+      batch.toSorted((a, b) => rateLimitOf(a) - rateLimitOf(b)),
+      SETTLE_BATCH,
+      sizeOf,
     );
+    const sends = ordered.map((part, i) => sendScript(queue, part, i === ordered.length - 1 ? claim : undefined));
     return Effect.all(sends, { concurrency: 'unbounded', discard: true });
   }
 
@@ -580,6 +578,11 @@ type Settlement = {
 function rateLimitOf({ args }: Settlement): number {
   const start = args[0] === 'note' ? 2 : 0;
   return args[start] === 'retry' ? Math.max(Number(args[start + 6]), Number(args[start + 7])) : 0;
+}
+
+/** The length of its result, or of the reason of a failure. The rest is short. */
+function sizeOf({ args }: Settlement): number {
+  return String(args[args[0] === 'note' ? 5 : 3]).length;
 }
 
 type PendingClaim = {

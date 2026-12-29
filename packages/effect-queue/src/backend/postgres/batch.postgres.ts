@@ -3,7 +3,7 @@ import type { Cause, Fiber } from 'effect';
 import type { SqlError } from 'effect/sql';
 import type { JobMetadata, JobRecord, StoredJobOptions } from '../../job/job.type.ts';
 import { JobState } from '../../job/job.type.ts';
-import { whole } from '../backend.util.ts';
+import { splitBatch, whole } from '../backend.util.ts';
 import type { ClaimResult, LockLostError, QueueBackendError, QueueBackendShape } from '../queue-backend.service.ts';
 import { batchStatement, SETTLED_SETTING } from './batch-statement.util.ts';
 import type { BatchParameters, BatchRow, RareColumns } from './batch-statement.util.ts';
@@ -139,14 +139,17 @@ export function batchOperations(internals: PostgresInternals, single: SingleOper
   ): Effect.Effect<void> {
     const plain = batch.filter(({ options }) => !special.has(pairKey(queue, options.id)));
     const awaited = batch.length === plain.length ? [] : batch.filter((completion) => !plain.includes(completion));
-    const parts = Math.max(plain.length === 0 && pending === undefined ? 0 : 1, Math.ceil(plain.length / SETTLE_BATCH));
+    const split = splitCompletions(plain);
+    const parts = split.length === 0 && pending !== undefined ? [[]] : split;
     return Effect.gen(function* () {
       if (awaited.length > 0) {
-        yield* Effect.forkDetach(completeAwaited(queue, awaited), { startImmediately: true });
+        yield* Effect.forkDetach(
+          Effect.forEach(splitCompletions(awaited), (part) => completeAwaited(queue, part), { discard: true }),
+          { startImmediately: true },
+        );
       }
-      for (let i = 0; i < parts; i++) {
-        const part = plain.slice(i * SETTLE_BATCH, (i + 1) * SETTLE_BATCH);
-        yield* sendStatement(queue, part, i === parts - 1 ? pending : undefined);
+      for (const [i, part] of parts.entries()) {
+        yield* sendStatement(queue, part, i === parts.length - 1 ? pending : undefined);
       }
     });
   }
@@ -430,4 +433,8 @@ export function batchOperations(internals: PostgresInternals, single: SingleOper
 
 function msUntil(difference: Int | null): number | undefined {
   return difference === null ? undefined : Math.max(0, Number(difference));
+}
+
+function splitCompletions(completions: ReadonlyArray<Completion>): ReadonlyArray<ReadonlyArray<Completion>> {
+  return splitBatch(completions, SETTLE_BATCH, ({ options }) => options.result.length);
 }

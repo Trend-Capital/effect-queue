@@ -106,6 +106,19 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         expect(yield* backend.getCounts(queue)).toMatchObject({ failed: 2, waiting: 1 });
       }));
 
+    test('splits a batch whose results are large, so that no store has to take them all in one call', (queue, probe) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const ids = yield* claimed(queue, 5);
+        const result = JSON.stringify('x'.repeat(400_000));
+        probe.scripts = 0;
+        yield* Effect.forEach(ids, (id) => backend.complete(queue, { id, token: 'worker', result, retention: false }), {
+          concurrency: 'unbounded',
+        });
+        expect(probe.scripts).toBe(3);
+        expect((yield* backend.getCounts(queue)).completed).toBe(5);
+      }));
+
     test('splits a batch over several scripts when it is big', (queue, probe) =>
       Effect.gen(function* () {
         const backend = yield* QueueBackend;

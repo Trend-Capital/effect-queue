@@ -102,6 +102,20 @@ describe('postgres backend batches', () => {
       expect(finished.map((job) => job.id)).toEqual(ids.toReversed());
     }));
 
+  test('splits a batch whose results are large, so that no store has to take them all in one call', (queue, probe) =>
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      yield* add(queue, 5);
+      const ids = yield* claim(queue, 5);
+      const result = JSON.stringify('x'.repeat(400_000));
+      probe.statements = 0;
+      yield* Effect.forEach(ids, (id) => backend.complete(queue, { id, token: 'worker', result, retention: false }), {
+        concurrency: 'unbounded',
+      });
+      expect(probe.statements).toBe(3);
+      expect((yield* backend.getCounts(queue)).completed).toBe(5);
+    }));
+
   test('splits a batch over several statements when it is big', (queue, probe) =>
     Effect.gen(function* () {
       const backend = yield* QueueBackend;

@@ -1,9 +1,10 @@
 # effect-queue
 
 An Effect-native job queue with swappable backends and processor runtimes. A Bun workspace: the library is in
-`packages/effect-queue`, its NestJS adapter in `packages/nestjs`, its web dashboard in `packages/dashboard`; tooling, tests' config and docs are shared at the root,
-and every command runs from there. Read `packages/effect-queue/README.md` for the API, `docs/design.md` for the
-architecture and decisions, and `research/README.md` for the background research.
+`packages/effect-queue`, its NestJS adapter in `packages/nestjs`, its web dashboard in `packages/dashboard`; tooling,
+tests' config and docs are shared at the root, and every command runs from there. Read
+`packages/effect-queue/README.md` for the API, with a page per topic in `docs/`, `docs/design.md` for the architecture
+and decisions, and `research/README.md` for the background research.
 
 ## Coding standards
 
@@ -43,6 +44,12 @@ patches both in `node_modules`. `bun install` does that through the `prepare` sc
 
 The page's sources are in `packages/dashboard/page`. After a change there, run `bun run --cwd packages/dashboard page`, which bundles
 them into `src/page.asset.ts`, and commit both. A test fails if they differ. Never build HTML from strings there.
+
+- `bun run lint` also type checks the examples in the READMEs and `docs/` and follows their links (`check:docs`). What
+  an example leaves out is in `docs/prelude/` or in a `<!-- check -->` comment before it. Those marked `check run` also
+  run, with the tests in `scripts/`.
+- `bun run check:package` packs the packages and runs an app on them, with Node and Bun. Run it after a change in what a
+  package exports or needs.
 
 ## Bun
 

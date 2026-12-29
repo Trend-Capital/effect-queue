@@ -8,9 +8,10 @@ Conventions that lint and the type checker do not enforce.
   `backoff.util.ts`. Roles in use: `service` (an Effect service tag and its contract), `backend` (a `QueueBackend`
   implementation), `definition`, `worker`, `scheduler`, `sandbox`, `engine`, `workflow` (a workflow definition, in
   examples), `lua`, `redis` / `postgres` / `memory` (one feature on one store), `queue` (a feature's `JobQueue` methods),
-  `relay` (a part of `Relay`), `api` (what the dashboard's server answers), `view` (a page of the dashboard), `asset` (made by a
-  script, not by hand), `type`, `error`, `metric`, `util`, and
-  `spec` / `conformance` / `fixture` / `entry` in tests.
+  `relay` (a part of `Relay`), `flow`, `link` (a part of a flow over two stores), `module` / `decorator` (NestJS), `api` (what
+  the dashboard's server answers), `view` (a page of the dashboard), `asset` (made by a script, not by hand), `prelude` (what
+  the examples in the docs may use), `type`, `error`, `metric`, `util`, and `spec` / `conformance` / `fixture` / `entry` in
+  tests.
 - **Types sit beside their module** in `x.type.ts`. An error class is defined in the file that throws it; errors that
   user code throws (`UnrecoverableError`, `RetryLaterError`, `RateLimitedError`) live in `job/job.error.ts`.
 - **Data shapes are `type`s.** An `interface` is a contract with an `I` prefix and only lives in an `x.interface.ts`

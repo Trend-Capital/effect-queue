@@ -18,8 +18,8 @@ Research behind these decisions: [`research/README.md`](../research/README.md).
   | Sandboxed handler | `effect` `Worker.WorkerPlatform` + `Worker.Spawner`   | `BunWorker.layer`       | `NodeWorker.layer` (threads or `fork`) | run inline            |
   | Worker entrypoint | `WorkerRunner.WorkerRunnerPlatform`                   | `BunWorkerRunner.layer` | `NodeWorkerRunner.layer`               | n/a                   |
 
-  New backends (Postgres, for example) implement the `QueueBackend` service and pass the conformance suite, which the package exports as
-  `effect-queue/testing/conformance`. For tests of applications there is `effect-queue/testing`.
+  The backends are memory, Redis and Postgres. A new one implements the `QueueBackend` service and passes the conformance suite,
+  which the package exports as `effect-queue/testing/conformance`. For tests of applications there is `effect-queue/testing`.
 
 - **Production-grade correctness core:**
   - at-least-once delivery;
@@ -96,10 +96,10 @@ example to copy:
 | `worker/cancel.worker.ts`             | what a worker does for it, if anything                   |
 | `test/backend/cancel.spec.ts`         | the behaviour of the operations, once for every backend  |
 
-`limits`, `lanes`, `flow`, `counts`, `workers` and `overview` are laid out in the same way (`worker/registry.worker.ts` is the heartbeat).
-`monitor/` reads many queues at once and turns that into metrics. What the transitions of a backend share is in
-`backend/<store>/internal.<store>.ts`, and for Redis in the `PRELUDE` of `redis.lua.ts`. The
-`*.backend.ts` files have the core operations and spread the slices in.
+`limits`, `lanes`, `flow`, `counts`, `workers` and `overview` are laid out in the same way (`worker/registry.worker.ts`
+is the heartbeat). `monitor/` reads many queues at once and turns that into metrics. What the transitions of a backend
+share is in `backend/<store>/internal.<store>.ts`, and for Redis in the `PRELUDE` of `redis.lua.ts`. The `*.backend.ts`
+files have the core operations and spread the slices in.
 
 The worker is split by what it does. `worker/job.worker.ts` puts the parts together and shuts them down, and
 `lease.worker.ts` puts them together for a single job. `claim.worker.ts` claims and starts jobs, and is paused and resumed;
@@ -220,8 +220,8 @@ do cannot wait for each other.
 
 1. **Schedules**: first the row of the group, then the schedules by id. Firing takes them with `SKIP LOCKED`, and adds its
    jobs after. Nothing that holds a queue, job, key or child ever takes a schedule.
-2. **The queue's row**, for a claim of a queue with limits or lanes, for a release that stops the queue, and for the dispatch of the first
-   job with a lane. **Rows of lanes** are locked only by who holds it.
+2. **The queue's row**, for a claim of a queue with limits or lanes, for a release that stops the queue, and for the
+   dispatch of the first job with a lane. **Rows of lanes** are locked only by who holds it.
 3. **Jobs.** Several jobs of one flow by `abs(sequence)`, from the highest to the lowest. A child is always added after its
    parent, so that is from child to parent, which is also the order in which ending a child reaches its parents. The
    sequence of a LIFO job is negative, hence `abs`. What locks several jobs at once and is not a claim (which skips locked
@@ -233,8 +233,8 @@ do cannot wait for each other.
    mailbox says `SKIP LOCKED`.
 8. **Log lines**, only with their job locked, or deleted just before. Nothing locks one first.
 
-- What a dispatch or a settlement does to a lane is a row that it inserts (`lane_change`), so it waits for no claim, and two of them for no
-  lane. The next claim books these rows while it has the queue's row.
+- What a dispatch or a settlement does to a lane is a row that it inserts (`lane_change`), so it waits for no claim, and
+  two of them for no lane. The next claim books these rows while it has the queue's row.
 - A claim with a worker's `limiter` on a queue without limits goes the other way round: it has locked waiting jobs when it
   comes to the queue's row. Nobody waits for those jobs while they hold the row, as claims skip locked jobs.
 - A transaction ends jobs on one path to the root only. If a call ends several jobs, as a sweep does, each gets a
@@ -261,11 +261,11 @@ do cannot wait for each other.
   is cut short is finished by the next. A start that waited for another looks again first, and mostly finds nothing to do.
   The script for migration tools may have to run in one transaction. So its first statement locks all the tables at once, or
   gives them all back after 200 ms and tries again.
-- **The statement that completes jobs in batches and claims the next waits for no lock**, so it is in no order. It skips jobs
-  that are locked, and those with a key, a parent or a request to cancel, which need more rows. Each of those is settled
-  in a transaction of its own, in the order above. (Settling jobs of several kinds in one statement deadlocked before.)
-  The keys of a `debounce` that it frees as it claims are the exception: only a dispatch holds one of those, and it does not wait for a job
-  meanwhile.
+- **The statement that completes jobs in batches and claims the next waits for no lock**, so it is in no order. It skips
+  jobs that are locked, and those with a key, a parent or a request to cancel, which need more rows. Each of those is
+  settled in a transaction of its own, in the order above. (Settling jobs of several kinds in one statement deadlocked
+  before.) The keys of a `debounce` that it frees as it claims are the exception: only a dispatch holds one of those,
+  and it does not wait for a job meanwhile.
 - `obliterate` takes everything in this order too, and deletes the jobs last: what is added while it waits then goes as a
   whole. The queue's row, its counts and its events have statements of their own after that, since a claim or a settlement can
   hold one of them while it waits for a job. Jobs that are added while it deletes are in no order, so it starts over after a
@@ -279,8 +279,8 @@ do cannot wait for each other.
 - **A full Redis is a store to be emptied.** Redis refuses a script only at its first write, and only if that write could take memory.
   So every script that settles, claims or recovers starts with a write that frees some or takes none (`insist`), and then runs
   to its end. What adds starts with one that may be refused, so it is refused as a whole.
-- **What is gathered is bounded by its size too**, not only by its count (`MAX_BATCH_SIZE`): 200 results of 1 MB in one command block a Redis
-  for as long as it takes to read them, and are over what some proxies let through.
+- **What is gathered is bounded by its size too**, not only by its count (`MAX_BATCH_SIZE`): 200 results of 1 MB in one
+  command block a Redis for as long as it takes to read them, and are over what some proxies let through.
 - **Postgres must be `READ COMMITTED` by default.** Every statement here takes a lock and then goes by what is true after the
   wait, which a snapshot from before the wait cannot tell. Setting the level for each transaction instead would cost a round trip,
   and statements of their own have no place to say it. So the layer fails to build where the default is another one.
@@ -415,19 +415,21 @@ do cannot wait for each other.
   so the pool waits for the channel to close as well, or it would take a finished job for a crash.
 - **An attempt starts when a thread takes the job**, so `timeout` does not count the time a job waits for one. With `concurrency` over
   `size`, or while threads start, a job would otherwise time out without having run.
-- **The first thread has to start, or the layer fails.** A wrong path is a mistake in the program, and the time to say so is at its start:
-  BullMQ finds out with the first job, and spends the attempts of every job on it. If a thread does not start later on, the
-  pool pauses for longer each time. Jobs that have no thread at all go back with a `RetryLaterError`, since they have not run.
+- **The first thread has to start, or the layer fails.** A wrong path is a mistake in the program, and the time to say
+  so is at its start: BullMQ finds out with the first job, and spends the attempts of every job on it. If a thread does
+  not start later on, the pool pauses for longer each time. Jobs that have no thread at all go back with a
+  `RetryLaterError`, since they have not run.
 - **`killAfter` is an option and not Effect's `Worker.CloseTimeout`.** That is about closing a worker; this is also about one that goes
   on. BullMQ does not kill a handler that ignores its signal: the job stays active and the child stays busy.
-- **A sandbox process ignores `SIGINT` and `SIGTERM`.** A terminal or a supervisor sends them to the whole process group. The worker then
-  lets its jobs end, which it cannot if their processes are gone. The process ends when the worker closes its channel.
+- **A sandbox process ignores `SIGINT` and `SIGTERM`.** A terminal or a supervisor sends them to the whole process
+  group. The worker then lets its jobs end, which it cannot if their processes are gone. The process ends when the
+  worker closes its channel.
 - **A sandbox process watches its parent from a thread of its own.** A closed channel ends an idle process and one that waits, but
   not one that never yields: it would run for ever after the worker was killed. The watcher compares `process.ppid` once a second.
   It costs 5 to 9 ms and MB at the start, and nothing per job.
-- **What the thread threw is told by the thread.** `uncaughtExceptionMonitor` sends it before the thread ends, so that the history of the
-  job says `Error: …` with its stack and not only an exit code. For what a thread cannot tell (`SIGKILL`, out of memory) there
-  are the signal and the runtime's own error.
+- **What the thread threw is told by the thread.** `uncaughtExceptionMonitor` sends it before the thread ends, so that
+  the history of the job says `Error: …` with its stack and not only an exit code. For what a thread cannot tell
+  (`SIGKILL`, out of memory) there are the signal and the runtime's own error.
 - **Memory is looked at after a job, not during one.** A limit that stops a job has to come from the runtime (`resourceLimits`,
   `--max-old-space-size`), as nothing else can stop a loop that allocates. What the pool can do is replace a thread that has
   grown. It measures the heap of a thread, because the resident memory is that of the whole process.
@@ -436,16 +438,24 @@ do cannot wait for each other.
   dealt with, so that a loop that logs fills neither the channel nor the memory.
 - **Optional parts are subpath exports.** The root `effect-queue` is the core (queue, worker, scheduler, metrics, the
   memory backend, the `QueueBackend` contract, errors and types) and never imports the rest. `effect-queue/redis`,
-  `effect-queue/postgres` and `effect-queue/sandbox` each pull in one area of `effect` (`persistence`, `sql` and `workers`), so an app only loads and type checks what it uses. A type checker reads every declaration file it reaches; with
-  one entry, a memory-only app would check the Postgres backend's against its own `effect` and TypeScript. `packages/effect-queue/test/queue/public-api.spec.ts` walks the root's import graph to
-  keep it that way.
+  `effect-queue/postgres`, `effect-queue/sandbox` and `effect-queue/workflow` each pull in one area of `effect` (`persistence`,
+  `sql`, `workers` and `workflow`), and `effect-queue/relay` and `effect-queue/testing` are only for who uses them. So an app
+  only loads and type checks what it uses. A type checker reads every declaration file it reaches; with
+  one entry, a memory-only app would check the Postgres backend's against its own `effect` and TypeScript.
+  `packages/effect-queue/test/queue/public-api.spec.ts` walks the root's import graph to keep it that way.
+- **An error has one name, and it is not in a namespace.** An application meets an error in a `catchTag` or a signature, often
+  far from the module that fails with it. So the entry exports each by its own name, and never as `JobQueue.SomeError` too.
+- **`subscribe` waits until it hears, and `events` does not.** `events()` is a stream, and a stream has no moment at which its
+  reader knows that it has begun: on Postgres it first takes a connection and sends `LISTEN`, and what happened until then was
+  missed. `subscribe()` is an effect in a scope that ends once the store listens, and gives the stream. So does the relay's.
 - **The repo runs the TypeScript source, and npm gets a build.** `exports` lead to `src` here and to `dist` in the tarball, whose
   `package.json` is written when it is packed. effect-mq does the same, but swaps the file in place and back, so a failed
   pack leaves the wrong one behind; ours is written in a copy. The alternatives: `publishConfig.exports`, which Effect uses, is a
   feature of pnpm that npm and Bun ignore. A `bun` condition that leads to the source would give Bun users another program than
   the one that was checked. A condition of our own would have to be set for every tool that runs in the repo.
-- **The compiled build is as fast as the source** (Redis, 30,000 jobs, 6 runs each, medians): 13.9 µs of CPU per job against 14.1 on
-  Node and 15.1 against 14.9 on Bun, within the spread of the runs. On Node it takes 276 MB against 391, as Node does not have to compile TypeScript.
+- **The compiled build is as fast as the source** (Redis, 30,000 jobs, 6 runs each, medians): 13.9 µs of CPU per job
+  against 14.1 on Node and 15.1 against 14.9 on Bun, within the spread of the runs. On Node it takes 276 MB against 391,
+  as Node does not have to compile TypeScript.
 - **What a tarball does is checked where it is used**: installed, outside the repo, by an app (`consumer/`) that is compiled as
   a user's is. The same app is type checked against the source with the other packages, so it cannot fall behind.
 - **`effect` is imported by module where its barrel is much bigger than the need.** `effect/http` for two small functions made every
@@ -560,39 +570,43 @@ do cannot wait for each other.
   for each candidate (1.3 s instead of 2 ms).
 - **Adapters are packages of their own.** The repository is a workspace, so the library keeps `effect` as its only
   dependency and `@effect-queue/nestjs` brings Nest.
-- **One module of the NestJS adapter starts and stops everything that a Nest app does with its queues.** Nest starts modules by
-  their distance from the root, the furthest first, and destroys them the other way round and one after another. So by default
-  the services of the root module are destroyed while jobs still use them, and one worker claims jobs while the app waits
-  for another. `QueueLifecycleModule` is given distance 0: it starts last and stops first, with all workers at once. It checks
-  every worker before it starts any. The connections are in a module of their own, which is given the greatest distance, so Nest destroys it
-  last, after the global modules too. Workers start paused and go on once all are there: if one cannot start, the app does not, and no job
-  has been done. Streams end between the workers and the server, since the server waits for the responses that they feed.
-- **The NestJS adapter finds processors by the job type in their decorator**, over all modules of the app, as `@nestjs/bullmq` does,
-  rather than by a list in the worker's options. A list had to name every class twice, and the check that every job type has exactly one
-  processor needs no list. `processors` remains, to choose between two.
-- **Injection tokens in the adapter are sentences**, `EffectQueueModule.forFeature(["work"])`, because Nest puts the token that it cannot find into
-  its error. So the message says what to import. The connection of a store is a provider like any other, on which its queues and
-  workers depend: that gives the order in which they start, and the error for a store that nobody connected.
+- **One module of the NestJS adapter starts and stops everything that a Nest app does with its queues.** Nest starts
+  modules by their distance from the root, the furthest first, and destroys them the other way round and one after
+  another. So by default the services of the root module are destroyed while jobs still use them, and one worker claims
+  jobs while the app waits for another. `QueueLifecycleModule` is given distance 0: it starts last and stops first, with
+  all workers at once. It checks every worker before it starts any. The connections are in a module of their own, which
+  is given the greatest distance, so Nest destroys it last, after the global modules too. Workers start paused and go on
+  once all are there: if one cannot start, the app does not, and no job has been done. Streams end between the workers
+  and the server, since the server waits for the responses that they feed.
+- **The NestJS adapter finds processors by the job type in their decorator**, over all modules of the app, as
+  `@nestjs/bullmq` does, rather than by a list in the worker's options. A list had to name every class twice, and the
+  check that every job type has exactly one processor needs no list. `processors` remains, to choose between two.
+- **Injection tokens in the adapter are sentences**, `EffectQueueModule.forFeature(["work"])`, because Nest puts the
+  token that it cannot find into its error. So the message says what to import. The connection of a store is a provider
+  like any other, on which its queues and workers depend: that gives the order in which they start, and the error for a
+  store that nobody connected.
 - **`@OnWorkerEvent` is told by `onSettled` of the worker, not by the wrapper around the processor.** Around the processor, `completed`
   would come before the store has it, and nothing there knows whether a failure is retried.
-- **What an app does not use of the NestJS adapter it does not load.** Redis, Postgres, the relay, the dashboard, sandboxes and helpers for tests
-  are subpaths, and their packages optional peers. The root takes any layer as a `backend`, and `redis()` and `postgres()` only make the
-  usual ones. They allow 100 connections to Redis, where the client has 10: each idle worker holds one, and an app with 11 workers would
-  wait for ever without a word.
-- **Payloads without Effect are `json<T>()` or a Standard Schema.** Both store what `JSON.stringify` makes of the value. `json` checks nothing at
-  runtime, so its type refuses what JSON would change, such as a `Date`. A Standard Schema only goes one way, from input to output. So it
-  is asked about the JSON of the value, at the dispatch and at the run, and what it returns at the dispatch is thrown away.
-- **The dashboard in a Nest app is a controller, not middleware**, so that the app's guards decide who sees it. A module without guards and
-  without `authorize` is a type of mistake that nobody notices, so it throws. Express and Fastify write the rest of a path differently, and
-  Nest reads it when it starts: the controller gets its routes from the factory of a provider, which knows the adapter.
-- **A sandbox thread of a Nest app is a Nest app**, made of the module that `serveProcessors` is given. Processors keep their constructors and hooks, also
-  those that are request-scoped. A module that also has workers or listeners starts none there: they would take jobs of the queue in each thread, which would
-  start threads of their own.
+- **What an app does not use of the NestJS adapter it does not load.** Redis, Postgres, the relay, the dashboard,
+  sandboxes and helpers for tests are subpaths, and their packages optional peers. The root takes any layer as a
+  `backend`, and `redis()` and `postgres()` only make the usual ones. They allow 100 connections to Redis, where the
+  client has 10: each idle worker holds one, and an app with 11 workers would wait for ever without a word.
+- **Payloads without Effect are `json<T>()` or a Standard Schema.** Both store what `JSON.stringify` makes of the value.
+  `json` checks nothing at runtime, so its type refuses what JSON would change, such as a `Date`. A Standard Schema only
+  goes one way, from input to output. So it is asked about the JSON of the value, at the dispatch and at the run, and
+  what it returns at the dispatch is thrown away.
+- **The dashboard in a Nest app is a controller, not middleware**, so that the app's guards decide who sees it. A module
+  without guards and without `authorize` is a type of mistake that nobody notices, so it throws. Express and Fastify
+  write the rest of a path differently, and Nest reads it when it starts: the controller gets its routes from the
+  factory of a provider, which knows the adapter.
+- **A sandbox thread of a Nest app is a Nest app**, made of the module that `serveProcessors` is given. Processors keep
+  their constructors and hooks, also those that are request-scoped. A module that also has workers or listeners starts
+  none there: they would take jobs of the queue in each thread, which would start threads of their own.
 - **A worker puts back a job type it does not know**, instead of failing it like any payload it cannot decode. In a
   rolling deploy, new producers and old workers run side by side.
 - **Single ready set ordered by `priority * 2^32 + sequence`.** Lower priority values run first; equal priorities are
-  FIFO, unless a job is dispatched as LIFO. Priority is an integer in `[0, 2^21 - 1]`, default `0`. That is the most a double can hold exactly next to
-  2^32 sequence numbers, and it is BullMQ's limit too.
+  FIFO, unless a job is dispatched as LIFO. Priority is an integer in `[0, 2^21 - 1]`, default `0`. That is the most a
+  double can hold exactly next to 2^32 sequence numbers, and it is BullMQ's limit too.
 - **Deduplication keys are records of their own, not job ids.** A key names the job that holds it and how it is let go
   (`until-finished`, `throttle`, `debounce`, `keep-last`), so it can be freed before the job is gone and can outlive it.
   Every decision is made inside the store's own transition: the claim frees a `debounce` key, and whatever ends a job
@@ -606,12 +620,13 @@ do cannot wait for each other.
   limit has no room for. So the dispatch rolls back, waits for the job while it holds no key, and decides again. A bulk
   dispatch locks its keys in sorted order. Dispatches without a key are still one statement, which inserts its jobs by
   id, so that two of them with the same ids do not wait for each other.
-- **A flow's parent keeps its own record of its children.** Whatever ends a child (completing, failing, cancelling, removal,
-  the stalled sweep, obliterating its queue) also writes the outcome to the parent, in the same atomic step, on whichever
-  queue the parent is. So a parent is never left waiting by a crash, and the results outlive the children, whose
-  retention is their own. On Redis this needs one script to touch the keys of several queues, which is fine without
-  Cluster. The record is checked against the child's id and state before it changes, so a parent id that was used again
-  is not mistaken for the old one.
+- **A flow's parent keeps its own record of its children.** Whatever ends a child (completing, failing, cancelling,
+  removal, the stalled sweep, obliterating its queue) also writes the outcome to the parent, in the same atomic step, on
+  whichever queue the parent is. So a parent is never left waiting by a crash, and the results outlive the children,
+  whose retention is their own. On Redis this needs one script to touch the keys of several queues, so on a cluster the
+  queues of a flow [share a slot](#redis-on-several-servers), or the flow [goes over two stores](#flows-across-stores).
+  The record is checked against the child's id and state before it changes, so a parent id that was used again is not
+  mistaken for the old one.
 - **A child is what gets retried, not its parent.** A parent waits only while a child is pending, and every pending child
   exists. If a failed parent could be put back to waiting for a child that had failed, and that child was then removed
   by its retention, it would wait for ever. So `retryJob` on the child reopens the parents above it, and on a parent
@@ -657,8 +672,9 @@ do cannot wait for each other.
   promise is all or nothing: `remove` does nothing if one job of the tree is running, and a parent that is to be cancelled
   must not get the results of some of its children on the way. In steps, that would need a mark on the tree that every
   claim looks at. `removeUnprocessedChildren` promises less, and goes in steps.
-- **On Postgres a flow's rows are locked from child to parent** (see the lock order above). The stalled sweep used to fail all its jobs in one transaction; failing jobs of one flow that way deadlocked with failures of
-  other jobs in it, 4 times out of 4 in a test. Jobs that have a parent now get a transaction each.
+- **On Postgres a flow's rows are locked from child to parent** (see the lock order above). The stalled sweep used to
+  fail all its jobs in one transaction; failing jobs of one flow that way deadlocked with failures of other jobs in it,
+  4 times out of 4 in a test. Jobs that have a parent now get a transaction each.
 - **Blocking wake-ups, not polling.** Producers push a token onto a marker list. Idle workers block on it with `BLPOP`
   over a connection from `Redis.reserve`, so the shared connection is never stalled. A claim that leaves more work
   re-arms the marker, so one wake-up chains through every idle worker. It also does when it leaves a delayed job that no
@@ -703,21 +719,23 @@ do cannot wait for each other.
   key, because `JobQueueGroup` and deduplication have these words.
 - **A lane at its limit is not in that index.** It comes back by an event: a slot that gets free, a resume, new limits, or a
   time that a second index has. BullMQ Pro does the same with sets of limited, paused and full groups.
-- **Priority counts inside a lane only.** Between lanes it would let one tenant's urgent jobs starve the others, which is what lanes are to
-  prevent. Weights would go into the number a lane gets as its next turn.
-- **Jobs without a lane are one lane more**, and keep their place while there are none. Their line is the queue's own, so a queue without
-  lanes has nothing new in it, and one that begins to use them has nothing to move.
-- **Limits of a lane are looked up and not copied to it.** Only a lane that has some of its own has a record of them. A change of `perLane`
-  has to look at each lane that waits, because any may have to come or go. On Redis that takes several scripts of 500 lanes each, and a
-  cursor in the queue's `meta`, so that claims finish what a caller leaves undone.
-- **On Redis each lane has a sorted set for its waiting jobs, and `laneTurn` in `meta` says that the queue has lanes.** A claim takes the field away once no lane has
-  a job, so the short path is open again. All of it is in `lanes.lua.ts`, whose functions are only made if a script needs them.
+- **Priority counts inside a lane only.** Between lanes it would let one tenant's urgent jobs starve the others, which
+  is what lanes are to prevent. Weights would go into the number a lane gets as its next turn.
+- **Jobs without a lane are one lane more**, and keep their place while there are none. Their line is the queue's own,
+  so a queue without lanes has nothing new in it, and one that begins to use them has nothing to move.
+- **Limits of a lane are looked up and not copied to it.** Only a lane that has some of its own has a record of them. A
+  change of `perLane` has to look at each lane that waits, because any may have to come or go. On Redis that takes
+  several scripts of 500 lanes each, and a cursor in the queue's `meta`, so that claims finish what a caller leaves
+  undone.
+- **On Redis each lane has a sorted set for its waiting jobs, and `laneTurn` in `meta` says that the queue has lanes.**
+  A claim takes the field away once no lane has a job, so the short path is open again. All of it is in `lanes.lua.ts`,
+  whose functions are only made if a script needs them.
 - **The window of a lane's rate has an end that is stored**, unlike that of a queue. The record of a lane goes once nothing is left of
   it, so a longer rate cannot bring a window back that was over. Clearing a stop or a window is a call of its own.
-- **On Postgres a job that waits in a lane has the state `laned`** in its row, and `waiting` everywhere else. So the statements for queues
-  without lanes do not find it, and their index has not grown. Its numbers are kept by claims alone, from the rows that adds and
-  settlements leave in `lane_change`. Counters that these update themselves would make every dispatch of a tenant wait for the
-  one before it to commit.
+- **On Postgres a job that waits in a lane has the state `laned`** in its row, and `waiting` everywhere else. So the
+  statements for queues without lanes do not find it, and their index has not grown. Its numbers are kept by claims
+  alone, from the rows that adds and settlements leave in `lane_change`. Counters that these update themselves would
+  make every dispatch of a tenant wait for the one before it to commit.
 - **What a lane's books say is compared with the jobs** in `differential.spec.ts`: random steps on a store and in memory have to
   give the same answers, and after them each count and place of a lane has to be what a scan of all jobs gives.
 - **Stored schedules are fired by every worker, without a lease.** A lease would save calls, but a holder that crashes
@@ -737,13 +755,13 @@ do cannot wait for each other.
   clock and dispatches each run as a delayed job with the id `<id>:<fire time>`, one fire time ahead. The cost: missed
   fire times are not caught up, and with `removeOnComplete: true` a run can repeat if a scheduler starts within a round
   trip of it.
-- **Observability is Effect's, not ours.** Spans, `Metric`s and `ErrorReporter` reports go wherever the app's
-  exporters send them. If a tracer is installed, the dispatch span is stored on the job as a W3C `traceparent` (an
-  opaque string to the backend) and each attempt's span links to it, the OpenTelemetry convention for messaging; `trace: 'parent'` makes
-  it a child instead. Span names and attributes are those of the semantic conventions for messaging (checked against 1.45),
-  and times are in seconds, as OpenTelemetry and Prometheus have them. The metrics have names of our own, not
-  `messaging.process.duration`: the conventions have none for most of them. Only failures that end a job are reported, with the original cause, so error trackers group
-  them by the handler's own error.
+- **Observability is Effect's, not ours.** Spans, `Metric`s and `ErrorReporter` reports go wherever the app's exporters
+  send them. If a tracer is installed, the dispatch span is stored on the job as a W3C `traceparent` (an opaque string
+  to the backend) and each attempt's span links to it, the OpenTelemetry convention for messaging; `trace: 'parent'`
+  makes it a child instead. Span names and attributes are those of the semantic conventions for messaging (checked
+  against 1.45), and times are in seconds, as OpenTelemetry and Prometheus have them. The metrics have names of our own,
+  not `messaging.process.duration`: the conventions have none for most of them. Only failures that end a job are
+  reported, with the original cause, so error trackers group them by the handler's own error.
 - **Counts per minute are kept by the store, in the step that ends a job.** BullMQ's workers ask for theirs, so the jobs
   settled by a worker without the option are missing, and so are minutes in which nothing ends. Here the queue has the
   setting (`keepCounts` in `meta`, `counts_keep_ms` in its row), which each settlement reads together with what it reads
@@ -770,9 +788,9 @@ do cannot wait for each other.
   keeps its place, so the first one has not always waited the longest. An overview looks at jobs from the front of each
   priority until one was created after the best so far began to wait, which is the second one unless jobs were retried or delayed.
   Redis stops after 1,000 jobs, because a script blocks it, and Postgres after 1,000 for each of 20 priorities.
-- **Metrics about the store have other names than those about a process.** `effect_queue_finished_jobs_total` is what the store
-  counted over all workers, and `effect_queue_jobs_settled_total` what one process did, so that adding up either is right on its own and
-  nobody adds the two.
+- **Metrics about the store have other names than those about a process.** `effect_queue_finished_jobs_total` is what
+  the store counted over all workers, and `effect_queue_jobs_settled_total` what one process did, so that adding up
+  either is right on its own and nobody adds the two.
 - **Postgres `add` joins the caller's transaction.** It is one statement on the `SqlClient` in context, with
   `pg_notify` for the wake-up, so a dispatch inside `sql.withTransaction` is committed or rolled back with the
   caller's writes, and workers are only woken on commit. It never locks the queue row, so a long caller transaction
@@ -810,10 +828,11 @@ do cannot wait for each other.
   them hear of it and listen anew. `PgClient` has no public way to put several channels on one connection, so this
   finds the one inside by duck typing, and goes back to `PgClient.listen` if a later version hides it. Before it is used,
   another connection notifies it once: behind a pooler in transaction mode nothing would arrive, and workers have to poll.
-- **The columns of the job table are ordered by how often they change.** An update writes what differs between the old and
-  the new row to the log, as one stretch from the first to the last difference. With the state in front of the payload that was the payload each
-  time: 4,200 bytes for each job of 1 kB that is run, and with what changes at the end 1,650. A tenth of each page is left free
-  (`fillfactor`), so that more updates stay on their page: 1,190. Tables from before keep their order.
+- **The columns of the job table are ordered by how often they change.** An update writes what differs between the old
+  and the new row to the log, as one stretch from the first to the last difference. With the state in front of the
+  payload that was the payload each time: 4,200 bytes for each job of 1 kB that is run, and with what changes at the end
+  1,650. A tenth of each page is left free (`fillfactor`), so that more updates stay on their page: 1,190. Tables from
+  before keep their order.
 - **Events are in an `UNLOGGED` table with one index.** They were a fifth of all that a job writes to the log, and nobody
   needs them after a crash of the server. Someone who publishes the table for logical replication keeps it as it was.
 - **The Postgres schema has a version**, in a comment on the queue table, and one list of statements that leads to it from nothing
@@ -926,12 +945,12 @@ do cannot wait for each other.
   after a child's `retention` has passed would find no child and start it again. A child that completes writes its
   result into the note together with the wake, so the parent has it however late it looks: it may be suspended on
   something else, busy, or without a process to run it.
-- **A suspended run is closed as abandoned.** Its scope is closed at once, marked as abandoned, which
-  releases process-local resources and skips `Workflow.addFinalizer` callbacks and compensations; the run that
-  completes the execution rebuilds them by replaying. Effect's in-memory engine keeps every suspended run's scope
-  until completion, which cannot hold when the next run may be in another process; the cluster engine does the same
-  as this one whenever an entity is passivated or moved (`closeRuns(pending, true)`,
-  `cluster/ClusterWorkflowEngine.ts:543`). The same flag is set when a job is taken away (shutdown, a lost lock), so stopping a process compensates nothing.
+- **A suspended run is closed as abandoned.** Its scope is closed at once, marked as abandoned, which releases
+  process-local resources and skips `Workflow.addFinalizer` callbacks and compensations; the run that completes the
+  execution rebuilds them by replaying. Effect's in-memory engine keeps every suspended run's scope until completion,
+  which cannot hold when the next run may be in another process; the cluster engine does the same as this one whenever
+  an entity is passivated or moved (`closeRuns(pending, true)`, `cluster/ClusterWorkflowEngine.ts:543`). The same flag
+  is set when a job is taken away (shutdown, a lost lock), so stopping a process compensates nothing.
 - **Store failures inside a run are retried forever; outside, a few times.** The engine contract has no error
   channel, so a failed read would otherwise become a defect that `Workflow.intoResult` records as the workflow's
   failure. `ClusterWorkflowEngine` makes the same split (`retryPersistence`, `cluster/ClusterWorkflowEngine.ts:1060`).
@@ -1001,9 +1020,10 @@ do cannot wait for each other.
 - **The dashboard is a web handler over `QueueBackend`**, `(request) => Promise<Response>`, because that is the one shape that Bun,
   Hono, Elysia, Effect and, with a small translation, Node's servers all take. It knows queues by name only, so it sees every
   queue of the store, and shows stored values and not decoded ones.
-- **It finds its path by itself.** The API is what follows the last `/queue-api/` of the path (a dashboard at `/api/queues` took itself for a part of its `/api/`), and names of queues and jobs are only in the
-  query, so it does not matter where it is mounted or whether the framework takes the prefix off. The page's own places are after
-  the `#`, which a server never sees.
+- **It finds its path by itself.** The API is what follows the last `/queue-api/` of the path (a dashboard at
+  `/api/queues` took itself for a part of its `/api/`), and names of queues and jobs are only in the query, so it does
+  not matter where it is mounted or whether the framework takes the prefix off. The page's own places are after the `#`,
+  which a server never sees.
 - **No dashboard is open by mistake.** `authorize` is required and has to say `true` or give a `DashboardAccess`; an object with any
   other field is refused, as all fields of `DashboardAccess` are optional and a session would pass for one. BullMQ's boards leave this
   to the reader of their documentation.
@@ -1061,9 +1081,9 @@ do cannot wait for each other.
 - **Random operations are compared between the stores.** `differential.spec.ts` runs the same random steps on memory and on
   Redis or Postgres, at the same times, and compares every answer, all that can be read, and the events. A failure gives the
   fewest steps it found that show it. The stores' clocks are set by the test: a Lua prelude answers `TIME` and keeps expiries
-  on Redis, and on Postgres a `clock_timestamp()` in the schema comes before the real one. Settlements that a store takes in batches are sent together, and have to
-  come to the same as one by one in memory. It runs 40 seeds per store; to look
-  for longer, set `DIFFERENTIAL_SEEDS`. An operation that is added to the contract belongs in `differential-step.util.ts`.
+  on Redis, and on Postgres a `clock_timestamp()` in the schema comes before the real one. Settlements that a store takes in
+  batches are sent together, and have to come to the same as one by one in memory. It runs 40 seeds per store; to look for
+  longer, set `DIFFERENTIAL_SEEDS`. An operation that is added to the contract belongs in `differential-step.util.ts`.
   What the contract leaves open is kept out of it, with the reason there: mostly the order in which one step changes many jobs.
 - **The index is tested with a model.** The `search` part runs random operations on every backend, counts the index entries
   against a scan of all jobs, and compares what searches find with the same scan. An operation that adds, replaces or
@@ -1076,6 +1096,10 @@ do cannot wait for each other.
   fails before or after each write.
 - **Effect's own engine tests run on this engine**, unchanged. Six fail on purpose, because they pin the behaviour of a
   single process; `test/upstream/README.md` and the list it points to say which and why.
+- **The examples in the docs are programs.** `bun run check:docs`, a part of `lint`, compiles every TypeScript block of the READMEs
+  and `docs/`, and follows every link. What a block leaves out to stay short is in `docs/prelude/`, or in a comment before the
+  block: `<!-- check -->`, with `…` where the block goes. Those with `<!-- check run -->` also run, in `scripts/docs.util.spec.ts`,
+  on `TestQueue`. The quick start runs on Redis.
 - **Failures seen once become a test.** Most early bugs had one of two causes, and these are the defences: a Redis script
   that errors partway is not rolled back, so options are validated at the edges and numbers rounded before they reach
   one; and a write can be applied while its answer is lost, so everything that is retried recognises its own work.
@@ -1125,7 +1149,7 @@ Not measured: hosts on different machines, and runs of more than half a minute.
 
 ## Flows across stores
 
-What it promises is in the [README](../packages/effect-queue/README.md#flows-over-several-stores). No step can change two stores, so
+What it promises is in [Several stores](several-stores.md#flows-over-several-stores). No step can change two stores, so
 between them there is an outbox. It is made of what was there already: **the outbox is a queue, and an entry is a job of the flow.**
 
 | In the store of the parent P                                                                             | In the store of the child X                                                                  |
@@ -1142,17 +1166,19 @@ What follows from it:
 - **P is a parent like any other.** The four policies, `suspend`, cancelling, removing and retrying are what they are in one store,
   in the same atomic steps, and the backends have no code for a second kind of child. There are three rules for stand-ins and
   reporters, in `contract/link.type.ts`, and one more operation, `claimJobs`.
-- **The id of the stand-in is the incarnation.** It is random, with the queue and id of X behind it. So the outcome of X cannot get to a
-  later job with the id of X or of P. (effect-mq derives the id of the child from the parent's, and has nothing that
-  tells two uses of it apart.)
+- **The id of the stand-in is the incarnation.** It is random, with the queue and id of X behind it. So the outcome of X
+  cannot get to a later job with the id of X or of P. (effect-mq derives the id of the child from the parent's, and has
+  nothing that tells two uses of it apart.)
 - **X is added once because its reporter is.** A second attempt finds the reporter. A sender that stopped for so long that the
   reporter has gone cannot add it either: `addFlows` takes a point in time after which the store refuses it (`notAfter`, a minute
   after the claim), and the reporter is kept for ten.
-- **A stand-in is put off before X is sent, not after.** So the outcome of a fast child finds it free, and if the sender dies in between
-  it comes up again: after a minute, then two, up to 30. That second look costs one call that finds the reporter.
+- **A stand-in is put off before X is sent, not after.** So the outcome of a fast child finds it free, and if the sender
+  dies in between it comes up again: after a minute, then two, up to 30. That second look costs one call that finds the
+  reporter.
 - **Only what never came can be refused.** If X's id is taken, or P is cancelled, a reporter without a child is added in place of the
   real one. If that finds the real one, X was sent after all. If not, nobody can send it any more.
 - **The stand-in of a child that is cancelled ends when that was passed on**, not when the child has ended. P is over by then.
+- **What a user sees names the child, not the stand-in.** The `failedReason` of P has the queue and id of X, as it would in one store.
 - **Nothing is claimed for a store that is down.** Each batch asks the other store for its time first. So the outbox waits in line,
   untouched, and its length costs nothing: there is no scan, only claims. (effect-mq reads its outbox from the start on
   each pass, those for a store that is down included.)
@@ -1186,7 +1212,7 @@ Measured (2026-12-28; one busy machine, Redis 7 and Postgres in containers, one 
 
 ## The relay
 
-What it promises is in the [README](../packages/effect-queue/README.md#relay-messages-and-leases-between-processes).
+What it promises is in [Relay](relay.md).
 
 - **It is a service of its own**, not a part of `QueueBackend`. The two share no data and no step, a queue does not need it, and
   a store can have one without the other.
@@ -1238,8 +1264,8 @@ hands out a batch, which is the difference in latency.
 
 ## Speed on Postgres (2026-12-29)
 
-One process that runs 5,000 jobs of 1 kB, 20 at a time, on a Postgres 17 that waits for the disk (1 ms). Medians of three runs that took
-turns, on a busy machine, so only the comparison counts:
+One process that runs 5,000 jobs of 1 kB, 20 at a time, on a Postgres 17 that waits for the disk (1 ms). Medians of
+three runs that took turns, on a busy machine, so only the comparison counts:
 
 | Per job                        | Ours, Node     | BullMQ 6.9.3, Node | effect-mq, Node | Ours, Bun      | BullMQ, Bun  | effect-mq, Bun |
 | ------------------------------ | -------------- | ------------------ | --------------- | -------------- | ------------ | -------------- |
@@ -1290,15 +1316,16 @@ What a job takes in Redis, in bytes, as `MEMORY USAGE` counts all keys but the s
   bytes each. BullMQ's wait in a list, at 4, and move to a sorted set with a priority.
 - **Over 64 bytes in one field, Redis stores a job as a hash table**, which takes about 150 bytes more. A payload of that size
   does it, and so do tags. That is `hash-max-listpack-value`, for whoever has many jobs of a little more than that.
-- **The process does not grow.** Over a million jobs its heap stayed at 45 MB on Node and 13 on Bun, against 12 and 8 for BullMQ.
-  That is the code of Effect: 30 MB are there after the imports. Garbage collection takes 2 µs per job for both, and our longest pause was 10 ms.
-- **A sandbox** with 8 threads or processes runs 80 to 110% of BullMQ's jobs per second, where it was 70 to 90%. The main thread is level. What is
-  left is the thread's own 20 µs for schemas, a span and a fiber.
+- **The process does not grow.** Over a million jobs its heap stayed at 45 MB on Node and 13 on Bun, against 12 and 8
+  for BullMQ. That is the code of Effect: 30 MB are there after the imports. Garbage collection takes 2 µs per job for
+  both, and our longest pause was 10 ms.
+- **A sandbox** with 8 threads or processes runs 80 to 110% of BullMQ's jobs per second, where it was 70 to 90%. The
+  main thread is level. What is left is the thread's own 20 µs for schemas, a span and a fiber.
 
-Tried and left out: trimming finished jobs in groups of a twentieth (no gain, and `removeOnComplete` would be approximate),
-claiming ahead of a free slot (a job would be taken by a worker that cannot run it), a second and an eighth claim under way
-in place of four, one fiber less per script, fewer Effects per dispatch, and leaving out the stored finish score, which keeps the order when the
-clock is set back.
+Tried and left out: trimming finished jobs in groups of a twentieth (no gain, and `removeOnComplete` would be
+approximate), claiming ahead of a free slot (a job would be taken by a worker that cannot run it), a second and an
+eighth claim under way in place of four, one fiber less per script, fewer Effects per dispatch, and leaving out the
+stored finish score, which keeps the order when the clock is set back.
 
 ## Redis on several servers
 
@@ -1337,4 +1364,12 @@ clock is set back.
 
 ## Next
 
-A first release. The packages are compiled and checked, and not published: [`release.md`](release.md).
+A first release. The packages are compiled and checked, and not published: [`release.md`](release.md). Before it:
+
+- Speed next to BullMQ and effect-mq, measured in one go on one machine, for the marked place in
+  [`comparison.md`](comparison.md).
+
+Left for later, as each would be a feature and nothing depends on it:
+
+- `retryJob` with a delay, or with a new payload.
+- Lanes in the workflow engine's own queues.

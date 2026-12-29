@@ -4,7 +4,8 @@
   "type": "module",
   "workspaces": [
     "packages/*",
-    "consumer"
+    "consumer",
+    "docs"
   ],
   "scripts": {
     "test": "bun run --bun vitest run",
@@ -15,12 +16,13 @@
     "test:redis-systems": "bun scripts/redis-systems.ts",
     "test:watch": "bun run --bun vitest",
     "typecheck": "effect-tsgo tsc --noEmit && bun run --filter './packages/*' --filter './consumer' typecheck",
-    "lint": "oxlint --type-aware",
-    "lint:fix": "bun run lint --fix",
+    "lint": "oxlint --type-aware && bun run check:docs",
+    "lint:fix": "oxlint --type-aware --fix",
     "format": "oxfmt --write",
     "format:check": "oxfmt --check",
     "build": "bun scripts/build.ts",
     "pack": "bun scripts/pack.ts",
+    "check:docs": "bun scripts/check-docs.ts",
     "check:package": "bun scripts/check-package.ts",
     "bench:stress": "bun run --cwd packages/effect-queue bench:stress",
     "bench:workflow": "bun run --cwd packages/effect-queue bench:workflow",

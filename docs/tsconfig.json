@@ -1,0 +1,11 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "experimentalDecorators": true,
+    "emitDecoratorMetadata": true,
+    // An example shows how a value is made, and not always what is done with it.
+    "noUnusedLocals": false,
+    "noUnusedParameters": false
+  },
+  "include": ["prelude/*.ts", ".examples/*.ts"]
+}

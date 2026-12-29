@@ -12,6 +12,10 @@ repo.
 
 ## Mount it
 
+<!-- check
+const Store = MemoryBackend.layer;
+-->
+
 ```ts
 import { Dashboard } from '@effect-queue/dashboard';
 
@@ -39,6 +43,10 @@ app.mount('/queues', dashboard.fetch);
 Node's own server and Express have another kind of request. `toNodeHandler` translates, with or without a body parser
 in front:
 
+<!-- check
+const app = express;
+-->
+
 ```ts
 import { toNodeHandler } from '@effect-queue/dashboard/node';
 
@@ -62,7 +70,7 @@ const Routes = Dashboard.layer({
 
 `Dashboard.make(options)` is the same as an Effect that gives `{ fetch }` and lives as long as its scope.
 
-A dashboard shows one store. For an app that keeps queues in [several](../effect-queue/README.md#several-stores), open one for each,
+A dashboard shows one store. For an app that keeps queues in [several](../../docs/several-stores.md), open one for each,
 with the layer of its backend and a path and `title` of its own.
 
 ## Who may see it
@@ -77,6 +85,12 @@ with the layer of its backend and a path and `title` of its own.
 | a `Response`                        | It is sent: a redirect to your login, or a 401 that asks for a password |
 | anything else                       | 403. Also for a session or an `Option` that was returned by mistake     |
 | it throws, rejects or fails         | 500, and the log says why                                               |
+
+<!-- check
+const options: DashboardOptions = {
+…
+};
+-->
 
 ```ts
 authorize: async (request) => {
@@ -109,6 +123,12 @@ authorize: async (request) => {
 - **Secrets are hidden before they leave the server.** Fields named like `password`, `token`, `apiKey` or `cardNumber` are shown
   as `[redacted]`, at any depth, in payloads, results, errors, progress and metadata (`DEFAULT_REDACTED_FIELDS`). Give `redact` a list
   of your own, or `false`. A list does not search texts such as logs, stacks and reasons; a function gets those too:
+
+  <!-- check
+  const options: Partial<DashboardOptions> = {
+  …
+  };
+  -->
 
   ```ts
   redact: (value, { queue, part, name }) => (part === 'log' || part === 'stack' ? undefined : value),

@@ -5,7 +5,8 @@ workers that start and stop with the app. Also a relay for messages between proc
 helpers for tests. For Nest 11 and 12.
 
 You don't need to know [Effect](https://effect.website), which it is made with: everything here takes and returns plain values and
-promises, and an error is an exception. Coming from `@nestjs/bullmq`? There is [a guide](#from-nestjsbullmq).
+promises, and an error is an exception. Coming from `@nestjs/bullmq`? There is [a guide](#from-nestjsbullmq). Before
+you deploy, read [In production](../../docs/production.md).
 
 ```sh
 npm install @effect-queue/nestjs effect-queue effect
@@ -62,6 +63,15 @@ import { EffectQueueModule, InjectQueue } from '@effect-queue/nestjs';
 import type { PromiseQueue } from '@effect-queue/nestjs';
 import { redis } from '@effect-queue/nestjs/redis';
 
+@Injectable()
+export class LeadService {
+  constructor(@InjectQueue(Work) private readonly queue: PromiseQueue<typeof Work>) {}
+
+  public async submit(leadId: number): Promise<void> {
+    await this.queue.dispatch(LeadProcess, { leadId }, { jobId: `lead-${leadId}` });
+  }
+}
+
 @Module({
   imports: [
     EffectQueueModule.forRootAsync({
@@ -74,15 +84,6 @@ import { redis } from '@effect-queue/nestjs/redis';
   providers: [LeadService],
 })
 export class AppModule {}
-
-@Injectable()
-export class LeadService {
-  constructor(@InjectQueue(Work) private readonly queue: PromiseQueue<typeof Work>) {}
-
-  public async submit(leadId: number): Promise<void> {
-    await this.queue.dispatch(LeadProcess, { leadId }, { jobId: `lead-${leadId}` });
-  }
-}
 ```
 
 `forRoot({ backend })` takes the options directly. `forRootAsync` also takes a class that makes them, with `useClass` or
@@ -97,11 +98,20 @@ redis({ sentinel: { nodes: ['10.0.0.1:26379', '10.0.0.2:26379'], name: 'main' },
 redis({ url, hasFailover: true }); // a managed service, whose address leads to another server after a failover
 ```
 
-The library's README says [what a cluster asks of flows, and what a failover can lose](../effect-queue/README.md#clusters-failover-and-other-systems).
+[Redis](../../docs/redis.md#clusters-failover-and-other-systems) says what a cluster asks of flows, and what a failover can lose.
 `postgres({ url })` is for Postgres: it takes what a pool of `pg` does, and creates its tables when the app starts. With `migrate: false` it leaves that to
 your migrations. `backend` can also be any backend of the library, such as `MemoryBackend.layer` for an app that runs alone.
 
 To get a job's result where it was dispatched, wait for it:
+
+<!-- check
+@Controller()
+class LeadController {
+  constructor(@InjectQueue(Work) private readonly queue: PromiseQueue<typeof Work>) {}
+
+  …
+}
+-->
 
 ```ts
 @Post('leads/:id')
@@ -119,8 +129,8 @@ public async process(@Param('id') id: string, @Res({ passthrough: true }) respon
 
 `awaitResult(LeadProcess, jobId, { timeout, signal })` does the same for a job that is there already. Both reject with the
 error of the processor if it fits the `error` schema of the type, and else with an error whose `_tag` says what happened:
-`JobFailedError`, `JobCancelledError`, `JobRemovedError`, `JobNotFoundError` or `AwaitTimeoutError`. The library's README
-has the details.
+`JobFailedError`, `JobCancelledError`, `JobRemovedError`, `JobNotFoundError` or `AwaitTimeoutError`. [More on
+it](../../docs/dispatching.md#wait-for-the-result).
 
 ### Several stores
 
@@ -131,12 +141,18 @@ Import `forRoot` once for each store, and name the ones besides the default:
 export const Emails = QueueStore.named('emails');
 export const EmailQueue = JobQueue.group({ name: 'email', jobs: [EmailSend], store: Emails });
 
-EffectQueueModule.forRoot({ backend: jobs }),
-EffectQueueModule.forRoot({ store: Emails, backend: emails }), // forRootAsync takes `store` too
+const stores = [
+  EffectQueueModule.forRoot({ backend: postgres({ url: DATABASE_URL }) }), // the default store
+  EffectQueueModule.forRoot({ store: Emails, backend: redis({ url: REDIS_URL }) }), // forRootAsync takes `store` too
+];
 ```
 
 Everything else stays the same, as `forFeature`, `worker` and the decorators go by the store of their queue. `MonitorService` is
 about the default store, and `monitor.in(Emails)` about another.
+
+A job can [wait for jobs in another store](../../docs/several-stores.md#flows-over-several-stores). For that import
+`EffectQueueModule.link(Emails)` once, next to the `forRoot`s. An app that only dispatches such flows, and does not reach the other store
+itself, imports `EffectQueueModule.linkDispatchOnly(Emails)`.
 
 ## Process
 
@@ -201,21 +217,39 @@ export class WorkerModule {}
 
 ### Listen
 
-```ts
-@Processor(LeadProcess)
-export class LeadProcessor implements JobProcessor<typeof LeadProcess> {
-  // This worker, and the jobs of this type. In the class of `around`: all jobs of the worker.
-  @OnWorkerEvent('failed')
-  public onFailed(job: ProcessorJob<typeof LeadProcess>, error: unknown): void {
-    this.alerts.send(`lead ${job.payload.leadId} failed for good`, error);
-  }
-}
+A method of a processor hears of the jobs of its type in this worker, and one of the class of `around` of all jobs of the worker:
 
+<!-- check
 @Injectable()
-export class Audit {
-  // Every worker of the queue, in any process. On any provider or controller.
-  @OnQueueEvent(Work, 'completed')
-  public async onCompleted({ jobId }: QueueEvent): Promise<void> { ... }
+class LeadProcessor {
+  constructor(private readonly alerts: Alerts) {}
+
+  …
+}
+-->
+
+```ts
+@OnWorkerEvent('failed')
+public onFailed(job: ProcessorJob<typeof LeadProcess>, error: unknown): void {
+  this.alerts.send(`lead ${job.payload.leadId} failed for good`, error);
+}
+```
+
+A method of any provider or controller hears of every worker of a queue, in any process:
+
+<!-- check
+@Injectable()
+class Audit {
+  constructor(private readonly audit: AuditLog) {}
+
+  …
+}
+-->
+
+```ts
+@OnQueueEvent(Work, 'completed')
+public async onCompleted({ jobId }: QueueEvent): Promise<void> {
+  await this.audit.add(`${jobId} is done`);
 }
 ```
 
@@ -223,6 +257,27 @@ export class Audit {
 the store has the outcome. `@OnQueueEvent` knows every event of a queue; each instance of the app gets each of them, one after another.
 Both are for logs, metrics and notices: an event is lost if no process is there to hear it. What must happen belongs in the
 processor or in a job of its own. What a method throws is logged.
+
+To read the events in a loop, take `queue.subscribe()`. It resolves once it listens, so nothing is missed of what you do next:
+
+<!-- check
+@Controller()
+class LeadController {
+  constructor(@InjectQueue(Work) private readonly queue: PromiseQueue<typeof Work>) {}
+
+  public async follow(leadId: number): Promise<void> {
+…
+  }
+}
+-->
+
+```ts
+await using events = await this.queue.subscribe();
+const { id } = await this.queue.dispatch(LeadProcess, { leadId });
+for await (const event of events) {
+  if (event.jobId === id && event.type === QueueEventType.COMPLETED) break;
+}
+```
 
 ### Threads and processes
 
@@ -234,8 +289,11 @@ import 'reflect-metadata';
 import { serveProcessors } from '@effect-queue/nestjs/sandbox';
 
 await serveProcessors(ImageModule, Images);
+```
 
-// worker.module.ts
+```ts
+import { sandbox } from '@effect-queue/nestjs/sandbox';
+
 EffectQueueModule.worker(Images, {
   // In CommonJS: path.join(__dirname, 'image.entry.js')
   sandbox: sandbox({ entry: new URL('./image.entry.js', import.meta.url), size: 4 }),
@@ -246,8 +304,8 @@ EffectQueueModule.worker(Images, {
   small: it needs what the processors need, and its connections are opened once for each thread. If it imports workers of the queue, they do not start there.
 - `useProcesses: true` makes them processes. They take longer to start, and survive what would end the app, such as a crash in native code.
 - `types: [ImageResize]`, on both sides, has only these types done there. The others keep their processors in the app.
-- `concurrency` is the `size` unless you set it, or some types stay in the app. `maxJobsPerThread`, `minSize` and the other options are in the library's README, under
-  [Sandboxed handlers](../effect-queue/README.md#sandboxed-handlers).
+- `concurrency` is the `size` unless you set it, or some types stay in the app. `maxJobsPerThread`, `minSize` and
+  the other options are [those of the library](../../docs/sandbox.md).
 - `job.log`, `updateProgress`, `signal`, `around` and the errors work there as in the app. A `backoff` method and `@OnWorkerEvent` do not, since the
   worker is in the app, and are refused: use the `backoff` of the job type, and `@OnQueueEvent` in the app.
 - A job whose thread dies is retried like one that threw. If no thread can start, the app does not either.
@@ -256,15 +314,37 @@ EffectQueueModule.worker(Images, {
 
 The module that imports a worker can inject it, to pause it, change its concurrency or see what it does:
 
+<!-- check
+@Injectable()
+class WorkerControl {
+  …
+}
+-->
+
 ```ts
 constructor(@InjectWorker(Work) private readonly worker: PromiseWorker) {}
+```
 
+<!-- check
+@Injectable()
+class WorkerControl {
+  constructor(@InjectWorker(Work) private readonly worker: PromiseWorker) {}
+
+  public async control(id: string): Promise<void> {
+…
+  }
+}
+-->
+
+```ts
 await this.worker.pause(); // this worker only; `queue.pause()` stops all of them
 await this.worker.setConcurrency(20);
 await this.worker.activeJobs(); // [{ id, name, attempt, startedAt }]
 await this.worker.cancel(id); // aborts the job's signal at once if it runs here
 await this.worker.awaitIdle();
-for await (const { status, active, concurrency } of this.worker.changes()) { ... } // until it has stopped
+for await (const { status, active, concurrency } of this.worker.changes()) {
+  // now, and after every change until it has stopped
+}
 ```
 
 It starts once the app has, and calls before that are rejected: `startPaused: true` makes it wait for `resume()`. Of two
@@ -273,6 +353,20 @@ workers for one group, give one a `name`, and inject it with `@InjectWorker(Work
 ## Take jobs by hand
 
 For a loop of your own, `take` gives one job, held until it is settled:
+
+<!-- check
+@Injectable()
+class Loop {
+  constructor(
+    @InjectQueue(Work) private readonly queue: PromiseQueue<typeof Work>,
+    private readonly leads: LeadService,
+  ) {}
+
+  public async step(): Promise<void> {
+…
+  }
+}
+-->
 
 ```ts
 await using lease = await this.queue.take({ waitFor: '10 seconds' }); // undefined if none came
@@ -289,23 +383,42 @@ Without `await using`, call `lease[Symbol.asyncDispose]()` for that. If the work
 
 `FlowService` is injectable everywhere. It dispatches a job together with the jobs it waits for:
 
+<!-- check
+@Injectable()
+class Reports {
+  constructor(private readonly flows: FlowService) {}
+
+  public async send(month: string, leadIds: ReadonlyArray<number>): Promise<void> {
+…
+  }
+}
+-->
+
 ```ts
-constructor(private readonly flows: FlowService) {}
-
 await this.flows.dispatch(
-  JobFlow.job(Work.producer(ReportSend), { month }, {
-    children: leadIds.map((leadId) => JobFlow.job(Work.producer(LeadProcess), { leadId })),
-  }),
+  JobFlow.job(
+    Work.producer(ReportSend),
+    { month },
+    { children: leadIds.map((leadId) => JobFlow.job(Work.producer(LeadProcess), { leadId })) },
+  ),
 );
-
-// In the processor of ReportSend:
-const leads = await this.flows.getChildren(Work, job.id, Work);
 ```
+
+The processor of `ReportSend` reads what they returned with `await this.flows.getChildren(Work, job.id, Work)`.
 
 A processor that only knows at runtime what has to be done adds the children itself, and waits for them:
 
+<!-- check
+@Injectable()
+class OrderShipper {
+  constructor(private readonly flows: FlowService) {}
+
+  …
+}
+-->
+
 ```ts
-async process(job: ProcessorJob<typeof OrderShip>) {
+public async process(job: ProcessorJob<typeof OrderShip>) {
   const labels = await this.flows.runChildren(
     job,
     'labels',
@@ -320,7 +433,7 @@ The job then takes no slot. Once the children are done `process` runs again **fr
 returns their results. So what comes before it has to be safe to repeat.
 
 `FlowService` also has `dispatchMany`, `waitForChildren`, `getChildrenPage`, `getFlow`, `detach` and
-`removeUnprocessedChildren`. The library's README describes them, and what happens when a child fails.
+`removeUnprocessedChildren`. [Flows](../../docs/flows.md) describes them, and what happens when a child fails.
 
 ## Schedules
 
@@ -335,7 +448,7 @@ export class Schedules implements OnApplicationBootstrap {
   public async onApplicationBootstrap(): Promise<void> {
     // Also removes the ones that an earlier version of the app declared here and this one does not.
     await this.queue.syncSchedules('app', [
-      { type: ReportSend, id: 'nightly', cron: '0 3 * * *', timeZone: 'Europe/Berlin', payload: { kind: 'daily' } },
+      { type: ReportSend, id: 'nightly', cron: '0 3 * * *', timeZone: 'Europe/Berlin', payload: { month: 'last' } },
       { type: LeadProcess, id: 'poll', every: '30 seconds', payload: { leadId: 0 } },
     ]);
   }
@@ -344,7 +457,7 @@ export class Schedules implements OnApplicationBootstrap {
 
 `upsertSchedule`, `getSchedule`, `listSchedules`, `pauseSchedule`, `resumeSchedule`, `triggerSchedule` and
 `removeSchedule` are for schedules that come from users or an admin page. A processor finds the time that its run was
-due in `job.schedule`. The library's README has the options and what happens to missed runs.
+due in `job.schedule`. [Schedules](../../docs/schedules.md) has the options and what happens to missed runs.
 
 ## Messages between processes
 
@@ -358,11 +471,24 @@ import { Topic } from 'effect-queue/relay';
 
 export const PriceChanged = Topic.make('price.{sku}.changed', { payload: json<number>() });
 
-RelayModule.forRoot({ store: redisRelay({ url }) }), // or postgresRelay, or forRootAsync
+@Module({
+  imports: [RelayModule.forRoot({ store: redisRelay({ url: REDIS_URL }) })], // or postgresRelay, or forRootAsync
+  providers: [Prices],
+})
+export class PriceModule {}
+```
 
-@Injectable()
+<!-- check
+const PriceChanged = Topic.make('price.{sku}.changed', { payload: json<number>() });
+-->
+
+```ts
+@Controller()
 export class Prices {
-  constructor(private readonly relay: RelayService) {}
+  constructor(
+    private readonly relay: RelayService,
+    private readonly cache: PriceCache,
+  ) {}
 
   public async change(sku: string, price: number): Promise<void> {
     await this.relay.publish(PriceChanged.with({ sku }), price);
@@ -386,20 +512,21 @@ export class Prices {
 }
 ```
 
-`relay.withLease('report', { wait: '10 seconds' }, async ({ signal }) => ...)` runs something in one process at a time. The library's
-README has [the rest](../effect-queue/README.md#relay): retained messages, what is lost when, and what a lease promises. It works without `EffectQueueModule` too.
+`relay.withLease('report', { wait: '10 seconds' }, async ({ signal }) => ...)` runs something in one process at a time.
+[The relay](../../docs/relay.md) has the rest: retained messages, what is lost when, and what a lease promises. It works without
+`EffectQueueModule` too.
 
 ## Dashboard
 
 ```ts
 import { DashboardModule } from '@effect-queue/nestjs/dashboard';
 
-DashboardModule.forRoot({
+const AdminQueues = DashboardModule.forRoot({
   path: 'admin/queues',
   guards: [AdminGuard], // and `imports` for the modules with what they inject
   // Optional: what whoever got past the guards may do. The request is that of Express or Fastify.
   authorize: ({ user }: AdminRequest) => (user.isAdmin ? { user: user.email } : { user: user.email, actions: [] }),
-}),
+});
 ```
 
 This is [the dashboard](../dashboard/README.md) as a controller of the app, on Express or Fastify: the global prefix, middleware, guards and
@@ -429,12 +556,25 @@ export class MetricsController {
 }
 ```
 
-The library's README lists the metrics and says what each number means.
+[Observability](../../docs/observability.md#prometheus) lists the metrics and says what each number means.
 
 ## Health
 
 `QueueHealthService` is injectable everywhere. `check()` asks every store for a sign of life and every worker of this app what it
 does, and does not reject. With `@nestjs/terminus`:
+
+<!-- check
+@Controller()
+class HealthController {
+  constructor(
+    private readonly terminus: HealthCheckService,
+    private readonly indicators: HealthIndicatorService,
+    private readonly queues: QueueHealthService,
+  ) {}
+
+  …
+}
+-->
 
 ```ts
 @Get('health')
@@ -461,7 +601,8 @@ wait up to `shutdownTimeout` (30 s). Set that below the time your platform gives
 is 30 s too.
 
 A promise cannot be stopped from outside. When `shutdownTimeout` or `timeout` runs out, the job is cancelled
-(`queue.cancel(id)`), or its lock is lost, the job is put back, retried or cancelled and `signal` is aborted, but code that ignores the signal runs on.
+(`queue.cancel(id)`), or its lock is lost, the job is put back, retried or cancelled and `signal` is aborted, but code that ignores
+the signal runs on.
 
 Loops over `queue.events()`, relay subscriptions and responses with `relay.observe()` end after the workers, in `beforeApplicationShutdown`, since
 the server waits for its responses before it closes. The connection closes last: services can dispatch in their own shutdown hooks. Later calls
@@ -489,7 +630,7 @@ await app.close();
   that waits for a job is done.
 - `failNext('add')` and `whileDown(call)` show what the app does without its store.
 - The options of `forRoot` are not used and factories not called, so neither are the `defaultWorkerOptions` there.
-- Name the stores that the app has besides the default: `useTestStore(builder, Emails)`.
+- Name the stores that the app has besides the default: `useTestStore(builder, Emails)`. `EffectQueueModule.link` links them.
 - A processor alone is a class: `await processor.process(makeTestJob(LeadProcess, { leadId: 1 }, { attempt: 2 }))`. The job that
   `makeTestJob` returns has what it was told in `logs` and `progress`.
 - Jest loads ES modules, which this package and Nest 12 are, with `NODE_OPTIONS=--experimental-vm-modules`. Vitest, `node --test` and
@@ -500,22 +641,23 @@ To replace a queue alone: `overrideProvider(getQueueToken(Work)).useValue(stub)`
 ## Good to know
 
 - `queue.setLimits({ concurrency, rate })` limits the queue over all workers and can be changed while they run. So can
-  `queue.rateLimit(duration)`, which stops the queue for a while. The library's README has the details.
+  `queue.rateLimit(duration)`, which stops the queue for a while. [Limits](../../docs/limits-and-lanes.md) has the details.
 - With `dispatch(LeadProcess, payload, { lane: tenantId })`, or `lane` on the definition, tenants are served in turn. `queue.setLimits({ perLane })`,
   `queue.pause({ lane })`, `queue.getLane(lane)` and `queue.listLanes()` are about these lanes, and
-  `new RateLimitedError({ delay, scope: 'lane' })` stops only that of the job. See "Lanes" in the library's README.
+  `new RateLimitedError({ delay, scope: 'lane' })` stops only that of the job. [More on
+  them](../../docs/limits-and-lanes.md#lanes-fair-shares-for-tenants).
 - `getJobs` resolves to `{ jobs, unreadable }`: jobs whose payload or result no longer matches its schema are in
   `unreadable`, with their stored record and the error. `getJob` rejects for such a job.
 - What a processor throws is stored as the job's `error` if it fits the `error` schema of its type.
 - `search` finds jobs by state, creation time and what the group indexes: `index` for metadata fields, `indexName` for
-  the names of job types. Pass a page's `next` as the `after` of the next search. The library's README has the rules.
+  the names of job types. Pass a page's `next` as the `after` of the next search. [The rules](../../docs/jobs.md#metadata-and-search).
 - The library's own logs go to Nest's `Logger`, under the context `EffectQueue`.
 - For what has no promise here, `QueueRuntime` is injectable: `runtime.run(effect)` runs any Effect of the library with the stores
   of the app.
 - Dispatches are not linked to spans made with OpenTelemetry outside Effect. A tracer or a logger that is merged into the layer that `backend`
   takes is there for all of the library's effects.
-- To keep jobs with the same subject from piling up, dispatch with `deduplication: { id, mode }`. The library's README
-  describes the modes.
+- To keep jobs with the same subject from piling up, dispatch with `deduplication: { id, mode }`. These are
+  [the modes](../../docs/dispatching.md#deduplication).
 - `queue.obliterate()` deletes the schedules too.
 
 ## From @nestjs/bullmq
@@ -567,7 +709,7 @@ Jobs in BullMQ's Redis keys are not read: let the old workers finish them while 
 | `sharedConnection`                                                  | Always so: an app has one pool for each store                                                                                         |
 | `extraProviders` of `forRootAsync`                                  | `imports` with a module that exports them                                                                                             |
 | `queueClass`, `workerClass`, `flowProducerClass`                    | Not there, as there are no classes to extend. `around` wraps every job, and `overrideProvider(getQueueToken(Audio))` replaces a queue |
-| `telemetry`                                                         | A tracer in the layer of `backend`. The library's README has the spans and the metrics                                                |
+| `telemetry`                                                         | A tracer in the layer of `backend`. [Its spans and metrics](../../docs/observability.md)                                              |
 | `@bull-board/nestjs`                                                | [`DashboardModule`](#dashboard)                                                                                                       |
 
 ### What behaves differently

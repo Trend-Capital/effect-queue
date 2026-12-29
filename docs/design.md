@@ -997,7 +997,8 @@ do cannot wait for each other.
 - **Random operations are compared between the stores.** `differential.spec.ts` runs the same random steps on memory and on
   Redis or Postgres, at the same times, and compares every answer, all that can be read, and the events. A failure gives the
   fewest steps it found that show it. The stores' clocks are set by the test: a Lua prelude answers `TIME` and keeps expiries
-  on Redis, and on Postgres a `clock_timestamp()` in the schema comes before the real one. It runs 40 seeds per store; to look
+  on Redis, and on Postgres a `clock_timestamp()` in the schema comes before the real one. Settlements that a store takes in batches are sent together, and have to
+  come to the same as one by one in memory. It runs 40 seeds per store; to look
   for longer, set `DIFFERENTIAL_SEEDS`. An operation that is added to the contract belongs in `differential-step.util.ts`.
   What the contract leaves open is kept out of it, with the reason there: mostly the order in which one step changes many jobs.
 - **The index is tested with a model.** The `search` part runs random operations on every backend, counts the index entries

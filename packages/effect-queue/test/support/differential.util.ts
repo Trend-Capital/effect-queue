@@ -1,10 +1,19 @@
-import { Effect, Fiber, Option, Stream } from 'effect';
+import { Effect, Fiber, Stream } from 'effect';
 import type { Scope } from 'effect';
 import type { ScheduleRecord } from '../../src/backend/contract/schedule.type.ts';
 import { MINUTE_MS } from '../../src/backend/counts.util.ts';
 import { compareCodePoints } from '../../src/backend/schedule.util.ts';
 import type { JobRecord, QueueEvent } from '../../src/job/job.type.ts';
-import { answerOf, GROUPS, KEYS, makeDice, makeSteps, STATES, UNFINISHED } from './differential-step.util.ts';
+import {
+  answerOf,
+  GROUPS,
+  KEYS,
+  makeDice,
+  makeSteps,
+  presentParent,
+  STATES,
+  UNFINISHED,
+} from './differential-step.util.ts';
 import type { Step, StoreRun } from './differential-step.util.ts';
 import { memoryVirtualStore, VIRTUAL_START } from './virtual-clock.util.ts';
 import type { VirtualStore } from './virtual-clock.util.ts';
@@ -22,10 +31,10 @@ type StoreUnderTest = {
   /** The event id before the first. */
   readonly firstEvent: string;
   /** See `StoreRun`. */
-  readonly isBatching: boolean;
+  readonly batching: StoreRun['batching'];
 };
 
-const MEMORY: StoreUnderTest = { make: memoryVirtualStore, firstEvent: '0', isBatching: false };
+const MEMORY: StoreUnderTest = { make: memoryVirtualStore, firstEvent: '0', batching: 'none' };
 
 /** Everything that a backend lets one read of a queue, without changing it. */
 function readQueue({ backend }: StoreRun, queue: string, loose: ReadonlySet<number>) {
@@ -36,14 +45,7 @@ function readQueue({ backend }: StoreRun, queue: string, loose: ReadonlySet<numb
       jobs,
       ({ createdAt, id, parent }) =>
         Effect.all({
-          // Whether a child still names a parent that is gone depends on which of the two the store sees to first.
-          parent:
-            parent === undefined
-              ? Effect.undefined
-              : Effect.map(backend.getJob(parent.queue, parent.id), (job) =>
-                  // Its id may belong to another job by now.
-                  Option.isSome(job) && job.value.createdAt <= createdAt ? parent : undefined,
-                ),
+          parent: presentParent(backend, { createdAt, parent }),
           children: backend.getChildren(queue, id),
           childPage: backend.getChildPage(queue, id, { from: 1, limit: 2, withJobs: true }),
           attempts: backend.getAttempts(queue, id),
@@ -158,12 +160,19 @@ function runSteps(
   queues: ReadonlyArray<string>,
   steps: ReadonlyArray<Step>,
   options: {
-    readonly isBatching: boolean;
+    readonly batching: StoreRun['batching'];
     readonly isReading: (index: number) => boolean;
     readonly firstEvent: string;
   },
 ): Effect.Effect<ReadonlyArray<string>, unknown, Scope.Scope> {
-  const run: StoreRun = { backend, setTime, isBatching: options.isBatching, ends: [] };
+  const run: StoreRun = {
+    backend,
+    setTime,
+    batching: options.batching,
+    ends: [],
+    awaited: new Set(),
+    linked: new Set(),
+  };
   return Effect.gen(function* () {
     const trace: Array<string> = [];
     const loose = new Set<number>();
@@ -227,15 +236,20 @@ export function findDifference(
       // Steps have the names of the queues in them, so they are made again.
       const all = yield* Effect.scoped(
         Effect.flatMap(memoryVirtualStore, (model) =>
-          makeSteps(makeDice(seed), queues, { ...model, isBatching: false, ends: [] }, count),
+          makeSteps(
+            makeDice(seed),
+            queues,
+            { ...model, batching: 'none', ends: [], awaited: new Set(), linked: new Set() },
+            count,
+          ),
         ),
       );
       const steps = keep.flatMap((i) => all[i] ?? []);
       const [memory = [], other = []] = yield* Effect.forEach(
         [MEMORY, store],
-        ({ firstEvent, isBatching, make }) =>
+        ({ batching, firstEvent, make }) =>
           Effect.scoped(
-            Effect.flatMap(make, (made) => runSteps(made, queues, steps, { firstEvent, isBatching, isReading })),
+            Effect.flatMap(make, (made) => runSteps(made, queues, steps, { batching, firstEvent, isReading })),
           ).pipe(Effect.map((trace) => trace.map((entry) => entry.replaceAll(suffix, '')))),
         { concurrency: 2 },
       );

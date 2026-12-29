@@ -4,9 +4,9 @@ import { findDifference } from '../support/differential.util.ts';
 import { postgresVirtualStore, redisVirtualStore } from '../support/virtual-clock.util.ts';
 
 const STORES = {
-  redis: { make: redisVirtualStore, firstEvent: '0-0', isBatching: true },
-  postgres: { make: postgresVirtualStore, firstEvent: '0-0', isBatching: false },
-};
+  redis: { make: redisVirtualStore, firstEvent: '0-0', batching: 'all' },
+  postgres: { make: postgresVirtualStore, firstEvent: '0-0', batching: 'completions' },
+} as const;
 
 // To look for longer: `DIFFERENTIAL_FROM=5000 DIFFERENTIAL_SEEDS=2000 bun run test <this file>`.
 const FROM = Number(process.env['DIFFERENTIAL_FROM'] ?? 1);

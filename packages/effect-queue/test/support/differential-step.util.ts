@@ -1,7 +1,8 @@
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import type { Fiber, Scope } from 'effect';
 import type { SchedulePut } from '../../src/backend/contract/schedule.type.ts';
 import type {
+  ClaimResult,
   NewFlow,
   NewFlowChild,
   NewJob,
@@ -10,7 +11,7 @@ import type {
 } from '../../src/backend/queue-backend.service.ts';
 import type { AttemptRecording } from '../../src/job/job-history.type.ts';
 import { JobState } from '../../src/job/job.type.ts';
-import type { ChildFailurePolicy, DeduplicationMode, Retention } from '../../src/job/job.type.ts';
+import type { ChildFailurePolicy, DeduplicationMode, JobRecord, Retention } from '../../src/job/job.type.ts';
 import { VIRTUAL_START } from './virtual-clock.util.ts';
 import type { VirtualStore } from './virtual-clock.util.ts';
 
@@ -41,8 +42,12 @@ const LOOSE: ReadonlySet<string> = new Set<keyof QueueBackendShape>([
 export type StoreRun = {
   readonly backend: QueueBackendShape;
   readonly setTime: VirtualStore['setTime'];
-  /** Sends settlements together, which has to come to the same as one by one, where the store does that. */
-  readonly isBatching: boolean;
+  /** What it settles together with others, which has to come to the same as one by one. */
+  readonly batching: 'all' | 'completions' | 'none';
+  /** The ids that were ever awaited, as `queue/id`: a dispatch may have been set aside with that until later. */
+  readonly awaited: Set<string>;
+  /** The jobs claimed with a key or a parent and not completed since. Postgres remembers them, also if another has the id by now. */
+  readonly linked: Set<string>;
   /** The ends of the jobs that are waited for, in the order the waits began. */
   readonly ends: Array<Fiber.Fiber<unknown, unknown>>;
 };
@@ -54,8 +59,68 @@ export type Step = {
   readonly time?: number;
   /** Whether it can change several jobs, in an order of its own. */
   readonly isLoose?: boolean;
+  /** The job that it completes without a note. */
+  readonly completes?: { readonly queue: string; readonly id: string; readonly isRemoved: boolean };
+  readonly isClaim?: boolean;
   readonly run: (store: StoreRun) => Effect.Effect<unknown, unknown, Scope.Scope>;
 };
+
+/** The parent of a job, unless it is gone: whether a child still names that one depends on which of the two a store sees to first. */
+export function presentParent(
+  backend: QueueBackendShape,
+  { createdAt, parent }: Pick<JobRecord, 'createdAt' | 'parent'>,
+) {
+  return parent === undefined
+    ? Effect.undefined
+    : Effect.map(backend.getJob(parent.queue, parent.id), (job) =>
+        // Its id may belong to another job by now.
+        Option.isSome(job) && job.value.createdAt <= createdAt ? parent : undefined,
+      );
+}
+
+function withPresentParents(
+  { backend, linked }: StoreRun,
+  queue: string,
+  result: ClaimResult,
+): Effect.Effect<unknown, unknown> {
+  for (const job of result._tag === 'Claimed' ? result.jobs : []) {
+    if (job.parent !== undefined || job.deduplicationId !== undefined) {
+      linked.add(`${queue}/${job.id}`);
+    }
+  }
+  return result._tag !== 'Claimed'
+    ? Effect.succeed(result)
+    : Effect.map(
+        Effect.forEach(result.jobs, (job) => Effect.map(presentParent(backend, job), (parent) => ({ ...job, parent }))),
+        (jobs) => ({ ...result, jobs }),
+      );
+}
+
+/** Whether Postgres completes the job in one statement with others. The rest goes in transactions of their own, in any order. */
+function isPlainCompletion({ awaited, backend, linked }: StoreRun, { completes }: Step) {
+  return Effect.gen(function* () {
+    if (completes === undefined) {
+      return false;
+    }
+    const { id, isRemoved, queue } = completes;
+    if (awaited.has(`${queue}/${id}`) || linked.has(`${queue}/${id}`)) {
+      return false;
+    }
+    const job = Option.getOrUndefined(yield* backend.getJob(queue, id));
+    if (job === undefined || job.deduplicationId !== undefined || job.parent !== undefined) {
+      return false;
+    }
+    return (
+      !(yield* backend.getCancelRequests(queue)).includes(id) &&
+      (!isRemoved ||
+        (job.waits === undefined &&
+          // Its index, which only jobs with metadata have here.
+          job.metadata === undefined &&
+          (yield* backend.getChildren(queue, id)).length === 0 &&
+          (yield* backend.getLogs(queue, id, { offset: 0, limit: 1 })).lines.length === 0))
+    );
+  });
+}
 
 /** Numbers that only depend on the seed (mulberry32). */
 export function makeDice(seed: number) {
@@ -224,6 +289,7 @@ export function makeSteps(
     const step = call('claim', queue, options);
     return {
       ...step,
+      isClaim: true,
       run: (store) =>
         store === model
           ? Effect.tap(step.run(store), (result) => {
@@ -231,27 +297,39 @@ export function makeSteps(
               claims.push(...jobs.map((job) => ({ queue, id: job.id, token })));
               return Effect.void;
             })
-          : step.run(store),
+          : Effect.flatMap(step.run(store), (result): Effect.Effect<unknown, unknown> =>
+              withPresentParents(store, queue, result as ClaimResult),
+            ),
     };
   };
 
   const held = () =>
     claims.length > 0 && chance(0.95) ? pick(claims.slice(-6)) : { queue: pick(queues), id: pick(IDS), token: 'none' };
 
-  const settlement = ({ id, queue, token }: ReturnType<typeof held>): Step => {
+  const settlement = ({ id, queue, token }: ReturnType<typeof held>, isPlain = false): Step => {
     const lock = { id, token };
     made += 1;
-    const note = maybe(0.5, () => ({ worker: 'w', error: maybe(0.5, () => ({ message: `error ${made}` })) }));
-    switch (upTo(6)) {
+    const note = maybe(isPlain ? 0 : 0.5, () => ({
+      worker: 'w',
+      error: maybe(0.5, () => ({ message: `error ${made}` })),
+    }));
+    switch (isPlain ? 0 : upTo(6)) {
       case 0:
       case 1:
-      case 2:
-        return call('complete', queue, {
+      case 2: {
+        const kept = retention();
+        const step = call('complete', queue, {
           ...lock,
           result: String(made),
-          retention: retention(),
+          retention: kept,
           ...(note ? { note } : {}),
         });
+        return {
+          ...step,
+          run: (store) => Effect.tap(step.run(store), () => Effect.sync(() => store.linked.delete(`${queue}/${id}`))),
+          ...(note ? {} : { completes: { queue, id, isRemoved: kept === true } }),
+        };
+      }
       case 3:
       case 4:
         return call('fail', queue, {
@@ -277,11 +355,38 @@ export function makeSteps(
   const batch = (): Step => {
     const { queue } = held();
     const locks = claims.filter((claim) => claim.queue === queue).slice(-5);
-    const steps = [...locks.map(settlement), ...(chance(0.5) ? [claimStep(queue)] : [])];
+    // As they mostly are.
+    const isPlain = chance(0.5);
+    const steps = [...locks.map((lock) => settlement(lock, isPlain)), ...(chance(0.5) ? [claimStep(queue)] : [])];
     return {
       label: `together(\n    ${steps.map((step) => step.label).join(',\n    ')}\n  )`,
       run: (store) =>
-        Effect.forEach(steps, (step) => answerOf(step.run(store)), { concurrency: store.isBatching ? 'unbounded' : 1 }),
+        Effect.gen(function* () {
+          const groups: Array<Array<Step>> = store.batching === 'all' ? [steps] : [];
+          // With a limit on the concurrency such a claim takes only as many jobs as there were completions.
+          const isLimited = (yield* store.backend.getLimits(queue)).concurrency !== undefined;
+          let isBatch = false;
+          for (const step of store.batching === 'all' ? [] : steps) {
+            const isPlain = store.batching === 'completions' && (yield* isPlainCompletion(store, step));
+            // A claim goes with the completions that it follows.
+            if (isBatch && (isPlain || (step.isClaim === true && !isLimited))) {
+              groups.at(-1)?.push(step);
+            } else {
+              groups.push([step]);
+            }
+            isBatch = isPlain;
+          }
+          if (groups.length < steps.length && store.batching === 'completions') {
+            // Postgres learns from an answer whether the queue counts what ends, and completes one by one until it knows.
+            yield* Effect.exit(
+              store.backend.complete(queue, { id: 'none', token: 'none', result: '0', retention: false }),
+            );
+          }
+          const answers = yield* Effect.forEach(groups, (group) =>
+            Effect.forEach(group, (step) => answerOf(step.run(store)), { concurrency: 'unbounded' }),
+          );
+          return answers.flat();
+        }),
     };
   };
 
@@ -296,10 +401,11 @@ export function makeSteps(
     const job = newJob();
     return {
       label: `addAwaited(${JSON.stringify(queue)}, ${JSON.stringify(job)})`,
-      run: ({ backend, ends }) =>
+      run: ({ awaited, backend, ends }) =>
         Effect.gen(function* () {
           const { end, id, isDuplicate } = yield* backend.addAwaited(queue, job);
           ends.push(yield* Effect.forkScoped(end));
+          awaited.add(`${queue}/${id}`);
           return { id, isDuplicate };
         }),
     };
@@ -357,15 +463,20 @@ export function makeSteps(
 
   /** It answers with the ids in any order. */
   const recoverStalled = (): Step => {
-    const step = call('recoverStalled', pick(queues), {
+    const queue = pick(queues);
+    const step = call('recoverStalled', queue, {
       maxStalledCount: isOneByOne ? 100 : upTo(2),
       intervalMs: pick([1, 1, 100]),
     });
     return {
       ...step,
       run: (store) =>
-        Effect.map(step.run(store), (result) => {
-          const { cancelled, failed, requeued } = result as StalledResult;
+        Effect.gen(function* () {
+          if (isOneByOne && (yield* store.backend.getCancelRequests(queue)).length > 1) {
+            // It would end them in an order of its own.
+            return 'skipped';
+          }
+          const { cancelled, failed, requeued } = (yield* step.run(store)) as StalledResult;
           return { cancelled: cancelled.toSorted(), failed: failed.toSorted(), requeued: requeued.toSorted() };
         }),
     };

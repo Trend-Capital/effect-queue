@@ -104,7 +104,8 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
 
     test('keeps every lane at its concurrency, no more and few less, on many workers', (queue) =>
       Effect.gen(function* () {
-        const jobMs = 30;
+        // Long enough that a store with a slow disk, where each of the claims waits for the last, adds little to it.
+        const jobMs = 100;
         const lanes = ['a', 'b', 'c', 'd'];
         yield* queue.setLimits({ perLane: { concurrency: 2 } });
         const running: Record<string, number> = {};

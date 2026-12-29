@@ -200,6 +200,19 @@ export function logOf(
   };
 }
 
+/** The loggers of `capturingLogs`. */
+const capturing = new WeakSet<Logger.Logger<unknown, unknown>>();
+
+/** Whether a handler with these loggers was made to log to its job. A sandbox has to do that in the thread. */
+export function isCapturing(loggers: ReadonlySet<Logger.Logger<unknown, unknown>>): boolean {
+  for (const logger of loggers) {
+    if (capturing.has(logger)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Makes `log` get what the handler logs with Effect, next to the loggers there are. */
 export function capturingLogs(log: (line: string) => void) {
   const logger = Logger.map(Logger.formatStructured, ({ annotations, cause, level, message, spans }) => {
@@ -213,6 +226,7 @@ export function capturingLogs(log: (line: string) => void) {
     ];
     log(cause === undefined ? parts.join(' ') : `${parts.join(' ')}\n${cause}`);
   });
+  capturing.add(logger);
   return <A, E, R>(handler: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
     Effect.updateService(handler, Logger.CurrentLoggers, (loggers) => new Set([...loggers, logger]));
 }

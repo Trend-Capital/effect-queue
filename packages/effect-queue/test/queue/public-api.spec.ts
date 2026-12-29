@@ -232,14 +232,14 @@ describe('public API', () => {
       queue: 'q',
       jobId: 'a',
     });
-    expect(new SandboxError({ message: 'crashed' })._tag).toBe('SandboxError');
+    expect(new SandboxError({ reason: 'crashed', message: 'crashed' })._tag).toBe('SandboxError');
     for (const error of [
       new UnrecoverableError({ message: 'x' }),
       new RetryLaterError({ delay: 0 }),
       new RateLimitedError({ delay: 0 }),
       new LockLostError({ jobId: 'a' }),
       new QueueBackendError({ message: 'x' }),
-      new SandboxError({ message: 'x' }),
+      new SandboxError({ reason: 'failed', message: 'x' }),
     ]) {
       expect(error).toBeInstanceOf(Error);
     }

@@ -38,8 +38,19 @@ export type InFlight = {
   name: string | undefined;
   /** What the handler logged, once it has. */
   log: JobLog | undefined;
+  /** What its handler's `timeout` goes by, if it has one. */
+  timer: AttemptTimer | undefined;
   /** What to interrupt when the job is taken away from this run. */
   fiber: Pick<Fiber.Fiber<unknown>, 'interruptUnsafe'> | undefined;
+};
+
+/** Measures how long an attempt has run, for its `timeout`. */
+export type AttemptTimer = {
+  /** Stops it while the handler waits for something that is no work on the job, as for a free sandbox thread. */
+  readonly pause: () => void;
+  readonly resume: () => void;
+  /** Without the time it was stopped for. */
+  readonly elapsedMillis: () => number;
 };
 
 /** The job whose handler a fiber runs for, also if the handler forked it. */
@@ -61,6 +72,7 @@ export function toInFlight(record: JobRecord, token: string, lapsesAt: number): 
     isUnconfirmed: false,
     name: undefined,
     log: undefined,
+    timer: undefined,
     fiber: undefined,
   };
 }

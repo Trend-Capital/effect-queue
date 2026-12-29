@@ -1,4 +1,5 @@
-import { Effect, Schema } from 'effect';
+import { Effect, References, Schema } from 'effect';
+import ChildProcess from 'node:child_process';
 import * as JobFlow from '../../src/flow/job-flow.definition.ts';
 import { RateLimitedError, RetryLaterError, UnrecoverableError } from '../../src/job/job.error.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
@@ -46,6 +47,8 @@ export const SANDBOX_QUEUE = JobQueue.define({
 });
 
 let cleanups = 0;
+/** What `hoard` tasks never let go of. */
+const hoard: Array<unknown> = [];
 
 /** Behaves according to `kind`, so one entry file can exercise every outcome. */
 export function handleTask({ attempt, id, log, payload, queue, record, updateProgress }: JobContext<typeof Task.Type>) {
@@ -118,6 +121,14 @@ export function handleTask({ attempt, id, log, payload, queue, record, updatePro
           yield* updateProgress({ step });
         }
         break;
+      case 'progress-refused': {
+        const error = yield* Effect.flip(updateProgress('too late'));
+        return { ...result(), greeting: `${error._tag}: ${error.message}` };
+      }
+      case 'annotations': {
+        const annotations = yield* References.CurrentLogAnnotations;
+        return { ...result(), greeting: JSON.stringify(annotations) };
+      }
       case 'trace': {
         // Reports the span the handler runs in, to show the trace crosses the thread boundary.
         const span = yield* Effect.currentSpan;
@@ -166,6 +177,29 @@ export function handleTask({ attempt, id, log, payload, queue, record, updatePro
         break;
       case 'die':
         return yield* Effect.die('defect in the sandbox');
+      case 'reject':
+        // As a promise that nobody waits for.
+        setTimeout(() => {
+          // oxlint-disable-next-line typescript/no-floating-promises -- That is the crash.
+          Promise.reject(new Error('nobody caught this'));
+        }, 0);
+        return yield* Effect.never;
+      case 'segfault':
+        // Only for a process: it would end the threads next to it as well.
+        process.kill(process.pid, 'SIGSEGV');
+        return yield* Effect.never;
+      case 'out-of-memory':
+        for (;;) {
+          hoard.push(Array.from({ length: 10_000 }, (_, i) => ({ i })));
+        }
+      case 'hoard':
+        hoard.push(Array.from({ length: 300_000 }, (_, i) => ({ i })));
+        break;
+      case 'native':
+        // Busy outside JavaScript, where a thread cannot be ended.
+        yield* updateProgress({ pid: process.pid, threadId });
+        ChildProcess.execSync('sleep 3');
+        break;
       case 'crash':
         // An uncaught exception outside the handler's fiber kills the thread.
         setTimeout(() => {

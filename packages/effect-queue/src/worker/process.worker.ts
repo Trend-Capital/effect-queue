@@ -9,7 +9,7 @@ import { fromTraceContext } from '../job/trace-context.util.ts';
 import type { JobQueue } from '../queue/job-queue.definition.ts';
 import { capturingLogs, logOf, SkippedLines } from './history.worker.ts';
 import { annotateJobName } from './internal.worker.ts';
-import type { InFlight, WorkerInternals } from './internal.worker.ts';
+import type { AttemptTimer, InFlight, WorkerInternals } from './internal.worker.ts';
 import type { JobContext, JobHandler, JobNaming } from './job-worker.type.ts';
 import { logUnsettled } from './settle.worker.ts';
 import type { Settlement } from './settle.worker.ts';
@@ -144,9 +144,10 @@ export function makeProcessJob<
   const runHandler = (job: InFlight, context: JobContext<P['Type'], Store>, restore: Restore) => {
     const startedAt = currentTimeMillis();
     // Suspended, so a handler that throws before returning its Effect fails the attempt like any defect.
-    const attempt = withTimeout(
-      Effect.suspend(() => handler(context)),
-      attemptTimeout(config.timeout, job.record.options.timeoutMs),
+    const timeout = attemptTimeout(config.timeout, job.record.options.timeoutMs);
+    const untimed = Effect.suspend(() => handler(context));
+    const attempt = (
+      timeout === undefined ? untimed : withTimeout(untimed, timeout, job, internals.monotonicMillis)
     ).pipe(
       config.captureLogs ? capturingLogs(logOf(internals, job)) : identity,
       Effect.withSpan(name, spanOptions(job.record, context.attempt, job.name)),
@@ -179,15 +180,41 @@ function attemptTimeout(
   return worker === undefined ? own : Duration.min(worker, own);
 }
 
+/** Interrupts the handler when it has run for `timeout`, by a timer that it can stop. */
 function withTimeout<A, E, R>(
-  effect: Effect.Effect<A, E, R>,
-  timeout: Duration.Duration | undefined,
+  handler: Effect.Effect<A, E, R>,
+  timeout: Duration.Duration,
+  job: InFlight,
+  monotonicMillis: () => number,
 ): Effect.Effect<A, E | JobTimeoutError, R> {
-  if (timeout === undefined) {
-    return effect;
-  }
-  return Effect.timeoutOrElse(effect, {
-    duration: timeout,
-    orElse: () => Effect.fail(new JobTimeoutError({ message: `attempt timed out after ${Duration.format(timeout)}` })),
+  const overrun = Effect.gen(function* () {
+    const timer = startTimer(monotonicMillis);
+    job.timer = timer;
+    for (;;) {
+      const left = Duration.toMillis(timeout) - timer.elapsedMillis();
+      if (left <= 0) {
+        return yield* new JobTimeoutError({ message: `attempt timed out after ${Duration.format(timeout)}` });
+      }
+      yield* Effect.sleep(Math.ceil(left));
+    }
   });
+  // First, so that the handler finds its timer.
+  return Effect.raceFirst(overrun, handler);
+}
+
+function startTimer(monotonicMillis: () => number): AttemptTimer {
+  let startedAt = monotonicMillis();
+  let pausedAt: number | undefined;
+  return {
+    pause: () => {
+      pausedAt ??= monotonicMillis();
+    },
+    resume: () => {
+      if (pausedAt !== undefined) {
+        startedAt += monotonicMillis() - pausedAt;
+        pausedAt = undefined;
+      }
+    },
+    elapsedMillis: () => (pausedAt ?? monotonicMillis()) - startedAt,
+  };
 }

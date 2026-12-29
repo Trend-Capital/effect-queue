@@ -1,7 +1,6 @@
 import { NodeWorker } from '@effect/platform-node';
 import { describe, expect, it } from '@effect/vitest';
-import { Duration, Effect, Exit, Layer, Option, Scope } from 'effect';
-import { Worker } from 'effect/workers';
+import { Effect, Exit, Layer, Option, Scope } from 'effect';
 import ChildProcess from 'node:child_process';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
@@ -14,6 +13,7 @@ import { eventually } from '../support/job-test.util.ts';
 import {
   awaitState,
   BROKEN_ENTRY,
+  IDLE_ENTRY,
   makeQueue,
   MISSING_ENTRY,
   NODE_ENTRY,
@@ -35,9 +35,6 @@ function awaitLocation(queue: TaskQueue, id: string) {
     '10 seconds',
   ).pipe(Effect.map((location) => location ?? { pid: 0, threadId: 0 }));
 }
-
-/** Shortens how long an interrupted sandbox has to end its job before it is killed. */
-const SHORT_GRACE = Layer.succeed(Worker.CloseTimeout, Duration.seconds(1));
 
 function isAlive(pid: number): boolean {
   try {
@@ -159,7 +156,7 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
       () => {
         const queue = makeQueue();
         return runTest(
-          sandboxLayer(queue, platform, { size: 1, timeout: '1 second' }).pipe(Layer.provide(SHORT_GRACE)),
+          sandboxLayer(queue, platform, { size: 1, timeout: '1 second', killAfter: '1 second' }),
           Effect.gen(function* () {
             const [spinning, ...others] = yield* queue.dispatchMany(
               ['spin', 'ok', 'ok', 'ok'].map((kind) => ({ payload: { kind }, options: { attempts: 1 } })),
@@ -188,9 +185,7 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
       () => {
         const queue = makeQueue();
         return runTest(
-          sandboxLayer(queue, platform, { size: 2, concurrency: 4, timeout: '1500 millis' }).pipe(
-            Layer.provide(SHORT_GRACE),
-          ),
+          sandboxLayer(queue, platform, { size: 2, concurrency: 4, timeout: '1500 millis', killAfter: '1 second' }),
           Effect.gen(function* () {
             const { id: spinning } = yield* queue.dispatch({ kind: 'spin' }, { attempts: 1 });
             yield* awaitLocation(queue, spinning);
@@ -231,7 +226,8 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
           size: 1,
           blockTimeout: '200 millis',
           shutdownTimeout: '300 millis',
-        }).pipe(Layer.provide(platform.layer()), Layer.provide(SHORT_GRACE));
+          killAfter: '1 second',
+        }).pipe(Layer.provide(platform.layer()));
         return runTest(
           MemoryBackend.layer,
           Effect.gen(function* () {
@@ -296,25 +292,54 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
       20_000,
     );
 
-    it.live.each<readonly [string, URL]>([
+    for (const [problem, entry] of [
       ['fails to load', BROKEN_ENTRY],
       ['does not exist', MISSING_ENTRY],
-    ])(
-      'fails the job instead of hanging when the entry file %s',
-      ([, entry]) => {
-        const queue = makeQueue();
-        return runTest(
-          sandboxLayer(queue, platform, { size: 1 }, entry),
-          Effect.gen(function* () {
-            const { id } = yield* queue.dispatch({ kind: 'ok' }, { attempts: 1 });
-            const job = yield* awaitState(queue, id, JobState.FAILED);
-            expect(job.failedReason).toContain('sandbox thread failed');
-            expect(job.attemptsMade).toBe(1);
-          }),
-        );
-      },
-      20_000,
-    );
+      ['ends without serving', IDLE_ENTRY],
+    ] as const) {
+      it.live(
+        `fails the layer, and touches no job, when the entry file ${problem}`,
+        () => {
+          const queue = makeQueue();
+          return runTest(
+            MemoryBackend.layer,
+            Effect.gen(function* () {
+              const { id } = yield* queue.dispatch({ kind: 'ok' });
+              const worker = Sandbox.layer(queue, { size: 2 }).pipe(Layer.provide(platform.layer(entry)));
+              const error = yield* Effect.flip(Effect.scoped(Layer.build(worker)));
+              expect(error).toMatchObject({ _tag: 'SandboxError', reason: 'not-started' });
+              expect(error.message).toContain('the sandbox did not start');
+              if (entry === BROKEN_ENTRY) {
+                expect(error.message).toContain(
+                  platform.isProcess ? 'exited with code: 1' : 'the sandbox entry file is broken',
+                );
+              }
+              expect(Option.getOrThrow(yield* queue.getJob(id))).toMatchObject({ state: JobState.WAITING });
+            }),
+          );
+        },
+        20_000,
+      );
+
+      it.live(
+        `puts jobs back, and says why, when the entry file of a sandbox that starts with them ${problem}`,
+        () => {
+          const queue = makeQueue();
+          return runTest(
+            sandboxLayer(queue, platform, { size: 1, minSize: 0 }, entry),
+            Effect.gen(function* () {
+              const { id } = yield* queue.dispatch({ kind: 'ok' }, { attempts: 1 });
+              const job = yield* awaitState(queue, id, JobState.DELAYED);
+              expect(job.failedReason).toContain('the sandbox did not start');
+              expect(job).toMatchObject({ attemptsMade: 0, attemptsStarted: 1 });
+              // Not at once, or a queue would go round and round.
+              expect((job.processAt ?? 0) - (job.processedAt ?? 0)).toBeGreaterThanOrEqual(1_000);
+            }),
+          );
+        },
+        20_000,
+      );
+    }
 
     // Regression: on BunWorker an exited thread used to keep its pool slot, so the job only ended by timing out and
     // every later job on that slot hung.

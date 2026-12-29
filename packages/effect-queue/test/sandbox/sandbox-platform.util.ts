@@ -16,13 +16,19 @@ import { uniqueQueueName } from '../support/effect-test.util.ts';
 export const BUN_ENTRY = new URL('../fixture/bun-sandbox.entry.ts', import.meta.url);
 export const NODE_ENTRY = new URL('../fixture/node-sandbox.entry.ts', import.meta.url);
 export const BROKEN_ENTRY = new URL('../fixture/broken-sandbox.entry.ts', import.meta.url);
+export const IDLE_ENTRY = new URL('../fixture/idle-sandbox.entry.ts', import.meta.url);
 export const MISSING_ENTRY = new URL('../fixture/missing-sandbox.entry.ts', import.meta.url);
+
+const BUN_GROUP_ENTRY = new URL('../fixture/bun-group-sandbox.entry.ts', import.meta.url);
+const NODE_GROUP_ENTRY = new URL('../fixture/node-group-sandbox.entry.ts', import.meta.url);
 
 export type SandboxPlatform = {
   /** Sandboxes are separate processes, not threads of this one. */
   readonly isProcess: boolean;
   /** Bun's own `Worker` threads, behind Effect's `BunWorker`. */
   readonly isBunWorker: boolean;
+  /** The entry file that serves the group of `group-sandbox.fixture.ts`. */
+  readonly groupEntry: URL;
   /** The platform's worker layer, spawning `entry` (the fixture's entry file by default). */
   readonly layer: (entry?: URL) => Layer.Layer<Worker.WorkerPlatform | Worker.Spawner>;
 };
@@ -32,16 +38,19 @@ export const PLATFORMS: Record<string, SandboxPlatform> = {
   'BunWorker (thread)': {
     isProcess: false,
     isBunWorker: true,
+    groupEntry: BUN_GROUP_ENTRY,
     layer: (entry = BUN_ENTRY) => BunWorker.layer(() => new globalThis.Worker(entry.href)),
   },
   'NodeWorker (worker_threads)': {
     isProcess: false,
     isBunWorker: false,
+    groupEntry: NODE_GROUP_ENTRY,
     layer: (entry = NODE_ENTRY) => NodeWorker.layer(() => new WorkerThreads.Worker(entry)),
   },
   'NodeWorker (child process)': {
     isProcess: true,
     isBunWorker: false,
+    groupEntry: NODE_GROUP_ENTRY,
     layer: (entry = NODE_ENTRY) => NodeWorker.layer(() => ChildProcess.fork(entry.pathname)),
   },
 };
@@ -65,7 +74,7 @@ export function sandboxLayer(
   options: Partial<Sandbox.SandboxOptions> & JobWorkerOptions = {},
   entry?: URL,
 ) {
-  return Sandbox.layer(queue, { size: 2, blockTimeout: '200 millis', ...options }).pipe(
+  return Sandbox.layer(queue, { size: 2, blockTimeout: '200 millis', captureLogs: true, ...options }).pipe(
     Layer.provide(platform.layer(entry)),
     Layer.provideMerge(MemoryBackend.layer),
   );

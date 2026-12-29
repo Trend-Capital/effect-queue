@@ -117,7 +117,7 @@ export function sendChildren(link: Link): Effect.Effect<void, never, Scope.Scope
           ),
         ),
       ),
-      ignoreLostLock,
+      unlessLost,
     );
 
   const forEach = <A, B, E>(items: ReadonlyArray<A>, handle: (item: A) => Effect.Effect<B, E>) =>
@@ -132,19 +132,16 @@ export function sendChildren(link: Link): Effect.Effect<void, never, Scope.Scope
     if (claimed._tag !== 'Claimed') {
       return idleMs(claimed);
     }
-    const sending: Array<Sending> = [];
+    const toSend = claimed.jobs.filter((standIn) => readCancelNote(standIn.progress) === undefined);
     const isSame = Effect.map(identityOf(timing, parents), (now) => now === identity);
-    const prepare = forEach(claimed.jobs, (standIn) =>
-      readCancelNote(standIn.progress) === undefined
-        ? putOff(standIn).pipe(
-            Effect.tap(() => Effect.sync(() => sending.push({ standIn, child: readStandIn(standIn.data) }))),
-            ignoreLostLock,
-          )
-        : Effect.void,
-    );
+    // In the order that they were dispatched in, which is that of the claim.
+    const prepare = Effect.forEach(toSend, (standIn) => Effect.as(putOff(standIn), standIn).pipe(unlessLost), {
+      concurrency,
+    });
     // Of what was claimed, not before: a store that has lost its data may have got new jobs since. Its reporters are to be
     // where every other link looks for them.
-    if (!(yield* Effect.zipWith(isSame, prepare, (is) => is, { concurrent: true }))) {
+    const [isStillSame, ready] = yield* Effect.all([isSame, prepare], { concurrency: 2 });
+    if (!isStillSame) {
       yield* sendSoon(claimed.jobs);
       return END;
     }
@@ -152,6 +149,9 @@ export function sendChildren(link: Link): Effect.Effect<void, never, Scope.Scope
       const note = readCancelNote(standIn.progress);
       return note === undefined ? Effect.void : passCancelOn(standIn, note);
     });
+    const sending = ready.flatMap((standIn) =>
+      standIn === undefined ? [] : [{ standIn, child: readStandIn(standIn.data) }],
+    );
     for (const group of withoutRepeats(sending)) {
       yield* send(group, notAfter);
     }
@@ -162,13 +162,10 @@ export function sendChildren(link: Link): Effect.Effect<void, never, Scope.Scope
 }
 
 /** Someone else has the stand-in by now, or it is no more. Then this is not for the caller to do. */
-function ignoreLostLock(
-  effect: Effect.Effect<unknown, QueueBackendError | LockLostError>,
-): Effect.Effect<void, QueueBackendError> {
-  return effect.pipe(
-    Effect.asVoid,
-    Effect.catchTag('LockLostError', () => Effect.void),
-  );
+function unlessLost<A>(
+  effect: Effect.Effect<A, QueueBackendError | LockLostError>,
+): Effect.Effect<A | undefined, QueueBackendError> {
+  return Effect.catchTag(effect, 'LockLostError', () => Effect.undefined);
 }
 
 /** Puts children in as few groups as it takes for no two jobs of a group to have the same id. */

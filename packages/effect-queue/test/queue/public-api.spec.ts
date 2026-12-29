@@ -100,6 +100,7 @@ describe('public API', () => {
       'QueueStore',
       'RateLimitedError',
       'RetryLaterError',
+      'StoreLink',
       'UnrecoverableError',
       'WaitForChildrenError',
     ]);

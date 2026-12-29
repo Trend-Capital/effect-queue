@@ -105,9 +105,10 @@ export function reportChildren(link: Link): Effect.Effect<void, never, Scope.Sco
       yield* ask(timing, children, (backend) =>
         backend.fail(reporters, { id, token, reason: outcome.reason, retention: REPORTER_OPTIONS.removeOnFail }),
       );
-      // The child may have been retried since it was read. From now on a retry makes the reporter wait by itself.
+      // The child may have been retried since it was read, and have completed. From now on a retry of it has the reporter
+      // wait by itself.
       const [child] = yield* ask(timing, children, (backend) => backend.getChildren(reporters, id));
-      if (child?.state === 'pending') {
+      if (child !== undefined && child.state !== 'failed') {
         yield* ask(timing, children, (backend) => backend.retryJob(reporters, id));
       }
     });

@@ -1,14 +1,14 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Effect, Fiber, Option } from 'effect';
+import { Deferred, Effect, Fiber, Option } from 'effect';
 import type { Scope } from 'effect';
 import { reporterQueue, standInQueue } from '../../src/backend/link.util.ts';
 import { QueueBackendError } from '../../src/backend/queue-backend.service.ts';
 import type { QueueBackendShape } from '../../src/backend/queue-backend.service.ts';
-import { JobFlow, JobState } from '../../src/index.ts';
+import { JobFlow, JobState, JobWorker } from '../../src/index.ts';
 import { deliverFlows } from '../../src/link/delivery.link.ts';
 import type { LinkTiming } from '../../src/link/internal.link.ts';
 import { toNewFlow } from '../../src/link/stand-in.util.ts';
-import { eventually, NO_JOBS } from '../support/job-test.util.ts';
+import { eventually, FAST, NO_JOBS } from '../support/job-test.util.ts';
 import { awaitJob } from '../support/link-test.util.ts';
 import type { StoreKind } from '../support/link-test.util.ts';
 import { buildStores, dispatchOrder, idOf, inWorld, makeWorld, TIMING, work } from '../support/link-world.util.ts';
@@ -110,21 +110,44 @@ for (const pair of PAIRS) {
         yield* awaitJob(world.orders, 'o', JobState.COMPLETED);
       }));
 
-    test('hears of a child that is retried while its failure is being reported', ({ children, link, world }) =>
-      Effect.gen(function* () {
-        const { fail, retryJob } = children.original;
-        yield* dispatchOrder(world, [JobFlow.job(world.parts, 'a', idOf('a'))]);
-        children.override({
-          fail: (queue, options) =>
-            queue.startsWith(reporterQueue(''))
-              ? Effect.andThen(retryJob(world.parts.name, 'a'), fail(queue, options))
-              : fail(queue, options),
-        });
-        yield* link();
-        yield* work(world, (id) => (id === 'a' && world.runs['a'] === 1 ? 'broken' : undefined));
-        yield* awaitJob(world.orders, 'o', JobState.COMPLETED);
-        expect(world.runs).toEqual({ a: 2, o: 1 });
-      }));
+    for (const title of ['is retried', 'is retried and completes']) {
+      test(`hears of a child that ${title} while its failure is being reported`, ({ children, link, world }) =>
+        Effect.gen(function* () {
+          const { fail, getJob, retryJob } = children.original;
+          const secondRun = yield* Deferred.make<void>();
+          const retryChild = Effect.gen(function* () {
+            yield* retryJob(world.parts.name, 'a');
+            if (title === 'is retried and completes') {
+              yield* Deferred.succeed(secondRun, undefined);
+              const child = getJob(world.parts.name, 'a');
+              yield* eventually(
+                child,
+                Option.exists(({ state }) => state === JobState.COMPLETED),
+              );
+            }
+          }).pipe(Effect.orDie);
+          children.override({
+            fail: (queue, options) =>
+              queue.startsWith(reporterQueue(''))
+                ? retryChild.pipe(
+                    Effect.andThen(fail(queue, options)),
+                    Effect.tap(() => Deferred.succeed(secondRun, undefined)),
+                  )
+                : fail(queue, options),
+          });
+          yield* dispatchOrder(world, [JobFlow.job(world.parts, 'a', idOf('a'))]);
+          yield* link();
+          let runs = 0;
+          const handlePart = Effect.suspend(() => {
+            runs += 1;
+            return runs === 1 ? Effect.fail(new Error('broken')) : Effect.as(Deferred.await(secondRun), 'done');
+          });
+          yield* Effect.forkScoped(JobWorker.run(world.parts, () => handlePart, FAST));
+          yield* Effect.forkScoped(JobWorker.run(world.orders, () => Effect.succeed('done'), FAST));
+          yield* awaitJob(world.orders, 'o', JobState.COMPLETED);
+          expect(runs).toBe(2);
+        }));
+    }
 
     test('leaves the work of a store that is down in line, and does it all once it is back', (setup) =>
       Effect.gen(function* () {

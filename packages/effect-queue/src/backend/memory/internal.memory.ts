@@ -46,12 +46,24 @@ export type StoredJob = Mutable<JobRecord> & {
   indexed: JobMetadata;
   /** Its place among the jobs that finished. */
   finishSequence: number;
-  readonly children: Array<Mutable<ChildRecord>>;
   /** The runs that were recorded, oldest first. */
   attempts: ReadonlyArray<JobAttempt>;
   log: { readonly lines: ReadonlyArray<JobLogLine>; readonly dropped: number } | undefined;
+  /** By position. Undefined for one that the job has forgotten. */
+  readonly children: Array<Mutable<ChildRecord> | undefined>;
+  readonly childCounts: Mutable<StoredChildCounts>;
   /** Those who wait for its end. */
   waiters: Set<ResultWaiter> | undefined;
+};
+
+/** Kept, so that the end of a child does not have to look at its siblings. */
+type StoredChildCounts = {
+  readonly pending: number;
+  /** Whatever their failure means for the parent. */
+  readonly failed: number;
+  /** Those whose failure fails the parent. */
+  readonly fatal: number;
+  readonly forgotten: number;
 };
 
 export type ResultWaiter = (end: JobEnd) => void;
@@ -269,6 +281,16 @@ export function addFlow(
       ? { _tag: 'Duplicate' }
       : { _tag: 'Conflict', queue: existing.queue, id: existing.job.id };
   }
+  storeEntries(queues, entries, now);
+  return { _tag: 'Added' };
+}
+
+/** Stores the jobs of flows, whose ids are free, each after its parent. */
+export function storeEntries(
+  queues: ReadonlyMap<string, MemoryQueue>,
+  entries: ReadonlyArray<FlowEntry>,
+  now: number,
+): void {
   for (const { childCount, job: newJob, parent, queue } of entries) {
     const state = queues.get(queue);
     if (state === undefined) {
@@ -279,15 +301,11 @@ export function addFlow(
     if (parent !== undefined) {
       job.parent = { queue: parent.queue, id: parent.id };
       job.childPosition = parent.position;
-      queues.get(parent.queue)?.jobs.get(parent.id)?.children.push({
-        queue,
-        id: job.id,
-        onFailure: parent.onFailure,
-        state: 'pending',
-        result: undefined,
-        failedReason: undefined,
-        error: undefined,
-      });
+      const above = queues.get(parent.queue)?.jobs.get(parent.id);
+      if (above !== undefined) {
+        above.children.push({ queue, id: job.id, onFailure: parent.onFailure, ...PENDING });
+        above.childCounts.pending += 1;
+      }
     }
     if (childCount > 0) {
       job.releaseDue = dueCode(newJob);
@@ -297,10 +315,16 @@ export function addFlow(
       wakeIfReady(state);
     }
   }
-  return { _tag: 'Added' };
 }
 
 export type ChildOutcome = Pick<ChildRecord, 'state' | 'result' | 'failedReason' | 'error'>;
+
+export const PENDING: ChildOutcome = {
+  state: 'pending',
+  result: undefined,
+  failedReason: undefined,
+  error: undefined,
+};
 
 export const REMOVED: ChildOutcome = {
   state: 'failed',
@@ -335,26 +359,56 @@ export function settleParent(state: MemoryQueue, job: StoredJob, outcome: ChildO
     return;
   }
   const { child, parent, parentState } = found;
+  if (outcome.state === 'failed' && child.onFailure === 'remove') {
+    forgetChild(state, job, now);
+    return;
+  }
   Object.assign(child, outcome);
+  parent.childCounts.pending -= 1;
+  parent.childCounts.failed += child.state === 'failed' ? 1 : 0;
+  parent.childCounts.fatal += isFailure(child) ? 1 : 0;
   if (parent.state !== JobState.WAITING_CHILDREN) {
     return;
   }
   if (isFailure(child)) {
     detach(parentState, parent);
-    endJob(
-      parentState,
-      parent,
-      JobState.FAILED,
-      childFailedReason(child.queue, child.id, child.failedReason ?? ''),
-      parent.options.removeOnFail,
-      now,
-    );
-  } else if (!parent.children.some(isPending)) {
+    failByChild(parentState, parent, child, now);
+  } else if (parent.childCounts.pending === 0 || (child.state === 'failed' && child.onFailure === 'continue')) {
     detach(parentState, parent);
-    // Set without a delay as well: it is due from now, not from when it was dispatched.
-    parent.processAt = now + delayFrom(parent.releaseDue, now);
-    enqueue(parentState, parent, parent.releaseDue, now);
-    wakeIfReady(parentState);
+    stopWaiting(parentState, parent, now);
+  }
+}
+
+/** Fails a job that is in no list, because of one of its children. */
+export function failByChild(state: MemoryQueue, job: StoredJob, child: ChildRecord, now: number): void {
+  const reason = childFailedReason(child.queue, child.id, child.failedReason ?? '');
+  endJob(state, job, JobState.FAILED, reason, job.options.removeOnFail, now);
+}
+
+/** Puts a job that is in no list in line, now that it has no children to wait for. */
+export function stopWaiting(state: MemoryQueue, job: StoredJob, now: number): void {
+  // Set without a delay as well: it is due from now, not from when it was dispatched.
+  job.processAt = now + delayFrom(job.releaseDue, now);
+  enqueue(state, job, job.releaseDue, now);
+  wakeIfReady(state);
+}
+
+/** Makes the parent of a job, if there is one, forget it, and puts the parent in line if it waited for nothing else. */
+export function forgetChild(state: MemoryQueue, job: StoredJob, now: number): void {
+  const found = findParent(state, job);
+  job.parent = undefined;
+  if (found === undefined) {
+    return;
+  }
+  const { child, parent, parentState } = found;
+  parent.children[job.childPosition] = undefined;
+  parent.childCounts.forgotten += 1;
+  parent.childCounts.pending -= isPending(child) ? 1 : 0;
+  parent.childCounts.failed -= child.state === 'failed' ? 1 : 0;
+  parent.childCounts.fatal -= isFailure(child) ? 1 : 0;
+  if (parent.state === JobState.WAITING_CHILDREN && parent.childCounts.pending === 0) {
+    detach(parentState, parent);
+    stopWaiting(parentState, parent, now);
   }
 }
 
@@ -363,9 +417,9 @@ export function descendantsOf(
   state: MemoryQueue,
   job: StoredJob,
 ): ReadonlyArray<{ readonly state: MemoryQueue; readonly job: StoredJob }> {
-  return job.children.flatMap(({ id, queue }) => {
-    const childState = state.queues.get(queue);
-    const child = childState?.jobs.get(id);
+  return job.children.flatMap((record) => {
+    const childState = record && state.queues.get(record.queue);
+    const child = record && childState?.jobs.get(record.id);
     // The child may be gone, and its id in use again.
     return childState === undefined || child?.parent?.id !== job.id || child.parent.queue !== state.name
       ? []
@@ -629,6 +683,7 @@ export function createJob(state: MemoryQueue, newJob: NewJob, now: number): Stor
     deduplicationId: newJob.deduplication?.id,
     metadata: newJob.metadata,
     parent: undefined,
+    waits: undefined,
     score: newJob.priority * PRIORITY_SHIFT + sequence,
     sequence,
     lockToken: undefined,
@@ -642,6 +697,7 @@ export function createJob(state: MemoryQueue, newJob: NewJob, now: number): Stor
     attempts: [],
     log: undefined,
     waiters: undefined,
+    childCounts: { pending: 0, failed: 0, fatal: 0, forgotten: 0 },
   };
 }
 
@@ -649,6 +705,7 @@ export function toRecord(job: StoredJob): JobRecord {
   const {
     attempts: _attempts,
     cancelReason: _cancelReason,
+    childCounts: _childCounts,
     childPosition: _childPosition,
     children: _children,
     finishSequence: _finishSequence,

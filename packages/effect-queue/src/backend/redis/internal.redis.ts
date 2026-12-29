@@ -3,7 +3,7 @@ import type { Redis } from 'effect/persistence';
 import { packTags, unpackMetadata } from '../../job/job-metadata.util.ts';
 import type { JobTags } from '../../job/job-metadata.util.ts';
 import { packJobOptions, unpackJobOptions } from '../../job/job-options-codec.util.ts';
-import type { JobRecord, Retention, StoredJobOptions } from '../../job/job.type.ts';
+import type { ChildWait, JobRecord, Retention, StoredJobOptions } from '../../job/job.type.ts';
 import { JobState } from '../../job/job.type.ts';
 import { dueCode } from '../backend.util.ts';
 import { QueueBackendError } from '../queue-backend.service.ts';
@@ -94,6 +94,19 @@ export function toFieldMap(fields: ReadonlyArray<unknown>): Map<string, string> 
   return map;
 }
 
+/** The key of a wait, as the scripts take it: without the characters that they put between fields. */
+export function packWaitKey(key: string): string {
+  return encodeURIComponent(key.toWellFormed());
+}
+
+/** Reads the waits of a job, a line for each: the first place, the number of children, then the key. */
+function parseWaits(waits: string): ReadonlyArray<ChildWait> {
+  return waits.split('\n').map((wait) => {
+    const [from, count, key = ''] = wait.split(';');
+    return { key: decodeURIComponent(key), from: Number(from), count: Number(count) };
+  });
+}
+
 /** The options read last. Most jobs of a queue have the same ones. */
 let lastOptions: { readonly packed: string; readonly options: StoredJobOptions } | undefined;
 
@@ -132,5 +145,6 @@ export function parseJob(fields: ReadonlyArray<unknown>): JobRecord {
     deduplicationId: text('dedup'),
     metadata: tagsAt === -1 ? undefined : unpackMetadata(stored.slice(tagsAt + TAGS.length)),
     parent: map.has('parentQueue') ? { queue: text('parentQueue') ?? '', id: text('parentId') ?? '' } : undefined,
+    waits: map.has('waits') ? parseWaits(text('waits') ?? '') : undefined,
   };
 }

@@ -29,6 +29,7 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *                      `logsDropped` counts the lines that its log no longer has.
  *   attempts:<id> list the runs of a job that were recorded, as `history.util.ts` describes
  *   logs:<id>  list    a job's log: `<time>;<number of the run>;<line>`
+ *                      `waits` has a line, its first place, number of children and key, for each time its handler waited for children.
  *   lock:<id>  string  the lock token, with a PX expiry
  *   ready      zset    waiting jobs, scored priority * 2^32 + sequence. So those of a priority are between
  *                      priority * 2^32 plus the lowest and the highest sequence given out, `lifo` and `sequence` in meta
@@ -52,7 +53,11 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *   events     stream  lifecycle events, capped
  *   children:<id> hash the children of a job. For the one at place <n>: q:<n> its queue, j:<n> its id, p:<n> its
  *                      failure policy, s:<n> its state, v:<n> its result or failure reason, and e:<n> its error, if it
- *                      is typed. Then `count`, `pending`, and `failed`, the number of failures that fail the parent
+ *                      is typed. Then `count`, the places given out, `pending`, `failed`, the number of failures that
+ *                      fail the parent, and `failures`, that of all. `holes` counts the places whose child was forgotten,
+ *                      `from` is the first place of what the job waited for last, if its handler added it, `failedBy` a
+ *                      place that failed while the parent did not wait, and `spawn` is as in `flow.lua.ts`
+ *   spawns     set     big flows whose jobs are still put in place, see `flow.lua.ts`
  *   state:<group> hash  a state group: `d:<key>` holds a value and `v:<key>` its version
  *   dedup:<id> hash    a deduplication key: `job`, `mode`, `expiresAt` (throttle), and for keep-last the kept dispatch
  *                      in `nextId`, `nextData`, `nextOptions`, `nextPriority`, `nextDelay`, `nextTrace` and
@@ -231,9 +236,9 @@ end
 local function deleteJob(id)
   forgetJob(id)
   if hasHistory() then
-    redis.call('DEL', jobKey(id), lockKey(id), childrenKey(id), attemptsKey(id), logsKey(id))
+    redis.call('UNLINK', jobKey(id), lockKey(id), childrenKey(id), attemptsKey(id), logsKey(id))
   else
-    redis.call('DEL', jobKey(id), lockKey(id), childrenKey(id))
+    redis.call('UNLINK', jobKey(id), lockKey(id), childrenKey(id))
   end
 end
 
@@ -256,7 +261,7 @@ local function dropOldest(listKey, ids)
   end
   if #ids > 0 then
     callMany('ZREM', listKey, ids)
-    redis.call('DEL', unpack(keys))
+    redis.call('UNLINK', unpack(keys))
   end
 end
 
@@ -486,7 +491,7 @@ local function waitForChildren(id)
 end
 
 -- Calls f(parentId, place, queue, state) with the keys of the job's parent, if the parent is there and has recorded the
--- job as pending, or as ended. The caller may have deleted the job since it read link: parentQueue, parentId and childPosition.
+-- job as pending, or as ended, or as either if isPending is nil. The caller may have deleted the job since it read link: parentQueue, parentId and childPosition.
 local function withParent(id, link, isPending, f)
   if not link[1] then
     return
@@ -494,7 +499,7 @@ local function withParent(id, link, isPending, f)
   local _, queue = splitPrefix()
   within(link[1], function()
     local entry = redis.call('HMGET', childrenKey(link[2]), 'q:' .. link[3], 'j:' .. link[3], 's:' .. link[3])
-    if entry[1] == queue and entry[2] == id and (entry[3] == 'pending') == isPending then
+    if entry[1] == queue and entry[2] == id and (isPending == nil or (entry[3] == 'pending') == isPending) then
       f(link[2], link[3], queue, entry[3])
     end
   end)
@@ -519,37 +524,101 @@ local function retentionOf(id, state)
   return 'limit', tonumber(count) or -1, tonumber(age) or -1
 end
 
+-- Puts a job that is in no list in line, now that it has no child to wait for.
+local function stopWaiting(id, due)
+  -- Set without a delay as well: it is due from now, not from when it was dispatched.
+  redis.call('HSET', jobKey(id), 'processAt', int(now + delayFrom(due)))
+  enqueue(id, due)
+  wake()
+end
+
+-- Counts failures of children, whatever they mean, unless an older version stored the job, which did not.
+local function countFailures(children, by)
+  if redis.call('HEXISTS', children, 'failures') == 1 then
+    redis.call('HINCRBY', children, 'failures', by)
+  end
+end
+
+-- Puts a job that waits for its children in line if none of them is pending.
+local function stopIfDone(id)
+  local job = redis.call('HMGET', jobKey(id), 'state', 'releaseDelay')
+  if job[1] == 'waiting-children' and redis.call('HGET', childrenKey(id), 'pending') == '0' then
+    redis.call('ZREM', key('waiting-children'), id)
+    stopWaiting(id, tonumber(job[2]))
+  end
+end
+
+-- Drops what a job has recorded of a child, which leaves its place empty. The caller calls stopIfDone.
+local function dropRecord(id, place)
+  local children = childrenKey(id)
+  local record = redis.call('HMGET', children, 's:' .. place, 'p:' .. place)
+  redis.call('HDEL', children, 'q:' .. place, 'j:' .. place, 'p:' .. place, 's:' .. place, 'v:' .. place, 'e:' .. place)
+  redis.call('HINCRBY', children, 'holes', 1)
+  if record[1] == 'pending' then
+    redis.call('HINCRBY', children, 'pending', -1)
+  elseif record[1] == 'failed' then
+    countFailures(children, -1)
+    if record[2] == 'fail' then
+      redis.call('HINCRBY', children, 'failed', -1)
+    end
+  end
+end
+
+-- Makes a job that is still there one without a parent, unless its id is in use again.
+local function dropLink(id, link)
+  local current = parentOf(id)
+  if current[1] == link[1] and current[2] == link[2] and current[3] == link[3] then
+    redis.call('HDEL', jobKey(id), 'parentQueue', 'parentId', 'childPosition')
+  end
+end
+
 local endJob
+
+local function failByChild(id, childId, queue, reason)
+  endJob('failed', id, 'child job ' .. childId .. ' on ' .. queue .. ' failed: ' .. reason, retentionOf(id, 'failed'))
+end
 
 -- Records how a child ended with its parent, and fails the parent or puts it in line if that decides it.
 local function settleParent(id, link, state, value, err)
+  local isForgotten = false
   withParent(id, link, true, function(parentId, place, queue)
     local children = childrenKey(parentId)
+    local policy = state == 'failed' and redis.call('HGET', children, 'p:' .. place)
+    if policy == 'remove' then
+      isForgotten = true
+      dropRecord(parentId, place)
+      stopIfDone(parentId)
+      return
+    end
     redis.call('HSET', children, 's:' .. place, state, 'v:' .. place, value)
     if err then
       redis.call('HSET', children, 'e:' .. place, err)
     end
     local pending = redis.call('HINCRBY', children, 'pending', -1)
-    local isFailure = state == 'failed' and redis.call('HGET', children, 'p:' .. place) == 'fail'
-    if isFailure then
+    if policy then
+      countFailures(children, 1)
+    end
+    if policy == 'fail' then
       redis.call('HINCRBY', children, 'failed', 1)
     end
     local parent = redis.call('HMGET', jobKey(parentId), 'state', 'releaseDelay')
     if parent[1] ~= 'waiting-children' then
+      if policy == 'fail' then
+        redis.call('HSET', children, 'failedBy', place)
+      end
       return
     end
-    if isFailure then
+    if policy == 'fail' then
       redis.call('ZREM', key('waiting-children'), parentId)
-      endJob('failed', parentId, 'child job ' .. id .. ' on ' .. queue .. ' failed: ' .. value,
-        retentionOf(parentId, 'failed'))
-    elseif pending == 0 then
+      failByChild(parentId, id, queue, value)
+    elseif pending == 0 or policy == 'continue' then
       redis.call('ZREM', key('waiting-children'), parentId)
-      -- Set without a delay as well: it is due from now, not from when it was dispatched.
-      redis.call('HSET', jobKey(parentId), 'processAt', int(now + delayFrom(tonumber(parent[2]))))
-      enqueue(parentId, tonumber(parent[2]))
-      wake()
+      stopWaiting(parentId, tonumber(parent[2]))
     end
   end)
+  if isForgotten then
+    dropLink(id, link)
+  end
 end
 
 -- Ends a job that is in no list as 'failed' or 'cancelled'. Only a cancelled one can have no reason, and only a failed one
@@ -661,7 +730,8 @@ end
 
 /**
  * `treeOf(id)` returns a job and the ones below it in its flow as { queue, id } pairs, each after its parent. Read it before
- * anything changes: ending a job may delete it, and what it knows of its children.
+ * anything changes: ending a job may delete it, and what it knows of its children. `dropUnplaced(jobs)` keeps the jobs below
+ * these from being put in place, for those that are yet to be (see `flow.lua.ts`).
  */
 export const TREE = `
 local function treeOf(id)
@@ -673,8 +743,13 @@ local function treeOf(id)
     local children = {}
     within(queue, function()
       local record = childrenKey(parentId)
-      for place = 0, tonumber(redis.call('HGET', record, 'count') or '0') - 1 do
-        children[#children + 1] = redis.call('HMGET', record, 'q:' .. place, 'j:' .. place)
+      local own = redis.call('HMGET', record, 'count', 'spawn')
+      jobs[at].spawn = own[2]
+      for place = 0, tonumber(own[1] or '0') - 1 do
+        local child = redis.call('HMGET', record, 'q:' .. place, 'j:' .. place)
+        if child[1] then
+          children[#children + 1] = child
+        end
       end
     end)
     for _, child in ipairs(children) do
@@ -689,6 +764,19 @@ local function treeOf(id)
     at = at + 1
   end
   return jobs
+end
+
+local function dropUnplaced(jobs)
+  for _, job in ipairs(jobs) do
+    local spawn, home = string.match(job.spawn or '', '^([^:]*):%d+:(.*)$')
+    if spawn then
+      within(home, function()
+        if redis.call('EXISTS', key('spawn:' .. spawn)) == 1 then
+          redis.call('SADD', key('skip:' .. spawn), job[1] .. '\\n' .. job[2])
+        end
+      end)
+    end
+  end
 end
 `;
 
@@ -811,68 +899,6 @@ export const add = Redis.script((prefix: string, args: ReadonlyArray<string | nu
 return addJobs(2, #ARGV)
 `,
 }).withReturnType<ReadonlyArray<string | number>>();
-
-/**
- * ARGV: prefix, then twelve values per job, parents before their children: queue, id, data, options, `priorityCode`,
- * `dueCode`, traceContext (or empty), the number of children, then the parent's queue and id, the job's place among its
- * siblings and its failure policy, all empty for the root. Returns 0, or the number (from 1) of the first job whose id
- * exists, in which case nothing is added.
- */
-export const addFlow = Redis.script((prefix: string, args: ReadonlyArray<string | number>) => [prefix, ...args], {
-  numberOfKeys: 0,
-  lua: `${PRELUDE}
-for i = 2, #ARGV, 12 do
-  local exists
-  within(ARGV[i], function()
-    exists = redis.call('EXISTS', jobKey(ARGV[i + 1])) == 1
-  end)
-  if exists then
-    return (i - 2) / 12 + 1
-  end
-end
-for i = 2, #ARGV, 12 do
-  local queue, id, delay, childCount = ARGV[i], ARGV[i + 1], tonumber(ARGV[i + 5]), tonumber(ARGV[i + 7])
-  local parentQueue, parentId, place = ARGV[i + 8], ARGV[i + 9], ARGV[i + 10]
-  within(queue, function()
-    createJob(id, ARGV[i + 2], ARGV[i + 3], tonumber(ARGV[i + 4]), ARGV[i + 6], '')
-    if parentQueue ~= '' then
-      redis.call('HSET', jobKey(id), 'parentQueue', parentQueue, 'parentId', parentId, 'childPosition', place)
-    end
-    if childCount > 0 then
-      redis.call('HSET', childrenKey(id), 'count', childCount, 'pending', childCount, 'failed', 0)
-      redis.call('HSET', jobKey(id), 'releaseDelay', int(delay))
-      waitForChildren(id)
-    else
-      enqueue(id, delay)
-      wake()
-    end
-  end)
-  if parentQueue ~= '' then
-    within(parentQueue, function()
-      redis.call('HSET', childrenKey(parentId),
-        'q:' .. place, queue, 'j:' .. place, id, 'p:' .. place, ARGV[i + 11], 's:' .. place, 'pending')
-    end)
-  end
-end
-return 0
-`,
-}).withReturnType<number>();
-
-/** ARGV: prefix, id. Returns six values per child: queue, id, failure policy, state, its result or reason, its error. */
-export const getChildren = Redis.script((prefix: string, id: string) => [prefix, id], {
-  numberOfKeys: 0,
-  lua: `${PRELUDE}
-local result = {}
-local children = childrenKey(ARGV[2])
-for n = 0, tonumber(redis.call('HGET', children, 'count') or '0') - 1 do
-  local entry = redis.call('HMGET', children, 'q:' .. n, 'j:' .. n, 'p:' .. n, 's:' .. n, 'v:' .. n, 'e:' .. n)
-  for part = 1, 6 do
-    table.insert(result, entry[part] or '')
-  end
-end
-return result
-`,
-}).withReturnType<ReadonlyArray<string>>();
 
 /**
  * ARGV: prefix, group, the number of writes, then key, value, ifVersion (-1 for none) per write, then the jobs as
@@ -1204,8 +1230,8 @@ return 1
 ).withReturnType<number>();
 
 /**
- * ARGV: prefix, maxStalledCount, intervalMs, failure reason. Returns {requeued ids, failed ids, cancelled ids}. Skips
- * the sweep when another worker ran one within the interval.
+ * ARGV: prefix, maxStalledCount, intervalMs, failure reason. Returns {requeued ids, failed ids, cancelled ids, spawns
+ * that a crash may have left unfinished}. Skips the sweep when another worker ran one within the interval.
  */
 export const recoverStalled = Redis.script(
   (prefix: string, maxStalledCount: number, intervalMs: number, reason: string) => [
@@ -1218,7 +1244,7 @@ export const recoverStalled = Redis.script(
     numberOfKeys: 0,
     lua: `${PRELUDE}${LIMITS}
 if not redis.call('SET', key('stalled-check'), '1', 'NX', 'PX', ARGV[3]) then
-  return { {}, {}, {} }
+  return { {}, {}, {}, {} }
 end
 local requeued = {}
 local failed = {}
@@ -1258,10 +1284,17 @@ if #requeued > 0 then
 elseif #failed + #cancelled > 0 then
   wakeFreed()
 end
-return { requeued, failed, cancelled }
+return { requeued, failed, cancelled, redis.call('SMEMBERS', key('spawns')) }
 `,
   },
-).withReturnType<readonly [ReadonlyArray<string>, ReadonlyArray<string>, ReadonlyArray<string>]>();
+).withReturnType<
+  readonly [
+    requeued: ReadonlyArray<string>,
+    failed: ReadonlyArray<string>,
+    cancelled: ReadonlyArray<string>,
+    spawns: ReadonlyArray<string>,
+  ]
+>();
 
 /** `readJob` returns the fields and values of a job with its id, or nothing when there is no such job. */
 export const READ_JOB = `
@@ -1550,7 +1583,7 @@ end
 for _, group in ipairs(redis.call('HKEYS', key('schedule-groups'))) do
   redis.call('UNLINK', key('schedule-group:' .. group))
 end
-redis.call('UNLINK', key('cancels'), key('kept'), key('meta'), key('marker'), key('limiter'), key('stalled-check'), key('events'),
+redis.call('UNLINK', key('cancels'), key('kept'), key('spawns'), key('meta'), key('marker'), key('limiter'), key('stalled-check'), key('events'),
   key('due-schedules'), key('schedule-groups'))
 return 1
 `,

@@ -21,7 +21,7 @@ const BATCH = 250;
 const CLEAN_BATCH = 1_000;
 
 /** `stateOf(id)` returns a job's state and its `meta` field, or nothing when there is no such job. */
-const STATE_OF = `
+export const STATE_OF = `
 local function stateOf(id)
   local job = redis.call('HMGET', jobKey(id), 'state', 'meta')
   if job[2] then
@@ -35,7 +35,7 @@ local function listOf(state)
 end
 `;
 
-const REMOVE_JOB = `
+export const REMOVE_JOB = `
 -- Deletes a job that is not active, and all that belongs to it.
 local function removeJob(id, state)
   redis.call('ZREM', key(listOf(state)), id)
@@ -78,10 +78,19 @@ local function reopenParent(id)
       return
     end
     local children = childrenKey(parentId)
+    local own = redis.call('HMGET', children, 'from', 'p:' .. place)
+    local isCause = record == 'failed' and own[2] == 'fail'
+    if not isCause and tonumber(place) < tonumber(own[1] or '0') then
+      -- Its outcome was used, before the handler of the parent added the children that it waits for now.
+      return
+    end
     redis.call('HSET', children, 's:' .. place, 'pending')
     redis.call('HDEL', children, 'v:' .. place, 'e:' .. place)
     redis.call('HINCRBY', children, 'pending', 1)
-    if record == 'failed' and redis.call('HGET', children, 'p:' .. place) == 'fail'
+    if record == 'failed' then
+      countFailures(children, -1)
+    end
+    if isCause
       and redis.call('HINCRBY', children, 'failed', -1) == 0
       and parentState == 'failed' then
       reset(parentId, 'failed')
@@ -226,6 +235,7 @@ for _, job in ipairs(jobs) do
     return 'active'
   end
 end
+dropUnplaced(jobs)
 -- From the top, so that a parent is not failed by the children that are removed with it.
 for _, job in ipairs(jobs) do
   within(job[1], function()

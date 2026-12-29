@@ -98,7 +98,7 @@ example to copy:
 | `worker/cancel.worker.ts`             | what a worker does for it, if anything                   |
 | `test/backend/cancel.spec.ts`         | the behaviour of the operations, once for every backend  |
 
-`limits` is laid out in the same way. What the transitions of a backend share is in
+`limits` and `flow` are laid out in the same way. What the transitions of a backend share is in
 `backend/<store>/internal.<store>.ts`, and for Redis in the `PRELUDE` of `redis.lua.ts`. The
 `*.backend.ts` files have the core operations and spread the slices in.
 
@@ -118,33 +118,38 @@ Redis with the scripts in `relay.lua.ts`. On top are `publish.relay.ts`, `hub.re
 Every row is one atomic step of the store. A job is held by the token of its claim. Whatever settles it checks that
 token first, and is refused with `LockLostError` if the lock has lapsed or belongs to another claim.
 
-| From                                     | By                                     | To                                                     |
-| ---------------------------------------- | -------------------------------------- | ------------------------------------------------------ |
-| (none)                                   | dispatch                               | `waiting`, `delayed`, `waiting-children`               |
-| `delayed`                                | its due time, seen by a claim          | `waiting`                                              |
-| `waiting`                                | claim                                  | `active`                                               |
-| `waiting-children`                       | the last pending child ends            | `waiting`, or `delayed` if it has a delay              |
-| `waiting-children`                       | a child with `onFailure: 'fail'` fails | `failed`                                               |
-| `active`, held, no cancel request        | complete / fail                        | `completed` / `failed`                                 |
-| `active`, held, no cancel request        | retry, release                         | `waiting`, or `delayed` if it has a delay              |
-| `active`, held, with a cancel request    | complete, fail, retry, release         | `cancelled`                                            |
-| `active`, lock lapsed, no request        | stalled sweep                          | `waiting`, or `failed` over `maxStalledCount`          |
-| `active`, lock lapsed, with a request    | stalled sweep                          | `cancelled`                                            |
-| `waiting`, `delayed`, `waiting-children` | cancel                                 | `cancelled`                                            |
-| `active`, held or not                    | cancel                                 | `active`, with a cancel request                        |
-| `completed`, `failed`, `cancelled`       | cancel                                 | unchanged                                              |
-| `delayed`                                | `promote`, `promoteAll`                | `waiting`                                              |
-| `waiting`, `delayed`                     | `changeDelay`                          | `delayed`, or `waiting` without a delay                |
-| `waiting-children`                       | `changeDelay`                          | unchanged; the delay is for when its children end      |
-| `waiting`, `delayed`, `waiting-children` | `changePriority`, `updatePayload`      | unchanged, with another place in line or payload       |
-| `completed`, `failed`, `cancelled`       | `updatePayload`                        | unchanged, with another payload                        |
-| `completed`, `failed`, `cancelled`       | `retryJob`, `retryJobs`                | `waiting`, or `waiting-children` if a child is pending |
-| `failed`, by a child                     | `retryJob`, `retryJobs`                | unchanged                                              |
-| `failed`, by one child only              | that child is retried                  | `waiting-children`                                     |
-| `waiting`; with `delayed` also `delayed` | `drain`                                | (none)                                                 |
-| any but `active`                         | `remove`, `removeMany`, `clean`        | (none)                                                 |
-| `completed`, `failed`, `cancelled`       | retention                              | (none)                                                 |
-| `active`                                 | any of these operations                | unchanged, and the answer says so                      |
+| From                                     | By                                                                                             | To                                                     |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| (none)                                   | dispatch                                                                                       | `waiting`, `delayed`, `waiting-children`               |
+| `delayed`                                | its due time, seen by a claim                                                                  | `waiting`                                              |
+| `waiting`                                | claim                                                                                          | `active`                                               |
+| `waiting-children`                       | the last pending child ends                                                                    | `waiting`, or `delayed` if it has a delay              |
+| `waiting-children`                       | a child with `onFailure: 'fail'` fails                                                         | `failed`                                               |
+| `waiting-children`                       | a child with `onFailure: 'continue'` fails                                                     | `waiting`, or `delayed` if it has a delay              |
+| `waiting-children`                       | its last pending child fails with `onFailure: 'remove'`, is detached or removed as unprocessed | `waiting`, or `delayed` if it has a delay              |
+| `active`, held, no cancel request        | complete / fail                                                                                | `completed` / `failed`                                 |
+| `active`, held, no cancel request        | retry, release                                                                                 | `waiting`, or `delayed` if it has a delay              |
+| `active`, held, no cancel request        | suspend, with a child pending                                                                  | `waiting-children`                                     |
+| `active`, held, no cancel request        | suspend, with none pending                                                                     | `waiting`                                              |
+| `active`, held, no cancel request        | suspend, after a child with `onFailure: 'fail'` failed                                         | `failed`                                               |
+| `active`, held, with a cancel request    | complete, fail, retry, release, suspend                                                        | `cancelled`                                            |
+| `active`, lock lapsed, no request        | stalled sweep                                                                                  | `waiting`, or `failed` over `maxStalledCount`          |
+| `active`, lock lapsed, with a request    | stalled sweep                                                                                  | `cancelled`                                            |
+| `waiting`, `delayed`, `waiting-children` | cancel                                                                                         | `cancelled`                                            |
+| `active`, held or not                    | cancel                                                                                         | `active`, with a cancel request                        |
+| `completed`, `failed`, `cancelled`       | cancel                                                                                         | unchanged                                              |
+| `delayed`                                | `promote`, `promoteAll`                                                                        | `waiting`                                              |
+| `waiting`, `delayed`                     | `changeDelay`                                                                                  | `delayed`, or `waiting` without a delay                |
+| `waiting-children`                       | `changeDelay`                                                                                  | unchanged; the delay is for when its children end      |
+| `waiting`, `delayed`, `waiting-children` | `changePriority`, `updatePayload`                                                              | unchanged, with another place in line or payload       |
+| `completed`, `failed`, `cancelled`       | `updatePayload`                                                                                | unchanged, with another payload                        |
+| `completed`, `failed`, `cancelled`       | `retryJob`, `retryJobs`                                                                        | `waiting`, or `waiting-children` if a child is pending |
+| `failed`, by a child                     | `retryJob`, `retryJobs`                                                                        | unchanged                                              |
+| `failed`, by one child only              | that child is retried                                                                          | `waiting-children`                                     |
+| `waiting`; with `delayed` also `delayed` | `drain`                                                                                        | (none)                                                 |
+| any but `active`                         | `remove`, `removeMany`, `clean`                                                                | (none)                                                 |
+| `completed`, `failed`, `cancelled`       | retention                                                                                      | (none)                                                 |
+| `active`                                 | any of these operations                                                                        | unchanged, and the answer says so                      |
 
 A release can also stop the queue's claims for a time (`RateLimitedError`). That is part of the same step, also when the job
 is to be cancelled.
@@ -221,6 +226,12 @@ do cannot wait for each other.
   be waited for after it.
 - A job locks its parent only if the parent still has a record of it. Another job can have the parent's id by now, and
   that one is not above this job in any order.
+- What locks a whole tree of jobs (`cancel` and `remove` with `children: true`) reads the tree, locks it in this order, and
+  reads it again: a handler may have added children meanwhile. If there are more, it rolls back and starts over. If there
+  are fewer, because one was detached, it goes by the second look.
+- One case is left to Postgres's deadlock detection: a child that ends and is deleted at once (`removeOnComplete: true`)
+  while its parent, which runs after a `continue`, adds a job with the same id. The child wants the parent, and the parent
+  waits to see whether the id becomes free. One of the two is rolled back after a second, and its worker tries again.
 - What was read before a lock is taken may be old once it is. So the statement that takes the lock has the condition in
   it (Postgres checks it again after the wait), or the transaction reads again.
 
@@ -468,6 +479,39 @@ do cannot wait for each other.
   exists. If a failed parent could be put back to waiting for a child that had failed, and that child was then removed
   by its retention, it would wait for ever. So `retryJob` on the child reopens the parents above it, and on a parent
   that a child failed it does nothing and answers `failed-by-child`.
+- **A handler adds children by ending its run**, and runs again when they are done. It could also have kept its slot while
+  it waits, but then a queue whose parents and children share their slots stops once every slot has a parent. So a
+  suspension is a settlement like the others: one step checks the token, adds the children, records them with the
+  parent and ends the claim. There is no moment at which children exist that the parent does not know of, or the other way
+  round, whatever crashes.
+- **A wait has a key, and the job remembers its waits** (`JobRecord.waits`: the key, and which children it added). That is
+  how the handler tells which round it is in, and what makes adding the same children again do nothing: a run after a
+  crash, a retry or `retryJob` finds the key and reads the results. BullMQ has the handler store a step in the job's data
+  and call `moveToWaitingChildren` in a loop. There, adding the children, noting the step and waiting are three calls, and
+  each gap between them is the handler's to deal with.
+- **A wait counts neither as an attempt nor for `maxAttemptsStarted`.** Both are there for jobs that do not get on, and a
+  job that has waited did. `attemptsStarted` does count each run, as it is what tells one claim from the next, so the
+  limit is compared with the runs that did not end in a wait.
+- **The failure of a child with `fail` counts whenever the parent waits**, not only at that moment. A `continue` can have the
+  parent running when a `fail` comes in. Ending the running parent from outside is not possible (see cancellation), and
+  forgetting the failure would make the result depend on a race. So it is recorded, and the parent fails when it next
+  waits. A parent that never waits again has no use for its children, and may complete.
+- **The place of a child among its siblings never changes.** Children that a handler adds get the next places, and one that
+  is forgotten (`remove`, `detach`) leaves its place empty. So a wait is just its first place and a count, and results
+  are read by place.
+- **Results of an earlier wait are kept when one of those children is retried.** The handler has used them, and may have
+  added other children because of them. For children of the latest wait the rule is the one for all flows (see
+  above).
+- **On Redis a big flow is put in place by several scripts, though it is added by one.** 10,000 jobs in one script would
+  stop the server for more than 100 ms. So the jobs are staged in a list that nothing reads; one short script checks the
+  token and decides; then the jobs are put in place, 200 per script. From the deciding script on, the parent counts all
+  of them as pending, so it cannot run too early, and the lot is in the set `spawns`, from which the stalled sweep goes on
+  if the process is gone. A cancellation in between marks the parent, and its children are not put in place any more. Up
+  to 200 jobs it is one script.
+- **`cancel` and `remove` with `children: true` stay one script on Redis**, 125 to 210 ms for 10,000 children. Their
+  promise is all or nothing: `remove` does nothing if one job of the tree is running, and a parent that is to be cancelled
+  must not get the results of some of its children on the way. In steps, that would need a mark on the tree that every
+  claim looks at. `removeUnprocessedChildren` promises less, and goes in steps.
 - **On Postgres a flow's rows are locked from child to parent** (see the lock order above). The stalled sweep used to fail all its jobs in one transaction; failing jobs of one flow that way deadlocked with failures of
   other jobs in it, 4 times out of 4 in a test. Jobs that have a parent now get a transaction each.
 - **Blocking wake-ups, not polling.** Producers push a token onto a marker list. Idle workers block on it with `BLPOP`

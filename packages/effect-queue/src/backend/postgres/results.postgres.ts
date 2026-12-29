@@ -91,7 +91,7 @@ export function resultOperations(
           const rows = yield* sql<EndRow>`
             SELECT id, state, result, failed_reason, error, finished_at, is_awaited FROM ${jobTable}
             WHERE queue = ${queue} AND ${inIds(waits.map((wait) => wait.id))}
-            ORDER BY sequence DESC FOR UPDATE
+            ORDER BY abs(sequence) DESC FOR UPDATE
           `;
           const found = new Map<string, Registration>(rows.map((row) => [row.id, endOf(row) ?? 'pending']));
           const unmarked = rows.filter((row) => row.finished_at === null && row.is_awaited !== true);

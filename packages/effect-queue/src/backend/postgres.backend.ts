@@ -6,13 +6,13 @@ import { AttemptOutcome } from '../job/job-history.type.ts';
 import { toMillis } from '../job/job-options.util.ts';
 import type { QueueEvent, Retention } from '../job/job.type.ts';
 import { JobState, QueueEventType } from '../job/job.type.ts';
-import { delayFrom, dueCode, flattenFlow, stalledReason } from './backend.util.ts';
-import type { FlowEntry } from './backend.util.ts';
+import { delayFrom, dueCode, stalledReason } from './backend.util.ts';
 import type { AttemptNote } from './contract/history.type.ts';
 import type { ResultOperations } from './contract/results.type.ts';
 import { packNote } from './history.util.ts';
 import { cancelOperations } from './postgres/cancel.postgres.ts';
 import { controlOperations } from './postgres/control.postgres.ts';
+import { flowOperations } from './postgres/flow.postgres.ts';
 import { historyOperations } from './postgres/history.postgres.ts';
 import {
   BATCH,
@@ -21,15 +21,16 @@ import {
   makePostgresInternals,
   pairKey,
   parseNext,
+  retryGrown,
   run,
   storable,
   tagColumns,
   toRecord,
+  TreeGrownError,
   whole,
 } from './postgres/internal.postgres.ts';
 import type {
   AwaitedRow,
-  ChildRow,
   FailableRow,
   IndexedRow,
   Int,
@@ -50,13 +51,10 @@ import { placeColumns, searchOperations } from './postgres/search.postgres.ts';
 import { wakeOperations } from './postgres/wake.postgres.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
 import type {
-  AddFlowResult,
   AddResult,
-  ChildRecord,
   ClaimResult,
   Lock,
   NewDeduplication,
-  NewJob,
   QueueBackendShape,
   StalledResult,
   Waiter,
@@ -87,6 +85,8 @@ const ADDED_JOB_COLUMNS = {
   log_id: 'bigint',
   log_count: 'bigint',
   is_awaited: 'boolean',
+  // `JobRecord.waits` as JSON.
+  waits: 'text',
 } as const;
 
 /** The same for what a parent records of its children. */
@@ -114,9 +114,6 @@ export type PostgresBackendOptions = {
    */
   readonly pollInterval?: Duration.Input | undefined;
 };
-
-/** Rolls back a flow that found ids of its own already there. */
-class FlowConflictError extends Data.TaggedError('FlowConflictError')<{ readonly result: AddFlowResult }> {}
 
 /** Rolls back a dispatch that found the job it may have to replace locked. */
 class HolderLockedError extends Data.TaggedError('HolderLockedError')<{ readonly jobId: string }> {}
@@ -206,12 +203,11 @@ function makePostgresBackend(
     wakeFreed,
     stopClaims,
     hasReadyOrDelayed,
-    applyRetention,
     indexJobs,
     unindexJobs,
     deleteLogs,
     withAttempt,
-    settleParent,
+    settleParentAndTrim,
     settleEnded,
     placeDue,
     answer,
@@ -226,109 +222,6 @@ function makePostgresBackend(
     insertJobs,
   } = internals;
   const { admit, isHeldBack, isLimited, limitColumns } = makeAdmission(internals);
-
-  /**
-   * Adds the jobs of a flow, or fails with what already exists. The rows go in as one statement and by id, as in
-   * `insertJobs`.
-   */
-  function addFlow(entries: ReadonlyArray<FlowEntry>): Effect.Effect<void, SqlError.SqlError | FlowConflictError> {
-    return Effect.gen(function* () {
-      const at = yield* begin;
-      const delayOf = (job: NewJob) => delayFrom(dueCode(job), at);
-      const jobs = JSON.stringify(
-        entries.map(({ childCount, job, parent, queue }, ord) => ({
-          ord,
-          queue,
-          id: job.id,
-          state: childCount > 0 ? 'waiting-children' : delayOf(job) > 0 ? 'delayed' : 'waiting',
-          data: job.data,
-          options: JSON.stringify(job.options),
-          priority: Math.floor(job.priority),
-          direction: job.isLifo === true ? -1 : 1,
-          process_at: childCount === 0 && delayOf(job) > 0 ? at + delayOf(job) : null,
-          trace_context: job.traceContext ?? null,
-          parent_queue: parent?.queue ?? null,
-          parent_id: parent?.id ?? null,
-          child_position: parent?.position ?? null,
-          child_count: childCount,
-          release_delay: childCount > 0 ? dueCode(job) : 0,
-          ...tagColumns(job),
-        })),
-      );
-      const inserted = yield* sql<IndexedRow & { readonly queue: string }>`
-        INSERT INTO ${jobTable} (queue, id, state, data, options, priority, sequence, created_at, process_at,
-          trace_context, parent_queue, parent_id, child_position, child_count, pending_children, release_delay, metadata,
-          terms)
-        SELECT queue, id, state, data, options, priority, sequence, ${at}, process_at,
-          trace_context, parent_queue, parent_id, child_position, child_count, child_count, release_delay, metadata, terms
-        FROM (
-          SELECT *, nextval(${sequence}::regclass) * direction AS sequence FROM (
-            SELECT * FROM json_to_recordset(${jobs}::json) AS j(ord integer, queue text, id text, state text, data text,
-              options text, priority integer, direction integer, process_at bigint, trace_context text, parent_queue text,
-              parent_id text, child_position integer, child_count integer, release_delay bigint, metadata text, terms text)
-            ORDER BY ord
-          ) AS ordered
-        ) AS input
-        ORDER BY queue, id
-        ON CONFLICT (queue, id) DO NOTHING
-        RETURNING queue, id, terms, created_at, sequence
-      `;
-      const added = new Set(inserted.map((row) => pairKey(row.queue, row.id)));
-      const existing = entries.find((entry) => !added.has(pairKey(entry.queue, entry.job.id)));
-      if (existing !== undefined) {
-        return yield* new FlowConflictError({
-          result:
-            existing.parent === undefined
-              ? { _tag: 'Duplicate' }
-              : { _tag: 'Conflict', queue: existing.queue, id: existing.job.id },
-        });
-      }
-      const children = JSON.stringify(
-        entries.flatMap(({ job, parent, queue }) =>
-          parent === undefined
-            ? []
-            : [
-                {
-                  parent_queue: parent.queue,
-                  parent_id: parent.id,
-                  position: parent.position,
-                  queue,
-                  id: job.id,
-                  on_failure: parent.onFailure,
-                },
-              ],
-        ),
-      );
-      yield* sql`
-        INSERT INTO ${childTable} (parent_queue, parent_id, position, queue, id, on_failure, state)
-        SELECT c.*, 'pending' FROM json_to_recordset(${children}::json)
-          AS c(parent_queue text, parent_id text, position integer, queue text, id text, on_failure text)
-      `;
-      for (const queue of new Set(entries.map((entry) => entry.queue))) {
-        const own = entries.filter((entry) => entry.queue === queue);
-        yield* indexJobs(
-          queue,
-          inserted.filter((row) => row.queue === queue),
-        );
-        yield* emit(
-          queue,
-          at,
-          own.map(({ childCount, job }): NewEvent => {
-            if (childCount > 0) {
-              return { type: QueueEventType.WAITING_CHILDREN, jobId: job.id };
-            }
-            const delay = delayOf(job);
-            return delay > 0
-              ? { type: QueueEventType.DELAYED, jobId: job.id, detail: String(delay) }
-              : { type: QueueEventType.ADDED, jobId: job.id };
-          }),
-        );
-        if (own.some((entry) => entry.childCount === 0)) {
-          yield* wake(queue);
-        }
-      }
-    });
-  }
 
   /** Cancels an active job whose lock expired if that was asked for, and else fails it. */
   function endStalled(
@@ -456,14 +349,13 @@ function makePostgresBackend(
           ? { state: 'completed', result: result ?? 'null' }
           : { state: 'failed', reason: reason ?? '', error: error ?? undefined },
       );
-      yield* settleParent(
+      yield* settleParentAndTrim(
         queue,
         job,
         isCompleted ? { state: 'completed', value: result ?? 'null' } : { state: 'failed', value: reason ?? '', error },
+        { state, retention },
         at,
       );
-      // Last, because it locks jobs in no order.
-      yield* applyRetention(queue, state, id, retention, at);
       return state;
     });
   }
@@ -723,24 +615,6 @@ function makePostgresBackend(
     time: () => run(readNow, 'read the clock'),
 
     add: (queue, jobs) => run(addJobs(queue, jobs), 'add jobs'),
-
-    addFlow: (flow) =>
-      run(
-        sql.withTransaction(addFlow(flattenFlow(flow))).pipe(
-          Effect.as<AddFlowResult>({ _tag: 'Added' }),
-          Effect.catchTag('FlowConflictError', (error) => Effect.succeed(error.result)),
-        ),
-        'add a flow',
-      ),
-
-    getChildren: (queue, id) =>
-      run(
-        sql<ChildRow>`
-          SELECT queue, id, on_failure, state, value, error FROM ${childTable}
-          WHERE parent_queue = ${queue} AND parent_id = ${id} ORDER BY position
-        `,
-        'read the children of a job',
-      ).pipe(Effect.map((rows) => rows.map(toChildRecord))),
 
     claim: (queue, { count = 1, limiter, lockMs, token }) =>
       run(
@@ -1361,6 +1235,7 @@ function makePostgresBackend(
     ...searchOperations(internals),
     ...limitOperations(internals),
     ...controlOperations(internals),
+    ...flowOperations(internals),
     ...wakeOperations(),
     ...scheduleOperations(internals, addJobs),
 
@@ -1370,9 +1245,8 @@ function makePostgresBackend(
       run(
         Effect.gen(function* () {
           // Jobs that a parent on another queue waits for go one at a time first, as `endStalled` explains.
-          const children = yield* sql<{ readonly id: string }>`
-            SELECT id FROM ${jobTable} WHERE queue = ${queue} AND parent_queue <> ${queue} AND finished_at IS NULL
-          `;
+          const isAwaitedElsewhere = sql`queue = ${queue} AND parent_queue <> ${queue} AND finished_at IS NULL`;
+          const children = yield* sql<{ readonly id: string }>`SELECT id FROM ${jobTable} WHERE ${isAwaitedElsewhere}`;
           yield* Effect.forEach(children, ({ id }) => removeJob(queue, id, true), {
             discard: true,
           });
@@ -1391,6 +1265,10 @@ function makePostgresBackend(
                   FOR UPDATE
                 ) AS flow
               `;
+              // One was added or retried meanwhile.
+              if ((yield* sql`SELECT 1 FROM ${jobTable} WHERE ${isAwaitedElsewhere} LIMIT 1`).length > 0) {
+                return yield* new TreeGrownError();
+              }
               const logged = yield* sql<{ readonly log_id: Int }>`
                 WITH deleted AS (DELETE FROM ${jobTable} WHERE queue = ${queue} RETURNING log_id)
                 SELECT log_id FROM deleted WHERE log_id IS NOT NULL
@@ -1405,7 +1283,7 @@ function makePostgresBackend(
               yield* answerWhere(sql`queue = ${queue}`, { state: 'removed' });
             }),
           );
-        }),
+        }).pipe(retryGrown),
         'obliterate the queue',
       ),
   };
@@ -1763,18 +1641,6 @@ function parseCursor(after: string): Effect.Effect<EventCursor, QueueBackendErro
     return Effect.fail(new QueueBackendError({ message: `Postgres backend: invalid event id ${after}` }));
   }
   return Effect.succeed({ xid: match[1], id: match[2] });
-}
-
-function toChildRecord({ error, id, on_failure, queue, state, value }: ChildRow): ChildRecord {
-  return {
-    queue,
-    id,
-    onFailure: on_failure as ChildRecord['onFailure'],
-    state: state as ChildRecord['state'],
-    result: state === 'completed' ? (value ?? undefined) : undefined,
-    failedReason: state === 'failed' ? (value ?? undefined) : undefined,
-    error: error ?? undefined,
-  };
 }
 
 /** Event ids are `<xid>-<id>`: the order they are read in, like a Redis stream's `<ms>-<seq>`. */

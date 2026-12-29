@@ -2,42 +2,38 @@ import { Effect, Option } from 'effect';
 import type { SqlError } from 'effect/sql';
 import { JobState } from '../../job/job.type.ts';
 import type { CancelOperations, CancelResult } from '../contract/cancel.type.ts';
-import { run, storable } from './internal.postgres.ts';
-import type { PostgresInternals } from './internal.postgres.ts';
+import { retryGrown, run, storable } from './internal.postgres.ts';
+import type { LockedJob, PostgresInternals } from './internal.postgres.ts';
 
 export function cancelOperations(internals: PostgresInternals): CancelOperations {
-  const { begin, cancelIfAsked, jobTable, keyTable, lockJob, sql, treeOf } = internals;
+  const { begin, cancelIfAsked, jobTable, keyTable, lockJob, lockTree, sql } = internals;
 
-  /** Cancels jobs that are given from the top of their flow, in one transaction. Returns what came of the first. */
+  const lockOne = (queue: string, id: string) =>
+    Effect.map(lockJob({ queue, id }), (job) => (job === undefined ? [] : [job]));
+
+  /** Cancels jobs that are locked, given from the top of their flow. Returns what came of the first. */
   function cancelAll(
-    jobs: ReadonlyArray<Parameters<typeof lockJob>[0]>,
+    jobs: ReadonlyArray<LockedJob>,
     reason: string,
     at: number,
   ): Effect.Effect<CancelResult, SqlError.SqlError> {
     return Effect.gen(function* () {
-      const locked = yield* Effect.forEach(jobs.toReversed(), lockJob);
       // From the top, so that a parent is not failed by the children that are cancelled with it.
-      const results = yield* Effect.forEach(
-        locked.toReversed(),
-        (job): Effect.Effect<CancelResult, SqlError.SqlError> => {
-          if (job === undefined) {
-            return Effect.succeed('not-found');
-          }
-          if (job.finished_at !== null) {
-            return Effect.succeed('finished');
-          }
-          const request = sql`
+      const results = yield* Effect.forEach(jobs, (job): Effect.Effect<CancelResult, SqlError.SqlError> => {
+        if (job.finished_at !== null) {
+          return Effect.succeed('finished');
+        }
+        const request = sql`
           UPDATE ${jobTable} SET cancel_reason = COALESCE(cancel_reason, ${reason})
           WHERE queue = ${job.queue} AND id = ${job.id}
         `;
-          return job.state === JobState.ACTIVE
-            ? Effect.as(request, 'requested')
-            : request.pipe(
-                Effect.andThen(cancelIfAsked(job.queue, job.id, sql`state <> 'active'`, at)),
-                Effect.as('cancelled'),
-              );
-        },
-      );
+        return job.state === JobState.ACTIVE
+          ? Effect.as(request, 'requested')
+          : request.pipe(
+              Effect.andThen(cancelIfAsked(job.queue, job.id, sql`state <> 'active'`, at)),
+              Effect.as('cancelled'),
+            );
+      });
       return results[0] ?? 'not-found';
     });
   }
@@ -57,13 +53,15 @@ export function cancelOperations(internals: PostgresInternals): CancelOperations
   return {
     cancel: (queue, id, { children = false, reason = '' }) =>
       run(
-        sql.withTransaction(
-          Effect.gen(function* () {
-            const at = yield* begin;
-            const jobs = children ? yield* treeOf(queue, id) : [{ queue, id }];
-            return yield* cancelAll(jobs, storable(reason), at);
-          }),
-        ),
+        sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const at = yield* begin;
+              const jobs = yield* children ? lockTree(queue, id) : lockOne(queue, id);
+              return yield* cancelAll(jobs, storable(reason), at);
+            }),
+          )
+          .pipe(retryGrown),
         'cancel a job',
       ),
 
@@ -77,7 +75,7 @@ export function cancelOperations(internals: PostgresInternals): CancelOperations
               if (id === undefined) {
                 return Option.some<CancelResult>('not-found');
               }
-              const result = yield* cancelAll([{ queue, id }], storable(reason), at);
+              const result = yield* cancelAll(yield* lockOne(queue, id), storable(reason), at);
               if (result === 'cancelled' || result === 'requested') {
                 return Option.some(result);
               }

@@ -6,6 +6,7 @@ import { flattenFlow, stalledReason } from './backend.util.ts';
 import { roomFor, rateLimitDelay, windowAt } from './limits.util.ts';
 import { cancelOperations } from './memory/cancel.memory.ts';
 import { controlOperations } from './memory/control.memory.ts';
+import { flowOperations } from './memory/flow.memory.ts';
 import { historyOperations } from './memory/history.memory.ts';
 import {
   NO_RATE_STATE,
@@ -70,7 +71,9 @@ function makeMemoryBackend(): QueueBackendShape {
     },
 
     getChildren: (name, id) =>
-      withQueue(name, (state) => (state.jobs.get(id)?.children ?? []).map((child) => ({ ...child }))),
+      withQueue(name, (state) =>
+        (state.jobs.get(id)?.children ?? []).flatMap((child) => (child === undefined ? [] : [{ ...child }])),
+      ),
 
     claim: (name, { count = 1, limiter, lockMs, token }) =>
       withQueue(name, (state, now): ClaimResult => {
@@ -375,6 +378,7 @@ function makeMemoryBackend(): QueueBackendShape {
     ...searchOperations(internals),
     ...limitOperations(internals),
     ...controlOperations(internals),
+    ...flowOperations(internals),
     ...wakeOperations(internals),
     ...scheduleOperations(internals),
     ...resultOperations(internals),

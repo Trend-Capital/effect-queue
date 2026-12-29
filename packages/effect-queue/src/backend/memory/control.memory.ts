@@ -17,6 +17,7 @@ import {
   insertSorted,
   isFailure,
   isPending,
+  PENDING,
   placeDue,
   REMOVED,
   setPriority,
@@ -202,7 +203,7 @@ export function controlOperations({ queueState, withQueue }: MemoryInternals): C
         if (job.finishedAt === undefined) {
           return 'unfinished';
         }
-        if (job.children.some(isFailure)) {
+        if (job.childCounts.fatal > 0) {
           return 'failed-by-child';
         }
         detach(state, job);
@@ -220,7 +221,7 @@ export function controlOperations({ queueState, withQueue }: MemoryInternals): C
     retryJobs: (name, { limit, state: from }) =>
       forEachJob(name, {
         find: (state) => jobsIn(state, from),
-        matches: (_, job) => job.state === from && !job.children.some(isFailure),
+        matches: (_, job) => job.state === from && job.childCounts.fatal === 0,
         act: retry,
         limit,
       }),
@@ -322,7 +323,7 @@ function remove(state: MemoryQueue, job: StoredJob, now: number): void {
 /** Puts a finished job that is in no list any more back in line, or to wait for its children again. */
 function retry(state: MemoryQueue, job: StoredJob, now: number): void {
   reset(job);
-  if (job.children.some(isPending)) {
+  if (job.childCounts.pending > 0) {
     waitForChildren(state, job, now);
   } else {
     job.state = JobState.WAITING;
@@ -358,11 +359,15 @@ function reopenParent(state: MemoryQueue, job: StoredJob, now: number): void {
     return;
   }
   const isCause = isFailure(child);
-  child.state = 'pending';
-  child.result = undefined;
-  child.failedReason = undefined;
-  child.error = undefined;
-  if (isCause && parent.state === JobState.FAILED && !parent.children.some(isFailure)) {
+  if (!isCause && job.childPosition < (parent.waits?.at(-1)?.from ?? 0)) {
+    // Its outcome was used, before the handler of the parent added the children that it waits for now.
+    return;
+  }
+  parent.childCounts.pending += 1;
+  parent.childCounts.failed -= child.state === 'failed' ? 1 : 0;
+  parent.childCounts.fatal -= isCause ? 1 : 0;
+  Object.assign(child, PENDING);
+  if (isCause && parent.state === JobState.FAILED && parent.childCounts.fatal === 0) {
     detach(parentState, parent);
     reset(parent);
     waitForChildren(parentState, parent, now);

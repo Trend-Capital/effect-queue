@@ -131,10 +131,24 @@ export type DispatchOptions = JobDefaults & {
 };
 
 /**
- * What the failure of a child job means for its parent. `fail` (the default) fails the parent at once, without running
- * it. With `ignore` the parent runs once every child has finished, and finds the failure among its children.
+ * What the failure of a child job means for its parent:
+ *
+ * - `fail` (the default) fails the parent at once, without running it. If the parent runs just then, it fails when it
+ *   next waits for its children.
+ * - `ignore` lets the parent run once every child has finished, and find the failure among its children.
+ * - `continue` lets the parent run at once, while its other children go on.
+ * - `remove` makes the parent forget the child: it runs once the others have finished, and does not find this one.
  */
-export type ChildFailurePolicy = 'fail' | 'ignore';
+export type ChildFailurePolicy = 'fail' | 'ignore' | 'continue' | 'remove';
+
+/** One time that a handler added children to its job and waited for them. */
+export type ChildWait = {
+  /** The name the handler gave it, unique among those of the job. */
+  readonly key: string;
+  /** The position of its first child among all the children of the job. */
+  readonly from: number;
+  readonly count: number;
+};
 
 export type JobReference = { readonly queue: string; readonly id: string };
 
@@ -169,6 +183,8 @@ export type JobRecord = {
   readonly metadata: JobMetadata | undefined;
   /** The job that waits for this one, if it was dispatched as a child in a flow. The parent may be gone. */
   readonly parent: JobReference | undefined;
+  /** The times its handler has waited for children that it added, in order. Undefined if it never did. */
+  readonly waits?: ReadonlyArray<ChildWait> | undefined;
 };
 
 /** A job as application code sees it: payload, result and error decoded. */

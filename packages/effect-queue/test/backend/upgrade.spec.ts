@@ -214,6 +214,35 @@ function checkLimits(queue: string) {
   });
 }
 
+/** Reads the parent of the fixtures, and has it wait again, for a child that its handler adds. */
+function checkFlows(queue: string) {
+  return Effect.gen(function* () {
+    const backend = yield* QueueBackend;
+    const countsOf = Effect.map(backend.getChildPage(queue, 'parent', { from: 0, limit: 1 }), ({ counts }) => counts);
+    const claimAll = Effect.map(claimMany(queue, 't', 10), expectClaimedMany);
+    expect((yield* getJobOrFail(queue, 'parent')).waits).toBeUndefined();
+    expect(yield* countsOf).toEqual({ pending: 2, completed: 0, failed: 0 });
+    // Its failure is one that an older version did not count.
+    expect(yield* backend.cancel(queue, 'optional', {})).toBe('cancelled');
+    expect(yield* countsOf).toEqual({ pending: 1, completed: 0, failed: 1 });
+    yield* claimAll;
+    yield* complete(queue, 'child', 't');
+    expect((yield* claimAll).map(({ id }) => id)).toContain('parent');
+
+    const children = [{ queue, job: newJob('added'), onFailure: 'fail' as const, children: [] }];
+    expect(yield* backend.suspend(queue, { id: 'parent', token: 't', key: 'more', children })).toEqual({
+      _tag: 'Settled',
+      state: JobState.WAITING_CHILDREN,
+    });
+    yield* claimAll;
+    yield* complete(queue, 'added', 't');
+    expect(yield* countsOf).toEqual({ pending: 0, completed: 2, failed: 1 });
+    const parent = (yield* claimAll).find(({ id }) => id === 'parent');
+    expect(parent?.waits).toEqual([{ key: 'more', from: 2, count: 1 }]);
+    expect(yield* complete(queue, 'parent', 't')).toBe(JobState.COMPLETED);
+  });
+}
+
 /** The operations of `control`, on those jobs. */
 function controlJobs(queue: string) {
   return Effect.gen(function* () {
@@ -246,6 +275,8 @@ for (const [client, makeClient] of Object.entries(REDIS_CLIENTS)) {
     test('goes on with its jobs', (queue) => Effect.andThen(restoreRedis(queue), checkJobs(queue)));
     test('changes and removes its jobs', (queue) => Effect.andThen(restoreRedis(queue), controlJobs(queue)));
 
+    test('goes on with its flow', (queue) => Effect.andThen(restoreRedis(queue), checkFlows(queue)));
+
     test('takes limits', (queue) => Effect.andThen(restoreRedis(queue), checkLimits(queue)));
 
     test('stores a job without optional options in the same bytes as before', (queue) =>
@@ -274,6 +305,15 @@ describe('a Postgres store of 7e11945', () => {
       const start = Effect.map(Layer.build(PostgresBackend.layer({ prefix })), Context.get(QueueBackend));
       const [backend] = yield* Effect.all([start, start, start], { concurrency: 'unbounded' });
       yield* checkJobs('legacy').pipe(Effect.provideService(QueueBackend, backend));
+    }),
+  );
+
+  test(
+    'goes on with its flow',
+    Effect.gen(function* () {
+      const prefix = `eq_upgrade_${crypto.randomUUID().slice(0, 8)}_`;
+      yield* restorePostgres(prefix);
+      yield* checkFlows('legacy').pipe(Effect.provide(PostgresBackend.layer({ prefix })));
     }),
   );
 

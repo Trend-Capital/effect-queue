@@ -1,6 +1,6 @@
 import { Effect } from 'effect';
 import type { ChildFailurePolicy } from '../job/job.type.ts';
-import type { NewFlow, NewJob } from './queue-backend.service.ts';
+import type { NewFlow, NewFlowChild, NewJob } from './queue-backend.service.ts';
 
 /** Why a child that no longer exists counts as failed. */
 export const REMOVED_REASON = 'removed before it finished';
@@ -70,6 +70,21 @@ export type FlowEntry = {
 
 /** The jobs of a flow, every parent before its children. */
 export function flattenFlow(root: NewFlow): ReadonlyArray<FlowEntry> {
+  return flattenFrom(root, undefined);
+}
+
+/** The same for flows that are added to a job that is there already, from a position among its children on. */
+export function flattenChildren(
+  parent: { readonly queue: string; readonly id: string },
+  children: ReadonlyArray<NewFlowChild>,
+  from: number,
+): ReadonlyArray<FlowEntry> {
+  return children.flatMap((child, i) =>
+    flattenFrom(child, { ...parent, position: from + i, onFailure: child.onFailure }),
+  );
+}
+
+function flattenFrom(root: NewFlow, above: FlowEntry['parent']): ReadonlyArray<FlowEntry> {
   const entries: Array<FlowEntry> = [];
   const visit = (flow: NewFlow, parent: FlowEntry['parent']): void => {
     entries.push({ queue: flow.queue, job: flow.job, childCount: flow.children.length, parent });
@@ -77,6 +92,6 @@ export function flattenFlow(root: NewFlow): ReadonlyArray<FlowEntry> {
       visit(child, { queue: flow.queue, id: flow.job.id, position, onFailure: child.onFailure }),
     );
   };
-  visit(root, undefined);
+  visit(root, above);
   return entries;
 }

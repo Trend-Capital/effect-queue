@@ -3,34 +3,19 @@ import type { Fiber } from 'effect';
 import { Redis } from 'effect/persistence';
 import type { QueueEvent, QueueEventType } from '../job/job.type.ts';
 import { JobState } from '../job/job.type.ts';
-import { dueCode, flattenFlow, stalledReason } from './backend.util.ts';
-import type { FlowEntry } from './backend.util.ts';
+import { stalledReason } from './backend.util.ts';
 import type { AttemptNote } from './contract/history.type.ts';
 import type { ResultOperations } from './contract/results.type.ts';
 import { packNote } from './history.util.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
-import type {
-  AddFlowResult,
-  ChildRecord,
-  ClaimResult,
-  QueueBackendShape,
-  StateGroupPage,
-} from './queue-backend.service.ts';
+import type { ClaimResult, QueueBackendShape, StateGroupPage } from './queue-backend.service.ts';
 import * as Lua from './redis.lua.ts';
 import type { ClaimArgs, SettlementArgs } from './redis.lua.ts';
 import { cancelOperations } from './redis/cancel.redis.ts';
 import { controlOperations } from './redis/control.redis.ts';
+import { makeRedisFlows } from './redis/flow.redis.ts';
 import { historyOperations } from './redis/history.redis.ts';
-import {
-  jobArgs,
-  makeRedisInternals,
-  packStored,
-  parseJob,
-  priorityCode,
-  retentionArgs,
-  toFieldMap,
-  whole,
-} from './redis/internal.redis.ts';
+import { jobArgs, makeRedisInternals, parseJob, retentionArgs, toFieldMap, whole } from './redis/internal.redis.ts';
 import type { RedisInternals } from './redis/internal.redis.ts';
 import { limitOperations } from './redis/limits.redis.ts';
 import { resultOperations } from './redis/results.redis.ts';
@@ -80,6 +65,7 @@ export function layer(options: RedisBackendOptions = {}): Layer.Layer<QueueBacke
 
 function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, keyof ResultOperations> {
   const { prefixOf, redis, run } = internals;
+  const flows = makeRedisFlows(internals);
 
   /** What waits to be sent, by queue. */
   const batches = new Map<string, Array<Settlement>>();
@@ -185,8 +171,6 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
   }
 
   const addScript = redis.eval(Lua.add);
-  const addFlowScript = redis.eval(Lua.addFlow);
-  const getChildrenScript = redis.eval(Lua.getChildren);
   const settleAndClaimScript = redis.eval(Lua.settleAndClaim);
   const extendLocksScript = redis.eval(Lua.extendLocks);
   const updateProgressScript = redis.eval(Lua.updateProgress);
@@ -219,24 +203,6 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
         ),
       );
     },
-
-    addFlow: (flow) => {
-      const entries = flattenFlow(flow);
-      return run(addFlowScript(prefixOf(flow.queue), entries.flatMap(flowArgs)), 'add a flow').pipe(
-        Effect.map((existing): AddFlowResult => {
-          const entry = entries[existing - 1];
-          if (entry === undefined) {
-            return { _tag: 'Added' };
-          }
-          return entry.parent === undefined
-            ? { _tag: 'Duplicate' }
-            : { _tag: 'Conflict', queue: entry.queue, id: entry.job.id };
-        }),
-      );
-    },
-
-    getChildren: (queue, id) =>
-      run(getChildrenScript(prefixOf(queue), id), 'read the children of a job').pipe(Effect.map(parseChildren)),
 
     claim: (queue, { count = 1, limiter, lockMs, token }) =>
       Effect.suspend(() => {
@@ -334,11 +300,13 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
         ),
         'recover stalled jobs',
       ).pipe(
-        Effect.map(([requeued, failed, cancelled]) => ({
-          requeued: requeued.map(String),
-          failed: failed.map(String),
-          cancelled: cancelled.map(String),
-        })),
+        Effect.flatMap(([requeued, failed, cancelled, spawns]) =>
+          Effect.as(flows.finishSpawns(queue, spawns.map(String)), {
+            requeued: requeued.map(String),
+            failed: failed.map(String),
+            cancelled: cancelled.map(String),
+          }),
+        ),
       ),
 
     getJob: (queue, id) =>
@@ -515,6 +483,7 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
     ...limitOperations(internals),
     ...searchOperations(internals),
     ...controlOperations(internals),
+    ...flows.operations,
     ...wakeOperations(internals),
     ...scheduleOperations(internals),
 
@@ -522,8 +491,14 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
 
     // In batches, so that a big queue never holds up the server's other clients for long.
     obliterate: (queue) =>
-      run(obliterateScript(prefixOf(queue), OBLITERATE_BATCH), 'obliterate the queue').pipe(
-        Effect.repeat({ until: (isDone) => isDone === 1 }),
+      // Jobs on other queues may wait for some that are yet to be put in place.
+      run(redis.send<ReadonlyArray<string>>('SMEMBERS', `${prefixOf(queue)}spawns`), 'read the unfinished flows').pipe(
+        Effect.flatMap((spawns) => flows.finishSpawns(queue, Array.from(spawns, String))),
+        Effect.andThen(
+          run(obliterateScript(prefixOf(queue), OBLITERATE_BATCH), 'obliterate the queue').pipe(
+            Effect.repeat({ until: (isDone) => isDone === 1 }),
+          ),
+        ),
         Effect.asVoid,
       ),
   };
@@ -594,39 +569,6 @@ type PendingClaim = {
 /** What goes before the arguments of a settlement. A plain completion has no note, and sends nothing for it. */
 function noteArgs(note: AttemptNote | undefined): readonly [] | readonly ['note', string] {
   return note === undefined ? [] : ['note', packNote(note)];
-}
-
-/** Twelve script arguments per job, in the order the `addFlow` script reads them. */
-function flowArgs({ childCount, job, parent, queue }: FlowEntry): ReadonlyArray<string | number> {
-  return [
-    queue,
-    job.id,
-    job.data,
-    packStored(job),
-    priorityCode(job),
-    dueCode(job),
-    job.traceContext ?? '',
-    childCount,
-    parent?.queue ?? '',
-    parent?.id ?? '',
-    parent?.position ?? '',
-    parent?.onFailure ?? '',
-  ];
-}
-
-function parseChildren(reply: ReadonlyArray<string>): ReadonlyArray<ChildRecord> {
-  return Array.from({ length: reply.length / 6 }, (_, i) => {
-    const [queue = '', id = '', onFailure, state, value, error] = reply.slice(i * 6, i * 6 + 6).map(String);
-    return {
-      queue,
-      id,
-      onFailure: onFailure as ChildRecord['onFailure'],
-      state: state as ChildRecord['state'],
-      result: state === 'completed' ? value : undefined,
-      failedReason: state === 'failed' ? value : undefined,
-      error: error === '' ? undefined : error,
-    };
-  });
 }
 
 function parseStatePage([next, ...fields]: ReadonlyArray<string>): StateGroupPage {

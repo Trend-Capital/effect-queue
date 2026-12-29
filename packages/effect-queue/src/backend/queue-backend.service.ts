@@ -14,6 +14,7 @@ import type {
 } from '../job/job.type.ts';
 import type { CancelOperations } from './contract/cancel.type.ts';
 import type { ControlOperations } from './contract/control.type.ts';
+import type { FlowOperations } from './contract/flow.type.ts';
 import type { AttemptNote, HistoryOperations } from './contract/history.type.ts';
 import type { LimitOperations } from './contract/limits.type.ts';
 import type { ResultOperations } from './contract/results.type.ts';
@@ -199,6 +200,7 @@ export type Waiter = {
 export type QueueBackendShape = CoreOperations &
   CancelOperations &
   ControlOperations &
+  FlowOperations &
   HistoryOperations &
   LimitOperations &
   SearchOperations &
@@ -227,7 +229,9 @@ type CoreOperations = {
    *
    * - puts the parent in line, if that was the last pending child;
    * - fails the parent, if the child failed for good with `onFailure: 'fail'`. That is the parent's own failure for a
-   *   parent above it. The other children carry on, and still report to the parent.
+   *   parent above it. The other children carry on, and still report to the parent;
+   * - puts the parent in line, if the child failed for good with `onFailure: 'continue'`. The other children carry on;
+   * - forgets the child, if it failed for good with `onFailure: 'remove'`.
    *
    * A child that is removed, or whose queue is obliterated, before it finished counts as failed. Removing a parent
    * leaves its children to run on their own.

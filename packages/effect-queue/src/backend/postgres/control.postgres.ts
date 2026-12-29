@@ -10,8 +10,17 @@ import type {
   RetryResult,
 } from '../contract/control.type.ts';
 import type { QueueBackendError } from '../queue-backend.service.ts';
-import { parseNext, run, tagColumns, whole } from './internal.postgres.ts';
-import type { IndexedRow, Int, KeyRow, LockedJob, ParentRow, PostgresInternals, TreeJob } from './internal.postgres.ts';
+import { parseNext, retryGrown, run, tagColumns, whole } from './internal.postgres.ts';
+import type {
+  IndexedRow,
+  Int,
+  KeyRow,
+  LockedJob,
+  ParentRow,
+  PostgresInternals,
+  TreeGrownError,
+  TreeJob,
+} from './internal.postgres.ts';
 
 /** Jobs changed by one transaction. */
 const CHUNK = 500;
@@ -49,6 +58,7 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
     answer,
     begin,
     changeRecord,
+    childTable,
     deleteJobs,
     dropKept,
     emit,
@@ -58,14 +68,15 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
     keyTable,
     lockJob,
     lockKeys,
+    lockTree,
     names,
     now,
     placeDue,
+    removeAllLocked,
     removeJob,
     removeLocked,
     settleKey,
     sql,
-    treeOf,
     trimEvents,
     unindexJobs,
     wake,
@@ -126,9 +137,27 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
       if (Number(job.pending_children) === 0) {
         yield* wake(queue);
       }
-      const change = yield* changeRecord(queue, job, { state: 'pending' });
-      if (change?.isFailure === true && change.parent.state === JobState.FAILED && change.failed === 0) {
-        yield* reopen(change.parentQueue, { ...change.parent, pending_children: change.pending }, at);
+      const isCause = sql`(r.state = 'failed' AND r.on_failure = 'fail')`;
+      const parent = yield* changeRecord(queue, job, {
+        // Not if the parent has the outcome of the job, and may be reading it, or has used it: then it waits for children
+        // that its handler added after that.
+        condition: sql`r.state <> 'pending' AND (${isCause} OR NOT (
+          (r.state = 'completed' AND p.state IN ('waiting', 'delayed', 'active'))
+          OR ${Number(job.child_position)} < COALESCE((p.waits::json -> -1 ->> 'from')::integer, 0)
+        ))`,
+        pending: sql`1`,
+        failed: sql`CASE WHEN ${isCause} THEN -1 ELSE 0 END`,
+        changes: (isRecord) => [
+          sql`UPDATE ${childTable} SET state = 'pending', value = NULL, error = NULL WHERE ${isRecord}`,
+        ],
+      });
+      if (
+        parent?.child_state === 'failed' &&
+        parent.on_failure === 'fail' &&
+        parent.state === JobState.FAILED &&
+        Number(parent.failed_children) === 0
+      ) {
+        yield* reopen(parent.queue, parent, at);
       }
     });
   }
@@ -189,7 +218,7 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
   function lockThose({ condition, isAlone, queue, states }: Selection, ids: ReadonlyArray<string>, areAlone = false) {
     return sql<LockedJob>`
       SELECT queue, id, state, options, deduplication_id, parent_queue, parent_id, child_position, is_awaited,
-        pending_children, failed_children, release_delay, finished_at
+        pending_children, failed_children, release_delay, waits, finished_at
       FROM ${jobTable}
       WHERE queue = ${queue} AND ${inIds(ids)} AND state = ANY(ARRAY(SELECT json_array_elements_text(${JSON.stringify(states)}::json)))
       AND ${condition} AND (${isAlone}) = ${areAlone}
@@ -375,24 +404,25 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
     remove: (queue, id, { children = false } = {}) =>
       run(
         children
-          ? sql.withTransaction(
-              Effect.gen(function* (): Effect.fn.Return<RemoveResult, SqlError.SqlError> {
-                const at = yield* begin;
-                const tree = yield* treeOf(queue, id);
-                const locked = yield* Effect.forEach(tree.toReversed(), lockJob);
-                if (locked.at(-1) === undefined) {
-                  return 'not-found';
-                }
-                const jobs = locked.flatMap((job) => job ?? []).toReversed();
-                if (jobs.some((job) => job.state === JobState.ACTIVE)) {
-                  yield* Effect.forEach(jobs, wakeAfter, { discard: true });
-                  return 'active';
-                }
-                // From the top, so that a parent is not failed by the children that are removed with it.
-                yield* Effect.forEach(jobs, (job) => removeLocked(job, at), { discard: true });
-                return 'removed';
-              }),
-            )
+          ? sql
+              .withTransaction(
+                Effect.gen(function* (): Effect.fn.Return<RemoveResult, SqlError.SqlError | TreeGrownError> {
+                  const at = yield* begin;
+                  const jobs = yield* lockTree(queue, id);
+                  const [root, ...below] = jobs;
+                  if (root === undefined) {
+                    return 'not-found';
+                  }
+                  if (jobs.some((job) => job.state === JobState.ACTIVE)) {
+                    yield* Effect.forEach(jobs, wakeAfter, { discard: true });
+                    return 'active';
+                  }
+                  yield* removeLocked(root, at);
+                  yield* removeAllLocked(below, at);
+                  return 'removed';
+                }),
+              )
+              .pipe(retryGrown)
           : removeJob(queue, id),
         'remove a job',
       ),

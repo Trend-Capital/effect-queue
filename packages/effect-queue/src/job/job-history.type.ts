@@ -18,6 +18,8 @@ export type JobError = {
 export enum AttemptOutcome {
   /** Only recorded with `recordAttempts: 'all'`. */
   COMPLETED = 'completed',
+  /** The job went on to wait for its children. Only recorded with `recordAttempts: 'all'`. */
+  SUSPENDED = 'suspended',
   /** It failed, and the job was put back to be tried again. */
   RETRIED = 'retried',
   /** It failed, and the job with it. */

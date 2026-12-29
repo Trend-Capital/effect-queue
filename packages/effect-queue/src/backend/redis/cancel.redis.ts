@@ -46,6 +46,7 @@ end
 
 local _, own = splitPrefix()
 local jobs = ARGV[5] == '1' and treeOf(id) or { { own, id } }
+dropUnplaced(jobs)
 
 -- From the top, so that a parent is not failed by the children that are cancelled with it.
 local result

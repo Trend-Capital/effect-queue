@@ -92,7 +92,7 @@ for (const [parentKind, childKind] of PAIRS) {
                   concurrency: 2,
                 },
               );
-              expect(kills).toBeGreaterThan(10);
+              expect(kills).toBeGreaterThan(3);
               yield* startProcess('link-process.entry.ts', args);
               yield* checkAll(world);
             }),

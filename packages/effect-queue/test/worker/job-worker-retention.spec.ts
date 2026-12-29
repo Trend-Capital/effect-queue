@@ -56,6 +56,16 @@ function idsIn(queue: TaskQueue, state: JobState) {
   return Effect.map(queue.getJobs(state), ({ jobs }) => jobs.map((job) => job.id));
 }
 
+/** Postgres trims right after the job that is the reason for it has ended, and not in the same step. */
+function expectLeft(queue: TaskQueue, state: JobState, ids: ReadonlyArray<string>) {
+  return eventually(idsIn(queue, state), ({ length }) => length <= ids.length).pipe(
+    Effect.catchTag('TimeoutError', () => idsIn(queue, state)),
+    Effect.map((left) => {
+      expect(left).toEqual(ids);
+    }),
+  );
+}
+
 for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
   // At once, as some wait for jobs to get old, and those have to be younger than that for as long as a busy machine takes.
   describe.concurrent(`JobWorker retention on ${backendName}`, () => {
@@ -89,7 +99,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             const queue = makeQueue(withRetention({ count: 2 }));
             yield* startWorker(queue);
             const ids = yield* finishMany(queue, outcome, 5);
-            expect(yield* idsIn(queue, state)).toEqual([ids[4] ?? '', ids[3] ?? '']);
+            yield* expectLeft(queue, state, [ids[4] ?? '', ids[3] ?? '']);
             for (const id of ids.slice(0, 3)) {
               expect(yield* queue.getJob(id)).toEqual(Option.none());
             }
@@ -107,7 +117,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             yield* Effect.sleep('1600 millis');
             expect((yield* queue.getCounts())[state]).toBe(2);
             const fresh = yield* finishOne(queue, outcome);
-            expect(yield* idsIn(queue, state)).toEqual([fresh]);
+            yield* expectLeft(queue, state, [fresh]);
             for (const id of old) {
               expect(yield* queue.getJob(id)).toEqual(Option.none());
             }
@@ -121,11 +131,11 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             yield* startWorker(queue);
             const ids = yield* finishMany(queue, outcome, 4);
             // All four are young enough, so only the count applies.
-            expect(yield* idsIn(queue, state)).toEqual([ids[3] ?? '', ids[2] ?? '']);
+            yield* expectLeft(queue, state, [ids[3] ?? '', ids[2] ?? '']);
             yield* Effect.sleep('1600 millis');
             const fresh = yield* finishOne(queue, outcome);
             // Now the two kept ones are too old, though the count would allow one of them.
-            expect(yield* idsIn(queue, state)).toEqual([fresh]);
+            yield* expectLeft(queue, state, [fresh]);
           }),
         );
 
@@ -136,7 +146,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             const runs = yield* startWorker(queue);
             const ids = yield* finishMany(queue, outcome, 3);
             expect(runs).toEqual(ids);
-            expect(yield* idsIn(queue, state)).toEqual([]);
+            yield* expectLeft(queue, state, []);
             expect(yield* queue.getCounts()).toEqual(NO_JOBS);
           }),
         );
@@ -147,7 +157,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             const queue = makeQueue(withRetention(false));
             yield* startWorker(queue);
             const ids = yield* finishMany(queue, outcome, 4);
-            expect(yield* idsIn(queue, state)).toEqual(ids.toReversed());
+            yield* expectLeft(queue, state, ids.toReversed());
           }),
         );
 

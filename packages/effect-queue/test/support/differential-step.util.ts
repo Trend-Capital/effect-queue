@@ -94,6 +94,8 @@ export function makeSteps(
   const claims: Array<{ readonly queue: string; readonly id: string; readonly token: string }> = [];
   let now = VIRTUAL_START;
   let made = 0;
+  /** The value written last to any state group. */
+  let written: string | undefined;
 
   /**
    * An operation on many jobs may end them in any order. Which of them a retention by count keeps depends on that, so a run
@@ -118,6 +120,11 @@ export function makeSteps(
     ]);
   const failureRetention = () =>
     isOneByOne ? retention() : pick<Retention>([false, false, true, { age: 0 }, { age: 100 }]);
+  const newValue = () => {
+    written = String(made++);
+    return written;
+  };
+  const stateCheck = () => ({ key: pick(['a', 'b']), value: pick([undefined, written, written]) });
   const delay = () => pick([0, 0, 0, 0, 1, 10, 100, 60_000]);
 
   const newJob = (hasKey = true, id = pick(IDS)): NewJob => {
@@ -478,13 +485,14 @@ export function makeSteps(
           // Always the first key, as a store may list a group by when that key was written.
           writes: ['a', ...times(2, () => pick(['a', 'b']))].map((key) => ({
             key,
-            value: String(made++),
+            value: newValue(),
             ifVersion: maybe(0.3, () => upTo(3)),
           })),
           jobs: maybe(0.5, () => times(2, () => newJob())),
+          checks: maybe(0.3, () => times(2, stateCheck)),
         }),
     ],
-    [1, () => call('removeState', queue(), pick(GROUPS))],
+    [1, () => call('removeState', queue(), pick(GROUPS), maybe(0.3, stateCheck))],
     [4, putSchedules],
     [1, () => call('removeSchedule', queue(), pick(SCHEDULES))],
     [1, () => call('pauseSchedule', queue(), pick(SCHEDULES))],

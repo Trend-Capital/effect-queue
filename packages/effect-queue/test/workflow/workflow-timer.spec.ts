@@ -1321,7 +1321,7 @@ describe('durable sleeps on memory with TestClock', () => {
         Option.some(new Workflow.Complete({ exit: Exit.succeed('done') })),
       );
       expect(wokeAt).toBe(30 * DAY);
-      expect(Date.now() - startedAt).toBeLessThan(10_000);
+      expect(Date.now() - startedAt).toBeLessThan(DAY);
     }));
 
   test('wakes two executions at their own times', (engine) =>

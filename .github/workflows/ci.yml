@@ -45,15 +45,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The queue's files run one at a time, as some measure short intervals, so they are spread over machines.
+        # The files of a project run one at a time, as some measure short intervals, so they are spread over machines.
         include:
-          - { suite: queue 1/6, args: --project effect-queue --shard 1/6 }
-          - { suite: queue 2/6, args: --project effect-queue --shard 2/6 }
-          - { suite: queue 3/6, args: --project effect-queue --shard 3/6 }
-          - { suite: queue 4/6, args: --project effect-queue --shard 4/6 }
-          - { suite: queue 5/6, args: --project effect-queue --shard 5/6 }
-          - { suite: queue 6/6, args: --project effect-queue --shard 6/6 }
-          - { suite: workflow, args: --project workflow }
+          - { suite: queue 1/8, args: --project effect-queue --shard 1/8 }
+          - { suite: queue 2/8, args: --project effect-queue --shard 2/8 }
+          - { suite: queue 3/8, args: --project effect-queue --shard 3/8 }
+          - { suite: queue 4/8, args: --project effect-queue --shard 4/8 }
+          - { suite: queue 5/8, args: --project effect-queue --shard 5/8 }
+          - { suite: queue 6/8, args: --project effect-queue --shard 6/8 }
+          - { suite: queue 7/8, args: --project effect-queue --shard 7/8 }
+          - { suite: queue 8/8, args: --project effect-queue --shard 8/8 }
+          - { suite: workflow 1/3, args: --project workflow --shard 1/3 }
+          - { suite: workflow 2/3, args: --project workflow --shard 2/3 }
+          - { suite: workflow 3/3, args: --project workflow --shard 3/3 }
           # Every project but these two, so that one added later runs without a change here.
           - { suite: the rest, args: "--project '!effect-queue' --project '!workflow'" }
     steps:

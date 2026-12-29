@@ -14,8 +14,11 @@ import type { StoreKind } from '../support/link-test.util.ts';
 import { buildStores, dispatchOrder, idOf, inWorld, makeWorld, TIMING, work } from '../support/link-world.util.ts';
 import type { Services, World } from '../support/link-world.util.ts';
 
-/** Nothing here is to be made good by the second look at a child that was sent. */
-const NO_RECHECK: LinkTiming = { ...TIMING, recheckMs: 3_600_000, maxRecheckMs: 3_600_000 };
+/**
+ * Nothing here is to be made good by the second look at a child that was sent. So a slow machine has to have the time to
+ * send one: a child that is late waits for that look.
+ */
+const NO_RECHECK: LinkTiming = { ...TIMING, sendMs: 30_000, recheckMs: 3_600_000, maxRecheckMs: 3_600_000 };
 
 const PAIRS: ReadonlyArray<readonly [StoreKind, StoreKind]> = [
   ['memory', 'memory'],
@@ -173,7 +176,7 @@ for (const pair of PAIRS) {
         yield* Effect.sleep('200 millis');
         expect(yield* parents.backend.getCounts(standIns)).toEqual({ ...NO_JOBS, waiting: 300 });
         children.restore();
-        yield* eventually(orders.getCounts(), (counts) => counts.completed === 301, '10 seconds');
+        yield* eventually(orders.getCounts(), (counts) => counts.completed === 301, '25 seconds');
         expect(Object.values(runs)).toEqual(Array.from({ length: 601 }, () => 1));
       }));
 

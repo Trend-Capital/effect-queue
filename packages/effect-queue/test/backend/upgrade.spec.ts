@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Effect, Layer } from 'effect';
+import { Context, Effect, Layer } from 'effect';
 import type { Scope } from 'effect';
 import { Redis } from 'effect/persistence';
 import { SqlClient } from 'effect/sql';
@@ -23,6 +23,7 @@ import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { NO_JOBS } from '../support/job-test.util.ts';
 import { POSTGRES_CLIENT } from '../support/postgres.util.ts';
 import { REDIS_CLIENTS } from '../support/redis.util.ts';
+import { awaitingEnd } from '../support/results-test.util.ts';
 
 // What 7e11945 stored: the version before the first optional job option and cancelling. Every later version has to go on
 // with a store that is in this state, so these fixtures are not to be made again with later code.
@@ -72,6 +73,8 @@ function restorePostgres(prefix: string) {
           'index',
           'schedule',
           'schedule_group',
+          'wait',
+          'mailbox',
         ]) {
           yield* sql`DROP TABLE IF EXISTS ${sql(`${prefix}${table}`)}`.unprepared;
         }
@@ -117,6 +120,9 @@ function checkJobs(queue: string) {
     expect(yield* getJobOrFail(queue, 'completed')).toMatchObject({ result: '"done"', attemptsMade: 1 });
     expect(yield* getJobOrFail(queue, 'failed')).toMatchObject({ failedReason: 'boom', attemptsMade: 1 });
 
+    // Added before anyone could wait for them.
+    const ends = yield* awaitingEnd(queue, ['plain', 'rich', 'held', 'parent']);
+
     // Its worker is gone. What keep-last set aside for it is added once it ends.
     expect(yield* backend.cancel(queue, 'held', { reason: 'upgraded' })).toBe('requested');
     const swept = yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 });
@@ -139,6 +145,14 @@ function checkJobs(queue: string) {
       { id: 'optional', error: undefined },
     ]);
     expect((yield* getJobOrFail(queue, 'parent')).failedReason).toBe(`child job child on ${queue} failed: boom`);
+    yield* complete(queue, 'plain', 'order-1');
+    expect(yield* ends).toEqual([
+      { state: 'completed', result: 'null' },
+      { state: 'cancelled', reason: undefined },
+      { state: 'cancelled', reason: 'upgraded' },
+      { state: 'failed', reason: `child job child on ${queue} failed: boom`, error: undefined },
+    ]);
+    expect(yield* backend.awaitResult(queue, 'completed')).toEqual({ state: 'completed', result: '"done"' });
     expect(yield* backend.retryJob(queue, 'failed')).toBe('retried');
 
     // Its jobs have no metadata, and are searched by their state. New ones can be indexed.
@@ -240,7 +254,7 @@ describe('a Postgres store of 7e11945', () => {
     Effect.gen(function* () {
       const prefix = `eq_upgrade_${crypto.randomUUID().slice(0, 8)}_`;
       yield* restorePostgres(prefix);
-      const start = Effect.service(QueueBackend).pipe(Effect.provide(PostgresBackend.layer({ prefix })));
+      const start = Effect.map(Layer.build(PostgresBackend.layer({ prefix })), Context.get(QueueBackend));
       const [backend] = yield* Effect.all([start, start, start], { concurrency: 'unbounded' });
       yield* checkJobs('legacy').pipe(Effect.provideService(QueueBackend, backend));
     }),

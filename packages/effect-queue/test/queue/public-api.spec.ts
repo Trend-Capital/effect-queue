@@ -64,9 +64,14 @@ async function importGraph(entry: string): Promise<Map<string, ReadonlyArray<str
 describe('public API', () => {
   it('exports every module and error the README uses', () => {
     expect(Object.keys(Api).sort()).toEqual([
+      'AwaitTimeoutError',
+      'JobCancelledError',
+      'JobFailedError',
       'JobFlow',
       'JobMetric',
+      'JobNotFoundError',
       'JobQueue',
+      'JobRemovedError',
       'JobScheduler',
       'JobStalledError',
       'JobState',

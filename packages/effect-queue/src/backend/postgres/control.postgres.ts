@@ -10,8 +10,8 @@ import type {
   RetryResult,
 } from '../contract/control.type.ts';
 import type { QueueBackendError } from '../queue-backend.service.ts';
-import { run, tagColumns, whole } from './internal.postgres.ts';
-import type { IndexedRow, Int, LockedJob, ParentRow, PostgresInternals, TreeJob } from './internal.postgres.ts';
+import { parseNext, run, tagColumns, whole } from './internal.postgres.ts';
+import type { IndexedRow, Int, KeyRow, LockedJob, ParentRow, PostgresInternals, TreeJob } from './internal.postgres.ts';
 
 /** Jobs changed by one transaction. */
 const CHUNK = 500;
@@ -46,9 +46,11 @@ type Selection = {
 
 export function controlOperations(internals: PostgresInternals): ControlOperations {
   const {
+    answer,
     begin,
     changeRecord,
     deleteJobs,
+    dropKept,
     emit,
     indexJobs,
     inIds,
@@ -108,6 +110,7 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
   /** What to set on a finished job to make it as if it had never run. */
   const reset = sql`state = CASE WHEN pending_children > 0 THEN 'waiting-children' ELSE 'waiting' END, attempts_made = 0,
     stalled_count = 0, finished_at = NULL, finish_sequence = NULL, cancel_reason = NULL, result = NULL, error = NULL,
+    is_awaited = NULL,
     failed_reason = CASE WHEN state = 'cancelled' THEN NULL ELSE failed_reason END`;
 
   const reopened = (id: string, pending: Int) => ({
@@ -185,8 +188,8 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
    */
   function lockThose({ condition, isAlone, queue, states }: Selection, ids: ReadonlyArray<string>, areAlone = false) {
     return sql<LockedJob>`
-      SELECT queue, id, state, options, deduplication_id, parent_queue, parent_id, child_position, pending_children,
-        failed_children, release_delay, finished_at
+      SELECT queue, id, state, options, deduplication_id, parent_queue, parent_id, child_position, is_awaited,
+        pending_children, failed_children, release_delay, finished_at
       FROM ${jobTable}
       WHERE queue = ${queue} AND ${inIds(ids)} AND state = ANY(ARRAY(SELECT json_array_elements_text(${JSON.stringify(states)}::json)))
       AND ${condition} AND (${isAlone}) = ${areAlone}
@@ -274,10 +277,14 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
             const held = jobs.flatMap((job) =>
               job.deduplication_id === null ? [] : [{ id: job.deduplication_id, job_id: job.id }],
             );
-            yield* sql`
+            const dropped = yield* sql<Pick<KeyRow, 'next'>>`
               DELETE FROM ${keyTable} AS k USING json_to_recordset(${JSON.stringify(held)}::json) AS h(id text, job_id text)
               WHERE k.queue = ${queue} AND k.id = h.id AND k.job_id = h.job_id
+              RETURNING k.next
             `;
+            for (const { next } of dropped) {
+              yield* next === null ? Effect.void : dropKept(queue, parseNext(next));
+            }
           } else {
             yield* Effect.forEach(jobs, (job) => settleKey(queue, job, at, true), { discard: true });
           }
@@ -286,6 +293,7 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
         // In the order they were found in, which is that of their index.
         const inOrder = ids.filter((id) => removed.has(id));
         if (key !== 'stays') {
+          yield* answer(queue, jobs, { state: 'removed' });
           yield* emit(
             queue,
             at,

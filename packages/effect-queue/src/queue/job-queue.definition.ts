@@ -1,7 +1,13 @@
 import { Clock, Effect, Formatter, Option, Schema, Stream } from 'effect';
 import type { EditResult } from '../backend/contract/control.type.ts';
 import { QueueBackend } from '../backend/queue-backend.service.ts';
-import type { AddResult, NewDeduplication, NewJob, QueueBackendError } from '../backend/queue-backend.service.ts';
+import type {
+  AddResult,
+  NewDeduplication,
+  NewJob,
+  QueueBackendError,
+  QueueBackendShape,
+} from '../backend/queue-backend.service.ts';
 import type { InvalidSearchError } from '../backend/search.util.ts';
 import { bytesOver, idOfKey, invalidJobTraits, keyOfType } from '../job/job-definition.util.ts';
 import type { JobTraits, MetadataOf } from '../job/job-definition.util.ts';
@@ -43,6 +49,8 @@ import { InvalidJobOptionsError } from './invalid-job-options.error.ts';
 import { limitMethods } from './limits.queue.ts';
 import type { LimitMethods } from './limits.queue.ts';
 import { invalidQueueName } from './queue-name.util.ts';
+import { resultMethods } from './results.queue.ts';
+import type { AwaitResultError, AwaitResultOptions, ExecuteOptions, ResultMethods } from './results.queue.ts';
 import { searchMethods, searchRecords } from './search.queue.ts';
 import type { JobSearch, JobSearchPage, SearchMethods, UncheckedSearch } from './search.queue.ts';
 
@@ -74,6 +82,13 @@ export type JobPageOptions = {
 /** What a queue and a group both get from the slices of the store. */
 type SharedMethods = CancelMethods & ControlMethods & LimitMethods & SearchMethods;
 
+/** What a queue gets from them. */
+type QueueMethods<
+  P extends Schema.Constraint,
+  R extends Schema.Constraint,
+  E extends Schema.Constraint,
+> = SharedMethods & ResultMethods<P, R, E>;
+
 /**
  * A typed queue. It holds no state: every method reads or writes through the `QueueBackend` in context, so the same
  * definition serves producers, workers and dashboards in any process.
@@ -86,7 +101,7 @@ export type JobQueue<
   E extends Schema.Constraint = typeof Schema.Never,
   Field extends string = never,
   Name extends string = never,
-> = SharedMethods & {
+> = QueueMethods<P, R, E> & {
   readonly name: string;
   readonly payload: P;
   readonly result: R;
@@ -228,7 +243,7 @@ export function define<
     retryable,
     metadataOf: metadata,
     isNamed: false,
-  });
+  }).queue;
 }
 
 type QueueConfig<
@@ -268,7 +283,7 @@ function make<
 >(
   config: QueueConfig<P, R, E, Field>,
   { isNamed, jobNameOf, keyOf, maxBytesOf, metadataOf, retryable }: PayloadTraits<P, E>,
-): JobQueue<P, R, E, Field, Name> {
+) {
   const name = config.name;
   const invalidName = invalidQueueName(name);
   if (invalidName !== undefined) {
@@ -368,7 +383,14 @@ function make<
       : Effect.fail(new InvalidJobOptionsError({ message: invalid }));
   };
 
-  const dispatchMany = (items: ReadonlyArray<DispatchItem<P['Type']>>) => {
+  /** Checks and encodes jobs, and has `add` store them. */
+  const dispatchWith = <A extends AddResult, Services>(
+    items: ReadonlyArray<DispatchItem<P['Type']>>,
+    add: (
+      backend: QueueBackendShape,
+      jobs: ReadonlyArray<NewJob>,
+    ) => Effect.Effect<ReadonlyArray<A>, QueueBackendError, Services>,
+  ) => {
     const jobNames = items.map((item) => jobNameOf(item.payload));
     const [firstName] = jobNames;
     const isOneType = firstName !== undefined && jobNames.every((jobName) => jobName === firstName);
@@ -377,7 +399,7 @@ function make<
       const now = yield* Clock.currentTimeMillis;
       const traceContext = yield* currentTraceContext;
       const jobs = yield* Effect.forEach(items, (item) => toNewJob(item, now, traceContext));
-      const results = yield* backend.add(name, jobs);
+      const results = yield* add(backend, jobs);
       const added = jobNames.filter((_, i) => results[i]?.isDuplicate === false);
       for (const jobName of new Set(added)) {
         const amount = added.filter((other) => other === jobName).length;
@@ -391,6 +413,18 @@ function make<
       }),
     );
   };
+
+  const dispatchMany = (items: ReadonlyArray<DispatchItem<P['Type']>>) =>
+    dispatchWith(items, (backend, jobs) => backend.add(name, jobs));
+
+  const dispatchAwaited = (payload: P['Type'], options: DispatchOptions) =>
+    dispatchWith([{ payload, options }], (backend, jobs) =>
+      Effect.forEach(jobs, (job) => backend.addAwaited(name, job)),
+    ).pipe(
+      Effect.flatMap(([awaited]) =>
+        awaited === undefined ? Effect.die('nothing was dispatched') : Effect.succeed(awaited),
+      ),
+    );
 
   const decodeJob = (record: JobRecord) =>
     Effect.gen(function* () {
@@ -413,7 +447,7 @@ function make<
   const withBackend = <A, E>(f: (backend: QueueBackend['Service']) => Effect.Effect<A, E>) =>
     Effect.flatMap(Effect.service(QueueBackend), f);
 
-  return {
+  const queue: JobQueue<P, R, E, Field, Name> = {
     name,
     payload: config.payload,
     result: resultSchema,
@@ -482,6 +516,7 @@ function make<
     ...limitMethods(name),
     ...searchMethods(name),
     ...controlMethods(name),
+    ...resultMethods<P, R, E>({ name, decodeResult, decodeError, dispatchAwaited }),
     encodePayload,
     decodePayload,
     encodeResult,
@@ -489,6 +524,7 @@ function make<
     encodeError,
     decodeError,
   };
+  return { queue, dispatchAwaited };
 }
 
 /** What dispatches one kind of job: a queue, or one job type of a group (`JobQueueGroup.producer`). */
@@ -508,7 +544,7 @@ export type JobProducer<
   readonly decodeResult: JobQueue<P, R>['decodeResult'];
   /** Decodes the stored error of one of its jobs. None for a job of another type. */
   readonly decodeError: JobQueue<P, R, E>['decodeError'];
-};
+} & ResultMethods<P, R, E>;
 
 /** A group's job as application code sees it: a job with its type's name, payload and result. */
 export type GroupJob<T extends AnyJobType> = T extends AnyJobType
@@ -579,6 +615,28 @@ export type JobQueueGroup<T extends AnyJobType, Field extends string = never, Na
       ReadonlyArray<AddResult>,
       QueueBackendError | Schema.SchemaError | InvalidJobOptionsError,
       QueueBackend | T['payload']['EncodingServices']
+    >;
+
+    /** Waits for a job of `type`, as `JobQueue.awaitResult`. Fails with a SchemaError if it is one of another type. */
+    readonly awaitResult: <U extends T>(
+      type: U,
+      id: string,
+      options?: AwaitResultOptions,
+    ) => Effect.Effect<
+      U['result']['Type'],
+      U['error']['Type'] | AwaitResultError,
+      QueueBackend | U['result']['DecodingServices'] | U['error']['DecodingServices']
+    >;
+
+    /** Dispatches a job of `type` and waits for its result, as `JobQueue.execute`. */
+    readonly execute: <U extends T>(
+      type: U,
+      payload: U['payload']['Type'],
+      options?: ExecuteOptions,
+    ) => Effect.Effect<
+      U['result']['Type'],
+      U['error']['Type'] | AwaitResultError | InvalidJobOptionsError,
+      QueueBackend | U['payload']['EncodingServices'] | U['result']['DecodingServices'] | U['error']['DecodingServices']
     >;
 
     /** `dispatch` and `dispatchMany` for one job type, for `JobScheduler` or anything else that needs only that type. */
@@ -676,7 +734,13 @@ export function group<
   const error: Schema.Constraint = Schema.Union(
     withErrors.map((type) => Schema.Struct({ name: Schema.Literal(type.name), error: type.error })),
   );
-  const queue: GroupQueue<T, Field, Name> = make(
+  const made = make<
+    GroupQueue<T, Field, Name>['payload'],
+    GroupQueue<T, Field, Name>['result'],
+    GroupQueue<T, Field, Name>['error'],
+    Field,
+    Name
+  >(
     {
       name: config.name,
       payload: payload as GroupQueue<T, Field, Name>['payload'],
@@ -702,6 +766,7 @@ export function group<
       isNamed: config.indexName === true,
     },
   );
+  const queue: GroupQueue<T, Field, Name> = made.queue;
 
   const toItem = ({ options, payload, type }: GroupDispatchItem<AnyJobType>) => ({
     payload: { name: type.name, payload } as GroupPayload<T>,
@@ -716,27 +781,42 @@ export function group<
       error: error?.error,
     }) as GroupJob<T>;
 
-  const producer = <U extends T>(type: U): JobProducer<U['payload'], U['result'], U['error']> => ({
-    name: queue.name,
-    payload: type.payload,
-    result: type.result,
-    error: type.error,
-    dispatch: (payload, options) => {
-      const item = toItem({ type, payload, options });
-      return queue.dispatch(item.payload, item.options);
-    },
-    dispatchMany: (items) => queue.dispatchMany(items.map((item) => toItem({ ...item, type }))),
-    prepare: (payload, options) => {
-      const item = toItem({ type, payload, options });
-      return queue.prepare(item.payload, item.options);
-    },
-    decodeResult: (data) => decodeResultOf(type, data),
-    decodeError: (data) =>
+  const producer = <U extends T>(type: U): JobProducer<U['payload'], U['result'], U['error']> => {
+    const itemOf = (payload: U['payload']['Type'], options: DispatchOptions | undefined) =>
+      toItem({ type, payload, options });
+    const decodeResult = (data: string) => decodeResultOf(type, data);
+    const decodeError = (data: string) =>
       Effect.map(
         queue.decodeError(data),
         Option.flatMap((stored) => (stored.name === type.name ? Option.some(stored.error) : Option.none())),
-      ),
-  });
+      );
+    return {
+      name: queue.name,
+      payload: type.payload,
+      result: type.result,
+      error: type.error,
+      dispatch: (payload, options) => {
+        const item = itemOf(payload, options);
+        return queue.dispatch(item.payload, item.options);
+      },
+      dispatchMany: (items) => queue.dispatchMany(items.map((item) => itemOf(item.payload, item.options))),
+      prepare: (payload, options) => {
+        const item = itemOf(payload, options);
+        return queue.prepare(item.payload, item.options);
+      },
+      decodeResult,
+      decodeError,
+      ...resultMethods<U['payload'], U['result'], U['error']>({
+        name: queue.name,
+        decodeResult,
+        decodeError,
+        dispatchAwaited: (payload, options) => {
+          const item = itemOf(payload, options);
+          return made.dispatchAwaited(item.payload, item.options);
+        },
+      }),
+    };
+  };
 
   const { name, getCounts, isPaused, pause, resume, events, obliterate } = queue;
   const { getDeduplicationJob, releaseDeduplication } = queue;
@@ -761,6 +841,8 @@ export function group<
     dispatchMany: (items) => queue.dispatchMany(items.map(toItem)),
     updatePayload: (type, id, payload) =>
       queue.updatePayload(id, { name: type.name, payload } as GroupPayload<AnyJobType> as GroupPayload<T>),
+    awaitResult: (type, id, options) => producer(type).awaitResult(id, options),
+    execute: (type, payload, options) => producer(type).execute(payload, options),
     getJob: (id) => Effect.map(queue.getJob(id), Option.map(toGroupJob)),
     getJobs: (state, page) =>
       Effect.map(queue.getJobs(state, page), ({ jobs, unreadable }) => ({ jobs: jobs.map(toGroupJob), unreadable })),

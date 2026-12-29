@@ -4,12 +4,14 @@ import type { Duration } from 'effect';
 import { JobScheduler } from 'effect-queue';
 import type {
   AddResult,
+  AwaitResultOptions,
   CancelOptions,
   CancelResult,
   CleanableState,
   DispatchOptions,
   EditResult,
   FinishedState,
+  ExecuteOptions,
   GroupDispatchItem,
   GroupJob,
   GroupSchedule,
@@ -40,6 +42,8 @@ import { takeJob } from './promise-lease.service.ts';
 import type { PromiseLease } from './promise-lease.service.ts';
 import type { QueueRuntime } from './queue-runtime.service.ts';
 
+type WithSignal = { readonly signal?: AbortSignal | undefined };
+
 /** The job types of a group. */
 export type JobTypeOf<Group> = Group extends { readonly jobs: ReadonlyArray<infer T> } ? T : never;
 
@@ -58,6 +62,25 @@ export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>,
     payload: U['payload']['Type'],
     options?: DispatchOptions,
   ) => Promise<AddResult>;
+  /**
+   * Waits until a job of `type` has finished and returns its result. Rejects with the error of its processor if the type's
+   * `error` schema has it, and else with `JobFailedError`, `JobCancelledError`, `JobRemovedError`, `JobNotFoundError` or
+   * `AwaitTimeoutError`. When `signal` aborts, it stops waiting and rejects with the signal's reason.
+   */
+  readonly awaitResult: <U extends T>(
+    type: U,
+    id: string,
+    options?: AwaitResultOptions & WithSignal,
+  ) => Promise<U['result']['Type']>;
+  /**
+   * Dispatches a job of `type` and waits for its result, as `awaitResult` does. With `cancelOnInterrupt` the job is
+   * cancelled when `signal` aborts.
+   */
+  readonly execute: <U extends T>(
+    type: U,
+    payload: U['payload']['Type'],
+    options?: ExecuteOptions & WithSignal,
+  ) => Promise<U['result']['Type']>;
   /** Adds many jobs in one atomic call. */
   readonly dispatchMany: (items: ReadonlyArray<GroupDispatchItem<T>>) => Promise<ReadonlyArray<AddResult>>;
   readonly getJob: (id: string) => Promise<GroupJob<T> | undefined>;
@@ -169,10 +192,15 @@ export function makePromiseQueue<T extends AnyJobType, Field extends string, Nam
   group: JobQueueGroup<T, Field, Name>,
   runtime: QueueRuntime,
 ): PromiseQueue<JobQueueGroup<T, Field, Name>, T> {
-  const run = async <A, E>(effect: Effect.Effect<A, E, QueueBackend>) => await runtime.run(effect);
+  const run = async <A, E>(effect: Effect.Effect<A, E, QueueBackend>, signal?: AbortSignal) =>
+    await runtime.run(effect, signal);
   return {
     name: group.name,
     dispatch: async (type, payload, options) => await run(group.dispatch(type, payload, options)),
+    awaitResult: async (type, id, { signal, ...options } = {}) =>
+      await run(group.awaitResult(type, id, options), signal),
+    execute: async (type, payload, { signal, ...options } = {}) =>
+      await run(group.execute(type, payload, options), signal),
     dispatchMany: async (items) => await run(group.dispatchMany(items)),
     getJob: async (id) => await run(Effect.map(group.getJob(id), Option.getOrUndefined)),
     getJobs: async (state, page) => await run(group.getJobs(state, page)),

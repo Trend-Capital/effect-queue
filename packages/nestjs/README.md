@@ -63,6 +63,26 @@ export class LeadService {
 
 `forRoot({ backend })` takes the options directly. The app connects as it starts, and fails to start if it cannot.
 
+To get a job's result where it was dispatched, wait for it:
+
+```ts
+@Post('leads/:id')
+public async process(@Param('id') id: string, @Req() request: Request): Promise<void> {
+  const controller = new AbortController();
+  request.once('close', () => controller.abort());
+  await this.queue.execute(
+    LeadProcess,
+    { leadId: Number(id) },
+    { waitTimeout: '10 seconds', signal: controller.signal, cancelOnInterrupt: true },
+  );
+}
+```
+
+`awaitResult(LeadProcess, jobId, { timeout, signal })` does the same for a job that is there already. Both reject with the
+error of the processor if it fits the `error` schema of the type, and else with an error whose `_tag` says what happened:
+`JobFailedError`, `JobCancelledError`, `JobRemovedError`, `JobNotFoundError` or `AwaitTimeoutError`. The library's README
+has the details.
+
 ## Process
 
 ```ts

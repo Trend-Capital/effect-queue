@@ -377,6 +377,8 @@ function dropTablesAfterwards(sql: SqlClient.SqlClient, prefix: string) {
         'index',
         'schedule',
         'schedule_group',
+        'wait',
+        'mailbox',
       ]) {
         yield* sql`DROP TABLE IF EXISTS ${sql(`${prefix}${table}`)}`.unprepared;
       }
@@ -1315,11 +1317,13 @@ describe('postgres backend schema', () => {
     'event_id_seq',
     'index',
     'job',
+    'mailbox',
     'queue',
     'schedule',
     'schedule_group',
     'sequence',
     'state',
+    'wait',
   ];
 
   function test(title: string, body: Effect.Effect<void, unknown, SqlClient.SqlClient | Scope.Scope>) {

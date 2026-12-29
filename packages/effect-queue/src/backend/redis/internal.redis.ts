@@ -30,7 +30,7 @@ export function makeRedisInternals(redis: Redis.Redis['Service'], rootPrefix: st
     );
   }
 
-  return { redis, prefixOf, run };
+  return { redis, rootPrefix, prefixOf, run };
 }
 
 /**

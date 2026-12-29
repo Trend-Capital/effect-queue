@@ -25,3 +25,36 @@ export class RateLimitedError extends Data.TaggedError('RateLimitedError')<{
   readonly delay: Duration.Input;
   readonly reason?: string | undefined;
 }> {}
+
+/** `awaitResult`: the job failed for good, with an error that the `error` schema of its definition does not have. */
+export class JobFailedError extends Data.TaggedError('JobFailedError')<{
+  /** The job's `failedReason`. */
+  readonly message: string;
+  readonly jobId: string;
+}> {}
+
+/** `awaitResult`: the job was cancelled. */
+export class JobCancelledError extends Data.TaggedError('JobCancelledError')<{
+  readonly message: string;
+  readonly jobId: string;
+  /** What was given to `cancel`. */
+  readonly reason: string | undefined;
+}> {}
+
+/** `awaitResult`: the job was removed before it had finished, on its own or with its whole queue. */
+export class JobRemovedError extends Data.TaggedError('JobRemovedError')<{
+  readonly message: string;
+  readonly jobId: string;
+}> {}
+
+/** `awaitResult`: there is no such job. It never existed, or was deleted before the call. */
+export class JobNotFoundError extends Data.TaggedError('JobNotFoundError')<{
+  readonly message: string;
+  readonly jobId: string;
+}> {}
+
+/** `awaitResult`: the job had not finished in time. It goes on, unless the caller asked for something else. */
+export class AwaitTimeoutError extends Data.TaggedError('AwaitTimeoutError')<{
+  readonly message: string;
+  readonly jobId: string;
+}> {}

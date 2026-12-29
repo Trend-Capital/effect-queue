@@ -1,6 +1,7 @@
 import { Redis } from 'effect/persistence';
 import { REMOVED_REASON } from './backend.util.ts';
 import { LIMITS } from './redis/limits.lua.ts';
+import { MAILBOX_TTL_MS } from './results-hub.util.ts';
 
 /** What a job's `meta` field starts with: priority, sequence, creation time, and the options up to removeOnFail. */
 const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
@@ -21,8 +22,9 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *                      job is below zero. The rest is added when there is
  *                      something to say: no `state` means waiting, and no `made`, `started` (attempts) or `stalls`
  *                      means none. `cancel` is there once a running job is to be cancelled, and holds the reason.
- *                      `error` is the failure of a failed job as JSON, if it is typed.
  *                      The options can end in `tags`: the job's metadata and name as `packTags` writes them.
+ *                      `error` is the failure of a failed job as JSON, if it is typed. `awaited` names the mailboxes
+ *                      of the processes that wait for it: `<mailbox>:<nonce>:<when registered>`, separated by commas.
  *   lock:<id>  string  the lock token, with a PX expiry
  *   ready      zset    waiting jobs, scored priority * 2^32 + sequence. So those of a priority are between
  *                      priority * 2^32 plus the lowest and the highest sequence given out, `lifo` and `sequence` in meta
@@ -48,7 +50,10 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *                      is typed. Then `count`, `pending`, and `failed`, the number of failures that fail the parent
  *   state:<group> hash  a state group: `d:<key>` holds a value and `v:<key>` its version
  *   dedup:<id> hash    a deduplication key: `job`, `mode`, `expiresAt` (throttle), and for keep-last the kept dispatch
- *                      in `nextId`, `nextData`, `nextOptions`, `nextPriority`, `nextDelay` and `nextTrace`
+ *                      in `nextId`, `nextData`, `nextOptions`, `nextPriority`, `nextDelay`, `nextTrace` and
+ *                      `nextAwaited`
+ *   kept       hash    the deduplication key of every kept dispatch, by the id its job will have
+ *   mailbox:<id> stream  how the jobs ended that a process waits for, until it has collected them
  *   dedups     zset    the deduplication keys in use, scored by when they expire (+inf for those that do not)
  *   schedules  zset    the ids of the schedules, all scored 0, so sorted by id
  *   schedule:<id> hash a schedule: revision, timing, data, options, priority (a priorityCode), createdAt, runs, and if there is one:
@@ -65,6 +70,8 @@ local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 
 local function int(n) return string.format('%.0f', n) end
 local function key(name) return prefix .. name end
+-- One for all queues.
+local function mailboxChannel(mailbox) return string.match(prefix, '^(.*){') .. 'mailbox:' .. mailbox end
 local function jobKey(id) return prefix .. 'job:' .. id end
 local function lockKey(id) return prefix .. 'lock:' .. id end
 
@@ -120,6 +127,20 @@ end
 
 local function holds(id, token)
   return redis.call('GET', lockKey(id)) == token
+end
+
+-- Tells whoever waits for a job how it ended, given the job's field for that. An empty value is none.
+local function answer(id, awaited, state, value, err)
+  if not awaited then
+    return
+  end
+  redis.call('HDEL', jobKey(id), 'awaited')
+  for mailbox, nonce in string.gmatch(awaited, '([^:,]+):(%d+):') do
+    local box = key('mailbox:' .. mailbox)
+    redis.call('XADD', box, '*', 'id', id, 'nonce', nonce, 'state', state, 'value', value or '', 'error', err or '')
+    redis.call('PEXPIRE', box, ${MAILBOX_TTL_MS})
+    redis.call('PUBLISH', mailboxChannel(mailbox), '1')
+  end
 end
 
 local function childrenKey(id) return prefix .. 'children:' .. id end
@@ -362,21 +383,40 @@ local function holderOf(dedup)
   return entry[1]
 end
 
+-- Passes the waits for a dispatch that was set aside on to the job with its id. Without one they learn that it is gone.
+local function passWaits(id, awaited)
+  local job = redis.call('HMGET', jobKey(id), 'meta', 'awaited', 'finishedAt', 'state', 'result', 'failedReason', 'error')
+  if not job[1] then
+    answer(id, awaited, 'removed')
+  elseif job[3] then
+    answer(id, awaited, job[4], job[5] or job[6], job[7])
+  else
+    redis.call('HSET', jobKey(id), 'awaited', job[2] and job[2] .. ',' .. awaited or awaited)
+  end
+end
+
 -- Adds the dispatch that keep-last set aside, if there is one. It takes over the key, unless isFreed.
 local function addNext(dedup, isFreed)
   local next = redis.call('HMGET', dedupKey(dedup),
-    'nextId', 'nextData', 'nextOptions', 'nextPriority', 'nextDelay', 'nextTrace')
+    'nextId', 'nextData', 'nextOptions', 'nextPriority', 'nextDelay', 'nextTrace', 'nextAwaited')
   freeKey(dedup)
-  if next[1] and trims then
+  if not next[1] then
+    return
+  end
+  redis.call('HDEL', key('kept'), next[1])
+  if trims then
     -- A job with its id may be one that is only still there because it is trimmed later.
     trimAll()
   end
-  if next[1] and redis.call('EXISTS', jobKey(next[1])) == 0 then
+  if redis.call('EXISTS', jobKey(next[1])) == 0 then
     storeJob(next[1], next[2], next[3], tonumber(next[4]), tonumber(next[5]), next[6], dedup)
     if not isFreed then
       takeKey(dedup, next[1], 'keep-last', 0)
     end
     wake()
+  end
+  if next[7] then
+    passWaits(next[1], next[7])
   end
 end
 
@@ -481,6 +521,7 @@ end
 -- an error.
 endJob = function(state, id, reason, mode, count, age, err)
   local link = parentOf(id)
+  local job = redis.call('HMGET', jobKey(id), 'dedup', 'awaited')
   if reason then
     redis.call('HSET', jobKey(id), 'state', state, 'failedReason', reason, 'finishedAt', int(now))
   else
@@ -492,7 +533,8 @@ endJob = function(state, id, reason, mode, count, age, err)
   end
   redis.call('ZADD', key(state), finishScore(), id)
   emit(state, id, reason)
-  settleKey(id, redis.call('HGET', jobKey(id), 'dedup'), false)
+  answer(id, job[2], state, reason, err)
+  settleKey(id, job[1], false)
   applyRetention(state, id, mode, count, age)
   if state == 'cancelled' then
     reason = reason and 'cancelled: ' .. reason or 'cancelled'
@@ -652,6 +694,9 @@ local function absorb(holder, id, data, options, priority, delay, trace, dedup, 
     'nextPriority', int(priority), 'nextDelay', int(delay), 'nextTrace', trace)
   redis.call('HDEL', dedupKey(dedup), 'expiresAt')
   redis.call('ZADD', key('dedups'), '+inf', dedup)
+  if not nextId then
+    redis.call('HSET', key('kept'), id, dedup)
+  end
   return nextId or id, nextId and 1 or 0
 end
 
@@ -963,7 +1008,7 @@ export const settleAndClaim = Redis.script(
 finishScores, trims = {}, {}
 
 local function completeJob(id, result, mode, count, age)
-  local job = redis.call('HMGET', jobKey(id), 'made', 'dedup', 'parentQueue', 'parentId', 'childPosition')
+  local job = redis.call('HMGET', jobKey(id), 'made', 'dedup', 'parentQueue', 'parentId', 'childPosition', 'awaited')
   if mode == 'remove' then
     deleteJob(id)
   else
@@ -973,6 +1018,7 @@ local function completeJob(id, result, mode, count, age)
     applyRetention('completed', id, mode, count, age)
   end
   emit('completed', id, nil)
+  answer(id, job[6], 'completed', result)
   settleKey(id, job[2], false)
   settleParent(id, { job[3], job[4], job[5] }, 'completed', result)
 end
@@ -1381,7 +1427,9 @@ local function drop(ids, step)
   local links = {}
   for i = 1, #ids, step do
     links[i] = parentOf(ids[i])
+    local awaited = redis.call('HGET', jobKey(ids[i]), 'awaited')
     deleteJob(ids[i])
+    answer(ids[i], awaited, 'removed')
     left = left - 1
   end
   for i = 1, #ids, step do
@@ -1404,6 +1452,10 @@ for list, name in pairs(records) do
   if left > 0 then
     local popped = redis.call('ZPOPMIN', key(list), left)
     for i = 1, #popped, 2 do
+      if list == 'dedups' then
+        local next = redis.call('HMGET', dedupKey(popped[i]), 'nextId', 'nextAwaited')
+        answer(next[1], next[2], 'removed')
+      end
       redis.call('UNLINK', key(name .. popped[i]))
       left = left - 1
     end
@@ -1421,7 +1473,7 @@ end
 for _, group in ipairs(redis.call('HKEYS', key('schedule-groups'))) do
   redis.call('UNLINK', key('schedule-group:' .. group))
 end
-redis.call('UNLINK', key('cancels'), key('meta'), key('marker'), key('limiter'), key('stalled-check'), key('events'),
+redis.call('UNLINK', key('cancels'), key('kept'), key('meta'), key('marker'), key('limiter'), key('stalled-check'), key('events'),
   key('due-schedules'), key('schedule-groups'))
 return 1
 `,

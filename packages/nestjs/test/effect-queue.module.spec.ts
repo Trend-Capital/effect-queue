@@ -192,6 +192,49 @@ for (const [backendName, backend] of Object.entries(BACKENDS)) {
       expect(await queue.getJob('nobody')).toBeUndefined();
     });
 
+    it('waits for the result of a job, or rejects with why there is none', async () => {
+      const { queue } = await start();
+      const result: string = await queue.execute(LeadProcess, { leadId: 1 }, { jobId: 'a' });
+      expect(result).toBe('sold 1');
+      expect(await queue.awaitResult(LeadProcess, 'a')).toBe('sold 1');
+      const rejected = queue.execute(LeadProcess, { leadId: 2, kind: 'rejected' }, { attempts: 1 });
+      await expect(rejected).rejects.toBeInstanceOf(LeadRejectedError);
+      const broken = queue.execute(LeadProcess, { leadId: 3, kind: 'broken' });
+      await expect(broken).rejects.toMatchObject({ _tag: 'JobFailedError' });
+      await expect(queue.awaitResult(LeadProcess, 'nobody')).rejects.toMatchObject({ _tag: 'JobNotFoundError' });
+      const slow = queue.execute(LeadProcess, { leadId: 4, kind: 'slow' }, { waitTimeout: '50 millis' });
+      await expect(slow).rejects.toMatchObject({ _tag: 'AwaitTimeoutError' });
+    });
+
+    it('stops waiting when its signal aborts, and cancels the job if that is asked for', async () => {
+      const { log, queue } = await start();
+      const controller = new AbortController();
+      const reason = new Error('the client left');
+      const executed = queue.execute(
+        LeadProcess,
+        { leadId: 1, kind: 'stuck' },
+        { jobId: 'a', signal: controller.signal, cancelOnInterrupt: true },
+      );
+      const awaited = queue.awaitResult(LeadProcess, 'a', { signal: controller.signal, timeout: '10 seconds' });
+      const outcomes = Promise.allSettled([executed, awaited]);
+      await vi.waitFor(() => expect(log).toHaveLength(1), 5_000);
+      controller.abort(reason);
+      const rejected = { status: 'rejected', reason };
+      expect(await outcomes).toEqual([rejected, rejected]);
+      await vi.waitFor(() => expect(log).toContain('aborted'), 5_000);
+      const late = queue.execute(LeadProcess, { leadId: 2 }, { jobId: 'late', signal: controller.signal });
+      await expect(late).rejects.toBe(reason);
+      expect(await queue.getJob('late')).toBeUndefined();
+    });
+
+    it('rejects whoever still waits for a result when the app closes', async () => {
+      const { app, queue } = await start();
+      await queue.dispatch(LeadProcess, { leadId: 1 }, { jobId: 'a', delay: '1 hour' });
+      const outcomes = Promise.allSettled([queue.awaitResult(LeadProcess, 'a')]);
+      await app.close();
+      expect(await outcomes).toMatchObject([{ status: 'rejected', reason: { _tag: 'QueueBackendError' } }]);
+    });
+
     it("retries a rejection with the processor's backoff, and follows the library's errors", async () => {
       const { log, queue } = await start({ around: JobLogger });
       const flaky = await queue.dispatch(LeadProcess, { leadId: 1, kind: 'flaky' });

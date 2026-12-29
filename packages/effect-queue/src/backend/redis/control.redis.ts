@@ -39,10 +39,12 @@ const REMOVE_JOB = `
 -- Deletes a job that is not active, and all that belongs to it.
 local function removeJob(id, state)
   redis.call('ZREM', key(listOf(state)), id)
-  settleKey(id, redis.call('HGET', jobKey(id), 'dedup'), true)
+  local job = redis.call('HMGET', jobKey(id), 'dedup', 'awaited')
+  settleKey(id, job[1], true)
   local link = parentOf(id)
   deleteJob(id)
   emit('removed', id, nil)
+  answer(id, job[2], 'removed')
   settleParent(id, link, 'failed', '${REMOVED_REASON}')
 end
 `;
@@ -419,7 +421,14 @@ for i = 1, #page, 2 do
       else
         local dedup = action == 'drain' and redis.call('HGET', jobKey(id), 'dedup')
         if dedup and redis.call('HGET', dedupKey(dedup), 'job') == id then
+          local next = redis.call('HMGET', dedupKey(dedup), 'nextId', 'nextAwaited')
           freeKey(dedup)
+          if next[1] then
+            redis.call('HDEL', key('kept'), next[1])
+          end
+          if next[2] then
+            passWaits(next[1], next[2])
+          end
         end
         removeJob(id, state)
       end

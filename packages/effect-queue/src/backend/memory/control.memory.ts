@@ -4,9 +4,11 @@ import { JobState, QueueEventType } from '../../job/job.type.ts';
 import { sumBatches } from '../backend.util.ts';
 import type { ControlOperations, EditResult, RemoveResult, RetryResult } from '../contract/control.type.ts';
 import {
+  answerWaiters,
   descendantsOf,
   detach,
   detachAll,
+  dropKept,
   emit,
   findParent,
   heldKey,
@@ -252,7 +254,7 @@ export function controlOperations({ queueState, withQueue }: MemoryInternals): C
           act: (state, job, now) => {
             const held = heldKey(state, job);
             if (held !== undefined) {
-              held.key.next = undefined;
+              dropKept(state, held.key);
             }
             remove(state, job, now);
           },
@@ -313,6 +315,7 @@ function remove(state: MemoryQueue, job: StoredJob, now: number): void {
   settleKey(state, job, now, true);
   state.jobs.delete(job.id);
   emit(state, QueueEventType.REMOVED, job.id, undefined, now);
+  answerWaiters(job, { state: 'removed' });
   settleParent(state, job, REMOVED, now);
 }
 

@@ -15,6 +15,7 @@ import type {
 import type { CancelOperations } from './contract/cancel.type.ts';
 import type { ControlOperations } from './contract/control.type.ts';
 import type { LimitOperations } from './contract/limits.type.ts';
+import type { ResultOperations } from './contract/results.type.ts';
 import type { ScheduleOperations } from './contract/schedule.type.ts';
 import type { SearchOperations } from './contract/search.type.ts';
 import type { WakeOperations } from './contract/wake.type.ts';
@@ -200,7 +201,8 @@ export type QueueBackendShape = CoreOperations &
   LimitOperations &
   SearchOperations &
   WakeOperations &
-  ScheduleOperations;
+  ScheduleOperations &
+  ResultOperations;
 
 type CoreOperations = {
   /** The store's clock, in epoch milliseconds: the clock that delays and due times are measured against. */

@@ -7,6 +7,7 @@ import type { QueueEvent, Retention } from '../job/job.type.ts';
 import { JobState, QueueEventType } from '../job/job.type.ts';
 import { delayFrom, dueCode, flattenFlow, stalledReason } from './backend.util.ts';
 import type { FlowEntry } from './backend.util.ts';
+import type { ResultOperations } from './contract/results.type.ts';
 import { cancelOperations } from './postgres/cancel.postgres.ts';
 import { controlOperations } from './postgres/control.postgres.ts';
 import {
@@ -23,6 +24,7 @@ import {
   whole,
 } from './postgres/internal.postgres.ts';
 import type {
+  AwaitedRow,
   ChildRow,
   FailableRow,
   IndexedRow,
@@ -31,10 +33,14 @@ import type {
   KeyRow,
   LinkedRow,
   Names,
+  PostgresInternals,
   NewEvent,
+  NewRow,
 } from './postgres/internal.postgres.ts';
 import { limitOperations, makeAdmission } from './postgres/limits.postgres.ts';
 import type { Admission, LimitRow } from './postgres/limits.postgres.ts';
+import { resultOperations } from './postgres/results.postgres.ts';
+import type { AddJobs, Listen } from './postgres/results.postgres.ts';
 import { scheduleOperations } from './postgres/schedule.postgres.ts';
 import { placeColumns, searchOperations } from './postgres/search.postgres.ts';
 import { wakeOperations } from './postgres/wake.postgres.ts';
@@ -71,6 +77,7 @@ const ADDED_JOB_COLUMNS = {
   error: 'text',
   metadata: 'text',
   terms: 'text',
+  is_awaited: 'boolean',
 } as const;
 
 /** The same for what a parent records of its children. */
@@ -117,8 +124,6 @@ type EventRow = {
 /** Position in the event table: events are read in `(xid, id)` order. */
 type EventCursor = { readonly xid: string; readonly id: string };
 
-type Listen = (channel: string) => Effect.Effect<Queue.Dequeue<unknown, unknown>, unknown, Scope.Scope>;
-
 /**
  * `QueueBackend` on Effect's portable `SqlClient`, for **Postgres only** (it uses `FOR UPDATE SKIP LOCKED`,
  * `pg_notify`, `xid8` and `clock_timestamp()`). Provide `PgClient.layer` from `@effect/sql-pg`. Tables are created
@@ -148,19 +153,22 @@ export function layer(
       const client = yield* SqlClient.SqlClient;
       const sql = client.withoutTransforms();
       yield* run(createSchema(sql, names), 'create its tables');
-      return makePostgresBackend(sql, names, listenOf(client), pollMs);
+      const listen = listenOf(client);
+      const internals = makePostgresInternals(sql, names);
+      const { addJobs, ...backend } = makePostgresBackend(internals, names, listen, pollMs);
+      return { ...backend, ...(yield* resultOperations(internals, addJobs, listen, pollMs)) };
     }),
   );
 }
 
 function makePostgresBackend(
-  sql: SqlClient.SqlClient,
+  internals: PostgresInternals,
   names: Names,
   listen: Listen | undefined,
   pollMs: number,
-): QueueBackendShape {
-  const internals = makePostgresInternals(sql, names);
+): Omit<QueueBackendShape, keyof ResultOperations> & { readonly addJobs: AddJobs } {
   const {
+    sql,
     jobTable,
     queueTable,
     eventTable,
@@ -190,6 +198,8 @@ function makePostgresBackend(
     settleParent,
     settleEnded,
     placeDue,
+    answer,
+    answerWhere,
     cancelIfAsked,
     removeJob,
     inIds,
@@ -323,7 +333,7 @@ function makePostgresBackend(
           lock_expires_at = NULL, finished_at = ${at}, failed_reason = ${reason},
           finish_sequence = nextval(${sequence}::regclass)
         WHERE queue = ${queue} AND id = ${id} AND ${isStalled} AND cancel_reason IS NULL
-        RETURNING id, options, deduplication_id, parent_queue, parent_id, child_position
+        RETURNING id, options, deduplication_id, parent_queue, parent_id, child_position, is_awaited
       `;
       if (job === undefined) {
         // Another transaction got to it first.
@@ -386,7 +396,7 @@ function makePostgresBackend(
       const isCompleted = state === JobState.COMPLETED;
       // One statement, because every job pays for each round trip that settling it takes.
       const [job] = yield* sql<
-        LinkedRow & Pick<JobRow, 'deduplication_id'> & { readonly now: Int; readonly event_id: Int }
+        LinkedRow & AwaitedRow & Pick<JobRow, 'deduplication_id'> & { readonly now: Int; readonly event_id: Int }
       >`
         WITH clock AS (SELECT ${now} AS now, ${yield* limitIdle(sql)} AS idle_limit),
         finished AS (
@@ -396,7 +406,7 @@ function makePostgresBackend(
             finish_sequence = nextval(${sequence}::regclass)
           FROM clock
           WHERE queue = ${queue} AND id = ${id} AND cancel_reason IS NULL AND ${held(token, sql`clock.now`)}
-          RETURNING id, deduplication_id, parent_queue, parent_id, child_position, clock.now
+          RETURNING id, deduplication_id, parent_queue, parent_id, child_position, is_awaited, clock.now
         ),
         recorded AS (
           INSERT INTO ${eventTable} (queue, type, job_id, detail, at)
@@ -416,6 +426,13 @@ function makePostgresBackend(
       const at = Number(job.now);
       yield* trimEventsAfter(queue, [{ id: job.event_id }]);
       yield* settleKey(queue, job, at);
+      yield* answer(
+        queue,
+        [job],
+        isCompleted
+          ? { state: 'completed', result: result ?? 'null' }
+          : { state: 'failed', reason: reason ?? '', error: error ?? undefined },
+      );
       yield* settleParent(
         queue,
         job,
@@ -511,7 +528,7 @@ function makePostgresBackend(
 
   function addJobs(
     queue: string,
-    jobs: ReadonlyArray<NewJob>,
+    jobs: ReadonlyArray<NewRow>,
   ): Effect.Effect<ReadonlyArray<AddResult>, SqlError.SqlError> {
     if (jobs.every((job) => job.deduplication === undefined)) {
       return insertJobs(queue, jobs);
@@ -549,7 +566,7 @@ function makePostgresBackend(
    */
   function addDeduplicated(
     queue: string,
-    jobs: ReadonlyArray<NewJob>,
+    jobs: ReadonlyArray<NewRow>,
   ): Effect.Effect<ReadonlyArray<AddResult>, SqlError.SqlError | HolderLockedError> {
     return Effect.gen(function* () {
       const at = yield* begin;
@@ -600,7 +617,7 @@ function makePostgresBackend(
   /** What a dispatch comes to when another job holds its key, or undefined when it may take the key. */
   function absorb(
     queue: string,
-    job: NewJob,
+    job: NewRow,
     { id, isExtended, mode, ttlMs }: NewDeduplication,
     key: KeyRow,
     at: number,
@@ -665,11 +682,10 @@ function makePostgresBackend(
       }
       const kept = key.next === null ? undefined : parseNext(key.next);
       const isReplaced = kept === undefined || isExtended !== true;
-      const next = JSON.stringify(
-        (isReplaced
-          ? { ...job, id: kept?.id ?? job.id }
-          : { ...kept, delayMs: job.delayMs, atMs: job.atMs }) satisfies NewJob,
-      );
+      const next = JSON.stringify({
+        ...(isReplaced ? { ...job, id: kept?.id ?? job.id } : { ...kept, delayMs: job.delayMs, atMs: job.atMs }),
+        isAwaited: job.isAwaited ?? kept?.isAwaited,
+      } satisfies NewRow);
       yield* sql`
         UPDATE ${keyTable} SET mode = 'keep-last', expires_at = NULL, next = ${next} WHERE queue = ${queue} AND id = ${id}
       `;
@@ -681,6 +697,8 @@ function makePostgresBackend(
   }
 
   return {
+    addJobs,
+
     time: () => run(readNow, 'read the clock'),
 
     add: (queue, jobs) => run(addJobs(queue, jobs), 'add jobs'),
@@ -1025,7 +1043,7 @@ function makePostgresBackend(
                 LIMIT ${BATCH}
                 FOR UPDATE SKIP LOCKED
               ))
-              RETURNING j.id, j.state, j.options, j.deduplication_id, j.parent_queue, j.parent_id, j.child_position
+              RETURNING j.id, j.state, j.options, j.deduplication_id, j.parent_queue, j.parent_id, j.child_position, j.is_awaited
             `;
           const failed = stalled.filter((job) => job.state === JobState.FAILED);
           const requeued = stalled.filter((job) => job.state !== JobState.FAILED).map((job) => job.id);
@@ -1354,6 +1372,7 @@ function makePostgresBackend(
               yield* sql`DELETE FROM ${stateTable} WHERE queue = ${queue}`;
               yield* sql`DELETE FROM ${eventTable} WHERE queue = ${queue}`;
               yield* sql`DELETE FROM ${queueTable} WHERE name = ${queue}`;
+              yield* answerWhere(sql`queue = ${queue}`, { state: 'removed' });
             }),
           );
         }),
@@ -1379,6 +1398,8 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
     names.index,
     names.schedule,
     names.scheduleGroup,
+    names.wait,
+    names.mailbox,
     ...Object.values(names.indexes),
   ];
   const job = sql(names.job);
@@ -1555,6 +1576,32 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
           WHERE expires_at IS NOT NULL
         `.unprepared;
         yield* sql`
+          CREATE INDEX IF NOT EXISTS ${sql(index.keyNext)} ON ${sql(names.key)} (queue) WHERE next IS NOT NULL
+        `.unprepared;
+        // A process that waits for jobs has a mailbox, and a row per wait, which gets its answer when the job ends.
+        yield* sql`
+          CREATE TABLE IF NOT EXISTS ${sql(names.mailbox)} (id text PRIMARY KEY, expires_at bigint NOT NULL)
+        `.unprepared;
+        yield* sql`
+          CREATE TABLE IF NOT EXISTS ${sql(names.wait)} (
+            mailbox text NOT NULL,
+            nonce bigint NOT NULL,
+            queue text NOT NULL,
+            job_id text NOT NULL,
+            state text,
+            value text,
+            error text,
+            PRIMARY KEY (mailbox, nonce)
+          )
+        `.unprepared;
+        yield* sql`
+          CREATE INDEX IF NOT EXISTS ${sql(index.waitJob)} ON ${sql(names.wait)} (queue, job_id) WHERE state IS NULL
+        `.unprepared;
+        yield* sql`
+          CREATE INDEX IF NOT EXISTS ${sql(index.waitAnswered)} ON ${sql(names.wait)} (mailbox, nonce)
+          WHERE state IS NOT NULL
+        `.unprepared;
+        yield* sql`
           CREATE INDEX IF NOT EXISTS ${sql(index.jobWaiting)} ON ${job} (queue, priority, sequence)
           WHERE state = 'waiting'
         `.unprepared;
@@ -1635,6 +1682,8 @@ function tableNames(prefix: string): Names {
     index: `${prefix}index`,
     schedule: `${prefix}schedule`,
     scheduleGroup: `${prefix}schedule_group`,
+    wait: `${prefix}wait`,
+    mailbox: `${prefix}mailbox`,
     indexes: {
       jobWaiting: `${prefix}job_waiting`,
       jobDelayed: `${prefix}job_delayed`,
@@ -1649,6 +1698,9 @@ function tableNames(prefix: string): Names {
       stateList: `${prefix}state_list`,
       scheduleDue: `${prefix}schedule_due`,
       scheduleList: `${prefix}schedule_list`,
+      keyNext: `${prefix}deduplication_next`,
+      waitJob: `${prefix}wait_job`,
+      waitAnswered: `${prefix}wait_answered`,
     },
   };
 }

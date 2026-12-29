@@ -62,13 +62,18 @@ export class QueueRuntime implements OnApplicationShutdown {
     }
   }
 
-  public async run<A, E>(effect: Effect.Effect<A, E, QueueBackend>): Promise<A> {
+  /** Runs an effect, and interrupts it when `signal` aborts. This then rejects with the signal's reason. */
+  public async run<A, E>(effect: Effect.Effect<A, E, QueueBackend>, signal?: AbortSignal): Promise<A> {
     if (this.isClosed) {
       throw closedError();
     }
-    const exit = await this.runtime.runPromiseExit(effect);
+    signal?.throwIfAborted();
+    const exit = await this.runtime.runPromiseExit(effect, { signal });
     if (Exit.isSuccess(exit)) {
       return exit.value;
+    }
+    if (signal?.aborted === true && Cause.hasInterruptsOnly(exit.cause)) {
+      throw signal.reason;
     }
     // Set while the effect ran: closing interrupts whatever is still in progress.
     const { isClosed } = this;

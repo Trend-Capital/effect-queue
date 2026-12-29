@@ -6,6 +6,7 @@ import type { JobMetadata, JobRecord, Retention, StoredJobOptions } from '../../
 import { JobState, QueueEventType } from '../../job/job.type.ts';
 import { cancelledReason, childFailedReason, delayFrom, dueCode, REMOVED_REASON } from '../backend.util.ts';
 import type { FinishedState, RemoveResult } from '../contract/control.type.ts';
+import type { JobEnd } from '../contract/results.type.ts';
 import { QueueBackendError } from '../queue-backend.service.ts';
 import type { AddResult, NewDeduplication, NewJob } from '../queue-backend.service.ts';
 
@@ -85,8 +86,14 @@ export type IndexedRow = {
 /** What it takes to find a job's record with its parent. */
 export type LinkedRow = Pick<JobRow, 'id' | 'parent_queue' | 'parent_id'> & { readonly child_position: Int | null };
 
+/** Whether anyone may wait for the end of a job. The waits themselves are in a table of their own. */
+export type AwaitedRow = { readonly is_awaited: boolean | null };
+
+/** What says how a job ended. */
+export type EndRow = AwaitedRow & Pick<JobRow, 'id' | 'state' | 'result' | 'failed_reason' | 'error' | 'finished_at'>;
+
 /** What it takes to fail a job. */
-export type FailableRow = LinkedRow & Pick<JobRow, 'options' | 'deduplication_id'>;
+export type FailableRow = LinkedRow & AwaitedRow & Pick<JobRow, 'options' | 'deduplication_id'>;
 
 /**
  * A job with children, whose row stays locked while its children's records change. `pending_children` counts those it
@@ -130,9 +137,12 @@ export type KeyRow = {
   readonly job_id: string;
   readonly mode: string;
   readonly expires_at: Int | null;
-  /** The dispatch `keep-last` adds once the job finishes: a `NewJob` as JSON. */
+  /** The dispatch `keep-last` adds once the job finishes: a `NewRow` as JSON. */
   readonly next: string | null;
 };
+
+/** A job to insert, and whether someone waits for its end already. */
+export type NewRow = NewJob & { readonly isAwaited?: boolean | undefined };
 
 export type NewEvent = {
   readonly type: QueueEventType;
@@ -152,6 +162,8 @@ export type Names = {
   readonly index: string;
   readonly schedule: string;
   readonly scheduleGroup: string;
+  readonly wait: string;
+  readonly mailbox: string;
   readonly indexes: {
     readonly jobWaiting: string;
     readonly jobDelayed: string;
@@ -166,6 +178,9 @@ export type Names = {
     readonly stateList: string;
     readonly scheduleDue: string;
     readonly scheduleList: string;
+    readonly keyNext: string;
+    readonly waitJob: string;
+    readonly waitAnswered: string;
   };
 };
 
@@ -182,6 +197,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
   const indexTable = sql(names.index);
   const scheduleTable = sql(names.schedule);
   const scheduleGroupTable = sql(names.scheduleGroup);
+  const waitTable = sql(names.wait);
   const sequence = quoteIdentifier(names.sequence);
   const now = sql.literal(NOW_MS);
   const columns = (alias: string) => sql.literal(JOB_COLUMNS.map((column) => `${alias}.${column}`).join(', '));
@@ -481,8 +497,8 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
         AND queue = ${queue} AND id = ${job.id} AND state ${sql.literal(to === 'pending' ? '<>' : '=')} 'pending'
       `;
       const [parent] = yield* sql<ParentRow>`
-        SELECT id, state, options, deduplication_id, parent_queue, parent_id, child_position, pending_children,
-          failed_children, release_delay
+        SELECT id, state, options, deduplication_id, parent_queue, parent_id, child_position, is_awaited,
+          pending_children, failed_children, release_delay
         FROM ${jobTable} WHERE queue = ${parentQueue} AND id = ${parentId}
         AND EXISTS (SELECT 1 FROM ${childTable} WHERE ${isRecord})
         FOR UPDATE
@@ -573,10 +589,52 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     const isFailed = state === JobState.FAILED;
     const retention = isFailed ? removeOnFail : (removeOnCancel ?? removeOnFail);
     const value = isFailed ? (reason ?? '') : cancelledReason(reason);
+    const answered = answer(
+      queue,
+      [job],
+      isFailed ? { state: 'failed', reason: reason ?? '', error: undefined } : { state: 'cancelled', reason },
+    );
     return settleKey(queue, job, at).pipe(
+      Effect.andThen(answered),
       Effect.andThen(settleParent(queue, job, { state: 'failed', value }, at)),
       Effect.andThen(applyRetention(queue, state, job.id, retention, at)),
     );
+  }
+
+  /**
+   * Tells whoever waits for these jobs how they ended. In a statement after the one that locked the jobs, and in its
+   * transaction: so it sees every wait, because registering one locks the job too.
+   */
+  function answer(
+    queue: string,
+    jobs: ReadonlyArray<Pick<JobRow, 'id'> & AwaitedRow>,
+    end: JobEnd,
+  ): Effect.Effect<void, SqlError.SqlError> {
+    const awaited = jobs.filter((job) => job.is_awaited === true);
+    if (awaited.length === 0) {
+      return Effect.void;
+    }
+    const ids = JSON.stringify(awaited.map((job) => job.id));
+    return answerWhere(
+      sql`queue = ${queue} AND job_id = ANY(ARRAY(SELECT json_array_elements_text(${ids}::json)))`,
+      end,
+    );
+  }
+
+  function answerWhere(condition: Statement.Fragment, end: JobEnd): Effect.Effect<void, SqlError.SqlError> {
+    const value = end.state === 'completed' ? end.result : 'reason' in end ? end.reason : undefined;
+    const error = end.state === 'failed' ? end.error : undefined;
+    return Effect.asVoid(sql`
+      WITH answered AS (
+        UPDATE ${waitTable} SET state = ${end.state}, value = ${value ?? null}, error = ${error ?? null}
+        WHERE ${condition} AND state IS NULL
+        RETURNING mailbox
+      )
+      SELECT count(*) AS notified FROM (
+        SELECT pg_notify(${mailboxChannel(names.prefix, '')} || mailbox, '')
+        FROM (SELECT DISTINCT mailbox FROM answered) AS mailboxes
+      ) AS sent
+    `);
   }
 
   /** Cancels a job that has a request for it and matches `condition`. Returns whether there was one. */
@@ -594,7 +652,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
           lock_expires_at = NULL, stalled_count = stalled_count + ${isStalled ? 1 : 0}, finished_at = ${at},
           finish_sequence = nextval(${sequence}::regclass)
         WHERE queue = ${queue} AND id = ${id} AND cancel_reason IS NOT NULL AND ${condition}
-        RETURNING id, options, deduplication_id, parent_queue, parent_id, child_position, failed_reason
+        RETURNING id, options, deduplication_id, parent_queue, parent_id, child_position, is_awaited, failed_reason
       `;
       if (job === undefined) {
         return false;
@@ -641,8 +699,8 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
   }: Pick<TreeJob, 'queue' | 'id'> & Partial<TreeJob>): Effect.Effect<LockedJob | undefined, SqlError.SqlError> {
     return Effect.map(
       sql<LockedJob>`
-        SELECT queue, id, state, options, deduplication_id, parent_queue, parent_id, child_position, pending_children,
-          failed_children, release_delay, finished_at
+        SELECT queue, id, state, options, deduplication_id, parent_queue, parent_id, child_position, is_awaited,
+          pending_children, failed_children, release_delay, finished_at
         FROM ${jobTable}
         WHERE queue = ${queue} AND id = ${id} ${known === undefined ? sql`` : sql`AND sequence = ${known}`}
         FOR UPDATE
@@ -658,6 +716,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
       yield* settleKey(queue, job, at, true);
       yield* deleteJobs(queue, sql`queue = ${queue} AND id = ${id}`);
       yield* emit(queue, at, [{ type: QueueEventType.REMOVED, jobId: id }]);
+      yield* answer(queue, [job], { state: 'removed' });
       yield* settleParent(queue, job, { state: 'failed', value: REMOVED_REASON }, at);
     });
   }
@@ -723,6 +782,40 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
       if (isKept && added?.isDuplicate === false) {
         yield* takeKey(queue, next.id, { id: key.id, mode: 'keep-last' }, at);
       }
+      if (next.isAwaited === true && added?.isDuplicate === true) {
+        yield* awaitTaken(queue, next.id);
+      }
+    });
+  }
+
+  /** Tells those who wait for the job of a kept dispatch that there will be none, unless there is one with its id. */
+  function dropKept(queue: string, { id, isAwaited }: NewRow): Effect.Effect<void, SqlError.SqlError> {
+    return isAwaited === true
+      ? Effect.flatMap(sql`SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND id = ${id}`, (taken) =>
+          taken.length > 0 ? awaitTaken(queue, id) : answer(queue, [{ id, is_awaited: true }], { state: 'removed' }),
+        )
+      : Effect.void;
+  }
+
+  /**
+   * Passes the waits for a kept dispatch on to the job that took its id meanwhile. The keys are locked already, so it does
+   * not wait for one that is locked: its waits are registered again before long.
+   */
+  function awaitTaken(queue: string, id: string): Effect.Effect<void, SqlError.SqlError> {
+    return Effect.gen(function* () {
+      const [job] = yield* sql<EndRow>`
+        SELECT id, state, result, failed_reason, error, finished_at, is_awaited FROM ${jobTable}
+        WHERE queue = ${queue} AND id = ${id} FOR UPDATE SKIP LOCKED
+      `;
+      if (job === undefined) {
+        return;
+      }
+      const end = endOf(job);
+      if (end === undefined) {
+        yield* sql`UPDATE ${jobTable} SET is_awaited = true WHERE queue = ${queue} AND id = ${id}`;
+      } else {
+        yield* answer(queue, [{ id, is_awaited: true }], end);
+      }
     });
   }
 
@@ -755,7 +848,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
 
   function insertJobs(
     queue: string,
-    jobs: ReadonlyArray<NewJob>,
+    jobs: ReadonlyArray<NewRow>,
   ): Effect.Effect<ReadonlyArray<AddResult>, SqlError.SqlError> {
     if (jobs.length === 0) {
       return Effect.succeed([]);
@@ -772,6 +865,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
         trace_context: job.traceContext ?? null,
         deduplication_id: job.deduplication?.id ?? null,
         ...tagColumns(job),
+        is_awaited: job.isAwaited,
       })),
     );
     const isIndexed = jobs.some((job) => job.name !== undefined || (job.index ?? []).length > 0);
@@ -787,16 +881,17 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
           SELECT i.*, clock.now, CASE WHEN i.due < 0 THEN greatest(0, -i.due - clock.now) ELSE i.due END AS delay_ms
           FROM json_to_recordset(${input}::json)
             AS i(ord integer, id text, data text, options text, priority integer, direction integer, due bigint,
-              trace_context text, deduplication_id text, metadata text, terms text)
+              trace_context text, deduplication_id text, metadata text, terms text, is_awaited boolean)
           CROSS JOIN clock
           ORDER BY i.ord
         ) AS ordered
       ),
       inserted AS (
         INSERT INTO ${jobTable} (queue, id, state, data, options, priority, sequence, created_at, process_at, trace_context,
-          deduplication_id, metadata, terms)
+          deduplication_id, metadata, terms, is_awaited)
         SELECT ${queue}, id, CASE WHEN delay_ms > 0 THEN 'delayed' ELSE 'waiting' END, data, options, priority,
-          sequence, now, CASE WHEN delay_ms > 0 THEN now + delay_ms END, trace_context, deduplication_id, metadata, terms
+          sequence, now, CASE WHEN delay_ms > 0 THEN now + delay_ms END, trace_context, deduplication_id, metadata, terms,
+          is_awaited
         FROM input
         ORDER BY id, ord
         ON CONFLICT (queue, id) DO NOTHING
@@ -848,6 +943,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     indexTable,
     scheduleTable,
     scheduleGroupTable,
+    waitTable,
     sequence,
     now,
     columns,
@@ -871,6 +967,9 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     changeRecord,
     settleParent,
     settleEnded,
+    answer,
+    answerWhere,
+    dropKept,
     cancelIfAsked,
     treeOf,
     lockJob,
@@ -905,8 +1004,16 @@ export function limitIdle(sql: SqlClient.SqlClient, maxIdleMs = MAX_IDLE_MS): Ef
  * only costs a spurious wake-up.
  */
 export function channelOf(prefix: string, queue: string): string {
-  const safePrefix = prefix.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 32);
-  return `${safePrefix}wake_${fnv1a(queue, 0x811c9dc5)}${fnv1a(queue, 0x050c5d1f)}`;
+  return `${channelPrefix(prefix)}wake_${fnv1a(queue, 0x811c9dc5)}${fnv1a(queue, 0x050c5d1f)}`;
+}
+
+/** The channel that says that there is something in a mailbox. */
+export function mailboxChannel(prefix: string, mailbox: string): string {
+  return `${channelPrefix(prefix)}mail_${mailbox}`;
+}
+
+function channelPrefix(prefix: string): string {
+  return prefix.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 32);
 }
 
 /** 32-bit FNV-1a over UTF-16 code units, as 8 hex digits. */
@@ -957,8 +1064,29 @@ export function tagColumns(job: JobTags): { readonly metadata?: string; readonly
   };
 }
 
-export function parseNext(next: string): NewJob {
-  return JSON.parse(next) as NewJob;
+export function parseNext(next: string): NewRow {
+  return JSON.parse(next) as NewRow;
+}
+
+/** How a job ended, or undefined if it has not. */
+export function endOf(row: EndRow): JobEnd | undefined {
+  return row.finished_at === null
+    ? undefined
+    : toEnd(row.state, row.state === JobState.COMPLETED ? row.result : row.failed_reason, row.error);
+}
+
+/** How a job ended, from what a wait or a job says of it. */
+export function toEnd(state: string, value: string | null, error: string | null): JobEnd {
+  switch (state) {
+    case 'completed':
+      return { state, result: value ?? 'null' };
+    case 'failed':
+      return { state, reason: value ?? '', error: error ?? undefined };
+    case 'cancelled':
+      return { state, reason: value ?? undefined };
+    default:
+      return { state: 'removed' };
+  }
 }
 
 export function optionalNumber(value: Int | null): number | undefined {

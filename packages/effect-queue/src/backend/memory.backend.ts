@@ -10,6 +10,8 @@ import {
   REMOVED,
   addFlow,
   addJobs,
+  addKept,
+  answerWaiters,
   applyRetention,
   cancelIfAsked,
   emit,
@@ -26,7 +28,6 @@ import {
   release,
   settleKey,
   settleParent,
-  storeJob,
   toRecord,
   wake,
   wakeFreed,
@@ -34,6 +35,7 @@ import {
 } from './memory/internal.memory.ts';
 import type { EventListener } from './memory/internal.memory.ts';
 import { limitOperations } from './memory/limits.memory.ts';
+import { resultOperations } from './memory/results.memory.ts';
 import { nextScheduleInMs, scheduleOperations } from './memory/schedule.memory.ts';
 import { searchOperations } from './memory/search.memory.ts';
 import { wakeOperations } from './memory/wake.memory.ts';
@@ -150,6 +152,7 @@ function makeMemoryBackend(): QueueBackendShape {
         job.finishSequence = state.finishSequence++;
         state.completed.push(job.id);
         emit(state, QueueEventType.COMPLETED, job.id, undefined, now);
+        answerWaiters(job);
         settleKey(state, job, now);
         applyRetention(state, 'completed', lock.retention, now);
         const outcome = { state: 'completed', result: lock.result, failedReason: undefined, error: undefined } as const;
@@ -279,9 +282,8 @@ function makeMemoryBackend(): QueueBackendShape {
       withQueue(name, (state, now) => {
         const key = liveKey(state, id, now);
         state.keys.delete(id);
-        if (key?.next !== undefined && !state.jobs.has(key.next.id)) {
-          storeJob(state, key.next, now);
-          wake(state);
+        if (key?.next !== undefined) {
+          addKept(state, key, key.next, now);
         }
         return key !== undefined;
       }),
@@ -364,12 +366,15 @@ function makeMemoryBackend(): QueueBackendShape {
     ...controlOperations(internals),
     ...wakeOperations(internals),
     ...scheduleOperations(internals),
+    ...resultOperations(internals),
 
     obliterate: (name) =>
       withQueue(name, (state, now) => {
         const orphans = [...state.jobs.values()].filter(
           (job) => job.parent !== undefined && job.parent.queue !== name && job.finishedAt === undefined,
         );
+        const awaited = [...state.jobs.values()].filter((job) => job.waiters !== undefined);
+        const kept = [...state.keys.values()].flatMap((key) => [...(key.nextWaiters ?? [])]);
         state.jobs.clear();
         state.state.clear();
         state.keys.clear();
@@ -391,6 +396,12 @@ function makeMemoryBackend(): QueueBackendShape {
         state.rate = NO_RATE_STATE;
         state.nextStalledSweepAt = 0;
         state.events.length = 0;
+        for (const job of awaited) {
+          answerWaiters(job, { state: 'removed' });
+        }
+        for (const waiter of kept) {
+          waiter({ state: 'removed' });
+        }
         for (const job of orphans) {
           settleParent(state, job, REMOVED, now);
         }

@@ -16,8 +16,8 @@ export const POSTGRES_BACKENDS = {
  * A pooled client whose connections carry `applicationName`, so a test that terminates connections can pick out
  * its own in `pg_stat_activity`.
  */
-export function namedPostgresClient(applicationName: string) {
-  return PgClient.layer({ url: Redacted.make(POSTGRES_URL), applicationName });
+export function namedPostgresClient(applicationName: string, url = POSTGRES_URL) {
+  return PgClient.layer({ url: Redacted.make(url), applicationName });
 }
 
 /**

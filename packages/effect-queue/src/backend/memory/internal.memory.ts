@@ -5,6 +5,7 @@ import { JobState, QueueEventType } from '../../job/job.type.ts';
 import { cancelledReason, childFailedReason, delayFrom, dueCode, REMOVED_REASON } from '../backend.util.ts';
 import type { FlowEntry } from '../backend.util.ts';
 import type { StoredLimits } from '../contract/limits.type.ts';
+import type { JobEnd } from '../contract/results.type.ts';
 import type { ScheduleRecord } from '../contract/schedule.type.ts';
 import type { RateState } from '../limits.util.ts';
 import { LockLostError } from '../queue-backend.service.ts';
@@ -43,7 +44,11 @@ export type StoredJob = Mutable<JobRecord> & {
   /** Its place among the jobs that finished. */
   finishSequence: number;
   readonly children: Array<Mutable<ChildRecord>>;
+  /** Those who wait for its end. */
+  waiters: Set<ResultWaiter> | undefined;
 };
+
+export type ResultWaiter = (end: JobEnd) => void;
 
 /** A deduplication key. */
 export type StoredKey = {
@@ -53,6 +58,8 @@ export type StoredKey = {
   expiresAt: number;
   /** The dispatch that `keep-last` adds once the job finishes. */
   next: NewJob | undefined;
+  /** Those who wait for the end of the job that `next` will be. */
+  nextWaiters: Set<ResultWaiter> | undefined;
 };
 
 export type StoredGroup = {
@@ -380,7 +387,13 @@ export function takeKey(
     }
     state.keySweepSize = Math.max(MIN_KEY_SWEEP, state.keys.size * 2);
   }
-  state.keys.set(id, { jobId, mode, expiresAt: mode === 'throttle' ? now + ttlMs : Infinity, next: undefined });
+  state.keys.set(id, {
+    jobId,
+    mode,
+    expiresAt: mode === 'throttle' ? now + ttlMs : Infinity,
+    next: undefined,
+    nextWaiters: undefined,
+  });
 }
 
 /** The key, if a job holds it. Drops it if it expired. */
@@ -493,10 +506,78 @@ export function settleKey(state: MemoryQueue, job: StoredJob, now: number, isRem
   }
   state.keys.delete(held.id);
   const { next } = held.key;
-  if (next !== undefined && !state.jobs.has(next.id)) {
-    storeJob(state, next, now);
+  if (next !== undefined && addKept(state, held.key, next, now)) {
     takeKey(state, next.id, { id: held.id, mode: 'keep-last' }, now);
+  }
+}
+
+/** Adds the dispatch that a key kept for later, if its id is still free. Returns whether it is. */
+export function addKept(
+  state: MemoryQueue,
+  { nextWaiters = new Set() }: StoredKey,
+  next: NewJob,
+  now: number,
+): boolean {
+  const isFree = !state.jobs.has(next.id);
+  if (isFree) {
+    storeJob(state, next, now);
     wake(state);
+  }
+  for (const waiter of nextWaiters) {
+    awaitJob(state, next.id, waiter);
+  }
+  return isFree;
+}
+
+/** Forgets the dispatch that a key kept for later, and tells those who wait for its job, unless there is one with its id. */
+export function dropKept(state: MemoryQueue, key: StoredKey): void {
+  const { next, nextWaiters = new Set() } = key;
+  key.next = undefined;
+  key.nextWaiters = undefined;
+  for (const waiter of nextWaiters) {
+    if (next !== undefined && state.jobs.has(next.id)) {
+      awaitJob(state, next.id, waiter);
+    } else {
+      waiter({ state: 'removed' });
+    }
+  }
+}
+
+/** Has `waiter` called when the job ends, or at once if it has. */
+export function awaitJob(state: MemoryQueue, id: string, waiter: ResultWaiter): void {
+  const job = state.jobs.get(id);
+  const kept = job === undefined ? [...state.keys.values()].find((key) => key.next?.id === id) : undefined;
+  if (kept !== undefined) {
+    (kept.nextWaiters ??= new Set()).add(waiter);
+  } else if (job === undefined) {
+    waiter({ state: 'not-found' });
+  } else if (job.finishedAt === undefined) {
+    (job.waiters ??= new Set()).add(waiter);
+  } else {
+    waiter(endOf(job));
+  }
+}
+
+function endOf({ error, failedReason, result, state }: StoredJob): JobEnd {
+  switch (state) {
+    case JobState.COMPLETED:
+      return { state, result: result ?? 'null' };
+    case JobState.CANCELLED:
+      return { state, reason: failedReason };
+    default:
+      return { state: 'failed', reason: failedReason ?? '', error };
+  }
+}
+
+/** Tells everyone who waits for a job how it ended: as it is now, or that it is removed. */
+export function answerWaiters(job: StoredJob, end: JobEnd = endOf(job)): void {
+  const { waiters } = job;
+  if (waiters === undefined) {
+    return;
+  }
+  job.waiters = undefined;
+  for (const waiter of waiters) {
+    waiter(end);
   }
 }
 
@@ -552,6 +633,7 @@ export function createJob(state: MemoryQueue, newJob: NewJob, now: number): Stor
     indexed: indexedValues(newJob),
     finishSequence: 0,
     children: [],
+    waiters: undefined,
   };
 }
 
@@ -567,6 +649,7 @@ export function toRecord(job: StoredJob): JobRecord {
     releaseDue: _releaseDue,
     score: _score,
     sequence: _sequence,
+    waiters: _waiters,
     ...record
   } = job;
   return { ...record };
@@ -630,6 +713,7 @@ function endJob(
   state[end].push(job.id);
   emit(state, end === JobState.FAILED ? QueueEventType.FAILED : QueueEventType.CANCELLED, job.id, reason, now);
   settleKey(state, job, now);
+  answerWaiters(job);
   // Before the parent: `removeOnFail: true` removes the newest failed job, which the parent may be next.
   applyRetention(state, end, retention, now);
   const failedReason = end === JobState.FAILED ? (reason ?? '') : cancelledReason(reason);

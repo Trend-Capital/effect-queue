@@ -14,6 +14,7 @@ export type {
 } from './queue/job-queue.definition.ts';
 export type { QueueLimits, StoredQueueLimits } from './queue/limits.queue.ts';
 export type { JobSearch, JobSearchPage } from './queue/search.queue.ts';
+export type { AwaitResultError, AwaitResultOptions, ExecuteOptions } from './queue/results.queue.ts';
 export * as JobFlow from './flow/job-flow.definition.ts';
 export type { FlowChild, FlowJobOptions } from './flow/job-flow.definition.ts';
 export type { MetadataOf } from './job/job-definition.util.ts';
@@ -76,6 +77,7 @@ export type {
   ScheduleTemplate,
   ScheduleTiming,
 } from './backend/contract/schedule.type.ts';
+export type { AwaitedJob, JobEnd } from './backend/contract/results.type.ts';
 export { LockLostError, QueueBackend, QueueBackendError } from './backend/queue-backend.service.ts';
 export type {
   AddFlowResult,
@@ -94,7 +96,16 @@ export type {
   StateGroupPage,
   Waiter,
 } from './backend/queue-backend.service.ts';
-export { RateLimitedError, RetryLaterError, UnrecoverableError } from './job/job.error.ts';
+export {
+  AwaitTimeoutError,
+  JobCancelledError,
+  JobFailedError,
+  JobNotFoundError,
+  JobRemovedError,
+  RateLimitedError,
+  RetryLaterError,
+  UnrecoverableError,
+} from './job/job.error.ts';
 export { JobState, QueueEventType } from './job/job.type.ts';
 export type {
   Backoff,

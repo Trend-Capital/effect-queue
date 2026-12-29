@@ -5,6 +5,7 @@ import type { QueueEvent, QueueEventType } from '../job/job.type.ts';
 import { JobState } from '../job/job.type.ts';
 import { dueCode, flattenFlow, stalledReason } from './backend.util.ts';
 import type { FlowEntry } from './backend.util.ts';
+import type { ResultOperations } from './contract/results.type.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
 import type {
   AddFlowResult,
@@ -27,7 +28,9 @@ import {
   toFieldMap,
   whole,
 } from './redis/internal.redis.ts';
+import type { RedisInternals } from './redis/internal.redis.ts';
 import { limitOperations } from './redis/limits.redis.ts';
+import { resultOperations } from './redis/results.redis.ts';
 import { scheduleOperations } from './redis/schedule.redis.ts';
 import { searchOperations } from './redis/search.redis.ts';
 import { wakeOperations } from './redis/wake.redis.ts';
@@ -59,18 +62,21 @@ export type RedisBackendOptions = {
  * `NodeRedis.layer` (from `@effect/platform-node`) to choose the client.
  *
  * Each worker's blocking wait and each event stream holds one connection from `Redis.reserve`, so size the client's
- * `maxConnections` (default 10) to cover them.
+ * `maxConnections` (default 10) to cover them. All waits for results of the process share one subscription, which is a
+ * connection of its own.
  */
 export function layer(options: RedisBackendOptions = {}): Layer.Layer<QueueBackend, never, Redis.Redis> {
   return Layer.effect(
     QueueBackend,
-    Effect.map(Effect.service(Redis.Redis), (redis) => makeRedisBackend(redis, options.prefix ?? 'eq')),
+    Effect.gen(function* () {
+      const internals = makeRedisInternals(yield* Redis.Redis, options.prefix ?? 'eq');
+      return { ...makeRedisBackend(internals), ...(yield* resultOperations(internals)) };
+    }),
   );
 }
 
-function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): QueueBackendShape {
-  const internals = makeRedisInternals(redis, rootPrefix);
-  const { prefixOf, run } = internals;
+function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, keyof ResultOperations> {
+  const { prefixOf, redis, run } = internals;
 
   /** What waits to be sent, by queue. */
   const batches = new Map<string, Array<Settlement>>();

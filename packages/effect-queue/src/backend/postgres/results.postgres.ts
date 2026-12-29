@@ -1,5 +1,5 @@
 import { Clock, Effect, Option } from 'effect';
-import type { Queue, Scope } from 'effect';
+import type { Scope } from 'effect';
 import type { SqlError } from 'effect/sql';
 import { JobState } from '../../job/job.type.ts';
 import type { ResultOperations } from '../contract/results.type.ts';
@@ -9,13 +9,12 @@ import { MAILBOX_TTL_MS, makeResultOperations, RESULT_BATCH } from '../results-h
 import type { Mailbox, RegisteredWait, Registration } from '../results-hub.util.ts';
 import { endOf, mailboxChannel, parseNext, run, toEnd } from './internal.postgres.ts';
 import type { EndRow, Int, KeyRow, NewRow, PostgresInternals } from './internal.postgres.ts';
+import type { Listen } from './listen.postgres.ts';
 
 /** How often a process says that its mailbox is still in use. */
 const RENEW_INTERVAL_MS = 60_000;
 /** How often a dispatch is made again whose job was already there, and was deleted before the wait for it was. */
 const MAX_DISPATCHES = 3;
-
-export type Listen = (channel: string) => Effect.Effect<Queue.Dequeue<unknown, unknown>, unknown, Scope.Scope>;
 
 export type AddJobs = (
   queue: string,
@@ -34,7 +33,7 @@ type AnswerRow = {
 export function resultOperations(
   internals: PostgresInternals,
   addJobs: AddJobs,
-  listen: Listen | undefined,
+  listen: Listen,
   pollMs: number,
 ): Effect.Effect<ResultOperations, never, Scope.Scope> {
   const { begin, inIds, jobTable, keyTable, names, now, sql, waitTable, wake } = internals;
@@ -246,7 +245,7 @@ export function resultOperations(
           'collect results',
         ),
 
-      signals: listen?.(mailboxChannel(names.prefix, mailbox)),
+      signals: listen(mailboxChannel(names.prefix, mailbox)),
 
       forget: (waits) => {
         done = [...done, ...waits.map((wait) => wait.nonce)];

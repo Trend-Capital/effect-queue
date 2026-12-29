@@ -54,8 +54,8 @@ export type Mailbox = {
   /** Returns up to `RESULT_BATCH` answers per queue that it has not returned before. */
   readonly collect: (queues: ReadonlyArray<string>) => Effect.Effect<ReadonlyArray<Answer>, QueueBackendError>;
 
-  /** Yields something whenever an answer may have come. Undefined if the client cannot do that. */
-  readonly signals: Effect.Effect<Queue.Dequeue<unknown, unknown>, unknown, Scope.Scope> | undefined;
+  /** Yields something whenever an answer may have come. Undefined, at once or later, if the client cannot do that. */
+  readonly signals: Effect.Effect<Queue.Dequeue<unknown, unknown> | undefined, unknown, Scope.Scope> | undefined;
 
   /** Nobody waits for these any more. */
   readonly forget: (waits: ReadonlyArray<RegisteredWait>) => void;
@@ -279,6 +279,9 @@ function listen(session: Session, state: { isListening: boolean }): Effect.Effec
   }
   return Effect.gen(function* () {
     const received = yield* signals;
+    if (received === undefined) {
+      return yield* Effect.never;
+    }
     state.isListening = true;
     for (;;) {
       // First without one: an answer may have come before.

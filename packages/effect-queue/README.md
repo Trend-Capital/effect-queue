@@ -1282,7 +1282,7 @@ every execution it rejects.
   name of up to 255 always fits. Registering one workflow name twice in a process is allowed: the latest
   registration runs it.
 - On Redis each engine that registers workflows holds one reserved connection for its worker, and one more once
-  something waits for an execution. On Postgres it is one `LISTEN` connection for the worker.
+  something waits for an execution. On Postgres it shares the connection that its workers `LISTEN` on.
 
 Effect's own engine tests (`WorkflowEngine.test.ts` and `DurableQueue.test.ts` of effect 4.2.2) are copied unchanged
 into `test/upstream` and run on this engine, over the memory backend, with every `bun run test`. Of 51, **44 pass**,
@@ -1596,9 +1596,13 @@ yield* sql.withTransaction(
   space of deleted jobs until it ends.
 - The history of events is in an `UNLOGGED` table, which costs no write to the log. A crash of the server empties it, and a
   standby starts without it. Jobs are not affected.
-- Idle workers `LISTEN` for wake-ups when the client supports it (`PgClient` does), each holding one pooled
-  connection. So does a process while anything in it waits for results. Size `PgClient`'s `maxConnections` to cover them.
-  Other `SqlClient`s poll every `pollInterval` (500 ms).
+- Idle workers `LISTEN` for wake-ups when the client supports it (`PgClient` does). All workers, waits for results and relay
+  subscriptions on one client share one pooled connection for that, however many there are, so give the client at least two
+  (`maxConnections`, 10 by default). With one, and with other `SqlClient`s, they poll every `pollInterval` (500 ms).
+- PgBouncer in transaction mode does not pass notifications on. The backend finds out as it starts to listen, logs a warning
+  and polls, so jobs start up to 500 ms late. To avoid that, connect to the server directly or use session mode. If
+  PgBouncer has `max_prepared_statements = 0`, also set `prepare: false` on `PgClient`.
+- Postgres 13 or later. It was tried on 13 to 18.
 - The claims of a queue with limits take turns: each locks the queue's row until it commits, and counts the active jobs. So
   the disk sets the pace. With a `concurrency` of 10, jobs of 5 ms and four processes, a queue ran about 650 jobs/s where a
   commit took 1 ms, and 140 where it took 10 to 20 ms; Redis ran 1,500. Other queues are not affected. `setLimits` and
@@ -1610,8 +1614,7 @@ yield* sql.withTransaction(
 - **The relay** makes tables of its own (`eq_relay_message`, `eq_relay_counter`, `eq_relay_node`, `eq_relay_retained`,
   `eq_relay_lease`). The first three are `UNLOGGED`: they cost no write to the log, and a crash of the server empties them,
   which subscribers see as a `Gap`. Retained values and leases survive it. Use `PostgresRelay.layer({ prefix })` for others.
-- A process with relay subscriptions holds one pooled connection to `LISTEN`, and hears every message of its namespace, not
-  only those it wants. Give topics with much traffic that few processes need a `namespace` of their own.
+- A process with relay subscriptions hears every message of its namespace, not only those it wants. Give topics with much traffic that few processes need a `namespace` of their own.
 - What the relay does is never part of your transaction. To tell others about a change, publish after the commit. Inside a
   transaction it needs a second connection of the pool.
 

@@ -105,6 +105,9 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 
 ### Fixed
 
+- On Postgres, idle workers held one pooled connection each. As many of them as the pool has connections, ten by default, and
+  everything in the program hung. They now share one.
+- Behind PgBouncer in transaction mode workers heard of no job for seconds. They notice, log a warning and poll.
 - A transaction that stayed open anywhere on a Postgres server slowed its queues down more and more, to a fifth after 30 seconds.
 - Adding many jobs to a Postgres queue that had been small made each claim read all of them, until the next autovacuum.
 - **Workflows**, each of which needed a crash, a delay or an interrupt at a bad moment:

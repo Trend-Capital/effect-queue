@@ -1,5 +1,4 @@
 import { Clock, Data, Duration, Effect, Formatter, Layer, Option, Queue, Stream } from 'effect';
-import type { Scope } from 'effect';
 import { SqlClient } from 'effect/sql';
 import type { SqlError } from 'effect/sql';
 import { AttemptOutcome } from '../job/job-history.type.ts';
@@ -48,11 +47,13 @@ import type {
 } from './postgres/internal.postgres.ts';
 import { limitOperations, makeAdmission } from './postgres/limits.postgres.ts';
 import type { Admission, LimitRow } from './postgres/limits.postgres.ts';
+import { makeListen } from './postgres/listen.postgres.ts';
+import type { Listen } from './postgres/listen.postgres.ts';
 import { findSchemaProblem, migrateSchema, schemaScript } from './postgres/migration.postgres.ts';
 import type { PostgresSchema } from './postgres/migration.postgres.ts';
 import { overviewOperations } from './postgres/overview.postgres.ts';
 import { resultOperations } from './postgres/results.postgres.ts';
-import type { AddJobs, Listen } from './postgres/results.postgres.ts';
+import type { AddJobs } from './postgres/results.postgres.ts';
 import { scheduleOperations } from './postgres/schedule.postgres.ts';
 import { queueSchema, SCHEMA_VERSION } from './postgres/schema.postgres.ts';
 import { placeColumns, searchOperations } from './postgres/search.postgres.ts';
@@ -133,8 +134,7 @@ type EventCursor = {
  * `add` runs on the `SqlClient` in context, so dispatching inside `sql.withTransaction` writes the job in that
  * transaction: workers never see it, and are never woken for it, unless the transaction commits.
  *
- * Waiters `LISTEN` when the client has a `listen` method (`PgClient` does), holding one pooled connection each.
- * Otherwise they poll every `pollInterval`. Event streams poll every `pollInterval`; an event becomes readable once
+ * Waiters `LISTEN` when the client has a `listen` method (`PgClient` does), all on one pooled connection. Otherwise they poll every `pollInterval`. Event streams poll every `pollInterval`; an event becomes readable once
  * every transaction that began writing before it has ended, so a long transaction delays events but never loses one.
  */
 export function layer(
@@ -156,7 +156,7 @@ export function layer(
       yield* options.migrate === false
         ? requireSchema(sql, queueSchema(names))
         : run(migrateSchema(sql, queueSchema(names)), 'create its tables');
-      const listen = listenOf(client);
+      const listen = yield* makeListen(client);
       const internals = makePostgresInternals(sql, names);
       const { addJobs, ...backend } = makePostgresBackend(internals, names, listen, pollMs);
       return { ...backend, ...(yield* resultOperations(internals, addJobs, listen, pollMs)) };
@@ -179,7 +179,7 @@ function requireSchema(sql: SqlClient.SqlClient, schema: PostgresSchema): Effect
 function makePostgresBackend(
   internals: PostgresInternals,
   names: Names,
-  listen: Listen | undefined,
+  listen: Listen,
   pollMs: number,
 ): Omit<QueueBackendShape, keyof ResultOperations> & { readonly addJobs: AddJobs } {
   const {
@@ -824,10 +824,11 @@ function makePostgresBackend(
       ),
 
     waiter: (queue) => {
-      if (listen === undefined) {
-        return Effect.succeed<Waiter>({ await: (timeoutMs) => run(pollForWork(queue, timeoutMs), 'poll for work') });
-      }
-      return Effect.map(run(listen(channelOf(names.prefix, queue)), 'listen for work'), (notifications): Waiter => {
+      const notified = listen(channelOf(names.prefix, queue));
+      return Effect.map(run(notified, 'listen for work'), (notifications): Waiter => {
+        if (notifications === undefined) {
+          return { await: (timeoutMs) => run(pollForWork(queue, timeoutMs), 'poll for work') };
+        }
         // A job added before LISTEN took effect sent its notification to nobody, so the first wait checks the table.
         let hasProbed = false;
         return {
@@ -1414,16 +1415,6 @@ function tableNames(prefix: string): Names {
       countMinute: `${prefix}count_minute`,
     },
   };
-}
-
-/** `PgClient` has `listen`; the generic `SqlClient` does not, so it is found by duck typing. */
-function listenOf(client: SqlClient.SqlClient): Listen | undefined {
-  const listen: unknown = Reflect.get(client, 'listen');
-  if (typeof listen !== 'function') {
-    return undefined;
-  }
-  return (channel) =>
-    listen.call(client, channel) as Effect.Effect<Queue.Dequeue<unknown, unknown>, unknown, Scope.Scope>;
 }
 
 function parseCursor(after: string): Effect.Effect<EventCursor, QueueBackendError> {

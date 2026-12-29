@@ -701,6 +701,12 @@ do cannot wait for each other.
 - **Prepared statements are planned again when one turns slow** (`plan.util.ts`). Postgres keeps the plan it made while a table
   was small, until the table is analyzed: after 100,000 jobs were added to an empty queue, a claim and a completion took
   17 to 29 ms, now 1.6 ms.
+- **Whatever listens on one Postgres client shares a connection** (`listen.postgres.ts`). `PgClient.listen` reserves one for each
+  channel, so ten idle workers held the whole pool of ten, and every later statement of the program waited for ever. The
+  first to listen now reserves a connection, the others add their channels to it, and the last gives it back. If it is lost, all of
+  them hear of it and listen anew. `PgClient` has no public way to put several channels on one connection, so this
+  finds the one inside by duck typing, and goes back to `PgClient.listen` if a later version hides it. Before it is used,
+  another connection notifies it once: behind a pooler in transaction mode nothing would arrive, and workers have to poll.
 - **The columns of the job table are ordered by how often they change.** An update writes what differs between the old and
   the new row to the log, as one stretch from the first to the last difference. With the state in front of the payload that was the payload each
   time: 4,200 bytes for each job of 1 kB that is run, and with what changes at the end 1,650. A tenth of each page is left free

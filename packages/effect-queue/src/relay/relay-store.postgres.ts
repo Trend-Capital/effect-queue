@@ -2,6 +2,8 @@ import { Context, Effect, Formatter, Latch, Layer, Queue } from 'effect';
 import type { Duration, Scope } from 'effect';
 import { SqlClient } from 'effect/sql';
 import type { SqlError, Statement } from 'effect/sql';
+import { makeListen } from '../backend/postgres/listen.postgres.ts';
+import type { Listen } from '../backend/postgres/listen.postgres.ts';
 import { findSchemaProblem, migrateSchema, schemaScript } from '../backend/postgres/migration.postgres.ts';
 import type { PostgresSchema } from '../backend/postgres/migration.postgres.ts';
 import { quoteIdentifier } from '../backend/postgres/sql-text.util.ts';
@@ -54,7 +56,6 @@ export function schemaSql(options: Pick<PostgresRelayOptions, 'prefix'> = {}): s
 }
 
 type Int = string | number | bigint;
-type Listen = (channel: string) => Effect.Effect<Queue.Dequeue<unknown, unknown>, unknown, Scope.Scope>;
 
 /** Messages that travel and are stored together: their ids follow each other from `first`. */
 type Pack = { readonly first: number; readonly size: number; readonly at: number; readonly body: string };
@@ -96,7 +97,7 @@ export function layer(options: PostgresRelayOptions = {}): Layer.Layer<RelayStor
       } else {
         yield* run(sql, migrateSchema(sql, schema), 'create its tables');
       }
-      return makePostgresStore(sql, names, listenOf(client), pollMs, scope);
+      return makePostgresStore(sql, names, yield* makeListen(client), pollMs, scope);
     }),
   );
 }
@@ -104,7 +105,7 @@ export function layer(options: PostgresRelayOptions = {}): Layer.Layer<RelayStor
 function makePostgresStore(
   sql: SqlClient.SqlClient,
   names: Names,
-  listen: Listen | undefined,
+  listen: Listen,
   pollMs: number,
   storeScope: Scope.Scope,
 ): RelayStoreShape {
@@ -301,13 +302,14 @@ function makePostgresStore(
       });
 
       const session = Effect.gen(function* () {
-        if (listen === undefined) {
+        const notified = listen(channelOf(names.prefix, namespace));
+        const notifications = yield* attemptAny(notified, 'listen for messages');
+        if (notifications === undefined) {
           while (true) {
             yield* attempt(catchUp, 'read messages');
             yield* Effect.sleep(pollMs);
           }
         }
-        const notifications = yield* attemptAny(listen(channelOf(names.prefix, namespace)), 'listen for messages');
         yield* attempt(catchUp, 'read messages');
         while (true) {
           const batch = yield* attemptAny(Queue.takeAll(notifications), 'listen for messages');
@@ -682,12 +684,6 @@ function attemptAny<A, R>(effect: Effect.Effect<A, unknown, R>, action: string):
     effect,
     (cause) => new RelayError({ message: `The relay failed to ${action} on Postgres`, cause }),
   );
-}
-
-/** `PgClient` has `listen`; the generic `SqlClient` does not, so it is found by duck typing. */
-function listenOf(client: SqlClient.SqlClient): Listen | undefined {
-  const listen: unknown = Reflect.get(client, 'listen');
-  return typeof listen === 'function' ? (channel) => listen.call(client, channel) as ReturnType<Listen> : undefined;
 }
 
 /** Puts messages together as long as they fit into one notification. A message is `flag|topic|data`, one on each line. */

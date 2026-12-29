@@ -559,7 +559,7 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
       );
 
       test(
-        'add their jobs while it is over its rate limit, and while every slot is busy',
+        'add their jobs while it is over a limit, and while every slot is busy',
         Effect.gen(function* () {
           const limited = makeQueue();
           const runs = yield* startWorker(limited, { ...FAST, limiter: { max: 1, duration: '1 minute' } });
@@ -569,10 +569,17 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
           yield* JobWorker.run(busy, () => Effect.never, { ...FAST, shutdownTimeout: 0 }).pipe(Effect.forkScoped);
           yield* busy.dispatch(payload);
           yield* eventually(busy.getCounts(), ({ active }) => active === 1);
-          for (const queue of [limited, busy]) {
+          const full = makeQueue();
+          yield* full.setLimits({ concurrency: 1 });
+          yield* JobWorker.run(full, () => Effect.never, { ...FAST, concurrency: 5, shutdownTimeout: 0 }).pipe(
+            Effect.forkScoped,
+          );
+          yield* full.dispatch(payload);
+          yield* eventually(full.getCounts(), ({ active }) => active === 1);
+          for (const queue of [limited, busy, full]) {
             yield* JobScheduler.upsert(queue, { id: 'tick', every: 50, payload });
           }
-          for (const queue of [limited, busy]) {
+          for (const queue of [limited, busy, full]) {
             yield* eventually(queue.getCounts(), ({ waiting }) => waiting >= 3);
           }
           expect(runs).toHaveLength(1);

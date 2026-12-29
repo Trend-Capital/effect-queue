@@ -39,7 +39,6 @@ export type {
 export * as JobScheduler from './scheduler/job.scheduler.ts';
 export type { JobSchedulerOptions } from './scheduler/job.scheduler.ts';
 export type { JobSchedule } from './scheduler/job-schedule.util.ts';
-export { InvalidScheduleError } from './scheduler/stored-schedule.scheduler.ts';
 export type {
   GroupSchedule,
   GroupScheduleOptions,

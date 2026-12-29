@@ -23,6 +23,12 @@ type Message = {
   readonly error?: { readonly message: string };
 };
 
+type AxNode = {
+  readonly ignored: boolean;
+  readonly role?: { readonly value: string };
+  readonly name?: { readonly value: string };
+};
+
 export type Tab = Awaited<ReturnType<Browser['open']>>;
 export type Browser = Awaited<ReturnType<typeof launch>>;
 
@@ -138,6 +144,15 @@ export async function launch() {
       evaluate,
       until,
       goTo: async (hash: string) => await evaluate(`location.hash = ${JSON.stringify(hash)}`),
+      /** What a screen reader gets no name for, among the things that it stops at. */
+      unnamed: async () => {
+        const { nodes } = await call<{ nodes: ReadonlyArray<AxNode> }>('Accessibility.getFullAXTree');
+        const roles =
+          /^(button|link|textbox|searchbox|spinbutton|combobox|checkbox|image|table|dialog|navigation|region)$/;
+        return nodes
+          .filter(({ ignored, name, role }) => !ignored && roles.test(role?.value ?? '') && !name?.value)
+          .map(({ role }) => role?.value);
+      },
       /** Clicks the first button or link in `within` with exactly this text. */
       click: async (text: string, within = 'body') => {
         const found = `[...document.querySelectorAll(${JSON.stringify(within)} + ' :is(button, a, summary)')].find((e) => e.textContent.trim() === ${JSON.stringify(text)})`;

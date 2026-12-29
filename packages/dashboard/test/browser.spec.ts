@@ -158,6 +158,27 @@ describe.skipIf(CHROME === undefined)('the page in a browser', () => {
     }
   }, 60_000);
 
+  it('has a name for everything that a screen reader stops at', async () => {
+    const { url } = await serve(seedMail);
+    const tab = await browser.open(url);
+    await tab.until('document.querySelector(".cards")');
+    expect(await tab.unnamed()).toEqual([]);
+    await tab.goTo(place('queue', 'mail', JobState.FAILED));
+    await tab.click('Search', 'main');
+    expect(await tab.unnamed()).toEqual([]);
+    for (const button of ['Clean…', 'Limits…', 'Retry all…']) {
+      await tab.click(button);
+      await tab.until('document.querySelector("dialog[open]")');
+      expect([button, ...(await tab.unnamed())]).toEqual([button]);
+      await tab.click('Cancel', 'dialog');
+      await tab.until('!document.querySelector("dialog")');
+    }
+    await tab.goTo(place('job', 'mail', 'f0'));
+    await tab.until('document.body.innerText.includes("Why it failed")');
+    expect(await tab.unnamed()).toEqual([]);
+    await tab.close();
+  }, 30_000);
+
   it('would not run markup even if the script made a mistake', async () => {
     const { url } = await serve(seedMail);
     const tab = await browser.open(url);

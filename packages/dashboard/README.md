@@ -170,5 +170,5 @@ Two things to know:
 | `refreshInterval` | `'2 seconds'`             | The least time between two reads of the same thing |
 
 The page is one document of 53 kB (19 kB compressed; the handler does not compress it, your server or proxy can). It has a dark
-and a light look, works on a phone, with the keyboard and with a screen reader, and asks nobody but your server. The JSON under
+and a light look, works on a phone and with the keyboard, names everything for screen readers, and asks nobody but your server. The JSON under
 `api/` is for the page and can change with any version.

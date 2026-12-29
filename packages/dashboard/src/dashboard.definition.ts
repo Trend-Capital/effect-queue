@@ -178,33 +178,40 @@ function accessOf<R>(
       if (result === true) {
         return Effect.succeed({});
       }
-      if (result instanceof Response || isAccess(result)) {
-        return Effect.succeed(result);
-      }
       // Not only `false`: a function that forgets to return lets nobody in.
       const refused = Effect.fail(new RefusedError({ status: 403, message: 'you may not see this' }));
-      return typeof result === 'object' && result !== null
-        ? Effect.andThen(
+      if (typeof result !== 'object' || result === null) {
+        return refused;
+      }
+      return result instanceof Response || isAccess(result)
+        ? Effect.succeed(result)
+        : Effect.andThen(
             Effect.logWarning('`authorize` of the dashboard returned an object that is no `DashboardAccess`'),
             refused,
-          )
-        : refused;
+          );
     }),
   );
 }
 
-const ACCESS_FIELDS: ReadonlySet<string> = new Set(['actions', 'canAccessQueue', 'user'] satisfies ReadonlyArray<
-  keyof DashboardAccess
->);
+const ACCESS_FIELDS: { readonly [Field in keyof DashboardAccess]-?: (value: unknown) => boolean } = {
+  actions: Array.isArray,
+  canAccessQueue: (value) => typeof value === 'function',
+  user: (value) => typeof value === 'string',
+};
 
-/** A session, an `Option` or a promise in a promise is not what lets somebody in, though its fields are all optional. */
-function isAccess(value: unknown): value is DashboardAccess {
+/**
+ * Whether a value is what lets somebody in. All its fields are optional, so a session, such as `{ user: { id } }`, an
+ * `Option` or a promise in a promise could pass for one.
+ */
+function isAccess(value: object): value is DashboardAccess {
+  const prototype: unknown = Object.getPrototypeOf(value);
   return (
-    typeof value === 'object' &&
-    value !== null &&
-    !Array.isArray(value) &&
-    Object.keys(value).every((field) => ACCESS_FIELDS.has(field)) &&
-    [Object.prototype, null].includes(Object.getPrototypeOf(value) as object | null)
+    (prototype === Object.prototype || prototype === null) &&
+    Object.entries(value).every(
+      ([field, item]) =>
+        Object.hasOwn(ACCESS_FIELDS, field) &&
+        (item === undefined || ACCESS_FIELDS[field as keyof DashboardAccess](item)),
+    )
   );
 }
 

@@ -64,6 +64,8 @@ describe('who gets in', () => {
     yes: 'yes',
     'an array': [],
     'a session': { userId: 7, isAdmin: false },
+    'a session with a user': { user: { id: 7, isAdmin: false } },
+    'a list of actions that is none': { actions: 'pause' },
     'an Option': Option.none(),
     'fields that are close to right': { user: 'ann', action: [] },
   })) {

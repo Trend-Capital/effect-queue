@@ -501,6 +501,9 @@ To replace a queue alone: `overrideProvider(getQueueToken(Work)).useValue(stub)`
 
 - `queue.setLimits({ concurrency, rate })` limits the queue over all workers and can be changed while they run. So can
   `queue.rateLimit(duration)`, which stops the queue for a while. The library's README has the details.
+- With `dispatch(LeadProcess, payload, { lane: tenantId })`, or `lane` on the definition, tenants are served in turn. `queue.setLimits({ perLane })`,
+  `queue.pause({ lane })`, `queue.getLane(lane)` and `queue.listLanes()` are about these lanes, and
+  `new RateLimitedError({ delay, scope: 'lane' })` stops only that of the job. See "Lanes" in the library's README.
 - `getJobs` resolves to `{ jobs, unreadable }`: jobs whose payload or result no longer matches its schema are in
   `unreadable`, with their stored record and the error. `getJob` rejects for such a job.
 - What a processor throws is stored as the job's `error` if it fits the `error` schema of its type.
@@ -550,6 +553,7 @@ Jobs in BullMQ's Redis keys are not read: let the old workers finish them while 
 | `job.getChildrenValues()`                                           | `flows.getChildren(Audio, job.id, Audio)`, which also has the ones that failed                                                        |
 | `moveToWaitingChildren`                                             | `flows.runChildren(job, key, children)`                                                                                               |
 | `limiter: { max, duration }` of the worker                          | The same, over all workers too. `queue.setLimits({ rate, concurrency })` can be changed while they run                                |
+| Groups of BullMQ Pro: `group: { id }`, their limits and pauses      | `{ lane }`, `queue.setLimits({ perLane })`, `queue.pause({ lane })`                                                                   |
 | `settings.backoffStrategy`                                          | The method `backoff` of the processor                                                                                                 |
 | `@OnWorkerEvent('completed')`                                       | The same, on the processor for its type, or on the class of `around` for all                                                          |
 | `@QueueEventsListener('audio')` with `@OnQueueEvent('completed')`   | `@OnQueueEvent(Audio, 'completed')` on a method of any provider                                                                       |

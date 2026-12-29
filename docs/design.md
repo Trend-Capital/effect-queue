@@ -695,8 +695,10 @@ do cannot wait for each other.
 - **Limits of a lane are looked up and not copied to it.** Only a lane that has some of its own has a record of them. A change of `perLane`
   has to look at each lane that waits, because any may have to come or go. On Redis that takes several scripts of 500 lanes each, and a
   cursor in the queue's `meta`, so that claims finish what a caller leaves undone.
-- **On Redis a lane is a hash key and a sorted set, and `laneTurn` in `meta` says that the queue has lanes.** A claim takes the field away once no lane has
+- **On Redis each lane has a sorted set for its waiting jobs, and `laneTurn` in `meta` says that the queue has lanes.** A claim takes the field away once no lane has
   a job, so the short path is open again. All of it is in `lanes.lua.ts`, whose functions are only made if a script needs them.
+- **The window of a lane's rate has an end that is stored**, unlike that of a queue. The record of a lane goes once nothing is left of
+  it, so a longer rate cannot bring a window back that was over. Clearing a stop or a window is a call of its own.
 - **On Postgres a job that waits in a lane has the state `laned`** in its row, and `waiting` everywhere else. So the statements for queues
   without lanes do not find it, and their index has not grown. Its numbers are kept by claims alone, from the rows that adds and
   settlements leave in `lane_change`. Counters that these update themselves would make every dispatch of a tenant wait for the

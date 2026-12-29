@@ -46,6 +46,12 @@ export type ExecutionRecord = {
   /** Executions woken when this one completes. */
   readonly parents: ReadonlyArray<ExecutionRef>;
   readonly interrupt?: InterruptMode | undefined;
+  /**
+   * Set once an interrupt took effect: the keys of the results that the workflow was waiting for then. A later run,
+   * which rebuilds and carries on the compensations, does not find them, whatever is stored under them since. Otherwise
+   * the workflow would go on, and could succeed with some of its compensations done.
+   */
+  readonly withheld?: ReadonlyArray<string> | undefined;
   /** A run was asked for and no run has picked the request up yet. */
   readonly wake?: WakeMode | undefined;
   /**

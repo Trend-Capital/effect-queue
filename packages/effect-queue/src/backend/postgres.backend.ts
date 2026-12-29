@@ -61,6 +61,7 @@ import type {
   NewDeduplication,
   QueueBackendShape,
   StalledResult,
+  StateCheck,
   Waiter,
 } from './queue-backend.service.ts';
 import { defaultOrder } from './search.util.ts';
@@ -408,6 +409,41 @@ function makePostgresBackend(
       );
       return state;
     });
+  }
+
+  /**
+   * Makes the writers of a state group take turns, for the rest of the transaction. A statement of its own: what reads
+   * the group must start after the lock is held to see what the previous holder committed.
+   */
+  function lockState(queue: string, group: string): Effect.Effect<void, SqlError.SqlError> {
+    return Effect.gen(function* () {
+      yield* sql`
+        SELECT ${yield* limitIdle(sql)} AS idle_limit
+        FROM (SELECT pg_advisory_xact_lock(hashtextextended(${`${names.prefix}state/${queue}/${group}`}, 0))) AS lock
+      `;
+    });
+  }
+
+  /** Whether the keys of a state group hold what `checks` say. */
+  function holds(
+    queue: string,
+    group: string,
+    checks: ReadonlyArray<StateCheck>,
+  ): Effect.Effect<boolean, SqlError.SqlError> {
+    if (checks.length === 0) {
+      return Effect.succeed(true);
+    }
+    return Effect.map(
+      sql<{ readonly key: string; readonly value: string }>`
+        SELECT key, value FROM ${stateTable}
+        WHERE queue = ${queue} AND grp = ${group}
+        AND key IN (SELECT json_array_elements_text(${JSON.stringify(checks.map(({ key }) => key))}::json))
+      `,
+      (rows) => {
+        const values = new Map(rows.map(({ key, value }) => [key, value]));
+        return checks.every(({ key, value }) => values.get(key) === value);
+      },
+    );
   }
 
   function readEvents(queue: string, cursor: EventCursor): Effect.Effect<ReadonlyArray<EventRow>, SqlError.SqlError> {
@@ -1207,16 +1243,14 @@ function makePostgresBackend(
         ),
       ),
 
-    putState: (queue, group, { jobs = [], writes }) =>
+    putState: (queue, group, { checks = [], jobs = [], writes }) =>
       run(
         sql.withTransaction(
           Effect.gen(function* () {
-            // One writer per group at a time. The lock is its own statement: the version check below must start
-            // after the lock is held to see what the previous holder committed.
-            yield* sql`
-              SELECT ${yield* limitIdle(sql)} AS idle_limit
-              FROM (SELECT pg_advisory_xact_lock(hashtextextended(${`${names.prefix}state/${queue}/${group}`}, 0))) AS lock
-            `;
+            yield* lockState(queue, group);
+            if (!(yield* holds(queue, group, checks))) {
+              return false;
+            }
             const conditional = writes.filter((write) => write.ifVersion !== undefined);
             if (conditional.length > 0) {
               const current = yield* sql<{ readonly key: string; readonly version: Int }>`
@@ -1278,8 +1312,18 @@ function makePostgresBackend(
         return { groups, next: rows.length > size ? groups.at(-1)?.cursor : undefined };
       }),
 
-    removeState: (queue, group) =>
-      run(sql`DELETE FROM ${stateTable} WHERE queue = ${queue} AND grp = ${group}`, 'remove state').pipe(Effect.asVoid),
+    removeState: (queue, group, check) =>
+      run(
+        sql.withTransaction(
+          Effect.gen(function* () {
+            yield* lockState(queue, group);
+            if (check === undefined || (yield* holds(queue, group, [check]))) {
+              yield* sql`DELETE FROM ${stateTable} WHERE queue = ${queue} AND grp = ${group}`;
+            }
+          }),
+        ),
+        'remove state',
+      ),
 
     ...cancelOperations(internals),
     ...searchOperations(internals),

@@ -1,6 +1,7 @@
 import { Redis } from 'effect/persistence';
 import { MAX_ATTEMPTS_KEPT } from '../job/job-history.type.ts';
 import { REMOVED_REASON } from './backend.util.ts';
+import type { StateCheck } from './queue-backend.service.ts';
 import { DROP_COUNTS } from './redis/counts.lua.ts';
 import { LIMITS } from './redis/limits.lua.ts';
 import { MAILBOX_TTL_MS } from './results-hub.util.ts';
@@ -950,38 +951,61 @@ return addJobs(2, #ARGV)
 `,
 }).withReturnType<ReadonlyArray<string | number>>();
 
+/** Whether a key of the state group at `stateKey` holds a value, or is not there if `isThere` is '0'. */
+const STATE_CHECK = `
+local function holds(stateKey, name, isThere, value)
+  local stored = redis.call('HGET', stateKey, 'd:' .. name)
+  if isThere == '0' then
+    return not stored
+  end
+  return stored == value
+end
+`;
+
+/** A check as `holds` takes it. */
+export function checkArgs({ key, value }: StateCheck): ReadonlyArray<string | number> {
+  return [key, value === undefined ? 0 : 1, value ?? ''];
+}
+
 /**
- * ARGV: prefix, group, the number of writes, then key, value, ifVersion (-1 for none) per write, then the jobs as
- * for `add`. Returns 1, or 0 when a write's ifVersion did not match, in which case nothing is written or added.
+ * ARGV: prefix, group, the number of writes, the number of checks, then key, value, ifVersion (-1 for none) per write,
+ * then the checks as `holds` takes them, then the jobs as for `add`. Returns 1, or 0 when a write's ifVersion or a check
+ * did not match, in which case nothing is written or added.
  */
 export const putState = Redis.script(
-  (prefix: string, group: string, writes: ReadonlyArray<string | number>, jobs: ReadonlyArray<string | number>) => [
-    prefix,
-    group,
-    writes.length / 3,
-    ...writes,
-    ...jobs,
-  ],
+  (
+    prefix: string,
+    group: string,
+    writes: ReadonlyArray<string | number>,
+    checks: ReadonlyArray<string | number>,
+    jobs: ReadonlyArray<string | number>,
+  ) => [prefix, group, writes.length / 3, checks.length / 3, ...writes, ...checks, ...jobs],
   {
     numberOfKeys: 0,
-    lua: `${PRELUDE}${ADD_JOBS}
+    lua: `${PRELUDE}${ADD_JOBS}${STATE_CHECK}
 local stateKey = key('state:' .. ARGV[2])
-local last = 3 + tonumber(ARGV[3]) * 3
-for i = 4, last, 3 do
+local last = 4 + tonumber(ARGV[3]) * 3
+local lastCheck = last + tonumber(ARGV[4]) * 3
+for i = 5, last, 3 do
   local expected = tonumber(ARGV[i + 2])
   if expected >= 0 and tonumber(redis.call('HGET', stateKey, 'v:' .. ARGV[i]) or '0') ~= expected then
     return 0
   end
 end
-for i = 4, last, 3 do
+for i = last + 1, lastCheck, 3 do
+  if not holds(stateKey, ARGV[i], ARGV[i + 1], ARGV[i + 2]) then
+    return 0
+  end
+end
+for i = 5, last, 3 do
   redis.call('HSET', stateKey, 'd:' .. ARGV[i], ARGV[i + 1])
   redis.call('HINCRBY', stateKey, 'v:' .. ARGV[i], 1)
 end
-if last > 3 and not redis.call('ZSCORE', key('groups'), ARGV[2]) then
+if last > 4 and not redis.call('ZSCORE', key('groups'), ARGV[2]) then
   local newest = redis.call('ZREVRANGE', key('groups'), 0, 0, 'WITHSCORES')
   redis.call('ZADD', key('groups'), int(math.max(now * 1000, tonumber(newest[2] or '0') + 1)), ARGV[2])
 end
-addJobs(last + 1, #ARGV)
+addJobs(lastCheck + 1, #ARGV)
 return 1
 `,
   },
@@ -1571,14 +1595,20 @@ return redis.call('HGETALL', key('state:' .. ARGV[2]))
 `,
 }).withReturnType<ReadonlyArray<string>>();
 
-/** ARGV: prefix, group. Deletes a state group. */
-export const removeState = Redis.script((prefix: string, group: string) => [prefix, group], {
-  numberOfKeys: 0,
-  lua: `${PRELUDE}
+/** ARGV: prefix, group, then a check as `holds` takes it, if there is one. Deletes a state group. */
+export const removeState = Redis.script(
+  (prefix: string, group: string, check: ReadonlyArray<string | number>) => [prefix, group, ...check],
+  {
+    numberOfKeys: 0,
+    lua: `${PRELUDE}${STATE_CHECK}
+if ARGV[3] and not holds(key('state:' .. ARGV[2]), ARGV[3], ARGV[4], ARGV[5]) then
+  return
+end
 redis.call('UNLINK', key('state:' .. ARGV[2]))
 redis.call('ZREM', key('groups'), ARGV[2])
 `,
-});
+  },
+);
 
 /**
  * ARGV: prefix, limit. Deletes up to `limit` jobs, schedules, state groups and deduplication keys, each of them whole. Returns 1 once none are left

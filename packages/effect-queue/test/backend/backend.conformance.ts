@@ -2,7 +2,7 @@ import { describe, expect, it } from '@effect/vitest';
 import { Duration, Effect, Fiber, Option, Stream } from 'effect';
 import type { Layer } from 'effect';
 import { LockLostError, QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import type { QueueBackendError } from '../../src/backend/queue-backend.service.ts';
+import type { QueueBackendError, StateCheck } from '../../src/backend/queue-backend.service.ts';
 import { JobState, QueueEventType } from '../../src/job/job.type.ts';
 import type { Retention } from '../../src/job/job.type.ts';
 import {
@@ -2057,6 +2057,40 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expect(yield* backend.getCounts(queue)).toEqual(NO_JOBS);
         }));
 
+      test('writes only while the keys it checks hold the values it names', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const write = (value: string, checks: ReadonlyArray<StateCheck>) =>
+            backend.putState(queue, 'g', { writes: [{ key: 'a', value }], jobs: [newJob(value)], checks });
+          expect(yield* write('never', [{ key: 'lock', value: '' }])).toBe(false);
+          expect(yield* read(queue, 'g', 'a', 'lock')).toEqual([undefined, undefined]);
+          expect(yield* write('first', [{ key: 'lock', value: undefined }])).toBe(true);
+
+          // An empty value is a value: the key is there.
+          yield* backend.putState(queue, 'g', { writes: [{ key: 'lock', value: '' }] });
+          expect(yield* write('never', [{ key: 'lock', value: undefined }])).toBe(false);
+          expect(yield* write('second', [{ key: 'lock', value: '' }])).toBe(true);
+          expect(
+            yield* write('never', [
+              { key: 'lock', value: '' },
+              { key: 'a', value: 'first' },
+            ]),
+          ).toBe(false);
+          // What is checked is what was there before the call.
+          expect(yield* write('third', [{ key: 'a', value: 'second' }])).toBe(true);
+          expect(yield* read(queue, 'g', 'a', 'lock')).toEqual([
+            { value: 'third', version: 3 },
+            { value: '', version: 1 },
+          ]);
+          expect(yield* idsIn(queue, JobState.WAITING)).toEqual(['first', 'second', 'third']);
+          // With nothing to write, it adds its jobs or does not.
+          const add = (id: string, value: string) =>
+            backend.putState(queue, 'g', { writes: [], jobs: [newJob(id)], checks: [{ key: 'a', value }] });
+          expect(yield* add('never', 'second')).toBe(false);
+          expect(yield* add('fourth', 'third')).toBe(true);
+          expect(yield* idsIn(queue, JobState.WAITING)).toEqual(['first', 'second', 'third', 'fourth']);
+        }));
+
       test('adds jobs together with the write', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;
@@ -2279,6 +2313,18 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
             true,
           );
           expect(yield* read(queue, 'g1', 'a')).toEqual([{ value: 'again', version: 1 }]);
+        }));
+
+      test('removes a group only while the key it checks holds the value it names', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.putState(queue, 'g', { writes: [{ key: 'a', value: 'é1' }] });
+          yield* backend.removeState(queue, 'g', { key: 'a', value: 'é2' });
+          yield* backend.removeState(queue, 'g', { key: 'a', value: undefined });
+          yield* backend.removeState(queue, 'g', { key: 'b', value: 'é1' });
+          expect(yield* read(queue, 'g', 'a')).toEqual([{ value: 'é1', version: 1 }]);
+          yield* backend.removeState(queue, 'g', { key: 'a', value: 'é1' });
+          expect(yield* read(queue, 'g', 'a')).toEqual([undefined]);
         }));
 
       test("obliterate deletes the queue's state and no other queue's", (queue) =>

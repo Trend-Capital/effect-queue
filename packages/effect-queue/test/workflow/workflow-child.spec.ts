@@ -1160,11 +1160,9 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             engineLayer(engine, childLayer, { retention: '200 millis', worker: QUICK_SHUTDOWN }),
           );
           yield* childOnly.run(release(Released, Child, childId, 'run'));
-          yield* eventually(
-            Effect.sync(() => childCompletions),
-            (completions) => completions === 1,
-          );
-          yield* eventually(childOnly.run(Child.poll(childId)), Option.isNone);
+          // `poll` says nothing of an execution that still runs either, so this looks at what is stored.
+          yield* eventually(storedExecution(engine, Child, childId), (record) => record === undefined, '10 seconds');
+          expect(childCompletions).toBe(1);
           expect(yield* storedValue(engine, Parent, executionId, childNoteKey(childId))).toContain('run 1');
           yield* childOnly.stop;
 

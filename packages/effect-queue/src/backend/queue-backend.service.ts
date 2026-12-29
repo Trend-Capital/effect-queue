@@ -173,6 +173,12 @@ export type StateWrite = {
   readonly ifVersion?: number | undefined;
 };
 
+/** What a key of a state group must hold for something to be done to the group: `undefined` for a key that is not there. */
+export type StateCheck = {
+  readonly key: string;
+  readonly value: string | undefined;
+};
+
 /** A state group found by one of its keys. */
 export type StateGroup = StateEntry & {
   readonly group: string;
@@ -381,11 +387,18 @@ type CoreOperations = {
    * Writes keys of one state group and adds `jobs` to the queue, all in one atomic step. If any write's `ifVersion`
    * does not match, nothing is written, no job is added and the result is false. So a reader can change a value it
    * read without losing someone else's change, and a job that depends on a write exists exactly when the write does.
+   *
+   * `checks` are conditions on keys that are not written. They go by value and not by version, because the versions of a
+   * group that was removed and written again start over.
    */
   readonly putState: (
     queue: string,
     group: string,
-    options: { readonly writes: ReadonlyArray<StateWrite>; readonly jobs?: ReadonlyArray<NewJob> | undefined },
+    options: {
+      readonly writes: ReadonlyArray<StateWrite>;
+      readonly jobs?: ReadonlyArray<NewJob> | undefined;
+      readonly checks?: ReadonlyArray<StateCheck> | undefined;
+    },
   ) => Effect.Effect<boolean, QueueBackendError>;
 
   /**
@@ -403,8 +416,8 @@ type CoreOperations = {
     },
   ) => Effect.Effect<StateGroupPage, QueueBackendError>;
 
-  /** Deletes every key of a state group. */
-  readonly removeState: (queue: string, group: string) => Effect.Effect<void, QueueBackendError>;
+  /** Deletes every key of a state group, in one atomic step. With a `check` that does not hold, it deletes nothing. */
+  readonly removeState: (queue: string, group: string, check?: StateCheck) => Effect.Effect<void, QueueBackendError>;
 
   /**
    * Deletes every job, schedule, lock, event, setting and state group of the queue. Not one atomic step on every backend: a big

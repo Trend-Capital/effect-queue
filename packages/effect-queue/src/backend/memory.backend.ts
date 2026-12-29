@@ -337,13 +337,15 @@ function makeMemoryBackend(): QueueBackendShape {
 
     getStateGroup: (name, group) => withQueue(name, (state) => new Map(state.state.get(group)?.entries)),
 
-    putState: (name, group, { jobs = [], writes }) =>
+    putState: (name, group, { checks = [], jobs = [], writes }) =>
       withQueue(name, (state, now) => {
         const stored = state.state.get(group);
         const entries = stored?.entries ?? new Map<string, StateEntry>();
-        const isCurrent = writes.every(
-          (write) => write.ifVersion === undefined || (entries.get(write.key)?.version ?? 0) === write.ifVersion,
-        );
+        const isCurrent =
+          checks.every(({ key, value }) => entries.get(key)?.value === value) &&
+          writes.every(
+            (write) => write.ifVersion === undefined || (entries.get(write.key)?.version ?? 0) === write.ifVersion,
+          );
         if (!isCurrent) {
           return false;
         }
@@ -372,9 +374,11 @@ function makeMemoryBackend(): QueueBackendShape {
             return { groups, next: groups.length < found.length ? groups.at(-1)?.cursor : undefined };
           }),
 
-    removeState: (name, group) =>
+    removeState: (name, group, check) =>
       withQueue(name, (state) => {
-        state.state.delete(group);
+        if (check === undefined || state.state.get(group)?.entries.get(check.key)?.value === check.value) {
+          state.state.delete(group);
+        }
       }),
 
     ...cancelOperations(internals),

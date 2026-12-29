@@ -457,7 +457,7 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
         }),
       ),
 
-    putState: (queue, group, { jobs = [], writes }) =>
+    putState: (queue, group, { checks = [], jobs = [], writes }) =>
       run(
         putStateScript(
           prefixOf(queue),
@@ -467,6 +467,7 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
             write.value,
             write.ifVersion === undefined ? -1 : Math.max(0, Math.floor(write.ifVersion)),
           ]),
+          checks.flatMap(Lua.checkArgs),
           jobArgs(jobs),
         ),
         'write state',
@@ -480,7 +481,8 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
             'list state',
           ).pipe(Effect.map(parseStatePage)),
 
-    removeState: (queue, group) => run(removeStateScript(prefixOf(queue), group), 'remove state'),
+    removeState: (queue, group, check) =>
+      run(removeStateScript(prefixOf(queue), group, check === undefined ? [] : Lua.checkArgs(check)), 'remove state'),
 
     ...cancelOperations(internals),
     ...limitOperations(internals),

@@ -32,6 +32,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   options: set `captureLogs` on the worker. `killAfter` replaces Effect's `Worker.CloseTimeout`. The layer fails if its
   first thread does not start; `minSize: 0` starts none until there is a job. A `SandboxError` has a `reason`.
 - An implementation of `QueueBackend` of your own has more operations to provide.
+- An implementation of `QueueBackend` of your own has more operations to provide, and must obey the `checks` of `putState` and
+  the check of `removeState`, which workflows rely on.
 - The metrics `effect_queue_job_duration_ms` and `effect_queue_job_wait_ms` are now `effect_queue_job_duration_seconds` and
   `effect_queue_job_wait_seconds`, and in seconds.
 - Spans are named after OpenTelemetry's conventions: `send <queue>` and `process <queue>`, no longer `effect-queue.dispatch` and
@@ -98,6 +100,15 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 
 ### Fixed
 
+- **Workflows**, each of which needed a crash, a delay or an interrupt at a bad moment:
+  - An interrupted workflow whose compensation waits could go on, and even succeed, when what it had waited for arrived in
+    between. With a child workflow it ended as failed and not as interrupted.
+  - A deferred completed while its execution was being started or resumed could leave the workflow waiting for ever, and so
+    could two deferreds completed at once if the store refused one of the writes.
+  - A parent was never woken if the process stopped as a child completed and the child's `retention` passed first.
+  - A process that had been frozen could write old results into an execution that had been started again, or delete it.
+  - `execute` ran the workflow again when the result expired while it waited. It now dies and says so.
+  - A `JobStep` whose job was detached never ended. It fails with a `JobStepError`.
 - Postgres could not store a failure whose text was cut in the middle of an emoji, so the job was never settled.
 - The `failedReason` of an error without a message no longer shows the fields of an error inside it, which can be a request with
   its credentials. Describing an error that refers to the same objects many times over no longer blocks the worker.

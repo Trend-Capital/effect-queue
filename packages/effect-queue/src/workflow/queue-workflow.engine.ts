@@ -99,6 +99,8 @@ const WorkflowJob = Schema.Union([
     executionId: Schema.String,
     deferredName: Schema.String,
     incarnation: Schema.String,
+    /** The queue of the step's job. Optional only for jobs stored before it existed. */
+    jobQueue: Schema.optionalKey(Schema.String),
   }),
   Schema.TaggedStruct('Expire', {
     workflowName: Schema.String,
@@ -181,6 +183,10 @@ type RunScope = {
 
 type LocalRun = {
   readonly instance: WorkflowEngine.WorkflowInstance['Service'];
+  /** What the execution's record has as `run` while this one counts. */
+  readonly token: string;
+  /** The `id` of the execution's record. */
+  readonly incarnation: string;
   /** Holds the scope of `instance`. */
   readonly runScope: RunScope;
   /** Interrupts the run's body for a deferred. One per run: Effect's keeps runs by execution id, whatever the workflow. */
@@ -191,6 +197,10 @@ type LocalRun = {
   readonly activityAwaits: Map<string, number>;
   /** Deferred names the run looked for and did not find. One of them completing elsewhere must cut the run short. */
   readonly pending: Set<string>;
+  /** Keys of the results that the body looked for and did not find. */
+  readonly missing: Set<string>;
+  /** `ExecutionRecord.withheld`: keys that the body must not find, whatever is stored under them by now. */
+  readonly withheld: ReadonlySet<string>;
   /** The workflow's body is over. All that can still run is what its finalizers and compensations do. */
   isClosing: boolean;
   /** A finalizer or compensation looked for something it has to wait for. */
@@ -232,11 +242,11 @@ type Change<A> = {
 type Begun =
   | { readonly _tag: 'Skip' }
   | { readonly _tag: 'Complete'; readonly record: ExecutionRecord }
-  | { readonly _tag: 'Run'; readonly payload: string; readonly isReplay: boolean };
+  | { readonly _tag: 'Run'; readonly payload: string; readonly record: ExecutionRecord; readonly isReplay: boolean };
 
 type Finished =
-  | { readonly _tag: 'Superseded' | 'Done' | 'Rerun' }
-  | { readonly _tag: 'Complete'; readonly record: ExecutionRecord };
+  | { readonly _tag: 'Superseded' | 'Done' }
+  | { readonly _tag: 'Rerun' | 'Complete'; readonly record: ExecutionRecord };
 
 /**
  * Effect's `WorkflowEngine` on a `QueueBackend`: durable, Temporal-style workflows with nothing to run but the
@@ -350,6 +360,8 @@ function make(
     const registrations = new Map<string, Array<Registration>>();
     /** Jobs performing runs in this process, by group. */
     const localJobs = new Map<string, LocalJob>();
+    /** The run that a scope belongs to: its own, or that of one of its activities. */
+    const runOfScope = new WeakMap<Scope.Scope, LocalRun>();
     /** Callers in this process waiting for an execution to complete, by group. */
     const waiters = new Map<string, Set<Deferred.Deferred<void>>>();
     const abandonedScope = yield* makeAbandonedScope;
@@ -414,20 +426,33 @@ function make(
      *
      * A write can be applied and its answer lost. Whoever retries the returned Effect then reads the record this
      * wrote, and deciding again from it would decide something else (a run that stored its result would find itself
-     * no longer running). So the record of a write that got no answer is remembered, and finding exactly that
-     * record on the next read means the write went through.
+     * no longer running). So a write that got no answer is remembered, and finding exactly that on the next read means
+     * that it went through. The record alone does not: two that complete a deferred each at the same time ask for a run in
+     * the same words, and only one of them may have been heard. So `keys` has to have every key that is written, unless
+     * the record itself is like no other.
+     *
+     * A change that leaves the record as it is depends on it all the same: a deferred that is stored for an execution
+     * that is not there yet would not wake one that was started, and looked for it, in between.
      */
     function transact<A>(
       group: string,
       keys: ReadonlyArray<string>,
       decide: (execution: StoredExecution | undefined, others: ReadonlyArray<StateEntry | undefined>) => Change<A>,
     ): Effect.Effect<A, QueueBackendError> {
-      let unanswered: { readonly value: string; readonly result: A } | undefined;
+      let unanswered:
+        | { readonly value: string; readonly writes: ReadonlyArray<StateWrite>; readonly result: A }
+        | undefined;
+      const isThere = ({ key, value }: StateWrite, others: ReadonlyArray<StateEntry | undefined>): boolean =>
+        !keys.includes(key) || others[keys.indexOf(key)]?.value === value;
       return Effect.gen(function* () {
         const trace = yield* currentTraceContext;
         for (;;) {
           const [entry, ...others] = yield* backend.getState(queue.name, group, [EXECUTION_KEY, ...keys]);
-          if (unanswered !== undefined && entry?.value === unanswered.value) {
+          if (
+            unanswered !== undefined &&
+            entry?.value === unanswered.value &&
+            unanswered.writes.every((write) => isThere(write, others))
+          ) {
             return unanswered.result;
           }
           unanswered = undefined;
@@ -441,10 +466,12 @@ function make(
           if (writes.length === 0 && jobs.length === 0) {
             return change.result;
           }
-          const isWritten = yield* backend.putState(queue.name, group, { writes, jobs }).pipe(
+          const checks = value === undefined ? [{ key: EXECUTION_KEY, value: entry?.value }] : [];
+          const isWritten = yield* backend.putState(queue.name, group, { writes, jobs, checks }).pipe(
             Effect.tapError(() =>
               Effect.sync(() => {
-                unanswered = value === undefined ? undefined : { value, result: change.result };
+                unanswered =
+                  value === undefined ? undefined : { value, writes: change.writes ?? [], result: change.result };
               }),
             ),
           );
@@ -461,13 +488,18 @@ function make(
       );
     }
 
+    /** Whether the body of a run must not find what is stored under `key`: see `ExecutionRecord.withheld`. */
+    function isWithheld(run: LocalRun | undefined, key: string): boolean {
+      return run !== undefined && !run.isClosing && run.withheld.has(key);
+    }
+
     /** Reads the result of a step from the run's history or the store. Of a known step nothing else is read. */
     function readStep(
+      run: LocalRun | undefined,
       group: string,
       key: string,
       ...others: ReadonlyArray<string>
     ): Effect.Effect<ReadonlyArray<StateEntry | undefined>> {
-      const run = localJobs.get(group)?.run;
       const known = run?.history.get(key);
       run?.unread.delete(key);
       return known === undefined
@@ -475,23 +507,67 @@ function make(
         : Effect.succeed([known]);
     }
 
-    function noteWait(group: string): void {
-      const run = localJobs.get(group)?.run;
+    /**
+     * Stores what a step of a run came to, unless the store has a result of it, and returns the one that counts. A run
+     * that was taken over while it ran an activity may come second, or first; every replay must see one result.
+     *
+     * It may also come so late that the execution was forgotten, and perhaps started again. Then nothing is stored: the
+     * next execution would take it for its own. `execution` is the record as it was last read. If it has changed, which
+     * any wake does, it is read again.
+     */
+    function storeStep(
+      run: LocalRun | undefined,
+      group: string,
+      step: StateWrite,
+      execution: StateEntry | undefined,
+    ): Effect.Effect<string, QueueBackendError> {
+      return Effect.gen(function* () {
+        let current = execution;
+        let { ifVersion } = step;
+        for (;;) {
+          if (run === undefined || (current !== undefined && isOwnRecord(run, toExecution(current).record))) {
+            const checks = current === undefined ? [] : [{ key: EXECUTION_KEY, value: current.value }];
+            if (yield* backend.putState(queue.name, group, { writes: [{ ...step, ifVersion }], checks })) {
+              return step.value;
+            }
+          }
+          const [stored, latest] = yield* backend.getState(queue.name, group, [step.key, EXECUTION_KEY]);
+          if (stored !== undefined && stored.value !== CHILD_STARTED) {
+            return stored.value;
+          }
+          if (run !== undefined && (latest === undefined || !isOwnRecord(run, toExecution(latest).record))) {
+            return step.value;
+          }
+          current = latest;
+          ifVersion = stored?.version ?? 0;
+        }
+      });
+    }
+
+    function noteWait(run: LocalRun | undefined): void {
       if (run?.isClosing === true) {
         run.isWaitingToClose = true;
       }
     }
 
     /**
-     * Whether an interrupt keeps this run from starting anything new. A pending one replays the workflow only to rebuild
-     * its compensations; what those start themselves has to run, also when the workflow failed before the interrupt.
+     * Whether a run must not start anything new.
+     *
+     * - An interrupt is pending. It replays the workflow only to rebuild its compensations; what those start themselves
+     *   has to run, also when the workflow failed before the interrupt.
+     * - Another run has taken the execution over, or it is over and perhaps forgotten. What this run comes to is ignored.
      */
-    function isHeldByInterrupt(
-      group: string,
+    function isHeld(
+      run: LocalRun | undefined,
       instance: WorkflowEngine.WorkflowInstance['Service'],
-      record: ExecutionRecord | undefined,
+      execution: StateEntry | undefined,
     ): boolean {
-      return record?.interrupt !== undefined && !instance.interrupted && localJobs.get(group)?.run?.isClosing !== true;
+      const record = execution === undefined ? undefined : toExecution(execution).record;
+      if (run !== undefined && (record?.run !== run.token || !isOwnRecord(run, record))) {
+        noteWait(run);
+        return true;
+      }
+      return record?.interrupt !== undefined && !instance.interrupted && run?.isClosing !== true;
     }
 
     /**
@@ -509,9 +585,13 @@ function make(
         if (execution === undefined || isComplete(execution.record.result)) {
           return { result: undefined };
         }
+        if (noted !== undefined && noted.value !== CHILD_STARTED) {
+          // It was woken in the step that noted the result, or it is the execution that did, once it had seen it.
+          return { result: undefined };
+        }
         // Noted even if the execution is not woken: it may only look at the child once the child's state has expired.
         const writes =
-          child === undefined || (noted !== undefined && noted.value !== CHILD_STARTED)
+          child === undefined
             ? []
             : [{ key: childKeyOf(child.group), value: child.result, ifVersion: noted?.version ?? 0 }];
         const record = execution.record;
@@ -530,13 +610,13 @@ function make(
     /**
      * Stores a deferred's exit unless it has one, and wakes its execution. Returns whether it was stored. `isOwn`: the
      * execution's run completed it itself and waits on it nowhere, so it reads the exit back without a wake.
-     * `incarnation`: the completion is a timer's, for the execution with that record id only.
+     * `incarnation`: the completion is a timer's or the run's own, for the execution with that record id only.
      */
     function completeDeferred(
       ref: ExecutionRef,
       deferredName: string,
       exit: string,
-      options: { readonly isOwn?: boolean; readonly incarnation?: string } = {},
+      options: { readonly isOwn?: boolean; readonly incarnation?: string | undefined } = {},
     ) {
       const key = deferredKey(deferredName);
       const { incarnation, isOwn = false } = options;
@@ -546,8 +626,8 @@ function make(
         }
         const writes = [{ key, value: exit, ifVersion: 0 }];
         const record = execution?.record;
-        // A timer belongs to the execution that set it. One that fires after that execution completed, or was
-        // forgotten and perhaps started again, must leave nothing behind for a sleep of the same name to find.
+        // A timer belongs to the execution that set it, and a run to the one it is of. What comes after that execution
+        // completed, or was forgotten and perhaps started again, must leave nothing behind for the next one to find.
         if (
           incarnation !== undefined &&
           (record === undefined || isComplete(record.result) || incarnationOf(record) !== incarnation)
@@ -707,40 +787,54 @@ function make(
      * Turns a pending interrupt into the run's outcome. A safe one only when the run would suspend (so a run that
      * can still finish does); an unsafe one whatever the run did. The run interrupts itself with `interrupted` set,
      * which `Workflow.intoResult` reports as a completed, interrupted workflow, after running its compensations.
+     *
+     * What the workflow was waiting for is stored first. From here on compensations run, and those that ran cannot be
+     * taken back. If they wait, or the process stops, another run rebuilds them, and must come to the same end, though
+     * what the workflow waited for has come by then: a signal, a timer, or the children, which are interrupted too.
      */
-    function applyInterrupt(
-      group: string,
-      { instance, runScope }: LocalRun,
-      exit: Exit.Exit<unknown, unknown>,
-      token: string,
-    ): Effect.Effect<void> {
+    function applyInterrupt(group: string, run: LocalRun, exit: Exit.Exit<unknown, unknown>): Effect.Effect<void> {
+      const { instance, missing, runScope, token } = run;
       if (instance.abandoned) {
         return Effect.void;
       }
       // Kept up until the store answers: giving up would die inside the run, and be recorded as the workflow's failure.
       // This runs while the run's fiber exits, where it cannot be interrupted, so it also gives up once the job is
       // taken away: that run is thrown away, and the one that replaces it reads the interrupt itself.
-      const read = readExecution(group).pipe(
+      const apply = transact(group, [], (execution): Change<'superseded' | 'none' | 'interrupted'> => {
+        const record = execution?.record;
+        if (record?.run !== token) {
+          return { result: 'superseded' };
+        }
+        const hasFailedIntoSuspension =
+          Exit.isFailure(exit) && Context.get(instance.workflow.annotations, Workflow.SuspendOnFailure);
+        const isDue =
+          record.interrupt === InterruptMode.UNSAFE ||
+          record.withheld !== undefined ||
+          instance.suspended ||
+          hasFailedIntoSuspension;
+        if (record.interrupt === undefined || !isDue) {
+          return { result: 'none' };
+        }
+        return {
+          result: 'interrupted',
+          record:
+            record.withheld !== undefined || missing.size === 0 ? undefined : { ...record, withheld: [...missing] },
+        };
+      }).pipe(
         Effect.tapError((error) => Effect.logWarning('Workflow state is unreachable; retrying', error)),
         Effect.retry(EXIT_RETRY),
         Effect.orDie,
         unlessAbandoned(instance),
-        Effect.map(Option.getOrUndefined),
+        Effect.map(Option.getOrElse(() => 'superseded' as const)),
       );
-      return Effect.flatMap(read, (execution) => {
-        if (execution !== undefined && execution.record.run !== token) {
+      return Effect.flatMap(apply, (outcome) => {
+        if (outcome === 'superseded') {
           // Another job took the execution over while this run went on (its lock had lapsed). Its outcome will not
           // be stored, so it must not finalize or compensate either: the run that replaced it does.
           runScope.isAbandoned = true;
           return Effect.void;
         }
-        const interrupt = execution?.record.interrupt;
-        const hasFailedIntoSuspension =
-          Exit.isFailure(exit) && Context.get(instance.workflow.annotations, Workflow.SuspendOnFailure);
-        if (
-          interrupt === undefined ||
-          (interrupt === InterruptMode.SAFE && !instance.suspended && !hasFailedIntoSuspension)
-        ) {
+        if (outcome === 'none') {
           return Effect.void;
         }
         instance.interrupted = true;
@@ -757,6 +851,7 @@ function make(
       job: JobContext<WorkflowJob>,
       local: LocalJob,
       token: string,
+      record: ExecutionRecord,
       isReplay: boolean,
     ): Effect.Effect<unknown> =>
       Effect.gen(function* () {
@@ -769,11 +864,15 @@ function make(
           : new Map();
         const run: LocalRun = {
           instance,
+          token,
+          incarnation: incarnationOf(record),
           runScope,
           deferredState: WorkflowEngine.makeDeferredState(),
           fiber: undefined,
           activityAwaits: new Map(),
           pending: new Set(),
+          missing: new Set(),
+          withheld: new Set(record.withheld),
           isClosing: false,
           isWaitingToClose: false,
           history,
@@ -781,6 +880,7 @@ function make(
           isStoppedLate: false,
         };
         local.run = run;
+        runOfScope.set(runScope.scope, run);
         const isRetried = (exit: Exit.Exit<unknown, unknown>): boolean =>
           Exit.isFailure(exit) &&
           Cause.hasDies(exit.cause) &&
@@ -797,7 +897,7 @@ function make(
               return Effect.void;
             }
             closeUpToWait(run);
-            return applyInterrupt(group, run, exit, token);
+            return applyInterrupt(group, run, exit);
           }),
           // A deferred completed in this process interrupts only the workflow's body, so the run still reports that
           // it suspended.
@@ -912,14 +1012,16 @@ function make(
               record: { ...record, wake: undefined, generation: record.generation + 1 },
             };
           }
+          const begun: ExecutionRecord = { ...record, wake: undefined, run: token };
           return {
             result: {
               _tag: 'Run',
               payload: payload.value,
+              record: begun,
               // The first run of an execution has nothing to read back.
               isReplay: record.generation > 0 || record.result !== undefined || record.run !== undefined,
             },
-            record: { ...record, wake: undefined, run: token },
+            record: begun,
           };
         },
       );
@@ -943,7 +1045,8 @@ function make(
           };
         }
         if (record.wake !== undefined && !isUnwakeable(result, record.wake)) {
-          return { result: { _tag: 'Rerun' }, record: { ...record, result, wake: undefined } };
+          const again: ExecutionRecord = { ...record, result, wake: undefined };
+          return { result: { _tag: 'Rerun', record: again }, record: again };
         }
         return {
           result: { _tag: 'Done' },
@@ -973,8 +1076,8 @@ function make(
         if (begun._tag === 'Complete') {
           return yield* wakeParents(group, begun.record);
         }
-        for (let { isReplay } = begun; ; isReplay = true) {
-          const result = yield* runOnce(registration, ref, begun.payload, job, local, token, isReplay);
+        for (let { isReplay, record } = begun; ; isReplay = true) {
+          const result = yield* runOnce(registration, ref, begun.payload, job, local, token, record, isReplay);
           const finished = yield* durably(finishRun(ref, token, result));
           if (finished._tag === 'Complete') {
             return yield* wakeParents(group, finished.record);
@@ -982,6 +1085,7 @@ function make(
           if (finished._tag !== 'Rerun') {
             return;
           }
+          ({ record } = finished);
         }
       }).pipe(
         Effect.ensuring(
@@ -1001,14 +1105,19 @@ function make(
     const performStep = (jobId: string, step: Extract<WorkflowJob, { readonly _tag: 'Step' }>) =>
       Effect.gen(function* () {
         const [child] = yield* durably(backend.getChildren(queue.name, jobId));
-        if (child === undefined) {
-          return yield* Effect.die(new Error(`the step job ${jobId} has no job to wait for`));
-        }
-        const { failedReason: reason = '', id, queue: childQueue, result = 'null', state } = child;
         const exit =
-          state === 'completed'
-            ? Exit.succeed(result)
-            : Exit.fail(new JobStepError({ queue: childQueue, jobId: id, reason }));
+          child?.state === 'completed'
+            ? Exit.succeed(child.result ?? 'null')
+            : Exit.fail(
+                child === undefined
+                  ? // The two have one id.
+                    new JobStepError({
+                      queue: step.jobQueue ?? '',
+                      jobId,
+                      reason: 'the job was detached from the workflow',
+                    })
+                  : new JobStepError({ queue: child.queue, jobId: child.id, reason: child.failedReason ?? '' }),
+              );
         const text = yield* Effect.orDie(Schema.encodeEffect(StepExitJson)(exit));
         const isNew = yield* durably(
           completeDeferred(step, step.deferredName, text, { incarnation: step.incarnation }),
@@ -1020,14 +1129,19 @@ function make(
 
     /**
      * Forgets a completed execution. Done again (the job is at-least-once), it may find one that was started since, which
-     * it leaves alone.
+     * it leaves alone. Its parents are woken first: the process that was to do it may have died, and the run that would
+     * make up for it finds nothing any more.
      */
     const expire = (group: string, incarnation: string | undefined) =>
-      Effect.flatMap(readExecution(group), (execution) =>
-        incarnation === undefined || (execution !== undefined && incarnationOf(execution.record) === incarnation)
-          ? backend.removeState(queue.name, group)
-          : Effect.void,
-      );
+      Effect.gen(function* () {
+        const [entry] = yield* backend.getState(queue.name, group, [EXECUTION_KEY]);
+        const record = entry === undefined ? undefined : toExecution(entry).record;
+        if (record === undefined || !isComplete(record.result) || (incarnation ?? record.id) !== record.id) {
+          return;
+        }
+        yield* wakeParents(group, record);
+        yield* backend.removeState(queue.name, group, { key: EXECUTION_KEY, value: entry?.value });
+      });
 
     const handle = (job: JobContext<WorkflowJob>): Effect.Effect<void, RetryLaterError> => {
       const payload = job.payload;
@@ -1078,8 +1192,10 @@ function make(
           yield* startWorker;
         }),
 
-      execute: (workflow, options) =>
-        Effect.gen(function* () {
+      execute: (workflow, options) => {
+        // Effect runs what this returns again and again for a caller that waits.
+        let hasStarted = false;
+        return Effect.gen(function* () {
           const ref: ExecutionRef = { workflowName: workflow._tag, executionId: options.executionId };
           const group = yield* groupFor(ref.workflowName, ref.executionId);
           // An execution that starts itself without waiting is not its own parent.
@@ -1094,24 +1210,23 @@ function make(
           // the child's own state is kept.
           const caller = isOwnChild ? undefined : options.parent;
           const callerGroup = caller === undefined ? undefined : groupOf(caller.workflow._tag, caller.executionId);
-          const callerRun = callerGroup === undefined ? undefined : localJobs.get(callerGroup)?.run;
+          const callerRun = caller === undefined ? undefined : runOfScope.get(caller.scope);
           if (caller !== undefined && callerRun !== undefined && caller !== callerRun.instance) {
             shareInterrupted(caller, callerRun.instance);
           }
           const childKey = childKeyOf(group);
+          if (isWithheld(callerRun, childKey)) {
+            return (options.discard ? undefined : new Workflow.Suspended({})) as never;
+          }
           const [noted, callerExecution] =
-            callerGroup === undefined ? [] : yield* readStep(callerGroup, childKey, EXECUTION_KEY);
+            callerGroup === undefined ? [] : yield* readStep(callerRun, callerGroup, childKey, EXECUTION_KEY);
           if (noted !== undefined && (noted.value !== CHILD_STARTED || options.discard)) {
             const known: unknown = noted.value === CHILD_STARTED ? undefined : JSON.parse(noted.value);
             return (options.discard ? undefined : yield* decodeResult(workflow, known)) as never;
           }
-          if (
-            noted === undefined &&
-            caller !== undefined &&
-            callerGroup !== undefined &&
-            callerExecution !== undefined &&
-            isHeldByInterrupt(callerGroup, caller, toExecution(callerExecution).record)
-          ) {
+          if (noted === undefined && caller !== undefined && isHeld(callerRun, caller, callerExecution)) {
+            // It may be there all the same: its parent can die between starting it and noting it. It is interrupted then.
+            callerRun?.missing.add(childKey);
             return (options.discard ? undefined : new Workflow.Suspended({})) as never;
           }
           const payload = yield* encodePayload(workflow, options.payload);
@@ -1153,7 +1268,7 @@ function make(
                 };
               }),
             );
-          let started = yield* start(noted === undefined);
+          let started = yield* start(noted === undefined && !hasStarted);
           if (started === undefined && callerGroup !== undefined) {
             // It was started, and is gone: it completed and expired since this run read the note, which has its result.
             const [note] = yield* durably(backend.getState(queue.name, callerGroup, [childKey]));
@@ -1162,15 +1277,27 @@ function make(
             }
             started = yield* start(true);
           }
-          const stored = started?.latest;
+          if (started === undefined) {
+            // Starting it again would do all of it twice, and perhaps once more for as long as the caller waits.
+            return yield* Effect.die(
+              new Error(
+                `${ref.workflowName}.execute: execution "${ref.executionId}" completed while the caller waited, and its result is no longer stored; the engine's retention is too short for this caller`,
+              ),
+            );
+          }
+          hasStarted = true;
+          const stored = started.latest;
           if (callerGroup !== undefined) {
             const value = isComplete(stored) ? JSON.stringify(stored) : CHILD_STARTED;
             if (noted === undefined || value !== CHILD_STARTED) {
-              // Refused only if another run of the caller noted the same thing first.
+              // Another run of the caller, or the child, may note the same thing first.
               yield* durably(
-                backend.putState(queue.name, callerGroup, {
-                  writes: [{ key: childKey, value, ifVersion: noted?.version ?? 0 }],
-                }),
+                storeStep(
+                  callerRun,
+                  callerGroup,
+                  { key: childKey, value, ifVersion: noted?.version ?? 0 },
+                  callerExecution,
+                ),
               );
             }
           }
@@ -1196,11 +1323,15 @@ function make(
                   true,
                 );
           const result = latest === undefined ? new Workflow.Suspended({}) : yield* decodeResult(workflow, latest);
-          if (callerGroup !== undefined && result._tag === 'Suspended') {
-            noteWait(callerGroup);
+          if (result._tag === 'Suspended') {
+            noteWait(callerRun);
+            callerRun?.missing.add(childKey);
+          } else {
+            callerRun?.missing.delete(childKey);
           }
           return result as never;
-        }),
+        });
+      },
 
       poll: (workflow, executionId) =>
         Effect.gen(function* () {
@@ -1263,19 +1394,23 @@ function make(
           const instance = yield* WorkflowEngine.WorkflowInstance;
           const group = yield* groupFor(instance.workflow._tag, instance.executionId);
           const key = yield* keyFor('activity', activity.name, (name) => activityKey(name, attempt));
-          const [stored, execution] = yield* readStep(group, key, EXECUTION_KEY);
+          const run = runOfScope.get(instance.scope);
+          const [stored, execution] = yield* readStep(run, group, key, EXECUTION_KEY);
           if (stored !== undefined) {
             return new Workflow.Complete({ exit: yield* decodeExit(ActivityExitJson, stored.value) });
           }
-          if (execution !== undefined && isHeldByInterrupt(group, instance, toExecution(execution).record)) {
+          if (isHeld(run, instance, execution)) {
             return new Workflow.Suspended({});
           }
           // The activity's durable waits are noted on the run, so that completing one of them wakes the run.
           const runScope = makeRunScope();
           const activityInstance = WorkflowEngine.WorkflowInstance.initial(instance.workflow, instance.executionId, {
             scope: runScope.scope,
-            awaitedDeferreds: localJobs.get(group)?.run?.activityAwaits,
+            awaitedDeferreds: run?.activityAwaits,
           });
+          if (run !== undefined) {
+            runOfScope.set(runScope.scope, run);
+          }
           activityInstance.interrupted = instance.interrupted;
           const result: Workflow.Result<unknown, unknown> = yield* activity.executeEncoded.pipe(
             Workflow.intoResult,
@@ -1287,15 +1422,10 @@ function make(
             return result;
           }
           const exit = yield* encodeExit(ActivityExitJson, result.exit);
-          const isStored = yield* durably(
-            backend.putState(queue.name, group, { writes: [{ key, value: exit, ifVersion: 0 }] }),
-          );
-          // A run that was taken over while it still ran this activity may have stored first. Every replay must see
-          // one result, so this run adopts it.
-          const [first] = isStored ? [] : yield* durably(backend.getState(queue.name, group, [key]));
+          const first = yield* durably(storeStep(run, group, { key, value: exit, ifVersion: 0 }, execution));
           // The workflow gets what a replay will read back, not the exit in memory: a defect loses its class in the
           // store, and code that looks at one must not take a different path the second time.
-          return new Workflow.Complete({ exit: yield* decodeExit(ActivityExitJson, first?.value ?? exit) });
+          return new Workflow.Complete({ exit: yield* decodeExit(ActivityExitJson, first) });
         }),
 
       deferredResult: (deferred) =>
@@ -1303,14 +1433,19 @@ function make(
           const instance = yield* WorkflowEngine.WorkflowInstance;
           const group = yield* groupFor(instance.workflow._tag, instance.executionId);
           const key = yield* keyFor('deferred', deferred.name, deferredKey);
-          const [stored] = yield* readStep(group, key);
-          const pending = localJobs.get(group)?.run?.pending;
-          if (stored === undefined) {
-            noteWait(group);
-            pending?.add(deferred.name);
+          const run = runOfScope.get(instance.scope);
+          if (isWithheld(run, key)) {
             return Option.none();
           }
-          pending?.delete(deferred.name);
+          const [stored] = yield* readStep(run, group, key);
+          if (stored === undefined) {
+            noteWait(run);
+            run?.pending.add(deferred.name);
+            run?.missing.add(key);
+            return Option.none();
+          }
+          run?.pending.delete(deferred.name);
+          run?.missing.delete(key);
           return Option.some(yield* decodeExit(DeferredExitJson, stored.value));
         }),
 
@@ -1328,7 +1463,8 @@ function make(
             run?.instance === caller.value &&
             !run.instance.awaitedDeferreds.has(options.deferredName) &&
             !run.activityAwaits.has(options.deferredName);
-          if (!(yield* persist(completeDeferred(options, options.deferredName, exit, { isOwn })))) {
+          const own = isOwn ? { isOwn, incarnation: run?.incarnation } : {};
+          if (!(yield* persist(completeDeferred(options, options.deferredName, exit, own)))) {
             return;
           }
           // The stored wake reaches the run wherever it is. This spares a run in this process the wait for activities
@@ -1345,14 +1481,22 @@ function make(
           const deferredName = options.clock.deferred.name;
           const key = yield* keyFor('clock', deferredName, deferredKey);
           const delayMs = Duration.toMillis(options.clock.duration);
-          const instance = localJobs.get(group)?.run?.instance;
-          const step = yield* readStep(group, key, EXECUTION_KEY).pipe(unlessAbandoned(instance));
+          const run = localJobs.get(group)?.run;
+          const instance = run?.instance;
+          if (isWithheld(run, key)) {
+            return;
+          }
+          const step = yield* readStep(run, group, key, EXECUTION_KEY).pipe(unlessAbandoned(instance));
           const [fired, execution] = Option.getOrElse(step, () => []);
           // An endless sleep needs no timer. Otherwise the job id keeps the first deadline when a replay asks again.
           if (fired !== undefined || execution === undefined || !Number.isFinite(delayMs)) {
             return;
           }
-          const incarnation = incarnationOf(toExecution(execution).record);
+          const { record } = toExecution(execution);
+          if (run !== undefined && !isOwnRecord(run, record)) {
+            return;
+          }
+          const incarnation = incarnationOf(record);
           const job = toJob(
             clockJobId(group, options.clock.name, incarnation),
             {
@@ -1379,18 +1523,29 @@ function make(
           const { executionId } = instance;
           const workflowName = instance.workflow._tag;
           const group = yield* groupFor(workflowName, executionId);
-          const [stored, execution] = yield* readStep(group, deferredKey(deferredName), EXECUTION_KEY);
+          const run = runOfScope.get(instance.scope);
+          const key = deferredKey(deferredName);
+          if (isWithheld(run, key)) {
+            return Option.none();
+          }
+          const [stored, execution] = yield* readStep(run, group, key, EXECUTION_KEY);
           if (stored !== undefined) {
             return Option.some(yield* Effect.orDie(Schema.decodeEffect(StepExitJson)(stored.value)));
           }
-          const record = execution === undefined ? undefined : toExecution(execution).record;
-          if (record === undefined || isHeldByInterrupt(group, instance, record)) {
+          if (execution === undefined || isHeld(run, instance, execution)) {
             return Option.none();
           }
-          const incarnation = incarnationOf(record);
+          const incarnation = incarnationOf(toExecution(execution).record);
           const id = stepJobId(group, name, attempt, incarnation);
           const child = yield* prepare(id);
-          const parent = toJob(id, { _tag: 'Step', workflowName, executionId, deferredName, incarnation });
+          const parent = toJob(id, {
+            _tag: 'Step',
+            workflowName,
+            executionId,
+            deferredName,
+            incarnation,
+            jobQueue: child.queue,
+          });
           // The two jobs have fixed ids, so a replay that asks again while they exist adds nothing. The outcome is
           // stored before the parent goes, so a replay that finds neither job finds the outcome.
           const added = yield* durably(
@@ -1439,6 +1594,11 @@ function keyFor(kind: string, name: string, toKey: (name: string) => string): Ef
 /** Tells one execution from an earlier one of the same id that was forgotten. Records from before it existed have none. */
 function incarnationOf(record: ExecutionRecord): string {
   return record.id ?? '';
+}
+
+/** Whether a record is that of the execution a run is of, and not of one that was started since under the same id. */
+function isOwnRecord(run: LocalRun, record: ExecutionRecord): boolean {
+  return incarnationOf(record) === run.incarnation;
 }
 
 /**

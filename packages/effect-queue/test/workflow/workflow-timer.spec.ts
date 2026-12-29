@@ -478,7 +478,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
                   runs++;
                   yield* Effect.all(
                     [
-                      durableSleep('long', '500 millis').pipe(Effect.andThen(step(log, 'after long'))),
+                      durableSleep('long', '1500 millis').pipe(Effect.andThen(step(log, 'after long'))),
                       durableSleep('short', '400 millis').pipe(Effect.andThen(step(log, 'after short'))),
                     ],
                     { concurrency: 'unbounded' },

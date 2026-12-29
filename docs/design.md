@@ -691,6 +691,11 @@ do cannot wait for each other.
   rather than workflow-shaped so the three backends stay small (one Lua script, one transaction under an advisory
   lock, one synchronous block) and the conformance suite can pin it down. The Lua for adding jobs is shared between
   `add` and `putState`.
+- **A state write can also check keys that it does not change, by value.** `checks` in `putState` and the last argument
+  of `removeState` name a value that a key must have (`undefined`: the key must not be there). Versions are not enough
+  for this: they start at 1 again when a group is removed and written anew, so the first version of a restarted
+  execution looks like the first of the one that was forgotten. The engine's record has a unique id in it, so its value
+  is never the same for two executions.
 - **Listing executions is a scan of the state store, newest first.** `listState` pages through the groups that have a
   key, so the engine keeps no second list that could disagree with the records. The order is that of creation, which
   never changes, so a page boundary stays put while executions run and new ones start; ordering by last change would
@@ -714,11 +719,24 @@ do cannot wait for each other.
 - **Completion is stored first, parents are woken second, the job completes last.** The process can stop between
   any two of these. The job is at-least-once, so a retry finds the execution complete and wakes the parents again,
   which is idempotent. A parent that registers concurrently either is on the list the completing write returned or
-  reads the result.
+  reads the result. The job that forgets a completed execution wakes the parents too before it deletes anything, because
+  with a short `retention` it can come before the retry. It deletes only the record that it read, so a late one leaves an
+  execution alone that was started again in between.
+- **An interrupt fixes what the workflow gets to see.** Once a run has been interrupted and its compensations begin, a
+  compensation may wait, and then the workflow is replayed. If the signal, the timer or the child that it was waiting for
+  has come meanwhile, a replay would go on past the wait and could even succeed, with half of its steps compensated.
+  So before the first compensation the engine stores in the record the names of the results that this run did not
+  find (`withheld`), and a replay is not told of them. It ends where the interrupted run ended.
+- **A caller that waits does not start an execution again.** `execute` looks at the store until the execution is
+  complete. If it is gone, it completed and its `retention` passed between two looks. Starting it anew, as a first
+  `execute` would, runs the whole workflow a second time (with a very short retention again and again), so the caller gets
+  a defect that says that the result is no longer stored.
 - **Activities run inline in the run's job**, as in all three of Effect's engines: an `Activity`'s effect is a
   closure in the workflow body, so it can only run inside a replay. A finished activity's exit is stored with
   `ifVersion: 0`; a run that lost the race (it was taken over while still executing) adopts the stored exit, so every
-  replay sees one result.
+  replay sees one result. The write also checks the execution's record. A process that was frozen while its execution
+  completed, was forgotten and started again would otherwise leave its old results in the new execution, which would take
+  them for its own. For the same reason a run that finds itself taken over or forgotten starts no further steps.
 - **A step can be a job on a queue: `JobStep.run`, not an option of `Activity`.** Per-activity rate limits,
   concurrency and sandboxing are what a queue already has, but an activity's effect cannot leave the process its run is
   in, so the work has to be a handler that a worker has, named by a queue and a payload. Effect's `DurableQueue` has the
@@ -731,6 +749,8 @@ do cannot wait for each other.
   - Both jobs have an id made of the execution record's id, the step's name and the attempt. A replay adds the flow
     again, which does nothing while either exists, and the outcome is stored before the parent is removed. No note of
     "dispatched" is kept: it would save a write on replay, and strand the workflow if the job was ever lost.
+  - If someone detaches the user's job from its parent, the parent runs without an outcome. The step then fails with a
+    `JobStepError`, as nothing will tell the workflow how that job ends.
   - `run` needs a `JobStepRunner`, which only this engine's layer provides, so using it with another engine does not
     compile. The engine's contract has no place for it.
   - Dispatching counts as a running activity (`Workflow.wrapActivityResult`), so a sibling that suspends the run waits
@@ -794,7 +814,9 @@ do cannot wait for each other.
   retry then reads the record the first attempt wrote. Deciding again from that record is wrong in the cases that
   matter most: a run that stored its final result finds itself "no longer running" and would skip waking the parents;
   one that stored "suspended, run again" finds its request gone and would stop. So the engine remembers the record
-  of a write that got no answer, and reading back exactly that record means the first decision stands.
+  of a write that got no answer, and reading back exactly that record means the first decision stands. The other keys of
+  that write must be there too: two deferreds completed at once for a parked execution ask for the same wake and so write
+  the same record, and the second would be lost if its write was refused.
 - **A run that was taken over does not finalize.** A process whose lock lapsed without its noticing (its host was
   suspended) keeps running after another job has taken the execution. Its result was already ignored; as it exits it
   now also sees that the record names another run, and is thrown away like a try that will be retried, so a workflow

@@ -1191,7 +1191,7 @@ takes a queue or a job type of a group (`Work.producer(LeadProcess)`), and retur
 - `name` identifies the step in its execution, as an activity's does: a replay finds the job it dispatched by it. Two
   steps with one name are one step. It can be 255 characters.
 - `options` are those of `dispatch`, without `jobId` and `deduplication`. The job is retried by its own `attempts`. When
-  they run out, or the job is removed before it has finished, the step fails with a `JobStepError` (`queue`, `jobId`,
+  they run out, or the job is removed or detached before it has finished, the step fails with a `JobStepError` (`queue`, `jobId`,
   `reason`), which is a schema, so it can be in the workflow's `error`. `Activity.retry` dispatches a new job for each
   attempt.
 - Steps run together with `Effect.all(..., { concurrency: 'unbounded' })` are all dispatched before the workflow suspends.
@@ -1220,13 +1220,13 @@ every execution it rejects.
 
 **Options** (`QueueWorkflowEngine.layer(options)`)
 
-| Option           | Default    | Meaning                                                                                                                                                                                  |
-| ---------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`           | `workflow` | The engine's queue and state. Engines with one name on one backend share their executions.                                                                                               |
-| `concurrency`    | 100        | Runs in progress at once in this process.                                                                                                                                                |
-| `retention`      | forever    | How long a completed execution is kept. After that, executing the same payload starts over. A parent keeps its children's results itself.                                                |
-| `defectAttempts` | 3          | Tries of a run that dies (see below) before the execution completes with the defect.                                                                                                     |
-| `worker`         |            | `lockDuration`, `lockRenewInterval`, `stalledInterval`, `heartbeatInterval`, `maxStalledCount`, `blockTimeout`, `shutdownTimeout` of the worker. `maxStalledCount` defaults to no limit. |
+| Option           | Default    | Meaning                                                                                                                                                                                                                                                                            |
+| ---------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`           | `workflow` | The engine's queue and state. Engines with one name on one backend share their executions.                                                                                                                                                                                         |
+| `concurrency`    | 100        | Runs in progress at once in this process.                                                                                                                                                                                                                                          |
+| `retention`      | forever    | How long a completed execution is kept. After that, executing the same payload starts over. A parent keeps its children's results itself. An `execute` that still waits when the result is deleted dies with a message that says so. Keep it longer than your callers can be away. |
+| `defectAttempts` | 3          | Tries of a run that dies (see below) before the execution completes with the defect.                                                                                                                                                                                               |
+| `worker`         |            | `lockDuration`, `lockRenewInterval`, `stalledInterval`, `heartbeatInterval`, `maxStalledCount`, `blockTimeout`, `shutdownTimeout` of the worker. `maxStalledCount` defaults to no limit.                                                                                           |
 
 **What to know**
 
@@ -1254,6 +1254,12 @@ every execution it rejects.
   its result. A run in the middle of an activity lets it finish, then starts nothing new and completes as
   interrupted, running the compensations of the steps that finished. Children the workflow started are interrupted
   with it, except detached ones, and except children started from inside an activity.
+- **What comes after an interrupt is not seen.** If a compensation waits, and the signal, timer or child result that the
+  workflow was waiting for arrives meanwhile, the workflow still ends as interrupted.
+- **Stop a workflow with `interrupt`, not through its jobs.** `getJobs`, `cancel`, `drain` and `remove` work on the
+  engine's queue as on any other, but its jobs only say when to look at an execution, and removing one leaves the
+  execution waiting. `resume` adds the jobs back: the run, and the timers and steps it still waits for. `pause` and
+  `setLimits` are safe, and hold up every run and timer of the engine.
 - **`interruptUnsafe` also compensates, and stops a run at once only in the process that performs it.** A run that
   is replaying first gets back to where it was, so that it knows what to compensate, and one that is compensating
   finishes that. In another process the execution ends as interrupted when its run next suspends or finishes, even if
@@ -1293,13 +1299,15 @@ const everything = yield* backend.getStateGroup('email-send', 'campaign-42'); //
 const isWritten = yield* backend.putState('email-send', 'campaign-42', {
   writes: [{ key: 'cursor', value: '1500', ifVersion: entry?.version ?? 0 }], // only if nobody wrote since
   jobs: [nextBatchJob], // added in the same atomic step, or not at all
+  checks: [{ key: 'owner', value: 'worker-7' }], // only while this key, which is not written, has this value
 });
 const page = yield* backend.listState('email-send', { key: 'cursor', prefix: 'campaign-', limit: 50 });
-yield* backend.removeState('email-send', 'campaign-42');
+yield* backend.removeState('email-send', 'campaign-42'); // or only while a key has a value: a check as third argument
 ```
 
 Values are strings in named groups under a queue. A write with `ifVersion` only happens while the key is at that
-version (`0`: it must not exist), and when any condition fails nothing is written and no job is added. `listState`
+version (`0`: it must not exist), and when any condition fails nothing is written and no job is added. A check compares
+the value, and `undefined` means that the key must not exist. Versions start at 1 again once a group was removed. `listState`
 returns the groups that have a key, newest first, with that key's value. Go on with `after: page.next` until it is
 undefined; a page before that can be short or empty.
 

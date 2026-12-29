@@ -1,5 +1,12 @@
 import { Option, Schema } from 'effect';
-import { DEFAULT_STORE, isStandInQueue, standInQueue, storeOfStandIns } from '../backend/link.util.ts';
+import {
+  childOfStandIn,
+  DEFAULT_STORE,
+  isStandInQueue,
+  standInIdOf,
+  standInQueue,
+  storeOfStandIns,
+} from '../backend/link.util.ts';
 import type { ChildRecord, NewFlow, NewFlowChild, NewJob } from '../backend/queue-backend.service.ts';
 import type { PreparedFlow } from '../flow/prepared-flow.util.ts';
 import { generateJobId } from '../job/job-id.util.ts';
@@ -40,11 +47,6 @@ export const REPORTER_OPTIONS: StoredJobOptions = {
 /** Where a child of a flow really is. */
 export type RemoteReference = { readonly store: string; readonly queue: string; readonly id: string };
 
-/** The id tells one adding of a child from every other, also of a child with the same id. */
-function standInId({ job, queue }: PreparedFlow): string {
-  return `${generateJobId()}{${queue}}${job.id}`;
-}
-
 /** Says why a child cannot have a parent in another store, or undefined if it can. */
 export function invalidRemoteChild({ job, queue }: PreparedFlow): string | undefined {
   return new TextEncoder().encode(queue + job.id).length > MAX_ID_BYTES
@@ -67,17 +69,19 @@ export function toNewChildren(store: string, children: ReadonlyArray<PreparedFlo
 }
 
 function standInJob(child: PreparedFlow): NewJob {
-  return { id: standInId(child), data: JSON.stringify(child), options: STAND_IN_OPTIONS, priority: 0, delayMs: 0 };
+  return {
+    id: standInIdOf(generateJobId(), { queue: child.queue, id: child.job.id }),
+    data: JSON.stringify(child),
+    options: STAND_IN_OPTIONS,
+    priority: 0,
+    delayMs: 0,
+  };
 }
 
 /** The child that a parent's record is about: itself, or the one in another store that it stands for. */
 export function childOf(store: string, { id, queue }: Pick<ChildRecord, 'id' | 'queue'>): RemoteReference {
-  if (!isStandInQueue(queue)) {
-    return { store, queue, id };
-  }
-  const from = id.indexOf('{');
-  const to = id.indexOf('}', from);
-  return { store: storeOfStandIns(queue), queue: id.slice(from + 1, to), id: id.slice(to + 1) };
+  const child = isStandInQueue(queue) ? childOfStandIn(id) : undefined;
+  return child === undefined ? { store, queue, id } : { store: storeOfStandIns(queue), ...child };
 }
 
 /** What a reporter has to know. */

@@ -1,5 +1,6 @@
 import { Effect } from 'effect';
 import type { ChildFailurePolicy } from '../job/job.type.ts';
+import { childOfStandIn, isStandInQueue, storeOfStandIns } from './link.util.ts';
 import type { NewFlow, NewFlowChild, NewJob } from './queue-backend.service.ts';
 
 /** Why a child that no longer exists counts as failed. */
@@ -12,9 +13,12 @@ export function stalledReason(maxStalledCount: number): string {
 /** Why flows were not added that came after their `notAfter`. */
 export const LATE_REASON = 'the flows came too late to be added';
 
-/** Why a parent failed. The Redis scripts build the same text. */
+/** Why a parent failed. Names the child itself where a stand-in failed for it. The Redis scripts build the same text. */
 export function childFailedReason(queue: string, id: string, reason: string): string {
-  return `child job ${id} on ${queue} failed: ${reason}`;
+  const child = isStandInQueue(queue) ? childOfStandIn(id) : undefined;
+  return child === undefined
+    ? `child job ${id} on ${queue} failed: ${reason}`
+    : `child job ${child.id} on ${child.queue} in the store ${storeOfStandIns(queue)} failed: ${reason}`;
 }
 
 /** Why a child that was cancelled counts as failed. The Redis scripts build the same text. */

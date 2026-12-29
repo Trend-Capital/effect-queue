@@ -1,6 +1,6 @@
 import { Effect, Option } from 'effect';
 import type { Scope } from 'effect';
-import { packCancel, reporterQueue, standInQueue } from '../../backend/link.util.ts';
+import { packCancel, reporterQueue, standInIdOf, standInQueue } from '../../backend/link.util.ts';
 import { QueueBackend } from '../../backend/queue-backend.service.ts';
 import type { NewFlow, NewFlowChild } from '../../backend/queue-backend.service.ts';
 import { JobState } from '../../job/job.type.ts';
@@ -49,6 +49,18 @@ export function linkConformance({ describe, it, name }: Suite): void {
       const queue = uniqueQueueName('link');
       it(title, body(queue, standInQueue(queue)), 20_000);
     }
+
+    test('names the child in the reason of a parent that its stand-in fails', (queue, standIns) =>
+      Effect.gen(function* () {
+        const backend = yield* backendOf;
+        const id = standInIdOf('unique', { queue: 'email-send', id: 'a{b}c' });
+        yield* backend.addFlow({ queue, job: newJob('parent'), children: [child(standIns, id)] });
+        expectClaimed(yield* claim(standIns, 't'));
+        yield* fail(standIns, id, 't');
+        expect((yield* getJobOrFail(queue, 'parent')).failedReason).toBe(
+          `child job a{b}c on email-send in the store ${queue} failed: boom`,
+        );
+      }));
 
     describe('claimJobs', () => {
       test('claims the jobs that wait or are delayed, and no others', (queue) =>

@@ -1,3 +1,5 @@
+import type { JobReference } from '../job/job.type.ts';
+
 /** What `QueueStore.nameOf` calls the store of `QueueBackend`. */
 export const DEFAULT_STORE = 'default';
 
@@ -29,6 +31,18 @@ export function isReporterQueue(queue: string): boolean {
 /** The store that a queue of stand-ins is about. */
 export function storeOfStandIns(queue: string): string {
   return queue.slice(STAND_IN_PREFIX.length);
+}
+
+/** The id of a stand-in. `unique` tells one adding of a child from every other, also of a child with the same id. */
+export function standInIdOf(unique: string, { id, queue }: JobReference): string {
+  return `${unique}{${queue}}${id}`;
+}
+
+/** The child that a stand-in with this id is for, in its own store. Undefined for an id that is not one of a stand-in. */
+export function childOfStandIn(standInId: string): JobReference | undefined {
+  const from = standInId.indexOf('{');
+  const to = standInId.indexOf('}', from);
+  return from === -1 || to === -1 ? undefined : { queue: standInId.slice(from + 1, to), id: standInId.slice(to + 1) };
 }
 
 /** What a stand-in that is to be cancelled has as its progress. */

@@ -209,7 +209,9 @@ for (const [parentKind, childKind] of STORE_PAIRS) {
               seen === undefined ? [] : [seen],
             );
           } else {
-            expect(order.failedReason).toMatch(/^child job .*c on .*failed: RefusedError/);
+            expect(order.failedReason).toBe(
+              `child job c on ${emails.name} in the store emails failed: RefusedError: {"code":"refuse"}`,
+            );
           }
         }));
     }

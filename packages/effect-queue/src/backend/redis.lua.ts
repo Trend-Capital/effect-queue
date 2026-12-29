@@ -659,7 +659,14 @@ end
 local endJob
 
 local function failByChild(id, childId, queue, reason)
-  endJob('failed', id, 'child job ' .. childId .. ' on ' .. queue .. ' failed: ' .. reason, retentionOf(id, 'failed'))
+  local child = childId .. ' on ' .. queue
+  local store = string.match(queue, '^~to/(.*)$')
+  if store then
+    -- A stand-in has its child in its id.
+    local childQueue, realId = string.match(childId, '^[^{]*{([^}]*)}(.*)$')
+    child = realId and realId .. ' on ' .. childQueue .. ' in the store ' .. store or child
+  end
+  endJob('failed', id, 'child job ' .. child .. ' failed: ' .. reason, retentionOf(id, 'failed'))
 end
 
 -- Records how a child ended with its parent, and fails the parent or puts it in line if that decides it.

@@ -49,6 +49,7 @@ Research behind these decisions: [`research/README.md`](../research/README.md).
 JobQueue.define({ name, payload, result, defaults })  -- typed definition, no runtime state
   ├─ dispatch / dispatchMany / getJob / search / getCounts / pause / resume / setLimits / cancel / events
   ├─ promote / changeDelay / changePriority / updatePayload / retryJob / remove, and promoteAll / retryJobs / drain / clean
+  ├─ execute / awaitResult: every wait of a process shares one mailbox in the store, and one connection for it
   │    encode or decode with Schema, then call QueueBackend
 JobWorker.make(queue, handler, options)               -- scoped; returns a handle; run and layer are made of it
   ├─ claim loop (one claim fills every free concurrency slot; blocking wait for work)
@@ -151,8 +152,9 @@ What follows from it:
   one that set it.
 - **Whatever takes a job out of `active` calls `wakeFreed`**, unless it claims next in the same step. Workers that found
   the queue at its `concurrency` wait for that. It does nothing on a queue without one.
-- **Every way to end a job for good does the same four things** in the same step: it emits the event, applies the
-  retention, settles the deduplication key (adding what `keep-last` put aside), and tells the parent. They are in one
+- **Every way to end a job for good does the same five things** in the same step: it emits the event, answers whoever waits
+  for the job, applies the retention, settles the deduplication key (adding what `keep-last` put aside), and tells the
+  parent. They are in one
   function per backend: `endJob` in Lua and in memory, `settleEnded` on Postgres, and completing next to them.
 
 ### Schedules
@@ -192,6 +194,8 @@ do cannot wait for each other.
 4. **Deduplication keys**, sorted. A job of a flow has none, so no step has to go from a key to a parent.
 5. **Records of children**, only with the parent locked.
 6. **Index rows**, only with their job locked or added in the same transaction. No two jobs share one.
+7. **Waits for a job**, only with the job locked, or the key that keeps a dispatch for later. What deletes waits by their
+   mailbox says `SKIP LOCKED`.
 
 - A claim with a worker's `limiter` on a queue without limits goes the other way round: it has locked waiting jobs when it
   comes to the queue's row. Nobody waits for those jobs while they hold the row, as claims skip locked jobs.
@@ -270,6 +274,35 @@ do cannot wait for each other.
   before it, since two types may well use the same order number.
 - **`retryable`, `idempotencyKey` and `maxPayloadBytes` belong to the definition**, not to the job: they are functions or
   rules of the code. Only a job's `timeout` is stored, because the dispatch may choose it.
+
+- **Whoever waits for a job leaves an address on it, and what ends the job sends the outcome there.** A process that waits
+  has a _mailbox_ in the store. `awaitResult` reads the job's state and registers the wait in one atomic step, and every
+  step that ends or removes a job puts the outcome in the mailboxes that are registered. So there is no moment in which an
+  outcome could be missed, and it outlives a job that retention deletes in the same step. The alternatives: the event
+  stream does not carry results and is trimmed; keeping every outcome for a while costs each job something, though hardly
+  any is waited for; polling the job misses one that is deleted at once.
+- **A job that nobody waits for pays nothing.** On Redis the address is a field of the job, which a settlement reads along
+  with the others it needs. On Postgres it is a row in `eq_wait` and a flag on the job, `is_awaited`, that is null until
+  somebody waits; settling returns it with the row and asks for no more. Commands, CPU and bytes per job did not change.
+- **Pub/sub only says that there is something in the mailbox.** It may be lost, so nothing depends on it: a process looks
+  into its mailbox when it is told to, when it has just subscribed, every 5 seconds, and every half second while it cannot
+  listen. Answers stay in the store until they have been collected. From a settlement to its answer took 0.3 ms on Redis
+  and 2.4 ms on Postgres (medians, on one machine), where the settlement itself took 0.1 and 1.4 ms.
+- **All waits of a process share one mailbox and one connection**, on every queue. 5,000 that start together are registered
+  in ten calls. The mailbox is there from the first wait until 5 seconds after the last. One whose process is gone is
+  deleted after 5 minutes: by its expiry on Redis, by the next process that renews its own on Postgres.
+- **A wait has a number, and an answer is for the waits up to that number.** A job can fail, be retried by hand and be waited
+  for again before the first answer has been collected. The number keeps the old outcome from the new wait. It also tells
+  a dispatch that comes to another job's id which answers may be for it.
+- **Waits are registered again after a failure and every 30 seconds.** The store may have forgotten one (a failover that
+  lost the last writes), a worker of an older version answers nobody, and a process may have slept. A job that is then
+  gone counts as not found only if there is no answer in the mailbox either.
+- **`execute` adds the job and the wait in one step**, or on Postgres the wait first, under the id that the job will have.
+  With `cancelOnInterrupt` it cannot be interrupted between the two, so there is no job that nobody knows of. It cancels
+  only a job that it added itself.
+- **What removes a job that has not ended has to answer it**, as `remove`, `removeMany`, `clean`, `drain` and
+  `obliterate` do (`answer(..., 'removed')`). Retention need not: it deletes only jobs that have ended, and those have
+  answered.
 
 - **Optional parts are subpath exports.** The root `effect-queue` is the core (queue, worker, scheduler, metrics, the
   memory backend, the `QueueBackend` contract, errors and types) and never imports the rest. `effect-queue/redis`,

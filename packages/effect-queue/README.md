@@ -149,6 +149,44 @@ yield* SyncQueue.dispatch({ userId }, { deduplication: { id: `sync-${userId}`, m
 - `retryJob` does not take the key back: the retried job can run next to a newer one with the same key.
 - An absorbed dispatch emits a `deduplicated` event.
 
+### Wait for the result
+
+```ts
+const { score } = yield* ScoreQueue.execute({ leadId }, { waitTimeout: '10 seconds' }); // dispatch, and wait
+
+const { id } = yield* ScoreQueue.dispatch({ leadId });
+const later = yield* ScoreQueue.awaitResult(id, { timeout: '10 seconds' }); // from any process, before or after it ends
+```
+
+Both succeed with the decoded result, or fail with what became of the job:
+
+| Error                                                                            | The job                                                                |
+| -------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| one of the definition's [`error` schema](#typed-errors)                          | failed for good with that error                                        |
+| `JobFailedError`                                                                 | failed for good with anything else; `message` is its `failedReason`    |
+| `JobCancelledError`                                                              | was [cancelled](#cancel), with the `reason` that was given             |
+| `JobRemovedError`                                                                | was removed before it ended, on its own, with others or with its queue |
+| `JobNotFoundError`                                                               | never existed, or was deleted before the call                          |
+| `AwaitTimeoutError`                                                              | has not ended in time. It goes on                                      |
+| `QueueBackendError`, `SchemaError`, and for `execute` what `dispatch` fails with | could not be asked about, or its result does not fit the schema        |
+
+- **No outcome is missed**, also if `removeOnComplete: true` deletes the job as it ends. The wait is stored with the job, and
+  the step that ends the job answers it. If the connection drops meanwhile, the answer is there when it is back.
+- An attempt that will be retried is not the end. If the job failed and is retried by hand, those who waited have the
+  failure, and whoever waits from then on gets the new outcome.
+- `execute` has no gap between dispatching and waiting. If the job id, `idempotencyKey` or deduplication key stands for a
+  job that is already there, it waits for that one, and returns at once if it has ended. A `throttle` key can stand for a
+  job that has been deleted: that is a `JobNotFoundError`.
+- A dispatch that `keep-last` puts aside can be waited for before its job exists.
+- With `cancelOnInterrupt: true`, `execute` cancels its job when nobody waits for it any more: when the caller is
+  interrupted, or `waitTimeout` has passed. It leaves a job that was there before alone.
+- **Any number of waits in a process share one connection**, which is closed a few seconds after the last one. A job that
+  nobody waits for costs nothing more.
+- A handler that waits for a job on its own queue keeps its slot meanwhile. If every slot does, none is left for the jobs
+  they wait for: use a [flow](#flows-a-job-that-waits-for-other-jobs).
+- **Upgrade every worker before you use it.** A worker of a version without `awaitResult` does not answer. Waits find out by
+  themselves within about 30 s, but if the job was deleted as it ended, they get a `JobNotFoundError`.
+
 ## Process
 
 ```ts
@@ -307,6 +345,7 @@ const job = yield* ChargeQueue.getJob(id); // job.error: CardDeclinedError | und
 - `error` is that of the last attempt, and is gone once the job is retried by hand. An error stored under an older schema
   that no longer fits reads as undefined.
 - In a [flow](#flows-a-job-that-waits-for-other-jobs), `getChildren` gives the parent its failed children's errors.
+  [`awaitResult`](#wait-for-the-result) fails with them.
 
 ### With a circuit breaker
 
@@ -1012,6 +1051,7 @@ For those of a worker see [Worker options](#worker-options).
 
 - Each worker's idle wait and each `events()` stream uses one connection from `Redis.reserve`, so it never blocks other
   commands. Size the client's `maxConnections` (default 10) to cover your workers and event streams.
+- A process that waits for results has one more connection, for `SUBSCRIBE`, which `maxConnections` does not count.
 - With `BunRedis`, set `maxRetries` as in the example above. By default Bun's client gives up after 20 attempts to
   reconnect, about 30 seconds, and from then on every command fails until the process restarts, even with Redis back.
   2^32 - 1 is the most it takes. `NodeRedis` keeps trying by default.
@@ -1046,10 +1086,12 @@ yield* sql.withTransaction(
   for example by a shutdown, can leave its pooled connection unusable for good
   ([Effect #12160](https://github.com/Effect-TS/effect/pull/12160)).
 - Use the same `SqlClient` the backend was built from.
+- `awaitResult` and `execute` fail inside a transaction: nobody else sees the job before the commit, so its result could
+  not come. Dispatch in the transaction and wait after it.
 - A failing `dispatch` aborts your transaction, as any failing statement does in Postgres. Wrap it in a nested
   `withTransaction` (a savepoint) if you want to recover from that.
 - Tables (`eq_job`, `eq_queue`, `eq_event`, `eq_state`, `eq_deduplication`, `eq_child`, `eq_index`,
-  `eq_schedule`, `eq_schedule_group`, `eq_sequence`; change the prefix with
+  `eq_schedule`, `eq_schedule_group`, `eq_wait`, `eq_mailbox`, `eq_sequence`; change the prefix with
   `PostgresBackend.layer({ prefix })`) are created at layer build when missing, and so are columns that a
   newer version adds. A database made by an earlier version is upgraded on the next start.
 - `putState` joins your transaction like `dispatch` does. Writers of one state group take turns (an advisory lock
@@ -1063,8 +1105,8 @@ yield* sql.withTransaction(
   on one in every tenth of `count` (at most 500), so the queue can hold that many more for each process that works on
   it, also once it is idle.
 - Idle workers `LISTEN` for wake-ups when the client supports it (`PgClient` does), each holding one pooled
-  connection. Size `PgClient`'s `maxConnections` to cover your workers. Other `SqlClient`s poll every `pollInterval`
-  (500 ms).
+  connection. So does a process while anything in it waits for results. Size `PgClient`'s `maxConnections` to cover them.
+  Other `SqlClient`s poll every `pollInterval` (500 ms).
 - The claims of a queue with limits take turns: each locks the queue's row until it commits, and counts the active jobs. So
   the disk sets the pace. With a `concurrency` of 10, jobs of 5 ms and four processes, a queue ran about 650 jobs/s where a
   commit took 1 ms, and 140 where it took 10 to 20 ms; Redis ran 1,500. Other queues are not affected. `setLimits` and
@@ -1081,8 +1123,8 @@ yield* sql.withTransaction(
   of a field, and none over several states at once.
 - **Workflow executions are listed, not searched.** There is no index by status, payload or time.
 - **Another store needs a backend of its own.** The `QueueBackend` interface and its conformance suite
-  (`test/backend/backend.conformance.ts`, and the `cancel`, `control`, `limits` and `search` specs next to it) are the
-  contract it has to meet.
+  (`test/backend/backend.conformance.ts`, and the `cancel`, `control`, `limits`, `results`, `schedule` and `search` specs
+  next to it) are the contract it has to meet.
 
 ## More
 

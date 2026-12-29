@@ -487,11 +487,15 @@ describe('postgres backend batch cost', () => {
       yield* backend.add('q', jobs(1_000));
       yield* sql`ANALYZE ${sql(`${prefix}job`)}`.unprepared;
       expect((yield* entriesRead(sql, prefix, work(backend, 1, 10))).count).toBeLessThan(200);
-      // The last of these passes over what the index still has of the jobs before, and marks it as gone.
       yield* work(backend, 10, 110);
-      yield* backend.add('q', [newJob('last')]);
-      expect((yield* entriesRead(sql, prefix, work(backend, 1))).count).toBeLessThan(200);
-      expect((yield* backend.getCounts('q')).completed).toBe(1_001);
+      expect((yield* backend.getCounts('q')).completed).toBe(1_000);
+      // A claim that passes over what the index still has of those marks it as gone, once no transaction that other specs
+      // have open in this database could still see it.
+      const claimOfOne = Effect.gen(function* () {
+        yield* backend.add('q', [newJob(crypto.randomUUID())]);
+        return yield* entriesRead(sql, prefix, work(backend, 1));
+      });
+      yield* eventually(claimOfOne, ({ count }) => count < 200, '15 seconds');
     }));
 
   test('goes to the jobs by their index when a small table has grown', (sql, prefix, backend) =>

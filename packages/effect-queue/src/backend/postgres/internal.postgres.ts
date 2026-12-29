@@ -326,10 +326,16 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
 
   const readNow = Effect.map(sql<{ readonly now: Int }>`SELECT ${now} AS now`, ([row]) => Number(row?.now ?? 0));
 
-  /** `readNow` as the first statement of a transaction. */
+  /**
+   * `readNow` as the first statement of a transaction. It also locks the table of jobs, against `schemaScript` only, which locks
+   * that one first. A transaction that came to it from another table would wait for the script while that waits for it.
+   */
   const begin = Effect.flatMap(limitIdle(sql), (idleLimit) =>
-    Effect.map(sql<{ readonly now: Int }>`SELECT ${now} AS now, ${idleLimit} AS idle_limit`, ([row]) =>
-      Number(row?.now ?? 0),
+    Effect.map(
+      sql<{ readonly now: Int }>`
+        SELECT ${now} AS now, ${idleLimit} AS idle_limit, (SELECT true FROM ${jobTable} LIMIT 0) AS nothing
+      `,
+      ([row]) => Number(row?.now ?? 0),
     ),
   );
 

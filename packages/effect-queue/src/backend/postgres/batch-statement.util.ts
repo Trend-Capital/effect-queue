@@ -110,11 +110,12 @@ export function batchStatement(names: Names, isCounted: boolean): string {
       RETURNING id
     ),`;
   const sequence = `${quoteText(quoteIdentifier(names.sequence))}::regclass`;
+  // Postgres locks the tables of a statement in the order in which it names them. As this one runs all the time, it begins with
+  // the jobs, for `schemaScript` to get its locks. So this is no CTE before `locked`.
+  const keepsCounts = `EXISTS (SELECT 1 FROM ${queueTable} WHERE name = $1 AND counts_keep_ms IS NOT NULL)`;
   return `
     WITH input AS MATERIALIZED (
-      SELECT ${NOW_MS} AS now, EXISTS (
-        SELECT 1 FROM ${queueTable} WHERE name = $1 AND counts_keep_ms IS NOT NULL
-      ) AS keeps_counts
+      SELECT ${NOW_MS} AS now
     ),
     -- The jobs to complete that need nothing but their own row, and that nobody has locked.
     locked AS MATERIALIZED (
@@ -128,7 +129,7 @@ export function batchStatement(names: Names, isCounted: boolean): string {
         AND (NOT i.gone OR (j.child_count = 0 AND j.terms IS NULL AND j.log_id IS NULL))
         FOR UPDATE SKIP LOCKED
       ) AS found
-      WHERE i.one = 1 AND ${isCounted ? '' : 'NOT '}input.keeps_counts
+      WHERE i.one = 1 AND ${isCounted ? '' : 'NOT '}${keepsCounts}
     ),
     held AS MATERIALIZED (
       SELECT ordered.*, nextval(${sequence}) AS finish FROM (SELECT * FROM locked ORDER BY ord) AS ordered
@@ -235,7 +236,7 @@ export function batchStatement(names: Names, isCounted: boolean): string {
       SELECT
         set_config('${SETTLED_SETTING}', COALESCE((SELECT string_agg(ord || ':' || finish, ',') FROM settled), ''), true) AS settled,
         (SELECT now FROM input) AS now,
-        (SELECT keeps_counts FROM input) AS keeps_counts,
+        ${keepsCounts} AS keeps_counts,
         ${isCounted ? 'EXISTS (SELECT 1 FROM opened)' : 'false'} AS has_new_count,
         CASE
           WHEN (SELECT is_paused FROM q) THEN 'paused'

@@ -199,6 +199,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - A cron expression for every hour, such as `*/15 * * * *`, left out an hour when the clocks go back.
 - A new version that starts on a Postgres database while others work on it upgrades the tables without a deadlock. Before, the
   start, a dispatch or a claim could fail.
+- On Postgres, a script of `schemaSql()` that ran in one transaction while many jobs were run got its locks after seconds or not at all, and held up the
+  workers with each try. It gets them within milliseconds.
 - When Redis had no memory left, the jobs of a worker that died could not be recovered.
 - `dispatchMany` with more than about 100,000 jobs failed on Redis. It takes any number, in one step as before.
 - Many large jobs or results at the same moment made one message to the store of any size. They are sent in parts.

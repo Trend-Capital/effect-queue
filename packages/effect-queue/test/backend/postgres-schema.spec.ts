@@ -4,6 +4,7 @@ import type { Scope } from 'effect';
 import { SqlClient } from 'effect/sql';
 import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
 import { QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
+import type { NewJob } from '../../src/backend/queue-backend.service.ts';
 import * as PostgresRelay from '../../src/relay/relay-store.postgres.ts';
 import { RelayError, RelayStore } from '../../src/relay/relay-store.service.ts';
 import { claim, complete, newJob } from '../support/backend-test.util.ts';
@@ -144,17 +145,24 @@ describe('postgres schema', () => {
     Effect.gen(function* () {
       const backend = yield* backendUnder(prefix);
       const handled = yield* Ref.make(0);
-      const work = (queue: string) =>
+      const work = (queue: string, more: (id: string) => Partial<NewJob>) =>
         Effect.gen(function* () {
           const id = crypto.randomUUID();
-          yield* backend.add(queue, [newJob(id, { deduplication: { id, mode: 'until-finished' } })]);
+          yield* backend.add(queue, [newJob(id, more(id))]);
           // It may find that another one has locked the only job.
           const claimed = yield* claim(queue, 't');
           yield* Effect.forEach(claimed._tag === 'Claimed' ? claimed.jobs : [], (job) => complete(queue, job.id, 't'));
           yield* Ref.update(handled, (count) => count + 1);
         }).pipe(Effect.provideService(QueueBackend, backend), Effect.forever);
+      yield* backend.setLimits('limited', { concurrency: 2, rate: { max: 1_000_000, durationMs: 1_000 } });
+      const kinds: ReadonlyArray<readonly [queue: string, more: (id: string) => Partial<NewJob>]> = [
+        ['plain', () => ({})],
+        ['keyed', (id) => ({ deduplication: { id, mode: 'until-finished' } })],
+        ['limited', () => ({})],
+        ['laned', () => ({ options: { ...newJob('').options, lane: 'a' } })],
+      ];
       const workers = yield* Effect.forkScoped(
-        Effect.all([work('a'), work('a'), work('b'), work('b')], { concurrency: 'unbounded' }),
+        Effect.forEach([...kinds, ...kinds], ([queue, more]) => work(queue, more), { concurrency: 'unbounded' }),
       );
       for (let round = 0; round < 4; round++) {
         const before = yield* Ref.get(handled);

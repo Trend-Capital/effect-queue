@@ -262,6 +262,8 @@ do cannot wait for each other.
   is cut short is finished by the next. A start that waited for another looks again first, and mostly finds nothing to do.
   The script for migration tools may have to run in one transaction. So its first statement locks all the tables at once, or
   gives them all back after 200 ms and tries again.
+  It locks the jobs first, and so does every transaction (`begin`) and the statement of the batches. When those came to the jobs from the
+  queue or the keys, the script held the one and waited for the other: with four loops of jobs with keys 6 of 12 tries took over 8 s, now all take 2 to 6 ms.
 - **The statement that completes jobs in batches and claims the next waits for no lock**, so it is in no order. It skips
   jobs that are locked, and those with a key, a parent or a request to cancel, which need more rows. Each of those is
   settled in a transaction of its own, in the order above. (Settling jobs of several kinds in one statement deadlocked

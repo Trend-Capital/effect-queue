@@ -462,10 +462,11 @@ export function queueSchema(names: Names): PostgresSchema {
   };
 }
 
+/** In the order in which `schemaScript` locks them: jobs first, because nearly every transaction begins with that table. */
 function tablesOf(names: Names): ReadonlyArray<string> {
   return [
-    names.queue,
     names.job,
+    names.queue,
     names.event,
     names.state,
     names.key,

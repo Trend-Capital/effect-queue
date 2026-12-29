@@ -1,7 +1,5 @@
-import { Cause, Deferred, Effect, Exit, Queue, RcRef } from 'effect';
+import { Array as Arr, Cause, Deferred, Effect, Exit, Queue, RcRef } from 'effect';
 import type { Result, Schema, Scope } from 'effect';
-import { isReadonlyArrayNonEmpty } from 'effect/Array';
-import type { NonEmptyReadonlyArray } from 'effect/Array';
 import { makeRelayBuffer } from './relay-buffer.util.ts';
 import type { RelayBuffer, Taken } from './relay-buffer.util.ts';
 import { RelayError } from './relay-store.service.ts';
@@ -30,7 +28,7 @@ export type Incoming = RelayRecord & {
 export type HubOptions = { readonly name: string | undefined; readonly resumeMs: number };
 
 /** What the subscriber takes next: it waits until there is something, and ends with `Done` once the relay closes. */
-export type Take = Effect.Effect<NonEmptyReadonlyArray<Taken<Incoming>>, Cause.Done>;
+export type Take = Effect.Effect<Arr.NonEmptyReadonlyArray<Taken<Incoming>>, Cause.Done>;
 
 type Subscription = {
   readonly pattern: string;
@@ -255,7 +253,7 @@ function openConnection(store: RelayStoreShape, namespace: string, { name, resum
       const take: Take = Effect.suspend(() => {
         const taken = subscription.buffer.take();
         askAgain(subscription);
-        if (isReadonlyArrayNonEmpty(taken)) {
+        if (Arr.isReadonlyArrayNonEmpty(taken)) {
           return Effect.succeed(taken);
         }
         if (subscription.isClosed) {

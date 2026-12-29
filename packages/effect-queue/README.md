@@ -31,7 +31,7 @@ type declarations, for TypeScript 5.8 or later with `moduleResolution` `bundler`
 | `effect-queue/redis`    | `RedisBackend`, `RedisRelay`                                                                                               | `effect/persistence`                                            |
 | `effect-queue/postgres` | `PostgresBackend`, `PostgresRelay`, their options                                                                          | `effect/sql`                                                    |
 | `effect-queue/sandbox`  | `Sandbox`, `SandboxError`                                                                                                  | `effect/rpc`, `effect/workers`                                  |
-| `effect-queue/relay`    | `Relay`, `Topic`, `MemoryRelay`, `RelayStore`, errors, types                                                               | `effect`                                                        |
+| `effect-queue/relay`    | `Relay`, `Topic`, `MemoryRelay`, `RelayStore`, errors, types                                                               | nothing more                                                    |
 | `effect-queue/workflow` | `QueueWorkflowEngine`, `JobStep`, types                                                                                    | `effect/workflow`                                               |
 
 The root never imports a subpath, so an app on `MemoryBackend` alone never loads or type checks the Redis, Postgres,

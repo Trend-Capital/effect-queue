@@ -1,6 +1,5 @@
-import { Context, Effect, Formatter, Layer, Result, Stream } from 'effect';
+import { Array as Arr, Context, Effect, Formatter, Layer, Result, Stream } from 'effect';
 import type { Duration, Schema, Scope } from 'effect';
-import { isReadonlyArrayNonEmpty } from 'effect/Array';
 import { toMillis } from '../job/job-options.util.ts';
 import { makeHub } from './hub.relay.ts';
 import type { Incoming } from './hub.relay.ts';
@@ -152,7 +151,7 @@ function makeRelay({ maxBacklog, maxMessageBytes, name, namespace, resumeMs }: S
           Effect.succeed(
             Effect.map(take, (batch) => {
               const events = batch.map((taken) => toEvent(topic, taken));
-              return isReadonlyArrayNonEmpty(events) ? events : [toEvent(topic, batch[0])];
+              return Arr.isReadonlyArrayNonEmpty(events) ? events : [toEvent(topic, batch[0])];
             }),
           ),
         );

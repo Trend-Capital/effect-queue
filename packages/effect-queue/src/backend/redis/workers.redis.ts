@@ -1,10 +1,10 @@
 import { Effect } from 'effect';
 import { Redis } from 'effect/persistence';
+import { whole } from '../backend.util.ts';
 import type { LiveWorker, WorkerOperations, WorkerReport } from '../contract/workers.type.ts';
 import { QUEUE_READS } from '../overview.util.ts';
 import { PRELUDE } from '../redis.lua.ts';
 import { packReport, toLiveWorker } from '../workers.util.ts';
-import { whole } from './internal.redis.ts';
 import type { RedisInternals } from './internal.redis.ts';
 
 /** ARGV: prefix, the worker's id, its report, its version and how long it counts as alive (ms). */

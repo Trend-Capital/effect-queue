@@ -1,10 +1,11 @@
 import { Effect } from 'effect';
 import type { SqlError, Statement } from 'effect/sql';
+import { whole } from '../backend.util.ts';
 import type { LimitOperations, StoredLimits } from '../contract/limits.type.ts';
 import { rateLimitDelay, roomFor, windowAt } from '../limits.util.ts';
 import type { RateState } from '../limits.util.ts';
 import type { ClaimOutcome, Limiter } from '../queue-backend.service.ts';
-import { BATCH, optionalNumber, run, whole } from './internal.postgres.ts';
+import { BATCH, optionalNumber, run } from './internal.postgres.ts';
 import type { Int, PostgresInternals } from './internal.postgres.ts';
 import { makeLanes, parseLimits } from './lanes.postgres.ts';
 import type { LaneQueueRow } from './lanes.postgres.ts';

@@ -1,7 +1,7 @@
 import { Effect } from 'effect';
 import { Redis } from 'effect/persistence';
 import { JobState } from '../../job/job.type.ts';
-import { REMOVED_REASON, sumBatches } from '../backend.util.ts';
+import { REMOVED_REASON, sumBatches, whole } from '../backend.util.ts';
 import type {
   CleanableState,
   ControlOperations,
@@ -13,7 +13,7 @@ import type {
 import type { QueueBackendError } from '../queue-backend.service.ts';
 import { PLACE_DUE, PRELUDE, TREE } from '../redis.lua.ts';
 import type { RedisInternals } from './internal.redis.ts';
-import { packStoredTags, whole } from './internal.redis.ts';
+import { packStoredTags } from './internal.redis.ts';
 
 /** Jobs that one script changes: a few milliseconds of the server's time. */
 const BATCH = 250;

@@ -3,8 +3,9 @@ import type { SqlError } from 'effect/sql';
 import { JobState } from '../../job/job.type.ts';
 import type { CancelOperations, CancelResult } from '../contract/cancel.type.ts';
 import { packCancel } from '../link.util.ts';
-import { pairKey, retryGrown, run, storable } from './internal.postgres.ts';
+import { pairKey, retryGrown, run } from './internal.postgres.ts';
 import type { LockedJob, PostgresInternals } from './internal.postgres.ts';
+import { storable } from './sql-text.util.ts';
 
 export function cancelOperations(internals: PostgresInternals): CancelOperations {
   const { begin, cancelIfAsked, findCarriedOver, jobTable, keyTable, lockJob, lockTree, placeDue, sql, wake } =

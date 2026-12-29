@@ -1,4 +1,4 @@
-import { Duration, Effect, Fiber, Option, Stream } from 'effect';
+import { Duration, Effect, Exit, Fiber, Option, Stream } from 'effect';
 import type { Scope } from 'effect';
 import { LockLostError, QueueBackend } from '../../backend/queue-backend.service.ts';
 import type { QueueBackendError, StateCheck } from '../../backend/queue-backend.service.ts';
@@ -26,6 +26,7 @@ import {
   collectEvents,
   summarize,
   drain,
+  eventually,
   timeWait,
   NO_JOBS,
 } from './step.util.ts';
@@ -312,6 +313,28 @@ export function coreConformance({ describe, it, name }: Suite): void {
           yield* backend.retry(queue, { id: 'a', token: 't1', delayMs: 20.5, reason: 'x', isAttempt: true });
           expect((yield* getJobOrFail(queue, 'a')).state).toBe(JobState.DELAYED);
           expect((yield* backend.getCounts(queue)).active).toBe(0);
+        }));
+
+      test('takes durations of any length', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [
+            newJob('delayed', { delayMs: 1e25 }),
+            newJob('retried'),
+            newJob('held'),
+            newJob('limited', { deduplication: { id: 'key', mode: 'throttle', ttlMs: 1e25 } }),
+          ]);
+          yield* claim(queue, 'retried', 1e25);
+          yield* backend.retry(queue, { id: 'retried', token: 'retried', delayMs: 1e25, reason: 'x', isAttempt: true });
+          expect(yield* backend.changeDelay(queue, 'delayed', Infinity)).toBe('changed');
+          expect(expectClaimed(yield* claim(queue, 'held', Infinity)).id).toBe('held');
+          const limiter = { max: 1, durationMs: 1e25 };
+          expectClaimed(yield* backend.claim(queue, { token: 'limited', lockMs: LOCK_MS, limiter }));
+          expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, delayed: 2, active: 2 });
+          yield* complete(queue, 'held', 'held');
+          yield* backend.retryJob(queue, 'held');
+          const refused = yield* backend.claim(queue, { token: 't', lockMs: LOCK_MS, limiter });
+          expect(refused._tag).toBe('RateLimited');
         }));
 
       test('removes finished jobs older than the retention age', (queue) =>
@@ -994,6 +1017,48 @@ export function coreConformance({ describe, it, name }: Suite): void {
           yield* backend.add(queue, [newJob('a')]);
           expect(yield* backend.getJob(queue, 'b')).toEqual(Option.none());
           expect(yield* backend.getJob(queue, '')).toEqual(Option.none());
+        }));
+
+      test('finds nothing under an id or a key that no store can keep', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* backend.add(queue, [newJob('a'), newJob('b')]);
+          for (const id of ['a\u0000', '\ud800']) {
+            expect(yield* backend.getJob(queue, id)).toEqual(Option.none());
+            expect(yield* backend.getChildren(queue, id)).toEqual([]);
+            expect(yield* backend.getAttempts(queue, id)).toEqual([]);
+            expect((yield* backend.getLogs(queue, id, { offset: 0, limit: 1 })).lines).toEqual([]);
+            expect(yield* backend.getDeduplicationJob(queue, id)).toBeUndefined();
+            expect(yield* backend.releaseDeduplication(queue, id)).toBe(false);
+            expect(yield* backend.cancelByDeduplication(queue, id, {})).toBe('not-found');
+            expect(yield* backend.cancel(queue, id, {})).toBe('not-found');
+            expect(yield* backend.cancel(queue, id, { children: true })).toBe('not-found');
+            expect(yield* backend.promote(queue, id)).toBe('not-found');
+            expect(yield* backend.changeDelay(queue, id, 1)).toBe('not-found');
+            expect(yield* backend.changePriority(queue, id, 1)).toBe('not-found');
+            expect(yield* backend.updatePayload(queue, id, '1')).toBe('not-found');
+            expect(yield* backend.retryJob(queue, id)).toBe('not-found');
+            expect(yield* backend.remove(queue, id)).toBe('not-found');
+            expect(yield* backend.remove(queue, id, { children: true })).toBe('not-found');
+            expect(yield* backend.removeSchedule(queue, id)).toBe(false);
+            expect(yield* backend.removeMany(queue, [id, 'missing'])).toEqual(['not-found', 'not-found']);
+          }
+          expect((yield* backend.getCounts(queue)).waiting).toBe(2);
+          // Waits are registered together.
+          const waits = ['a', 'a\u0000', '\ud800', 'b'].map((id) => Effect.exit(backend.awaitResult(queue, id)));
+          const ends = yield* Effect.forkChild(Effect.all(waits, { concurrency: 'unbounded' }), {
+            startImmediately: true,
+          });
+          yield* eventually(backend.cancel(queue, 'a', {}), (result) => result !== 'not-found');
+          yield* backend.cancel(queue, 'b', {});
+          expect(
+            (yield* Effect.timeout(Fiber.join(ends), '5 seconds')).map((exit) => Exit.map(exit, (end) => end.state)),
+          ).toEqual([
+            Exit.succeed('cancelled'),
+            Exit.succeed('not-found'),
+            Exit.succeed('not-found'),
+            Exit.succeed('cancelled'),
+          ]);
         }));
 
       test('counts and lists jobs in every state at once', (queue) =>

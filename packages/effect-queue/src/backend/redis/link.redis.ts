@@ -1,9 +1,10 @@
 import { Effect } from 'effect';
 import { Redis } from 'effect/persistence';
+import { whole } from '../backend.util.ts';
 import type { LinkOperations } from '../contract/link.type.ts';
 import { PRELUDE, START_JOB } from '../redis.lua.ts';
 import { STATE_OF } from './control.redis.ts';
-import { parseJob, whole } from './internal.redis.ts';
+import { parseJob } from './internal.redis.ts';
 import type { RedisInternals } from './internal.redis.ts';
 
 /** ARGV: prefix, token, lockMs, then ids. Returns each claimed job, as `claimJobs` of a worker does. */

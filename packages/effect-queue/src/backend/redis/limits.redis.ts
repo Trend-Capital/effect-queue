@@ -1,9 +1,9 @@
 import { Effect } from 'effect';
 import { Redis } from 'effect/persistence';
+import { whole } from '../backend.util.ts';
 import type { StoredLaneLimits } from '../contract/lanes.type.ts';
 import type { LimitOperations, StoredLimits } from '../contract/limits.type.ts';
 import { PRELUDE } from '../redis.lua.ts';
-import { whole } from './internal.redis.ts';
 import type { RedisInternals } from './internal.redis.ts';
 import { LIMITS } from './limits.lua.ts';
 

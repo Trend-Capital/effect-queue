@@ -5,7 +5,7 @@ import { indexedValues } from '../../job/job-metadata.util.ts';
 import type { JobTags } from '../../job/job-metadata.util.ts';
 import type { ChildWait, JobMetadata, JobRecord, Retention, StoredJobOptions } from '../../job/job.type.ts';
 import { JobState, QueueEventType } from '../../job/job.type.ts';
-import { cancelledReason, childFailedReason, delayFrom, dueCode, REMOVED_REASON } from '../backend.util.ts';
+import { cancelledReason, childFailedReason, delayFrom, dueCode, REMOVED_REASON, whole } from '../backend.util.ts';
 import type { FinishedState, RemoveResult } from '../contract/control.type.ts';
 import type { JobEnd } from '../contract/results.type.ts';
 import { isEnd } from '../counts.util.ts';
@@ -1519,19 +1519,6 @@ export function run<A, E, R>(effect: Effect.Effect<A, E, R>, action: string): Ef
     effect,
     (cause) => new QueueBackendError({ message: `Postgres backend failed to ${action}`, cause }),
   );
-}
-
-/** Durations become whole, non-negative milliseconds, rounded up so a delay never ends early. */
-export function whole(value: number): number {
-  return Number.isFinite(value) ? Math.max(0, Math.ceil(value)) : 0;
-}
-
-/**
- * Postgres text cannot hold a NUL character, nor its JSON half a surrogate pair, and a failure reason comes from
- * whatever a handler threw. Replacing them keeps a job with such a reason from being impossible to settle.
- */
-export function storable(text: string): string {
-  return (text.includes('\u0000') ? text.replaceAll('\u0000', '\ufffd') : text).toWellFormed();
 }
 
 /** What a job is found by and shown with, as its row has it: undefined, which JSON leaves out, for what it does not have. */

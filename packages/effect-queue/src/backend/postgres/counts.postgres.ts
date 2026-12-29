@@ -1,8 +1,9 @@
 import { Effect } from 'effect';
 import type { SqlClient, SqlError, Statement } from 'effect/sql';
+import { whole } from '../backend.util.ts';
 import type { CountOperations, EndedCounts } from '../contract/counts.type.ts';
 import { firstMinute, firstToRead, isEnd, MINUTE_MS, minuteOf, NO_ENDED } from '../counts.util.ts';
-import { run, whole } from './internal.postgres.ts';
+import { run } from './internal.postgres.ts';
 import type { Int, NewEvent, PostgresInternals } from './internal.postgres.ts';
 
 /** Minutes folded or deleted at once. */

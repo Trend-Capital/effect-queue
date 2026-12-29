@@ -3,6 +3,7 @@ import { Redis } from 'effect/persistence';
 import { packTags, unpackTags } from '../../job/job-metadata.util.ts';
 import { packJobOptions, packScheduleId } from '../../job/job-options-codec.util.ts';
 import type { DeduplicationMode } from '../../job/job.type.ts';
+import { whole } from '../backend.util.ts';
 import type {
   Firing,
   FiringOutcome,
@@ -13,7 +14,7 @@ import type {
   ScheduleTiming,
 } from '../contract/schedule.type.ts';
 import { ADD_JOBS, PRELUDE } from '../redis.lua.ts';
-import { parseOptions, priorityCode, TAGS, toFieldMap, whole } from './internal.redis.ts';
+import { parseOptions, priorityCode, TAGS, toFieldMap } from './internal.redis.ts';
 import type { RedisInternals } from './internal.redis.ts';
 
 /** `spread` as a whole number, because clients print fractions in their own ways. */

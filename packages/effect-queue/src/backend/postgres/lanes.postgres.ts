@@ -1,10 +1,11 @@
 import { Effect, Option } from 'effect';
 import type { SqlError, Statement } from 'effect/sql';
+import { whole } from '../backend.util.ts';
 import type { LaneOperations, StoredLane, StoredLaneLimits } from '../contract/lanes.type.ts';
 import { countClaim, rateLimitDelay, restEndsAt, roomFor } from '../limits.util.ts';
 import type { RateState } from '../limits.util.ts';
 import { compareCodePoints } from '../schedule.util.ts';
-import { BATCH, isActive, LANED, optionalNumber, run, whole } from './internal.postgres.ts';
+import { BATCH, isActive, LANED, optionalNumber, run } from './internal.postgres.ts';
 import type { Int, PostgresInternals } from './internal.postgres.ts';
 
 /** The changes that one look at them takes: some ten milliseconds of the server's time. */

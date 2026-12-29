@@ -2,8 +2,9 @@ import { Effect } from 'effect';
 import type { HistoryOperations } from '../contract/history.type.ts';
 import { parseAttempt } from '../history.util.ts';
 import { LockLostError } from '../queue-backend.service.ts';
-import { run, storable } from './internal.postgres.ts';
+import { run } from './internal.postgres.ts';
 import type { Int, PostgresInternals } from './internal.postgres.ts';
+import { storable } from './sql-text.util.ts';
 
 /** `at` is null in the only row of a page without lines. */
 type LogRow = {

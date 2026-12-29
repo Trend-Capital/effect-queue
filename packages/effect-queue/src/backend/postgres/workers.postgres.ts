@@ -1,7 +1,8 @@
 import { Effect } from 'effect';
+import { whole } from '../backend.util.ts';
 import type { WorkerOperations } from '../contract/workers.type.ts';
 import { packReport, toLiveWorker } from '../workers.util.ts';
-import { run, whole } from './internal.postgres.ts';
+import { run } from './internal.postgres.ts';
 import type { Int, PostgresInternals } from './internal.postgres.ts';
 
 /** Dead workers deleted at once. */

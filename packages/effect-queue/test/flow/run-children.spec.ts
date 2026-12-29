@@ -334,6 +334,8 @@ for (const [backendName, layer] of Object.entries(ALL_BACKENDS)) {
             return [
               yield* refused('', []),
               yield* refused('x'.repeat(201), []),
+              yield* refused('a\u0000', []),
+              yield* refused('\ud800', []),
               yield* refused('k', [twice, twice]),
               yield* refused('k', [JobFlow.job(queue, 'a', { options })]),
               yield* JobFlow.runChildren(job, 'none', []),
@@ -341,8 +343,7 @@ for (const [backendName, layer] of Object.entries(ALL_BACKENDS)) {
           }),
         );
         expect((yield* awaitState(orders, id, JobState.COMPLETED)).result).toEqual([
-          expect.stringContaining('1 to 200 characters'),
-          expect.stringContaining('1 to 200 characters'),
+          ...Array.from({ length: 4 }, (): unknown => expect.stringContaining('1 to 200 characters')),
           expect.stringContaining('have the id same'),
           expect.stringContaining('deduplication key'),
           [],

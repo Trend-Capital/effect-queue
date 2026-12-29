@@ -1,4 +1,4 @@
-import { Duration, Effect, Fiber, Option, Schedule, Stream } from 'effect';
+import { Deferred, Duration, Effect, Fiber, Option, Schedule, Stream } from 'effect';
 import type { JobEnd } from '../../backend/contract/results.type.ts';
 import { LockLostError, QueueBackend } from '../../backend/queue-backend.service.ts';
 import type { ClaimResult, NewJob, QueueBackendError, Waiter } from '../../backend/queue-backend.service.ts';

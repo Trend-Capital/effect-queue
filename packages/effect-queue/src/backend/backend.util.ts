@@ -3,6 +3,17 @@ import type { ChildFailurePolicy } from '../job/job.type.ts';
 import { childOfStandIn, isStandInQueue, storeOfStandIns } from './link.util.ts';
 import type { NewFlow, NewFlowChild, NewJob } from './queue-backend.service.ts';
 
+/** The longest time that every store can add to the present: 142,000 years. */
+const MAX_MS = 2 ** 52;
+
+/**
+ * A duration in whole, non-negative milliseconds, rounded up so that a delay never ends early. Every number has to go
+ * through this before it reaches a store, which takes no fraction, and no exponent as a larger one is written with.
+ */
+export function whole(value: number): number {
+  return value > 0 ? Math.min(MAX_MS, Math.ceil(value)) : 0;
+}
+
 /** Why a child that no longer exists counts as failed. */
 export const REMOVED_REASON = 'removed before it finished';
 
@@ -32,9 +43,9 @@ export function cancelledReason(reason: string | undefined): string {
  */
 export function dueCode({ atMs, delayMs }: Pick<NewJob, 'atMs' | 'delayMs'>): number {
   if (atMs !== undefined) {
-    return Number.isFinite(atMs) && atMs > 0 ? -Math.ceil(atMs) : 0;
+    return 0 - whole(atMs);
   }
-  return Number.isFinite(delayMs) ? Math.max(0, Math.ceil(delayMs)) : 0;
+  return whole(delayMs);
 }
 
 /** The delay from now on that a `dueCode` stands for. */

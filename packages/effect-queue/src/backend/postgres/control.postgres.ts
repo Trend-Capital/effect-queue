@@ -1,7 +1,7 @@
 import { Effect } from 'effect';
 import type { SqlError, Statement } from 'effect/sql';
 import { JobState, QueueEventType } from '../../job/job.type.ts';
-import { sumBatches } from '../backend.util.ts';
+import { sumBatches, whole } from '../backend.util.ts';
 import type {
   ControlOperations,
   EditResult,
@@ -11,16 +11,7 @@ import type {
 } from '../contract/control.type.ts';
 import { isReporterQueue } from '../link.util.ts';
 import type { QueueBackendError } from '../queue-backend.service.ts';
-import {
-  inStoredState,
-  parseNext,
-  retryGrown,
-  run,
-  stateOf,
-  storedStates,
-  tagColumns,
-  whole,
-} from './internal.postgres.ts';
+import { inStoredState, parseNext, retryGrown, run, stateOf, storedStates, tagColumns } from './internal.postgres.ts';
 import type {
   IndexedRow,
   Int,

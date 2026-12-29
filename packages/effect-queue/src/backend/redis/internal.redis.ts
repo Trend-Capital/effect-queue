@@ -6,7 +6,7 @@ import { packJobOptions, unpackJobOptions } from '../../job/job-options-codec.ut
 import type { ChildWait, JobRecord, Retention, StoredJobOptions } from '../../job/job.type.ts';
 import { JobState } from '../../job/job.type.ts';
 import { slotOf } from '../../redis/hash-slot.util.ts';
-import { dueCode } from '../backend.util.ts';
+import { dueCode, whole } from '../backend.util.ts';
 import { isReporterQueue, isStandInQueue } from '../link.util.ts';
 import { QueueBackendError } from '../queue-backend.service.ts';
 import type { NewJob } from '../queue-backend.service.ts';
@@ -87,14 +87,6 @@ function isLinkQueue(queue: string): boolean {
 
 function rootOf(prefix: string): string {
   return prefix.slice(0, prefix.lastIndexOf('{'));
-}
-
-/**
- * Scripts pass these values to Redis commands that only take integers, and a script that errors partway is not
- * rolled back. So every number is made a whole, non-negative value before it reaches Lua.
- */
-export function whole(value: number): number {
-  return Number.isFinite(value) ? Math.max(0, Math.ceil(value)) : 0;
 }
 
 /**

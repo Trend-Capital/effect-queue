@@ -5,7 +5,7 @@ import { AttemptOutcome } from '../job/job-history.type.ts';
 import { toMillis } from '../job/job-options.util.ts';
 import type { JobRecord, QueueEvent, Retention } from '../job/job.type.ts';
 import { JobState, QueueEventType } from '../job/job.type.ts';
-import { delayFrom, dueCode, stalledReason } from './backend.util.ts';
+import { delayFrom, dueCode, stalledReason, whole } from './backend.util.ts';
 import type { AttemptNote } from './contract/history.type.ts';
 import type { ResultOperations } from './contract/results.type.ts';
 import { MINUTE_MS, NO_ENDED } from './counts.util.ts';
@@ -32,11 +32,9 @@ import {
   retryGrown,
   run,
   stateOf,
-  storable,
   tagColumns,
   toRecord,
   TreeGrownError,
-  whole,
 } from './postgres/internal.postgres.ts';
 import type {
   AwaitedRow,
@@ -66,6 +64,8 @@ import type { AddJobs } from './postgres/results.postgres.ts';
 import { scheduleOperations } from './postgres/schedule.postgres.ts';
 import { queueSchema, SCHEMA_VERSION } from './postgres/schema.postgres.ts';
 import { placeColumns, searchOperations } from './postgres/search.postgres.ts';
+import { storable } from './postgres/sql-text.util.ts';
+import { withStorableIds } from './postgres/storable-id.util.ts';
 import { wakeOperations } from './postgres/wake.postgres.ts';
 import { workerOperations } from './postgres/workers.postgres.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
@@ -169,11 +169,11 @@ export function layer(
       const internals = makePostgresInternals(sql, names);
       const { addJobs, ...backend } = makePostgresBackend(internals, names, listen, pollMs);
       const addTogether = gatherAdds(internals, addJobs);
-      return {
+      return withStorableIds({
         ...backend,
         add: (queue, jobs) => run(addTogether(queue, jobs), 'add jobs'),
         ...(yield* resultOperations(internals, addTogether, listen, pollMs)),
-      };
+      });
     }),
   );
 }

@@ -2,6 +2,7 @@ import { Data, Effect } from 'effect';
 import type { Schema } from 'effect';
 import type { QueueBackend, QueueBackendError } from '../backend/queue-backend.service.ts';
 import { nameOf, storeOf } from '../backend/queue-store.definition.ts';
+import { invalidJobId } from '../job/job-id.util.ts';
 import { WaitForChildrenError } from '../job/job.error.ts';
 import type { ChildWait, JobReference } from '../job/job.type.ts';
 import { childOf } from '../link/stand-in.util.ts';
@@ -176,9 +177,12 @@ function findWait(
   { record }: Pick<RunningJob<unknown>, 'record'>,
   key: string,
 ): Effect.Effect<ChildWait | undefined, InvalidJobOptionsError> {
-  return key.length === 0 || key.length > MAX_KEY_LENGTH
+  // Those of an id: Postgres cannot read the waits that a NUL or half a character is among.
+  return invalidJobId(key) !== undefined || key.length > MAX_KEY_LENGTH
     ? Effect.fail(
-        new InvalidJobOptionsError({ message: `the key of a wait must have 1 to ${MAX_KEY_LENGTH} characters` }),
+        new InvalidJobOptionsError({
+          message: `the key of a wait must have 1 to ${MAX_KEY_LENGTH} characters, all valid and none of them NUL`,
+        }),
       )
     : Effect.succeed(record.waits?.find((wait) => wait.key === key));
 }

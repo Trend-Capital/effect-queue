@@ -1,10 +1,11 @@
 import { Effect } from 'effect';
 import { Redis } from 'effect/persistence';
+import { whole } from '../backend.util.ts';
 import type { CountOperations, EndedCounts } from '../contract/counts.type.ts';
 import { firstToRead, minuteOf } from '../counts.util.ts';
 import { PRELUDE } from '../redis.lua.ts';
 import { DROP_COUNTS } from './counts.lua.ts';
-import { toFieldMap, whole } from './internal.redis.ts';
+import { toFieldMap } from './internal.redis.ts';
 import type { RedisInternals } from './internal.redis.ts';
 
 const MINUTES_PER_HOUR = 60;

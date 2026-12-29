@@ -483,6 +483,20 @@ do cannot wait for each other.
   one script, and a claim sent meanwhile rides along at its end. So a worker with one slot runs one script per job, and
   one with twenty slots about one per twenty jobs. It is a detail of that backend: a settlement is still its own call
   with its own answer, only the jobs whose lock was lost are refused, and the script is one atomic step as before.
+- **A script on Redis deals with plain jobs first, and loads the rest only for others.** Redis creates every function of a
+  script anew on each call, called or not. With all features the shared functions took 11 µs per call, more than the
+  commands of a job. So `add` and `settleAndClaim` start with a short path for plain jobs (`plain.lua.ts`), and
+  the script with every feature sits in one function that is only called for what is not plain: a function that is not
+  called costs next to nothing. Plain are a dispatch without delay, deduplication key, tags or `lifo`, and the completion of a
+  job that belongs to no flow and that nobody awaits, on a queue without limits, index or cancel requests. A job
+  that is not plain gives its place to the whole script, which goes on from there in the same atomic step. The two must do
+  the same, so `redis-plain.spec.ts` runs random operations through both and compares every key they leave.
+  Keep functions out of the plain path. It took a job from 60 µs of Redis time to 36 at a concurrency of 1.
+- **Redis takes the jobs of dispatches made in the same moment in one script**, up to 100, each call with its own answer. A
+  dispatch on its own waits for nobody: what is collected is sent when the current microtasks are done. If that script fails, all
+  of its calls fail, as each could have by itself.
+- **A worker with a single slot claims in the turn of the event loop in which it was answered.** With more slots, or slots
+  shared by several workers, others get a turn first, which is what makes sharing fair.
 - **A job on Redis is stored small.** A new job is a hash of two fields: its payload, and one string with its priority,
   sequence, creation time and packed options. Counters appear once they are not zero, a waiting job has no `state`,
   and ids are 22 characters instead of the 36 of a UUID, because Redis keeps each id in several places. That took a job

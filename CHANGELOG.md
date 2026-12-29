@@ -112,6 +112,7 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   less than half as much to the log of the server, for tables made by this version.
 - Jobs that a process dispatches to Postgres one by one at about the same time share a statement and a commit: four times as
   many per second with ten fibers, and fifty times with a thousand. The same goes for `execute`.
+- Redis spends about a third less time on a plain job and on a workflow, and dispatches made at the same moment share one script.
 - The events in Postgres are in an `UNLOGGED` table: a crash of the server empties the history of events. Jobs are not affected.
 - A sandbox takes a third of the time per job that it did.
 - The `timeout` of a sandboxed job counts from when a thread takes it, not from when the worker does.

@@ -3,6 +3,7 @@ import { MAX_ATTEMPTS_KEPT } from '../job/job-history.type.ts';
 import { REMOVED_REASON } from './backend.util.ts';
 import type { StateCheck } from './queue-backend.service.ts';
 import { COUNT_INTO, DROP_COUNTS } from './redis/counts.lua.ts';
+import { LANES } from './redis/lanes.lua.ts';
 import { LIMITS } from './redis/limits.lua.ts';
 import { addPlainFirst, settlePlainFirst } from './redis/plain.lua.ts';
 import { MAILBOX_TTL_MS } from './results-hub.util.ts';
@@ -36,7 +37,7 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *   logs:<id>  list    a job's log: `<time>;<number of the run>;<line>`
  *                      `waits` has a line, its first place, number of children and key, for each time its handler waited for children.
  *   lock:<id>  string  the lock token, with a PX expiry
- *   ready      zset    waiting jobs, scored priority * 2^32 + sequence. So those of a priority are between
+ *   ready      zset    waiting jobs without a lane, for the others see `LANES`. Scored priority * 2^32 + sequence. So those of a priority are between
  *                      priority * 2^32 plus the lowest and the highest sequence given out, `lifo` and `sequence` in meta
  *   delayed    zset    delayed jobs, scored by due time (ms)
  *   waiting-children zset  jobs that wait for their children, scored like ready
@@ -148,9 +149,35 @@ local function scoreOf(id)
   return scoreIn(redis.call('HGET', jobKey(id), 'meta'))
 end
 
-local function toReady(id)
+${LANES}
+-- Puts a job in line. meta is its field of that name, if the caller has read it.
+local function toReady(id, meta)
   redis.call('HDEL', jobKey(id), 'state')
-  redis.call('ZADD', key('ready'), scoreOf(id), id)
+  meta = meta or redis.call('HGET', jobKey(id), 'meta')
+  local lane = laneIn(meta)
+  if lane then
+    lanes().enter(id, scoreIn(meta), lane)
+  else
+    redis.call('ZADD', key('ready'), scoreIn(meta), id)
+  end
+end
+
+-- Takes a job that is not active out of the list of its state.
+local function leaveList(id, state, meta)
+  local lane = state == 'waiting' and laneIn(meta)
+  if lane then
+    lanes().leave(id, lane)
+  else
+    redis.call('ZREM', key(state == 'waiting' and 'ready' or state), id)
+  end
+end
+
+-- Whatever ends the run of a job calls this. meta is that of the job, or nil if the queue has no lanes. Returns whether a
+-- worker has to be woken, because the lane of the job was at its limit, unless the script claims next.
+local function leaveActive(id, meta)
+  redis.call('SREM', key('active'), id)
+  local lane = meta and laneIn(meta)
+  return lane and lanes().leaveActive(lane)
 end
 
 local function holds(id, token)
@@ -448,7 +475,12 @@ local function storeJob(id, data, options, priority, due, trace, dedup)
   if due ~= 0 then
     enqueue(id, due)
   else
-    redis.call('ZADD', key('ready'), score, id)
+    local lane = laneIn(options)
+    if lane then
+      lanes().enter(id, score, lane)
+    else
+      redis.call('ZADD', key('ready'), score, id)
+    end
     emit('added', id, nil)
   end
 end
@@ -764,11 +796,19 @@ local function cancelIfAsked(id, note)
 end
 `;
 
-/** `placeDue(id, due)` puts a waiting or delayed job in line for when it is due, and returns the delay that comes to. */
+/**
+ * `placeDue(id, due, old)` puts a waiting or delayed job in line for when it is due, and returns the delay that comes to. If
+ * its meta was replaced, old is what that was.
+ */
 export const PLACE_DUE = `
-local function placeDue(id, due)
+local function placeDue(id, due, old)
   local delay = delayFrom(due)
-  redis.call('ZREM', key('ready'), id)
+  local meta = redis.call('HGET', jobKey(id), 'meta')
+  local lane = laneIn(old or meta)
+  -- One that stays in line in its lane is only moved there, by toReady.
+  if not lane or delay > 0 or lane ~= laneIn(meta) then
+    leaveList(id, 'waiting', old or meta)
+  end
   redis.call('ZREM', key('delayed'), id)
   if delay > 0 then
     local processAt = int(now + delay)
@@ -779,7 +819,7 @@ local function placeDue(id, due)
     if redis.call('HEXISTS', jobKey(id), 'processAt') == 1 then
       redis.call('HSET', jobKey(id), 'processAt', int(now))
     end
-    toReady(id)
+    toReady(id, meta)
   end
   return delay
 end
@@ -860,6 +900,7 @@ end
  */
 export const ADD_JOBS = `${PLACE_DUE}
 -- Puts a dispatch in the place of a job that has not started, but for when it is due. Its id, age and place in line stay.
+-- Returns what the meta of the job was.
 local function replaceJob(id, data, options, priority, trace)
   if priority < 0 then
     priority = -1 - priority
@@ -875,6 +916,7 @@ local function replaceJob(id, data, options, priority, trace)
     redis.call('HDEL', jobKey(id), 'trace')
   end
   redis.call('HDEL', jobKey(id), 'processAt')
+  return old
 end
 
 -- What a dispatch comes to while holder has its key: the id that stands for it and whether that is a duplicate, or
@@ -892,10 +934,11 @@ local function absorb(holder, id, data, options, priority, delay, trace, dedup, 
     return nil
   end
   if not job[2] then
+    local old
     if not isExtended then
-      replaceJob(holder, data, options, priority, trace)
+      old = replaceJob(holder, data, options, priority, trace)
     end
-    placeDue(holder, delay)
+    placeDue(holder, delay, old)
     wake()
     return holder, 1
   end
@@ -1085,16 +1128,54 @@ end
  * If the queue has schedules, `claimJobs` puts `{'schedule', ms until one is due}` after that.
  */
 const CLAIM_JOBS = `${LIMITS}${START_JOB}
+-- Puts jobs that are due in line, as { id, meta } pairs: in the order in which they are due, then by their places in line,
+-- because their lanes take turns in the order in which they get jobs.
+local function promoteLaned(jobs)
+  for _, job in ipairs(jobs) do
+    job.dueAt, job.score = tonumber(redis.call('HGET', jobKey(job[1]), 'processAt')), tonumber(scoreIn(job[2]))
+  end
+  table.sort(jobs, function(a, b)
+    if a.dueAt ~= b.dueAt then
+      return a.dueAt < b.dueAt
+    end
+    return a.score < b.score
+  end)
+  for _, job in ipairs(jobs) do
+    toReady(job[1], job[2])
+  end
+end
+
 local function claimReady(meta, token, lockMs, limiterMax, limiterMs, count)
   if meta[1] == '1' then
     return { 'paused' }
   end
+  local hasLanes = meta[5] and true
   local due = redis.call('ZRANGEBYSCORE', key('delayed'), '-inf', int(now), 'LIMIT', 0, 1000)
+  local laned = {}
   for _, id in ipairs(due) do
     redis.call('ZREM', key('delayed'), id)
-    toReady(id)
+    local jobMeta = redis.call('HGET', jobKey(id), 'meta')
+    if laneIn(jobMeta) then
+      laned[#laned + 1] = { id, jobMeta }
+    else
+      toReady(id, jobMeta)
+    end
   end
-  local nextDue = redis.call('ZRANGE', key('delayed'), 0, 0, 'WITHSCORES')[2]
+  if #laned > 0 then
+    hasLanes = true
+    promoteLaned(laned)
+  end
+  if hasLanes then
+    hasLanes = lanes().prepare()
+  end
+  local nextDue
+  local function readNextDue()
+    nextDue = redis.call('ZRANGE', key('delayed'), 0, 0, 'WITHSCORES')[2]
+    if hasLanes then
+      nextDue = lanes().nextDueAfter(nextDue)
+    end
+  end
+  readNextDue()
   local function idle(answer)
     if not nextDue then
       return { answer, -1 }
@@ -1103,10 +1184,11 @@ local function claimReady(meta, token, lockMs, limiterMax, limiterMs, count)
     return { answer, int(math.max(0, tonumber(nextDue) - now)) }
   end
   local ready = redis.call('ZCARD', key('ready'))
-  if ready == 0 then
+  if ready == 0 and not (hasLanes and redis.call('EXISTS', key('lane-turns')) == 1) then
     return idle('empty')
   end
-  local granted = math.min(count, ready)
+  -- How many jobs the lanes have that may run is only known once they are taken.
+  local granted = hasLanes and count or math.min(count, ready)
   if limiterMax > 0 then
     local left = limiterMax - tonumber(redis.call('GET', key('limiter')) or '0')
     if left <= 0 then
@@ -1116,9 +1198,9 @@ local function claimReady(meta, token, lockMs, limiterMax, limiterMs, count)
     end
     granted = math.min(granted, left)
   end
-  local room
+  local room, wait, left, startedAt, made
   if meta[3] then
-    local wait, left, startedAt, made = rateIn(meta[3])
+    wait, left, startedAt, made = rateIn(meta[3])
     if wait > 0 then
       return { 'limited', int(wait), 1 }
     end
@@ -1127,6 +1209,22 @@ local function claimReady(meta, token, lockMs, limiterMax, limiterMs, count)
       return idle('full')
     end
     granted = math.min(granted, room or granted, left or granted)
+  end
+  local ids = {}
+  if hasLanes then
+    ids = lanes().take(granted)
+    granted = #ids
+    readNextDue()
+    if granted == 0 then
+      return idle('empty')
+    end
+  else
+    local popped = redis.call('ZPOPMIN', key('ready'), granted)
+    for i = 1, #popped, 2 do
+      ids[#ids + 1] = popped[i]
+    end
+  end
+  if meta[3] then
     if left then
       redis.call('HSET', key('meta'), 'rateStartedAt', int(startedAt), 'rateCount', int(made + granted))
     elseif not room then
@@ -1139,18 +1237,18 @@ local function claimReady(meta, token, lockMs, limiterMax, limiterMs, count)
       redis.call('PEXPIRE', key('limiter'), limiterMs)
     end
   end
-  local popped = redis.call('ZPOPMIN', key('ready'), granted)
-  local ids = {}
   local result = { 'claimed' }
-  for i = 1, #popped, 2 do
-    local id = popped[i]
-    ids[#ids + 1] = id
+  for _, id in ipairs(ids) do
     result[#result + 1] = startJob(id, token, lockMs)
   end
   callMany('SADD', key('active'), ids)
   -- Work is left that no idle worker knows of: a ready job, or a delayed one that none was told to wait for. If the queue is
   -- full now, whatever frees a slot wakes one.
-  if (ready > granted or (nextDue and textOf(nextDue) ~= meta[2])) and (not room or room > granted)
+  local isLeft = ready > granted
+  if hasLanes then
+    isLeft = redis.call('EXISTS', key('ready'), key('lane-turns')) > 0
+  end
+  if (isLeft or (nextDue and textOf(nextDue) ~= meta[2])) and (not room or room > granted)
     and redis.call('LLEN', key('marker')) == 0 then
     redis.call('RPUSH', key('marker'), '1')
   end
@@ -1158,7 +1256,7 @@ local function claimReady(meta, token, lockMs, limiterMax, limiterMs, count)
 end
 
 local function claimJobs(token, lockMs, limiterMax, limiterMs, count)
-  local meta = redis.call('HMGET', key('meta'), 'paused', 'awaitedDue', 'limits', 'scheduleDue')
+  local meta = redis.call('HMGET', key('meta'), 'paused', 'awaitedDue', 'limits', 'scheduleDue', 'laneTurn')
   local result = claimReady(meta, token, lockMs, limiterMax, limiterMs, count)
   if meta[4] then
     result[#result + 1] = { 'schedule', int(math.max(0, tonumber(meta[4]) - now)) }
@@ -1178,7 +1276,7 @@ export type SettlementArgs = readonly [
   token: string,
   ...(
     | readonly [result: string, ...retention: RetentionArgs, unused: '']
-    | readonly [reason: string, delayMs: number, isAttempt: 0 | 1, rateLimitMs: number, unused: '']
+    | readonly [reason: string, delayMs: number, isAttempt: 0 | 1, rateLimitMs: number, laneLimitMs: number]
     | readonly [reason: string, ...retention: RetentionArgs, error: string]
   ),
 ];
@@ -1237,14 +1335,14 @@ local function retryJob(id, reason, delay, isAttempt, note)
   wake()
 end
 
-local canBeCancelled = false
+local canBeCancelled, hasLanes, isLaneFreed = false, false, false
 local limits
 if settlements > 0 then
   local meta = redis.call(
-    'HMGET', key('meta'), 'finishScore', 'hasCancels', 'hasIndex', 'hasHistory', 'limits', 'keepCounts')
+    'HMGET', key('meta'), 'finishScore', 'hasCancels', 'hasIndex', 'hasHistory', 'limits', 'keepCounts', 'laneTurn')
   lastScore, canBeCancelled = tonumber(meta[1] or '0'), meta[2] == '1'
   hasIndex[prefix], histories[prefix] = meta[3] == '1', meta[4] == '1'
-  limits, keepCounts[prefix] = meta[5], meta[6]
+  limits, keepCounts[prefix], hasLanes = meta[5], meta[6], meta[7] and true
 end
 local i = at
 for _ = 1, settlements do
@@ -1256,10 +1354,14 @@ for _ = 1, settlements do
   local kind, id = ARGV[i], ARGV[i + 1]
   if holds(id, ARGV[i + 2]) then
     redis.call('DEL', lockKey(id))
-    redis.call('SREM', key('active'), id)
+    local jobMeta = hasLanes and redis.call('HGET', jobKey(id), 'meta')
     if kind == 'retry' and ARGV[i + 6] ~= '0' then
       stopClaims(tonumber(ARGV[i + 6]))
     end
+    if kind == 'retry' and ARGV[i + 7] ~= '0' and jobMeta and laneIn(jobMeta) then
+      lanes().stop(laneIn(jobMeta), tonumber(ARGV[i + 7]))
+    end
+    isLaneFreed = leaveActive(id, jobMeta) or isLaneFreed
     local outcome = 1
     if canBeCancelled and cancelIfAsked(id, note) then
       outcome = 'cancelled'
@@ -1290,6 +1392,8 @@ trimAll()
 if #ARGV >= i then
   result[#result + 1] = claimJobs(
     ARGV[i], ARGV[i + 1], tonumber(ARGV[i + 2]), ARGV[i + 3], tonumber(ARGV[i + 4]))
+elseif isLaneFreed then
+  wake()
 elseif limits then
   wakeFreed()
 end
@@ -1378,11 +1482,12 @@ end
 local requeued = {}
 local failed = {}
 local cancelled = {}
-local canBeCancelled = redis.call('HGET', key('meta'), 'hasCancels') == '1'
+local meta = redis.call('HMGET', key('meta'), 'hasCancels', 'laneTurn')
+local canBeCancelled, isLaneFreed = meta[1] == '1', false
 local maxStalledCount = tonumber(ARGV[2])
 for _, id in ipairs(redis.call('SMEMBERS', key('active'))) do
   if redis.call('EXISTS', lockKey(id)) == 0 then
-    redis.call('SREM', key('active'), id)
+    isLaneFreed = leaveActive(id, meta[2] and redis.call('HGET', jobKey(id), 'meta')) or isLaneFreed
     local count = redis.call('HINCRBY', jobKey(id), 'stalls', 1)
     emit('stalled', id, nil)
     if canBeCancelled and cancelIfAsked(id) then
@@ -1408,7 +1513,7 @@ if canBeCancelled then
     end
   end
 end
-if #requeued > 0 then
+if #requeued > 0 or isLaneFreed then
   wake()
 elseif #failed + #cancelled > 0 then
   wakeFreed()
@@ -1466,6 +1571,9 @@ if ARGV[5] == '1' then
   -- The same page counted from the other end, turned round when it is returned.
   local count = state == 'active' and redis.call('SCARD', key('active'))
     or redis.call('ZCARD', key(state == 'waiting' and 'ready' or state))
+  if state == 'waiting' then
+    count = count + redis.call('ZCARD', key('laned'))
+  end
   if start >= count then
     return {}
   end
@@ -1500,7 +1608,16 @@ end
 
 local ids
 if state == 'waiting' then
+  -- First those without a lane.
   ids = redis.call('ZRANGE', key('ready'), start, stop)
+  if #ids < stop - start + 1 and redis.call('EXISTS', key('laned')) == 1 then
+    local free = redis.call('ZCARD', key('ready'))
+    if stop >= free then
+      for _, id in ipairs(redis.call('ZRANGE', key('laned'), math.max(0, start - free), stop - free)) do
+        ids[#ids + 1] = id
+      end
+    end
+  end
 elseif state == 'waiting-children' then
   ids = redis.call('ZRANGE', key('waiting-children'), start, stop)
 elseif state == 'delayed' then
@@ -1539,7 +1656,7 @@ export const getCounts = Redis.script((prefix: string) => [prefix, prefix], {
   numberOfKeys: 1,
   lua: `${PRELUDE}
 return {
-  redis.call('ZCARD', key('ready')),
+  redis.call('ZCARD', key('ready')) + redis.call('ZCARD', key('laned')),
   redis.call('ZCARD', key('delayed')),
   redis.call('SCARD', key('active')),
   redis.call('ZCARD', key('completed')),
@@ -1560,7 +1677,7 @@ if ARGV[2] == '1' then
   emit('paused', nil, nil)
 else
   emit('resumed', nil, nil)
-  if redis.call('ZCARD', key('ready')) > 0 or redis.call('ZCARD', key('delayed')) > 0 then
+  if redis.call('EXISTS', key('ready'), key('delayed'), key('lane-turns'), key('lane-clock')) > 0 then
     wake()
   end
 end
@@ -1689,15 +1806,17 @@ local function drop(ids, step)
     end
   end
 end
+-- Nothing is claimed from a lane any more, whose jobs go with those of the others.
+redis.call('UNLINK', key('lane-turns'), key('lane-clock'))
 drop(redis.call('SPOP', key('active'), left), 1)
-local lists = { 'ready', 'delayed', 'waiting-children', 'completed', 'failed', 'cancelled' }
+local lists = { 'ready', 'laned', 'delayed', 'waiting-children', 'completed', 'failed', 'cancelled' }
 for _, list in ipairs(lists) do
   if left > 0 then
     -- ZPOPMIN replies with each member followed by its score.
     drop(redis.call('ZPOPMIN', key(list), left), 2)
   end
 end
-local records = { groups = 'state:', dedups = 'dedup:', schedules = 'schedule:' }
+local records = { groups = 'state:', dedups = 'dedup:', schedules = 'schedule:', lanes = 'lane:' }
 for list, name in pairs(records) do
   if left > 0 then
     local popped = redis.call('ZPOPMIN', key(list), left)
@@ -1720,13 +1839,17 @@ for _, list in ipairs(lists) do
     return 0
   end
 end
+if redis.call('EXISTS', key('lanes')) == 1 then
+  return 0
+end
 for _, group in ipairs(redis.call('HKEYS', key('schedule-groups'))) do
   redis.call('UNLINK', key('schedule-group:' .. group))
 end
 dropCounts()
 redis.pcall('SREM', rootPrefix() .. 'queues', own)
 redis.call('UNLINK', key('workers'), key('worker-expiry'), key('cancels'), key('kept'), key('spawns'), key('meta'), key('marker'), key('limiter'), key('stalled-check'), key('events'),
-  key('due-schedules'), key('schedule-groups'))
+  key('due-schedules'), key('schedule-groups'), key('lane-turns'), key('lane-clock'), key('lane-active'), key('lane-settings'),
+  key('lane-rates'), key('lane-ends'))
 return 1
 `,
 }).withReturnType<number>();

@@ -323,7 +323,7 @@ if not holds(id, ARGV[3]) then
 end
 local _, own = splitPrefix()
 local children = childrenKey(id)
-local job = redis.call('HMGET', jobKey(id), 'cancel', 'waits')
+local job = redis.call('HMGET', jobKey(id), 'cancel', 'waits', 'meta')
 local record = redis.call('HMGET', children, 'count', 'failed', 'spawn')
 local waits = job[2] or ''
 local isAdded = 0
@@ -365,7 +365,7 @@ if isAdded == 0 and spawn ~= '' then
   redis.call('UNLINK', key('spawn:' .. spawn))
 end
 redis.call('DEL', lockKey(id))
-redis.call('SREM', key('active'), id)
+local isLaneFreed = leaveActive(id, job[3])
 if not cancelIfAsked(id, ARGV[7]) then
   if ARGV[7] ~= '' then
     recordAttempt(id, 'suspended', ARGV[7])
@@ -393,6 +393,9 @@ if not cancelIfAsked(id, ARGV[7]) then
 end
 local state = redis.call('HMGET', jobKey(id), 'state', 'meta')
 wakeAll()
+if isLaneFreed then
+  wake()
+end
 wakeFreed()
 -- Its own retention may have deleted it, which happens to no job that goes on.
 return { 'settled', state[1] or state[2] and 'waiting' or job[1] and 'cancelled' or 'failed', isAdded }

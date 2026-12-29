@@ -158,7 +158,7 @@ async function compare(seed: number): Promise<{ readonly claims: number }> {
       const kept = retentionArgs(odd(0.1) ? { count: 1 } : retention);
       const note = odd(0.1) ? (['note', '{"worker":"w"}'] as const) : ([] as const);
       if (odd(0.2)) {
-        return [...note, 'retry', id, usedToken, random.pick(['', 'failed']), random.pick([0, 0, 15]), 1, 0, ''];
+        return [...note, 'retry', id, usedToken, random.pick(['', 'failed']), random.pick([0, 0, 15]), 1, 0, 0];
       }
       return odd(0.1)
         ? [...note, 'fail', id, usedToken, 'broken', ...kept, '']

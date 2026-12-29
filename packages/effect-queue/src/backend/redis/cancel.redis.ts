@@ -39,7 +39,9 @@ local function cancel(id)
   elseif job[3] then
     return 'finished'
   elseif isCarriedOver(id) then
-    redis.call('SREM', key('active'), id)
+    if state == 'active' then
+      leaveActive(id, job[1])
+    end
     redis.call('HSET', jobKey(id), 'progress', ARGV[6])
     redis.call('DEL', lockKey(id))
     placeDue(id, 0)
@@ -49,7 +51,7 @@ local function cancel(id)
     requestCancel(id, reason)
     return 'requested'
   end
-  redis.call('ZREM', key(state == 'waiting' and 'ready' or state), id)
+  leaveList(id, state, job[1])
   cancelJob(id, reason)
   return 'cancelled'
 end

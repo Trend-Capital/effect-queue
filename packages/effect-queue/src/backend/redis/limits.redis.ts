@@ -1,5 +1,6 @@
 import { Effect } from 'effect';
 import { Redis } from 'effect/persistence';
+import type { StoredLaneLimits } from '../contract/lanes.type.ts';
 import type { LimitOperations, StoredLimits } from '../contract/limits.type.ts';
 import { PRELUDE } from '../redis.lua.ts';
 import { whole } from './internal.redis.ts';
@@ -9,20 +10,22 @@ import { LIMITS } from './limits.lua.ts';
 /** `wakeAny` wakes a worker if there is any work, for when the limits have changed. */
 const WAKE_ANY = `
 local function wakeAny()
-  if redis.call('ZCARD', key('ready')) > 0 or redis.call('ZCARD', key('delayed')) > 0 then
+  if redis.call('EXISTS', key('ready'), key('delayed'), key('lane-turns'), key('lane-clock')) > 0 then
     wake()
   end
 end
 `;
 
-/** ARGV: prefix, then the concurrency, rate and window (ms), each empty if not set. */
+/**
+ * ARGV: prefix, then the concurrency, rate and window (ms), each empty if not set, and then those that hold for each lane, as
+ * one value like `limits` in meta. Returns 1 if there are lanes left to put in their place, for `walkLanesScript`.
+ */
 const setLimitsScript = Redis.script(
-  (prefix: string, { concurrency, rate }: StoredLimits) => [
+  (prefix: string, { perLane = {}, ...limits }: StoredLimits) => [
     prefix,
     prefix,
-    concurrency === undefined ? '' : Math.floor(concurrency),
-    rate === undefined ? '' : Math.floor(rate.max),
-    rate === undefined ? '' : Math.max(1, whole(rate.durationMs)),
+    ...limitArgs(limits),
+    limitArgs(perLane).join(';'),
   ],
   {
     numberOfKeys: 1,
@@ -37,10 +40,32 @@ else
   redis.call('HSET', key('meta'), 'limits', limits)
   register()
 end
+if ARGV[5] == ';;' then
+  redis.call('HDEL', key('meta'), 'laneLimits')
+else
+  redis.call('HSET', key('meta'), 'laneLimits', ARGV[5])
+  register()
+end
+local isLeft = false
+if redis.call('EXISTS', key('lanes')) == 1 then
+  redis.call('HSET', key('meta'), 'laneWalk', '')
+  isLeft = lanes().walk()
+end
 wakeAny()
+return isLeft and 1 or 0
 `,
   },
-);
+).withReturnType<number>();
+
+/** ARGV: prefix. Does the next part of what `setLimitsScript` began, and returns 1 if there is more. Claims do so too. */
+const walkLanesScript = Redis.script((prefix: string) => [prefix, prefix], {
+  numberOfKeys: 1,
+  lua: `${PRELUDE}${WAKE_ANY}
+local isLeft = lanes().walk()
+wakeAny()
+return isLeft and 1 or 0
+`,
+}).withReturnType<number>();
 
 /** ARGV: prefix, duration (ms). */
 const rateLimitScript = Redis.script((prefix: string, durationMs: number) => [prefix, prefix, durationMs], {
@@ -72,15 +97,26 @@ wakeAny()
 
 export function limitOperations({ prefixOf, redis, run }: RedisInternals): LimitOperations {
   const setLimits = redis.eval(setLimitsScript);
+  const walkLanes = redis.eval(walkLanesScript);
   const rateLimit = redis.eval(rateLimitScript);
   const getRateLimitDelay = redis.eval(getRateLimitDelayScript);
   const clearRateLimit = redis.eval(clearRateLimitScript);
   return {
-    setLimits: (queue, limits) => Effect.asVoid(run(setLimits(prefixOf(queue), limits), 'set the limits')),
-    getLimits: (queue) =>
-      run(redis.send<string | null>('HGET', `${prefixOf(queue)}meta`, 'limits'), 'read the limits').pipe(
-        Effect.map((limits) => parseLimits(limits ?? '')),
+    setLimits: (queue, limits) =>
+      run(
+        Effect.gen(function* () {
+          let isLeft = yield* setLimits(prefixOf(queue), limits);
+          while (isLeft === 1) {
+            isLeft = yield* walkLanes(prefixOf(queue));
+          }
+        }),
+        'set the limits',
       ),
+    getLimits: (queue) =>
+      run(
+        redis.send<ReadonlyArray<string | null>>('HMGET', `${prefixOf(queue)}meta`, 'limits', 'laneLimits'),
+        'read the limits',
+      ).pipe(Effect.map(([limits, perLane]) => parseAllLimits(limits ?? '', perLane ?? ''))),
     rateLimit: (queue, durationMs) =>
       Effect.asVoid(run(rateLimit(prefixOf(queue), whole(durationMs)), 'stop the queue')),
     getRateLimitDelay: (queue) => Effect.map(run(getRateLimitDelay(prefixOf(queue)), 'read the rate limit'), Number),
@@ -88,7 +124,20 @@ export function limitOperations({ prefixOf, redis, run }: RedisInternals): Limit
   };
 }
 
-export function parseLimits(limits: string): StoredLimits {
+/** The concurrency, rate and window (ms), each empty if not set. */
+export function limitArgs({ concurrency, rate }: StoredLaneLimits): ReadonlyArray<string | number> {
+  return [
+    concurrency === undefined ? '' : Math.floor(concurrency),
+    rate === undefined ? '' : Math.floor(rate.max),
+    rate === undefined ? '' : Math.max(1, whole(rate.durationMs)),
+  ];
+}
+
+export function parseAllLimits(limits: string, perLane: string): StoredLimits {
+  return { ...parseLimits(limits), ...(perLane === '' ? {} : { perLane: parseLimits(perLane) }) };
+}
+
+export function parseLimits(limits: string): StoredLaneLimits {
   const [concurrency = '', max = '', durationMs = ''] = limits.split(';');
   return {
     ...(concurrency === '' ? {} : { concurrency: Number(concurrency) }),

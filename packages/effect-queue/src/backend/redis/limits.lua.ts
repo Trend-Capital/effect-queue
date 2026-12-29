@@ -38,12 +38,15 @@ end
 -- script that takes jobs out of 'active' has to call this, unless it claims next, because nothing else wakes a worker for
 -- them.
 local function wakeFreed()
-  local meta = redis.call('HMGET', key('meta'), 'limits', 'awaitedDue')
+  local meta = redis.call('HMGET', key('meta'), 'limits', 'awaitedDue', 'laneTurn')
   if not meta[1] or string.sub(meta[1], 1, 1) == ';' then
     return
   end
   local nextDue = redis.call('ZRANGE', key('delayed'), 0, 0, 'WITHSCORES')[2]
-  if redis.call('ZCARD', key('ready')) > 0 or nextDue and (textOf(nextDue) ~= meta[2] or tonumber(nextDue) <= now) then
+  if meta[3] then
+    nextDue = lanes().nextDueAfter(nextDue)
+  end
+  if redis.call('EXISTS', key('ready'), key('lane-turns')) > 0 or nextDue and (textOf(nextDue) ~= meta[2] or tonumber(nextDue) <= now) then
     wake()
   end
 end

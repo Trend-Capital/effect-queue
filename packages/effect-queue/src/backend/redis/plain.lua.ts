@@ -30,7 +30,7 @@ end
 
 /**
  * Defines `addFrom(first)`, which adds the jobs from ARGV[first] on, as `ADD_JOBS` says. A plain job is one that is due
- * at once, first-in, first-out, without a deduplication key or tags, on a queue that had a job before.
+ * at once, first-in, first-out, without a deduplication key, tags or a lane, on a queue that had a job before.
  * `rest(at, results, hasNew)` adds those from ARGV[at] on. It needs no prelude.
  *
  * Returns nothing if each job was added as itself, which the caller can tell from the jobs.
@@ -48,7 +48,7 @@ if not meta[3] then
 end
 local last = first - 1
 while last < #ARGV and ARGV[last + 5] == '0' and ARGV[last + 7] == '' and string.sub(ARGV[last + 4], 1, 1) ~= '-'
-  and not string.find(ARGV[last + 3], ';tags=', 1, true) do
+  and not string.find(ARGV[last + 3], ';tags=', 1, true) and not string.find(ARGV[last + 3], ';lane=', 1, true) do
   last = last + 10
 end
 local results, places = {}, {}
@@ -112,8 +112,8 @@ end
 ${HEAD}
 local settlements = tonumber(ARGV[2])
 local meta = call('HMGET', prefix .. 'meta', 'paused', 'awaitedDue', 'scheduleDue', 'finishScore', 'hasHistory', 'keepCounts',
-  'limits', 'hasCancels', 'hasIndex')
-if meta[7] or meta[8] or meta[9] then
+  'limits', 'hasCancels', 'hasIndex', 'laneTurn')
+if meta[7] or meta[8] or meta[9] or meta[10] then
   return rest(3, settlements, {})
 end
 

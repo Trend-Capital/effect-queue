@@ -8,7 +8,7 @@ import type { RedisInternals } from './internal.redis.ts';
 const wakeScript = Redis.script((prefix: string) => [prefix, prefix], {
   numberOfKeys: 1,
   lua: `${PRELUDE}
-if redis.call('EXISTS', key('ready'), key('delayed')) > 0 then
+if redis.call('EXISTS', key('ready'), key('delayed'), key('lane-turns'), key('lane-clock')) > 0 then
   wake()
 end
 `,

@@ -21,7 +21,7 @@ const OPTIONAL_PARTS: { readonly [K in OptionalKey]: Part<NonNullable<StoredJobO
   recordAttempts: { name: 'record', pack: String, unpack: (text) => text as AttemptRecording },
   keepLogs: { name: 'logs', pack: String, unpack: Number },
   schedule: { name: 'schedule', pack: packSchedule, unpack: unpackSchedule },
-  // In Lua, `laneIn(meta)` reads it as it is packed, and the packed name is what the keys of a lane have in them.
+  // In Lua, `laneIn(meta)` unpacks it, so the keys of a lane have its name as it was given.
   lane: { name: 'lane', pack: encodeURIComponent, unpack: decodeURIComponent },
 };
 

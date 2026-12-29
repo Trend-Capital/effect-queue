@@ -28,18 +28,13 @@ local function stateOf(id)
     return job[1] or 'waiting', job[2]
   end
 end
-
--- The list that holds the jobs in a state other than 'active'.
-local function listOf(state)
-  return state == 'waiting' and 'ready' or state
-end
 `;
 
 export const REMOVE_JOB = `
 -- Deletes a job that is not active, and all that belongs to it.
 local function removeJob(id, state)
-  redis.call('ZREM', key(listOf(state)), id)
-  local job = redis.call('HMGET', jobKey(id), 'dedup', 'awaited')
+  local job = redis.call('HMGET', jobKey(id), 'dedup', 'awaited', 'meta')
+  leaveList(id, state, job[3])
   settleKey(id, job[1], true)
   local link = parentOf(id)
   deleteJob(id)
@@ -62,11 +57,14 @@ end
 const RETRY_JOB = `
 -- Takes a job out of its list, and from its holder if it has one, and makes it as if it had never run.
 local function reset(id, state)
+  local meta = (state == 'active' or state == 'waiting') and redis.call('HGET', jobKey(id), 'meta')
   if state == 'active' then
-    redis.call('SREM', key('active'), id)
     redis.call('DEL', lockKey(id))
+    if leaveActive(id, meta) then
+      wake()
+    end
   else
-    redis.call('ZREM', key(listOf(state)), id)
+    leaveList(id, state, meta)
   end
   redis.call('HDEL', jobKey(id), 'made', 'stalls', 'finishedAt', 'cancel', 'result', 'error')
   if state == 'cancelled' then
@@ -191,8 +189,10 @@ elseif state == 'completed' or state == 'failed' or state == 'cancelled' then
 end
 meta = string.gsub(meta, '^%d+', ARGV[3])
 redis.call('HSET', jobKey(id), 'meta', meta)
-if state ~= 'delayed' then
-  redis.call('ZADD', key(listOf(state)), scoreIn(meta), id)
+if state == 'waiting' then
+  toReady(id, meta)
+elseif state ~= 'delayed' then
+  redis.call('ZADD', key(state), scoreIn(meta), id)
 end
 return 'changed'
 `,
@@ -341,6 +341,9 @@ return { count, #page < size * 2 and 1 or 0, after, last, held }
 
 type WalkAction = 'promote' | 'drain' | 'clean';
 
+/** A list of jobs that wait: that of a state, or the waiting jobs of all lanes, which are not in that of theirs. */
+type WalkedList = Exclude<CleanableState, JobState.WAITING> | 'ready' | 'laned';
+
 /**
  * Where a walk through a list is. It keeps to the jobs that were dispatched before it began, as the counters of that moment
  * tell, and goes on after the last job that it left in the list, by its score. So jobs that come and go do not throw it
@@ -362,19 +365,19 @@ const WALK_START: WalkPosition = ['', '', '', '', '', ''];
  * Goes through a list of jobs that wait. A page of a list that is in order of priority has the jobs of one: those that the
  * walk is about have scores next to each other, with the LIFO jobs dispatched since before them and the others after them.
  *
- * ARGV: prefix, the state, a `WalkAction`, a `WalkPosition`, for `clean` the age, how many jobs to look at, and how many to
+ * ARGV: prefix, a `WalkedList`, a `WalkAction`, a `WalkPosition`, for `clean` the age, how many jobs to look at, and how many to
  * change at most. Returns how many it changed, 1 if there are no more, and the new position.
  */
 const walkScript = Redis.script(
   (
     prefix: string,
-    state: string,
+    list: WalkedList,
     action: WalkAction,
     position: WalkPosition,
     olderThanMs: number,
     size: number,
     limit: number,
-  ) => [prefix, prefix, state, action, ...position, olderThanMs, size, limit],
+  ) => [prefix, prefix, list, action, ...position, olderThanMs, size, limit],
   {
     numberOfKeys: 1,
     lua: `${PRELUDE}${STATE_OF}${REMOVE_JOB}${PROMOTE_JOB}
@@ -388,7 +391,10 @@ if not startedAt then
 end
 local createdBefore = action == 'clean' and startedAt - tonumber(ARGV[10]) or math.huge
 
-local list = key(listOf(state))
+local list = key(state)
+if state == 'ready' or state == 'laned' then
+  state = 'waiting'
+end
 local page, isLast = {}, true
 if state == 'delayed' then
   if lastDue == '' then
@@ -520,10 +526,10 @@ export function controlOperations({ prefixOf, redis, run }: RedisInternals): Con
   const walk = redis.eval(walkScript);
   const cleanFinished = redis.eval(cleanFinishedScript);
 
-  /** Walks through the jobs in a state once. Returns how many it changed, and when it began, for another walk like it. */
+  /** Walks through a list of jobs once. Returns how many it changed, and when it began, for another walk like it. */
   function walkThrough(
     queue: string,
-    state: CleanableState,
+    list: WalkedList,
     action: WalkAction,
     { from = WALK_START, limit = Infinity, olderThanMs = 0 } = {},
   ): Effect.Effect<{ readonly count: number; readonly from: WalkPosition }, QueueBackendError> {
@@ -531,7 +537,7 @@ export function controlOperations({ prefixOf, redis, run }: RedisInternals): Con
       let position = from;
       return sumBatches((done) =>
         run(
-          walk(prefixOf(queue), state, action, position, olderThanMs, BATCH, Math.min(BATCH, limit - done)),
+          walk(prefixOf(queue), list, action, position, olderThanMs, BATCH, Math.min(BATCH, limit - done)),
           `${action} jobs`,
         ).pipe(
           Effect.map(([count, isLast, ...next]) => {
@@ -555,8 +561,8 @@ export function controlOperations({ prefixOf, redis, run }: RedisInternals): Con
       return sumBatches((done) =>
         Effect.gen(function* () {
           let count = 0;
-          for (const state of states) {
-            const walked = yield* walkThrough(queue, state, action, { from, olderThanMs, limit: limit - done - count });
+          for (const list of states.flatMap(listsOf)) {
+            const walked = yield* walkThrough(queue, list, action, { from, olderThanMs, limit: limit - done - count });
             count += walked.count;
             from = walked.from;
           }
@@ -665,4 +671,8 @@ export function controlOperations({ prefixOf, redis, run }: RedisInternals): Con
         Effect.map(Number),
       ),
   };
+}
+
+function listsOf(state: CleanableState): ReadonlyArray<WalkedList> {
+  return state === JobState.WAITING ? ['ready', 'laned'] : [state];
 }

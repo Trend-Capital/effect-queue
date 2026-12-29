@@ -21,6 +21,7 @@ import { makeRedisFlows } from './redis/flow.redis.ts';
 import { historyOperations } from './redis/history.redis.ts';
 import { jobArgs, makeRedisInternals, parseJob, retentionArgs, toFieldMap, whole } from './redis/internal.redis.ts';
 import type { RedisInternals } from './redis/internal.redis.ts';
+import { laneOperations } from './redis/lanes.redis.ts';
 import { limitOperations } from './redis/limits.redis.ts';
 import { linkOperations } from './redis/link.redis.ts';
 import { overviewOperations } from './redis/overview.redis.ts';
@@ -262,7 +263,7 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
         '',
       ]),
 
-    retry: (queue, { delayMs, id, isAttempt, note, rateLimitMs = 0, reason, token }) =>
+    retry: (queue, { delayMs, id, isAttempt, laneLimitMs = 0, note, rateLimitMs = 0, reason, token }) =>
       settle(queue, 'retry a job', whole(delayMs) > 0 ? JobState.DELAYED : JobState.WAITING, id, [
         ...noteArgs(note),
         'retry',
@@ -272,7 +273,7 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
         whole(delayMs),
         isAttempt ? 1 : 0,
         whole(rateLimitMs),
-        '',
+        whole(laneLimitMs),
       ]),
 
     fail: (queue, { error = '', id, note, reason, retention, token }) =>
@@ -495,6 +496,7 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
       run(removeStateScript(prefixOf(queue), group, check === undefined ? [] : Lua.checkArgs(check)), 'remove state'),
 
     ...cancelOperations(internals),
+    ...laneOperations(internals),
     ...limitOperations(internals),
     ...copyOperations(internals),
     ...linkOperations(internals),
@@ -576,10 +578,10 @@ type Settlement = {
   readonly resume: (result: Effect.Effect<JobState, QueueBackendError | LockLostError>) => void;
 };
 
-/** How long a settlement stops the queue's claims, in milliseconds. */
+/** How long a settlement stops the claims of the queue or the job's lane, in milliseconds. */
 function rateLimitOf({ args }: Settlement): number {
   const start = args[0] === 'note' ? 2 : 0;
-  return args[start] === 'retry' ? Number(args[start + 6]) : 0;
+  return args[start] === 'retry' ? Math.max(Number(args[start + 6]), Number(args[start + 7])) : 0;
 }
 
 type PendingClaim = {

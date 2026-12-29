@@ -39,7 +39,10 @@ local state, isDescending = ARGV[2], ARGV[3] == '1'
 local createdAfter, createdBefore = tonumber(ARGV[4]), tonumber(ARGV[5])
 local limit, scan = tonumber(ARGV[6]), tonumber(ARGV[7])
 local fromScore, fromMember = tonumber(ARGV[8]), ARGV[9]
-local list = key(state == 'waiting' and 'ready' or state)
+local lists = { key(state == 'waiting' and 'ready' or state) }
+if state == 'waiting' and redis.call('EXISTS', key('laned')) == 1 then
+  lists[2] = key('laned')
+end
 
 -- The order of members in a sorted set. Lua's own comparison of strings depends on the server's locale.
 local function precedes(a, b)
@@ -124,65 +127,98 @@ local function rankOfPlace(set, isIncluded)
   return first
 end
 
--- Goes through a sorted set in its order, as far as the limits allow: the index of a tag, or without one the list of a
--- state.
-local function searchThrough(set, tag)
-  local low, high = 0, redis.call('ZCARD', set) - 1
-  if tag and createdAfter then
-    low = redis.call('ZCOUNT', set, '-inf', '(' .. int(createdAfter))
+-- Goes through sorted sets in their order, as if they were one, as far as the limits allow: the index of a tag, or without
+-- one the lists of a state.
+local function searchThrough(sets, tag)
+  local parts = {}
+  for i, set in ipairs(sets) do
+    local low, high = 0, redis.call('ZCARD', set) - 1
+    if tag and createdAfter then
+      low = redis.call('ZCOUNT', set, '-inf', '(' .. int(createdAfter))
+    end
+    if tag and createdBefore then
+      high = redis.call('ZCOUNT', set, '-inf', '(' .. int(createdBefore)) - 1
+    end
+    if fromScore and isDescending then
+      high = math.min(high, rankOfPlace(set, false) - 1)
+    elseif fromScore then
+      low = math.max(low, rankOfPlace(set, true))
+    end
+    parts[i] = { set = set, low = low, high = high, size = 0, read = 0 }
   end
-  if tag and createdBefore then
-    high = redis.call('ZCOUNT', set, '-inf', '(' .. int(createdBefore)) - 1
+
+  -- Reads the next member of a set and its score, unless there is none or it has been read.
+  local function readNext(part)
+    if part.member or part.low > part.high then
+      return
+    end
+    if part.read == part.size then
+      part.size, part.read = math.min(100, scan, part.high - part.low + 1), 0
+      local first = isDescending and part.high - part.size + 1 or part.low
+      part.page = redis.call('ZRANGE', part.set, first, first + part.size - 1, 'WITHSCORES')
+    end
+    part.read = part.read + 1
+    local at = (isDescending and part.size - part.read or part.read - 1) * 2 + 1
+    part.member, part.score = part.page[at], tonumber(part.page[at + 1])
   end
-  if fromScore and isDescending then
-    high = math.min(high, rankOfPlace(set, false) - 1)
-  elseif fromScore then
-    low = math.max(low, rankOfPlace(set, true))
+
+  local function comesFirst(a, b)
+    if isDescending then
+      a, b = b, a
+    end
+    return a.score < b.score or a.score == b.score and precedes(a.member, b.member)
   end
+
   local stale = {}
-  while low <= high and scan > 0 and #found < limit do
-    local size = math.min(100, scan, high - low + 1)
-    local first = isDescending and high - size + 1 or low
-    local page = redis.call('ZRANGE', set, first, first + size - 1, 'WITHSCORES')
-    for i = 1, size do
-      local at = (isDescending and size - i or i - 1) * 2 + 1
-      local member = page[at]
-      local id = tag and string.sub(member, 11) or member
-      local job = redis.call('HMGET', jobKey(id), 'meta', 'state')
-      -- The id may be in use again, or the job have been replaced.
-      if tag and not (job[1] and indexMember(id, job[1]) == member and hasTag(job[1], tag)) then
-        stale[#stale + 1] = member
-      elseif job[1] and matches(job[1], job[2]) then
-        found[#found + 1] = id
-      end
-      scan = scan - 1
-      if isDescending then
-        high = high - 1
-      else
-        low = low + 1
-      end
-      if #found == limit or scan == 0 then
-        nextScore, nextMember = int(tonumber(page[at + 1])), member
-        break
+  while scan > 0 and #found < limit do
+    local part
+    for _, other in ipairs(parts) do
+      readNext(other)
+      if other.member and (not part or comesFirst(other, part)) then
+        part = other
       end
     end
+    if not part then
+      break
+    end
+    local member = part.member
+    local id = tag and string.sub(member, 11) or member
+    local job = redis.call('HMGET', jobKey(id), 'meta', 'state')
+    -- The id may be in use again, or the job have been replaced.
+    if tag and not (job[1] and indexMember(id, job[1]) == member and hasTag(job[1], tag)) then
+      stale[#stale + 1] = member
+    elseif job[1] and matches(job[1], job[2]) then
+      found[#found + 1] = id
+    end
+    scan = scan - 1
+    if isDescending then
+      part.high = part.high - 1
+    else
+      part.low = part.low + 1
+    end
+    part.member = nil
+    nextScore, nextMember = int(part.score), member
   end
-  if low > high then
+  local isOver = true
+  for _, part in ipairs(parts) do
+    isOver = isOver and part.low > part.high
+  end
+  if isOver then
     nextScore, nextMember = '', ''
   end
   if #stale > 0 then
-    redis.call('ZREM', set, unpack(stale))
+    redis.call('ZREM', sets[1], unpack(stale))
   end
 end
 
 if #ARGV < 10 then
   if state == 'active' then
     -- They are in no order, so all are read, as for getJobs. There are no more than the workers have slots.
-    searchAmong(redis.call('SMEMBERS', list), function(id, meta, processedAt)
+    searchAmong(redis.call('SMEMBERS', lists[1]), function(id, meta, processedAt)
       return string.format('%016.0f', tonumber(scoreIn(meta)) + 4294967296), processedAt or '0'
     end)
   else
-    searchThrough(list)
+    searchThrough(lists)
   end
 else
   local tag, size
@@ -192,12 +228,21 @@ else
       tag, size = ARGV[i], count
     end
   end
-  local listed = state ~= '' and redis.call(state == 'active' and 'SCARD' or 'ZCARD', list)
-  if listed and listed < size and listed <= scan then
+  local listed = 0
+  for _, list in ipairs(state ~= '' and lists or {}) do
+    listed = listed + redis.call(state == 'active' and 'SCARD' or 'ZCARD', list)
+  end
+  if state ~= '' and listed < size and listed <= scan then
     -- Few jobs are in the state, so looking at each of them finds all there is.
-    searchAmong(state == 'active' and redis.call('SMEMBERS', list) or redis.call('ZRANGE', list, 0, -1), indexMember)
+    local ids = {}
+    for _, list in ipairs(lists) do
+      for _, id in ipairs(state == 'active' and redis.call('SMEMBERS', list) or redis.call('ZRANGE', list, 0, -1)) do
+        ids[#ids + 1] = id
+      end
+    end
+    searchAmong(ids, indexMember)
   else
-    searchThrough(key('index:' .. tag), tag)
+    searchThrough({ key('index:' .. tag) }, tag)
   end
 end
 local result = { nextScore, nextMember }
@@ -219,16 +264,26 @@ const countByPriorityScript = Redis.script((prefix: string, from: number) => [pr
 local result = {}
 local from = tonumber(ARGV[2])
 local lowest = tonumber(redis.call('HGET', key('meta'), 'lifo') or '0')
+local lists = { key('ready'), key('laned') }
 for _ = 1, tonumber(ARGV[3]) do
-  local first = redis.call('ZRANGEBYSCORE', key('ready'), int(from * 4294967296 + lowest), '+inf', 'WITHSCORES', 'LIMIT', 0, 1)
-  if not first[2] then
+  local score
+  for _, list in ipairs(lists) do
+    local first = tonumber(
+      redis.call('ZRANGEBYSCORE', list, int(from * 4294967296 + lowest), '+inf', 'WITHSCORES', 'LIMIT', 0, 1)[2])
+    score = math.min(score or first or math.huge, first or math.huge)
+  end
+  if score == math.huge then
     break
   end
-  local priority = math.floor((tonumber(first[2]) - lowest) / 4294967296)
+  local priority = math.floor((score - lowest) / 4294967296)
+  local count = 0
+  for _, list in ipairs(lists) do
+    count = count + redis.call(
+      'ZCOUNT', list, int(priority * 4294967296 + lowest), '(' .. int((priority + 1) * 4294967296 + lowest))
+  end
   from = priority + 1
   result[#result + 1] = priority
-  result[#result + 1] = redis.call(
-    'ZCOUNT', key('ready'), int(priority * 4294967296 + lowest), '(' .. int(from * 4294967296 + lowest))
+  result[#result + 1] = count
 end
 return result
 `,

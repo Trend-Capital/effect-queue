@@ -21,9 +21,12 @@ const claimJobsScript = Redis.script(
 local claimed, result = {}, {}
 for i = 4, #ARGV do
   local id = ARGV[i]
-  local state = stateOf(id)
+  local state, meta = stateOf(id)
   if state == 'waiting' or state == 'delayed' then
-    redis.call('ZREM', key(listOf(state)), id)
+    leaveList(id, state, meta)
+    if laneIn(meta) then
+      lanes().join(laneIn(meta))
+    end
     result[#result + 1] = startJob(id, ARGV[2], ARGV[3])
     claimed[#claimed + 1] = id
   end

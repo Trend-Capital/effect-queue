@@ -99,20 +99,26 @@ const STRICT = {
   types: ['bun'],
 };
 
+/** `effect-queue`, `effect-queue/redis` and so on: everything that can be imported. */
+const entryPoints = packages.flatMap(({ manifest }) =>
+  Object.keys(manifest.exports).map((subpath) => path.posix.join(manifest.name, subpath)),
+);
+
 /** Type checks the consumer and compiles it to `build/`, for each way of resolving modules. */
 async function typeCheck(project: string) {
+  const include = ['src'];
+  const bundler = { ...STRICT, module: 'ESNext', moduleResolution: 'bundler', noEmit: true };
+  const nodenext = { ...STRICT, module: 'NodeNext', rewriteRelativeImportExtensions: true };
   const configs = {
-    bundler: {
-      ...STRICT,
-      module: 'ESNext',
-      moduleResolution: 'bundler',
-      allowImportingTsExtensions: true,
-      noEmit: true,
-    },
-    nodenext: { ...STRICT, module: 'NodeNext', rewriteRelativeImportExtensions: true, rootDir: 'src', outDir: 'build' },
+    bundler: { compilerOptions: { ...bundler, allowImportingTsExtensions: true }, include },
+    nodenext: { compilerOptions: { ...nodenext, rootDir: 'src', outDir: 'build' }, include },
+    // Our declarations alone, for an app that has no types of Bun.
+    declarations: { compilerOptions: { ...bundler, types: ['node'] }, files: ['entry-points.ts'] },
   };
-  for (const [name, compilerOptions] of Object.entries(configs)) {
-    await Bun.write(path.join(project, `tsconfig.${name}.json`), JSON.stringify({ compilerOptions, include: ['src'] }));
+  const imports = entryPoints.map((name) => `import '${name}';\n`);
+  await Bun.write(path.join(project, 'entry-points.ts'), imports.join(''));
+  for (const [name, config] of Object.entries(configs)) {
+    await Bun.write(path.join(project, `tsconfig.${name}.json`), JSON.stringify(config));
     const { exitCode, stdout } = await $`node_modules/.bin/tsc --pretty false -p tsconfig.${name}.json`
       .cwd(project)
       .nothrow()
@@ -125,8 +131,8 @@ async function typeCheck(project: string) {
     if (errors.length > 0 || exitCode > 2) {
       throw new Error(`tsc -p tsconfig.${name}.json ended with ${exitCode} in ${project}\n${errors.join('\n')}`);
     }
-    say(`  type checks with moduleResolution ${name}`);
   }
+  say('  type checks with moduleResolution bundler and nodenext, and without the types of Bun');
 }
 
 /** Runs every program of the consumer on one runtime and one store. */
@@ -178,6 +184,10 @@ async function checkParts(project: string) {
     say(`  importing ${name} loads ${files.size} modules, ${effect.size} of them for effect itself`);
   }
 
+  const requires = entryPoints.map((name) => `require('${name}');`);
+  await run(project, ['node', '--input-type=commonjs', '-e', requires.join('\n')]);
+  say(`  require() works for ${entryPoints.join(', ')}`);
+
   await Bun.write(
     path.join(project, 'part.js'),
     "import { JobState } from 'effect-queue';\nconsole.log(JobState.WAITING);\n",
@@ -185,7 +195,7 @@ async function checkParts(project: string) {
   await run(project, ['bun', 'build', 'part.js', '--minify', '--target', 'node', '--outfile', 'bundle/part.js']);
   const { size } = Bun.file(path.join(project, 'bundle/part.js'));
   if (size > 5_000) {
-    throw new Error(`A bundle that uses only JobState takes ${size} bytes: a module has a side effect`);
+    throw new Error(`A bundle that uses only JobState takes ${size} bytes: it keeps what it does not use`);
   }
   // `sideEffects: false` lets bundlers drop modules. A bundled app that still works shows that it is true.
   const { exitCode, stderr } =

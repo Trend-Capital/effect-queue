@@ -86,7 +86,7 @@ describe('useTestStore', () => {
     expect(email).toMatchObject({ result: 'sent to ada@example.com', finishedAt: 86_400_000 });
     expect(await queues.dispatched(Work)).toEqual([]);
     expect(connect).not.toHaveBeenCalled();
-  });
+  }, 30_000);
 
   it('is new for each app', async () => {
     const { queues } = await start();
@@ -104,11 +104,12 @@ describe('useTestStore', () => {
     const result = await queues.fastForward(async () => await queueOf(app, Mail).execute(Welcome, { to: 'flaky@x' }));
     expect(result).toBe('sent to flaky@x');
     // Two hours of backoff.
-    expect(performance.now() - startedAt).toBeLessThan(900);
+    expect(performance.now() - startedAt).toBeLessThan(10_000);
     expect((await queues.ended(Mail))[0]).toMatchObject({ attemptsMade: 3, finishedAt: 3 * 86_400_000 + 7_200_000 });
     const refused = queues.fastForward(async () => await Promise.reject(new Error('no')));
     await expect(refused).rejects.toThrow('no');
-  });
+    // It goes past every poll of three days, which takes seconds on a small machine.
+  }, 60_000);
 
   it('runs a flow over two stores that the app links', async () => {
     const { app, queues } = await start();

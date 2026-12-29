@@ -85,9 +85,10 @@ describe.skipIf(CHROME === undefined)('the page in a browser', () => {
 
   beforeAll(async () => {
     browser = await launch();
-  }, 30_000);
+  }, 90_000);
   afterAll(async () => {
-    await browser.close();
+    // Undefined if it did not start.
+    await browser?.close();
     for (const { dashboard, server } of running) {
       await server.stop(true);
       await dashboard.close();

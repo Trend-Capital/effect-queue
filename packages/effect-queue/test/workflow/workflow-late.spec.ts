@@ -288,6 +288,16 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
           const workflows = Order.toLayer(() => DurableDeferred.await(Approved));
           const slow = yield* wrapBackend((real) => ({
             extendLocks: () => Effect.succeed([]),
+            // Once it is slow it leaves the job to the other process, and does not take it again itself.
+            claim: (queue, options) =>
+              Effect.flatMap(Deferred.isDone(isHeld), (isSlow) =>
+                isSlow
+                  ? Effect.delay(
+                      Effect.succeed<ClaimResult>({ _tag: 'Empty', nextDelayedInMs: undefined }),
+                      '50 millis',
+                    )
+                  : real.claim(queue, options),
+              ),
             removeState: (queue, group, check) =>
               Deferred.succeed(isHeld, undefined).pipe(
                 Effect.andThen(Deferred.await(mayGo)),

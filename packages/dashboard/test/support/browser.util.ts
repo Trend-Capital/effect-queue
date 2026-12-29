@@ -53,7 +53,11 @@ export async function launch() {
   );
   const exited = new Promise<void>((resolve) => chrome.once('exit', () => resolve()));
   const portFile = path.join(profile, 'DevToolsActivePort');
-  for (let i = 0; i < 200 && !existsSync(portFile); i++) {
+  // The first start on a machine can take half a minute.
+  for (let i = 0; i < 1_200 && !existsSync(portFile); i++) {
+    if (chrome.exitCode !== null) {
+      throw new Error(`Chrome ended with exit code ${chrome.exitCode}`);
+    }
     await sleep(50);
   }
   await sleep(50);

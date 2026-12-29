@@ -68,6 +68,8 @@ jobs:
           bun run services:up & services=$!
           bun install --frozen-lockfile
           wait "$services"
+      # Some tests crash a process. Ubuntu would hold it for a minute to write its memory down.
+      - run: echo core | sudo tee /proc/sys/kernel/core_pattern
       - run: bun run test ${{ matrix.args }}
 
   package:

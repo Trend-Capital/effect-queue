@@ -78,7 +78,8 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
           expect(yield* pool.state).toEqual({ threads: 1, starting: 0, busy: 0, idle: 1, waiting: 0 });
           yield* awaitState(queue, (yield* queue.dispatch({ kind: 'ok' })).id, JobState.COMPLETED);
           expect(spawned).toHaveLength(1);
-          const slow = { payload: { kind: 'slow', sleepMs: 400 } };
+          // Longer than two threads take to start, also on a small machine.
+          const slow = { payload: { kind: 'slow', sleepMs: 3_000 } };
           yield* queue.dispatchMany([slow, slow, slow]);
           yield* eventually(pool.state, ({ busy }) => busy === 3, '10 seconds');
           expect(spawned).toHaveLength(3);

@@ -193,7 +193,11 @@ describe('JobWorker resilience', () => {
       );
       const { id } = yield* queue.dispatch({ label: 'a' });
       expect((yield* awaitState(queue, id, JobState.COMPLETED, '10 seconds')).result).toBe('done');
-      expect(waiters).toBeGreaterThan(1);
+      // It may still be about to wait again.
+      yield* eventually(
+        Effect.sync(() => waiters),
+        (count) => count > 1,
+      );
     }),
   );
 

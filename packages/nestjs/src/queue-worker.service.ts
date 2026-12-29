@@ -47,7 +47,7 @@ export class QueueWorker<T extends AnyJobType> implements OnModuleInit, OnApplic
 
   public onApplicationBootstrap(): void {
     if (this.worker !== undefined) {
-      this.runtime.startWorker(this.group.name, this.worker);
+      this.runtime.startWorker(this.worker);
     }
   }
 

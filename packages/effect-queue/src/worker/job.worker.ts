@@ -282,7 +282,7 @@ function start<P extends Schema.Constraint, Res extends Schema.Constraint, Err e
           internals.notify();
           if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause)) {
             Effect.runForkWith(context)(
-              Effect.logFatal('The worker claims no more jobs because of a defect', exit.cause),
+              Effect.logFatal('The worker stopped, and processes no more jobs, because of a defect', exit.cause),
             );
           }
         });

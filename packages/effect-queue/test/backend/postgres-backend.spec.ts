@@ -473,6 +473,32 @@ describe('postgres backend events', () => {
   );
 
   test(
+    'starts with what happens after it subscribed, also while a transaction from before stays open',
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      const sql = yield* SqlClient.SqlClient;
+      const queue = uniqueQueueName('pg-event');
+      yield* backend.add(queue, [newJob('earliest')]);
+      const live = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* backend.add(queue, [newJob('under-way')]);
+          yield* outsideTransaction(sql, backend.add(queue, [newJob('before')]));
+          const events = yield* outsideTransaction(
+            sql,
+            backend.events(queue).pipe(Stream.take(2), Stream.runCollect, Effect.forkChild),
+          );
+          yield* Effect.sleep('200 millis');
+          yield* outsideTransaction(sql, backend.add(queue, [newJob('after')]));
+          return events;
+        }),
+      );
+      const events = yield* Fiber.join(live).pipe(Effect.timeout('5 seconds'));
+      expect(events.map((event) => event.jobId)).toEqual(['under-way', 'after']);
+      yield* backend.obliterate(queue);
+    }),
+  );
+
+  test(
     'never delivers the event of a transaction that rolls back',
     Effect.gen(function* () {
       const backend = yield* QueueBackend;

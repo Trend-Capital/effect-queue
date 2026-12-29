@@ -65,3 +65,5 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - Postgres could not store a failure whose text was cut in the middle of an emoji, so the job was never settled.
 - The `failedReason` of an error without a message no longer shows the fields of an error inside it, which can be a request with
   its credentials. Describing an error that refers to the same objects many times over no longer blocks the worker.
+- On Postgres, `events()` could begin with events from before the call, while any transaction on the server was open.
+- A cron expression for every hour, such as `*/15 * * * *`, left out an hour when the clocks go back.

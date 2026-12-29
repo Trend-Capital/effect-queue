@@ -131,7 +131,12 @@ type EventRow = {
 };
 
 /** Position in the event table: events are read in `(xid, id)` order. */
-type EventCursor = { readonly xid: string; readonly id: string };
+type EventCursor = {
+  readonly xid: string;
+  readonly id: string;
+  /** For a reader of new events: a snapshot from when it started. What that can see was there before. */
+  readonly startedAt?: string | undefined;
+};
 
 /**
  * `QueueBackend` on Effect's portable `SqlClient`, for **Postgres only** (it uses `FOR UPDATE SKIP LOCKED`,
@@ -472,22 +477,20 @@ function makePostgresBackend(
       WHERE e.queue = ${queue}
       AND (e.xid, e.id) > (${cursor.xid}::xid8, ${cursor.id}::bigint)
       AND e.xid < pg_snapshot_xmin(pg_current_snapshot())
+      ${cursor.startedAt === undefined ? sql`` : sql`AND NOT pg_visible_in_snapshot(e.xid, ${cursor.startedAt}::pg_snapshot)`}
       ORDER BY e.xid, e.id
       LIMIT ${EVENT_BATCH}
     `;
   }
 
-  function latestCursor(queue: string): Effect.Effect<EventCursor, SqlError.SqlError> {
-    return Effect.map(
-      sql<{ readonly xid: string; readonly id: Int }>`
-        SELECT e.xid::text AS xid, e.id FROM ${eventTable} AS e
-        WHERE e.queue = ${queue} AND e.xid < pg_snapshot_xmin(pg_current_snapshot())
-        ORDER BY e.xid DESC, e.id DESC
-        LIMIT 1
-      `,
-      ([row]) => (row === undefined ? { xid: '0', id: '0' } : { xid: row.xid, id: String(row.id) }),
-    );
-  }
+  /** Where new events begin. Some that are older come after it, if a transaction from before them is still open. */
+  const latestCursor: Effect.Effect<EventCursor, SqlError.SqlError> = Effect.map(
+    sql<{ readonly xid: string; readonly started_at: string }>`
+      SELECT pg_snapshot_xmin(started_at)::text AS xid, started_at::text AS started_at
+      FROM pg_current_snapshot() AS started_at
+    `,
+    ([row]) => ({ xid: row?.xid ?? '0', id: '0', startedAt: row?.started_at }),
+  );
 
   /** Whether the queue may have work for a waiter that just started listening: not paused, and jobs to claim or schedule. */
   function hasWork(queue: string): Effect.Effect<boolean, SqlError.SqlError> {
@@ -1223,7 +1226,7 @@ function makePostgresBackend(
         Effect.gen(function* () {
           let cursor =
             options?.after === undefined
-              ? yield* run(latestCursor(queue), 'read the last event')
+              ? yield* run(latestCursor, 'read where new events begin')
               : yield* parseCursor(options.after);
           // Suspended so each read sends the latest cursor.
           const read = Effect.suspend(() => run(readEvents(queue, cursor), 'read events')).pipe(
@@ -1232,7 +1235,7 @@ function makePostgresBackend(
               if (last === undefined) {
                 return Effect.as(Effect.sleep(Duration.millis(pollMs)), []);
               }
-              cursor = { xid: last.xid, id: String(last.id) };
+              cursor = { ...cursor, xid: last.xid, id: String(last.id) };
               return Effect.succeed(rows.map(toEvent));
             }),
             // A failed read is tried again from the same cursor, so a dropped connection loses no events.

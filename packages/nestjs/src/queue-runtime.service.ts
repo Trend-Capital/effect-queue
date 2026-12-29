@@ -48,6 +48,9 @@ function closedError(): QueueBackendError {
   return new QueueBackendError({ message: 'the app has closed its connection to the queues' });
 }
 
+/** What was subscribed to, for one `for await` loop. End it with `close`, `await using` or its `signal`. */
+export type Subscription<Event> = AsyncIterable<Event> & AsyncDisposable & { readonly close: () => Promise<void> };
+
 /**
  * The stores of an app, each connected once and shared by its queues and workers. It is the way from promises to Effect: `run`
  * takes any Effect of the library that needs no more than the stores.
@@ -176,6 +179,31 @@ export class QueueRuntime implements BeforeApplicationShutdown, OnApplicationShu
         return iterator;
       },
     };
+  }
+
+  /** Resolves once `subscribe` has subscribed, to what it gives from then on. */
+  public async subscribe<A, E, R>(
+    subscribe: Effect.Effect<Stream.Stream<A, unknown, unknown>, E, R>,
+    signal?: AbortSignal,
+  ): Promise<Subscription<A>> {
+    const { close, value: stream } = await this.open(subscribe, signal);
+    const ended = Promise.withResolvers<void>();
+    const end = async () => {
+      signal?.removeEventListener('abort', onAbort);
+      ended.resolve();
+      await close();
+    };
+    const onAbort = () => {
+      Effect.runFork(Effect.promise(end));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const iterable = this.iterate(
+      Stream.interruptWhen(
+        stream,
+        Effect.promise(async () => await ended.promise),
+      ),
+    );
+    return { [Symbol.asyncIterator]: () => iterable[Symbol.asyncIterator](), close: end, [Symbol.asyncDispose]: end };
   }
 
   /** Runs `effect` in a scope that stays open until `close` of the result, or of the app. `signal` only stops it from opening. */

@@ -1,4 +1,5 @@
 import { Effect } from 'effect';
+import type { Scope } from 'effect';
 import type { StoredOverview } from '../../backend/contract/overview.type.ts';
 import { QueueBackend } from '../../backend/queue-backend.service.ts';
 import type { NewJob } from '../../backend/queue-backend.service.ts';
@@ -57,7 +58,7 @@ function add(queue: string, id: string, overrides: Partial<NewJob> = {}) {
 
 export function overviewConformance({ describe, it, name }: Suite): void {
   describe(`queue overview on ${name}`, () => {
-    function test<E>(title: string, body: (queue: string) => Effect.Effect<void, E, QueueBackend>): void {
+    function test<E>(title: string, body: (queue: string) => Effect.Effect<void, E, QueueBackend | Scope.Scope>): void {
       it(
         title,
         Effect.suspend(() => body(uniqueQueueName('overview'))),

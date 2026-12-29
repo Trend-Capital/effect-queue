@@ -1262,35 +1262,33 @@ function makePostgresBackend(
         'release a deduplication key',
       ),
 
-    events: (queue, options) =>
-      Stream.unwrap(
-        Effect.gen(function* () {
-          let cursor =
-            options?.after === undefined
-              ? yield* run(latestCursor, 'read where new events begin')
-              : yield* parseCursor(options.after);
-          // Suspended so each read sends the latest cursor.
-          const read = Effect.suspend(() => run(readEvents(queue, cursor), 'read events')).pipe(
-            Effect.flatMap((rows) => {
-              const last = rows.at(-1);
-              if (last === undefined) {
-                return Effect.as(Effect.sleep(Duration.millis(pollMs)), []);
-              }
-              cursor = { ...cursor, xid: last.xid, id: String(last.id) };
-              return Effect.succeed(rows.map(toEvent));
-            }),
-            // A failed read is tried again from the same cursor, so a dropped connection loses no events.
-            Effect.catchTag('QueueBackendError', (error) =>
-              Effect.logError('Reading events failed; retrying', error).pipe(
-                Effect.annotateLogs({ queue }),
-                Effect.andThen(Effect.sleep(EVENT_RETRY_DELAY)),
-                Effect.as<ReadonlyArray<QueueEvent>>([]),
-              ),
+    subscribe: (queue, options) =>
+      Effect.gen(function* () {
+        let cursor =
+          options?.after === undefined
+            ? yield* run(latestCursor, 'read where new events begin')
+            : yield* parseCursor(options.after);
+        // Suspended so each read sends the latest cursor.
+        const read = Effect.suspend(() => run(readEvents(queue, cursor), 'read events')).pipe(
+          Effect.flatMap((rows) => {
+            const last = rows.at(-1);
+            if (last === undefined) {
+              return Effect.as(Effect.sleep(Duration.millis(pollMs)), []);
+            }
+            cursor = { ...cursor, xid: last.xid, id: String(last.id) };
+            return Effect.succeed(rows.map(toEvent));
+          }),
+          // A failed read is tried again from the same cursor, so a dropped connection loses no events.
+          Effect.catchTag('QueueBackendError', (error) =>
+            Effect.logError('Reading events failed; retrying', error).pipe(
+              Effect.annotateLogs({ queue }),
+              Effect.andThen(Effect.sleep(EVENT_RETRY_DELAY)),
+              Effect.as<ReadonlyArray<QueueEvent>>([]),
             ),
-          );
-          return Stream.fromEffectRepeat(read).pipe(Stream.flatMap(Stream.fromIterable));
-        }),
-      ),
+          ),
+        );
+        return Stream.fromEffectRepeat(read).pipe(Stream.flatMap(Stream.fromIterable));
+      }),
 
     getState: (queue, group, keys) =>
       keys.length === 0

@@ -1,5 +1,6 @@
 import { describe, expect, it } from '@effect/vitest';
 import { Effect, Fiber, Option, Stream } from 'effect';
+import type { Scope } from 'effect';
 import { TestClock } from 'effect/testing';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
@@ -27,7 +28,7 @@ describe('memory backend on TestClock', () => {
   // The test clock starts at 0 and only moves when a test adjusts it: nothing here sleeps for real.
   const layer = MemoryBackend.layer;
 
-  function test(title: string, body: (queue: string) => Effect.Effect<void, unknown, QueueBackend>) {
+  function test(title: string, body: (queue: string) => Effect.Effect<void, unknown, QueueBackend | Scope.Scope>) {
     it.effect(title, () => runTest(layer, body(uniqueQueueName('memory-clock'))), 5_000);
   }
 
@@ -174,7 +175,11 @@ describe('memory backend on TestClock', () => {
   test('stamps events with the clock', (queue) =>
     Effect.gen(function* () {
       const backend = yield* QueueBackend;
-      const fiber = yield* backend.events(queue).pipe(Stream.take(3), Stream.runCollect, Effect.forkChild);
+      const fiber = yield* Stream.unwrap(backend.subscribe(queue)).pipe(
+        Stream.take(3),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
       yield* Effect.yieldNow;
       yield* TestClock.adjust(1_000);
       yield* backend.add(queue, [newJob('a'), newJob('later', { delayMs: 500 })]);

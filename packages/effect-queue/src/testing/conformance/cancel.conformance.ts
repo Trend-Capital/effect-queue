@@ -1,4 +1,5 @@
 import { Effect, Option } from 'effect';
+import type { Scope } from 'effect';
 import { QueueBackend } from '../../backend/queue-backend.service.ts';
 import type { LockLostError, NewFlowChild, QueueBackendError } from '../../backend/queue-backend.service.ts';
 import { JobState } from '../../job/job.type.ts';
@@ -77,7 +78,7 @@ export function cancelConformance({ describe, it, name }: Suite): void {
   describe(`cancelling on ${name}`, () => {
     function test(
       title: string,
-      body: (queue: string) => Effect.Effect<void, unknown, QueueBackend>,
+      body: (queue: string) => Effect.Effect<void, unknown, QueueBackend | Scope.Scope>,
       timeout = 20_000,
     ) {
       it(title, body(uniqueQueueName('cancel')), timeout);

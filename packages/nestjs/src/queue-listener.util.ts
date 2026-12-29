@@ -22,9 +22,7 @@ export function queueSources(providers: ProviderLookup, runtime: QueueRuntime): 
     const backend = Effect.service(QueueStore.storeOf<unknown>({ store }));
     return {
       name: `the events of ${name}`,
-      open: Effect.map(backend, ({ events }) => events(name)),
-      // The stream first asks the store where it is, and does not say when it knows. What is asked after it is answered later.
-      settle: Effect.flatMap(backend, ({ time }) => time(name)),
+      open: Effect.flatMap(backend, ({ subscribe }) => subscribe(name)),
       listeners: ofQueue.map(({ call, mark, name: method }) => ({
         description: `@OnQueueEvent ${method}`,
         accepts: ({ type }) => type === mark.type,

@@ -13,7 +13,7 @@ import type {
   TopicSchema,
 } from 'effect-queue/relay';
 import { Observable } from 'rxjs';
-import type { QueueRuntime } from './queue-runtime.service.ts';
+import type { QueueRuntime, Subscription } from './queue-runtime.service.ts';
 
 type WithSignal = { readonly signal?: AbortSignal | undefined };
 
@@ -29,8 +29,7 @@ export type PromiseRelayLease = Pick<Lease, 'name' | 'token'> & {
 export type HeldRelayLease = PromiseRelayLease & AsyncDisposable & { readonly release: () => Promise<void> };
 
 /** The messages of a topic, from when it was subscribed to. End it with `close`, `await using` or its `signal`. */
-export type RelaySubscription<Params, Payload> = AsyncIterable<RelayEvent<Params, Payload>> &
-  AsyncDisposable & { readonly close: () => Promise<void> };
+export type RelaySubscription<Params, Payload> = Subscription<RelayEvent<Params, Payload>>;
 
 /** `Relay` with promises. `RelayModule.forRoot` makes it injectable everywhere. */
 export class RelayService {
@@ -60,27 +59,10 @@ export class RelayService {
     topic: Topic.Topic<Params, P, Open>,
     { signal, ...options }: SubscribeOptions & WithSignal = {},
   ): Promise<RelaySubscription<Params, P['Type']>> {
-    const { close, value: stream } = await this.runtime.open(
+    return await this.runtime.subscribe(
       Relay.use((relay) => relay.subscribe(topic, options)),
       signal,
     );
-    const ended = Promise.withResolvers<void>();
-    const end = async () => {
-      signal?.removeEventListener('abort', onAbort);
-      ended.resolve();
-      await close();
-    };
-    const onAbort = () => {
-      Effect.runFork(Effect.promise(end));
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-    const iterable = this.runtime.iterate(
-      Stream.interruptWhen(
-        stream,
-        Effect.promise(async () => await ended.promise),
-      ),
-    );
-    return { [Symbol.asyncIterator]: () => iterable[Symbol.asyncIterator](), close: end, [Symbol.asyncDispose]: end };
   }
 
   /**

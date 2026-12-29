@@ -1,4 +1,5 @@
 import { Effect, Fiber, Option, Stream } from 'effect';
+import type { Scope } from 'effect';
 import { QueueBackend } from '../../backend/queue-backend.service.ts';
 import type { NewDeduplication, NewFlowChild, QueueBackendError } from '../../backend/queue-backend.service.ts';
 import { JobState } from '../../job/job.type.ts';
@@ -152,7 +153,7 @@ export function controlConformance({ describe, it, name }: Suite): void {
   describe(`control on ${name}`, () => {
     function test(
       title: string,
-      body: (queue: string) => Effect.Effect<void, unknown, QueueBackend>,
+      body: (queue: string) => Effect.Effect<void, unknown, QueueBackend | Scope.Scope>,
       timeout = 20_000,
     ) {
       it(title, body(uniqueQueueName('control')), timeout);
@@ -1018,7 +1019,7 @@ export function controlConformance({ describe, it, name }: Suite): void {
           expect(yield* backend.trimEvents(queue, 5)).toBe(15);
           expect(yield* backend.trimEvents(queue, 5)).toBe(0);
           const read = (count: number) =>
-            backend.events(queue, { after: first?.id }).pipe(
+            Stream.unwrap(backend.subscribe(queue, { after: first?.id })).pipe(
               Stream.take(count),
               Stream.runCollect,
               Effect.map((events) => events.map((event) => event.jobId)),

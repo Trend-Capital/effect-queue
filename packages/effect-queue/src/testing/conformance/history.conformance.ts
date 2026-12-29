@@ -1,4 +1,5 @@
 import { Effect } from 'effect';
+import type { Scope } from 'effect';
 import type { AttemptNote } from '../../backend/contract/history.type.ts';
 import { QueueBackend } from '../../backend/queue-backend.service.ts';
 import type { NewJob } from '../../backend/queue-backend.service.ts';
@@ -68,7 +69,7 @@ const numbers = (from: number, to: number) => Array.from({ length: to - from + 1
 
 export function historyConformance({ describe, it, name }: Suite): void {
   describe(`the history of a job on ${name}`, () => {
-    function test(title: string, body: (queue: string) => Effect.Effect<void, unknown, QueueBackend>) {
+    function test(title: string, body: (queue: string) => Effect.Effect<void, unknown, QueueBackend | Scope.Scope>) {
       it(title, body(uniqueQueueName('history')), 20_000);
     }
 

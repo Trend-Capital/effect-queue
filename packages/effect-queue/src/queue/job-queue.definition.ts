@@ -1,4 +1,5 @@
 import { Clock, Effect, Formatter, Metric, Option, Schema, Stream } from 'effect';
+import type { Scope } from 'effect';
 import type { EditResult } from '../backend/contract/control.type.ts';
 import type {
   AddResult,
@@ -82,6 +83,11 @@ export type PreparedJob = {
   /** The name of the job's type, on a queue that holds several. */
   readonly jobName: string | undefined;
   readonly job: NewJob;
+};
+
+export type EventOptions = {
+  /** The `id` of an event, to go on after it. Old events are deleted, so there can be fewer than there were. */
+  readonly after?: string | undefined;
 };
 
 export type JobPageOptions = {
@@ -218,9 +224,18 @@ export type JobQueue<
    * waiting for the running job is added at once.
    */
   readonly releaseDeduplication: (id: string) => Effect.Effect<boolean, QueueBackendError, Store>;
-  readonly events: (options?: {
-    readonly after?: string | undefined;
-  }) => Stream.Stream<QueueEvent, QueueBackendError, Store>;
+  /**
+   * The queue's events from when the stream starts to run, or from just after the event with the id `after`. To know that
+   * it listens before you do something, use `subscribe`.
+   */
+  readonly events: (options?: EventOptions) => Stream.Stream<QueueEvent, QueueBackendError, Store>;
+  /**
+   * `events` for the lifetime of the scope. Once this ends it listens: the stream has every event that comes after. It is for
+   * one reader.
+   */
+  readonly subscribe: (
+    options?: EventOptions,
+  ) => Effect.Effect<Stream.Stream<QueueEvent, QueueBackendError>, QueueBackendError, Store | Scope.Scope>;
   /** Deletes every job and setting of this queue. */
   readonly obliterate: () => Effect.Effect<void, QueueBackendError, Store>;
 
@@ -501,7 +516,7 @@ function make<
       ([jobs, unreadable]) => ({ jobs, unreadable }),
     );
 
-  const withBackend = <A, E>(f: (backend: QueueBackendShape) => Effect.Effect<A, E>) =>
+  const withBackend = <A, E, Services = never>(f: (backend: QueueBackendShape) => Effect.Effect<A, E, Services>) =>
     Effect.flatMap(Effect.service(store), f);
 
   const queue: JobQueue<P, R, E, Field, Name, Store> = {
@@ -566,7 +581,8 @@ function make<
         Option.fromUndefinedOr,
       ),
     releaseDeduplication: (id) => withBackend((backend) => backend.releaseDeduplication(name, id)),
-    events: (options) => Stream.unwrap(Effect.map(Effect.service(store), (backend) => backend.events(name, options))),
+    events: (options) => Stream.unwrap(withBackend((backend) => backend.subscribe(name, options))),
+    subscribe: (options) => withBackend((backend) => backend.subscribe(name, options)),
     obliterate: () => withBackend((backend) => backend.obliterate(name)),
     ...cancelMethods({ name, store }),
     ...historyMethods({ name, store }),
@@ -650,7 +666,15 @@ export type JobQueueGroup<
   Store = QueueBackend,
 > = Pick<
   GroupQueue<T, Field, Name, Store>,
-  'name' | 'store' | 'getCounts' | 'isPaused' | 'getDeduplicationJob' | 'releaseDeduplication' | 'events' | 'obliterate'
+  | 'name'
+  | 'store'
+  | 'getCounts'
+  | 'isPaused'
+  | 'getDeduplicationJob'
+  | 'releaseDeduplication'
+  | 'events'
+  | 'subscribe'
+  | 'obliterate'
 > &
   SharedMethods<Store> & {
     readonly jobs: ReadonlyArray<T>;
@@ -888,7 +912,7 @@ export function group<
     };
   };
 
-  const { name, store, getCounts, isPaused, events, obliterate } = queue;
+  const { name, store, getCounts, isPaused, events, subscribe, obliterate } = queue;
   const { getDeduplicationJob, releaseDeduplication } = queue;
   return {
     name,
@@ -898,6 +922,7 @@ export function group<
     getDeduplicationJob,
     releaseDeduplication,
     events,
+    subscribe,
     obliterate,
     ...cancelMethods({ name, store }),
     ...historyMethods({ name, store }),

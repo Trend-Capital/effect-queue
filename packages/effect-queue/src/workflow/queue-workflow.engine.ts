@@ -720,7 +720,7 @@ function make(
         return Effect.void;
       }
       isWatching = true;
-      return backend.events(queue.name).pipe(
+      return Stream.unwrap(backend.subscribe(queue.name)).pipe(
         Stream.runForEach((event) =>
           Effect.sync(() => {
             const group =

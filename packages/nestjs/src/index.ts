@@ -27,6 +27,7 @@ export { QueueHealthService } from './queue-health.service.ts';
 export type { QueueHealth, StoreHealth } from './queue-health.service.ts';
 export type { WorkerHealth } from './queue-lifecycle.service.ts';
 export { QueueRuntime } from './queue-runtime.service.ts';
+export type { Subscription } from './queue-runtime.service.ts';
 export type { QueueWorkerConfig, SharedWorkerOptions } from './queue-worker.service.ts';
 export { getOptionsToken, getQueueToken, getWorkerToken } from './token.util.ts';
 export type { QueueReference } from './token.util.ts';

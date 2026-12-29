@@ -162,7 +162,7 @@ function readEvents({ backend, setTime }: StoreRun, queue: string, after: string
   return Effect.gen(function* () {
     yield* setTime(end);
     yield* backend.pause(queue);
-    const events = yield* backend.events(queue, { after }).pipe(
+    const events = yield* Stream.unwrap(backend.subscribe(queue, { after })).pipe(
       Stream.takeUntil((event) => event.timestamp === end),
       Stream.runCollect,
       Effect.timeout('20 seconds'),

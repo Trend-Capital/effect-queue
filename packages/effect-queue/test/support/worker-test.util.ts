@@ -16,19 +16,19 @@ export function wrapBackend(
 }
 
 /**
- * Collects the queue's events from now on into the returned array, until the scope closes. Returns once the stream
- * has had time to subscribe, so events emitted after it are not missed.
+ * Collects the queue's events from now on into the returned array, until the scope closes. Returns once it has
+ * subscribed, so events emitted after it are not missed.
  */
 export function collectEvents<P extends Schema.Constraint, R extends Schema.Constraint>(
   queue: JobQueue<P, R>,
 ): Effect.Effect<ReadonlyArray<QueueEvent>, QueueBackendError, QueueBackend | Scope.Scope> {
   return Effect.gen(function* () {
     const events: Array<QueueEvent> = [];
-    yield* queue.events().pipe(
+    const stream = yield* queue.subscribe();
+    yield* stream.pipe(
       Stream.runForEach((event) => Effect.sync(() => events.push(event))),
       Effect.forkScoped,
     );
-    yield* Effect.sleep('150 millis');
     return events;
   });
 }

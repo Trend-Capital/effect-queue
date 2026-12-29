@@ -105,8 +105,8 @@ function awaitCompleted(queue: ReturnType<typeof makeQueue>, id: string) {
 }
 
 /** Runs `effect` outside the caller's transaction, on a connection of its own. */
-function outsideTransaction<A, E>(sql: SqlClient.SqlClient, effect: Effect.Effect<A, E, QueueBackend>) {
-  return Effect.updateContext(effect, (context: Context.Context<QueueBackend>) =>
+function outsideTransaction<A, E>(sql: SqlClient.SqlClient, effect: Effect.Effect<A, E, QueueBackend | Scope.Scope>) {
+  return Effect.updateContext(effect, (context: Context.Context<QueueBackend | Scope.Scope>) =>
     Context.omit(sql.transactionService)(context),
   );
 }
@@ -390,11 +390,10 @@ describe('postgres backend events', () => {
       const sql = yield* SqlClient.SqlClient;
       const queue = uniqueQueueName('pg-event');
       const seen: Array<QueueEvent> = [];
-      yield* backend.events(queue).pipe(
+      yield* (yield* backend.subscribe(queue)).pipe(
         Stream.runForEach((event) => Effect.sync(() => seen.push(event))),
         Effect.forkScoped,
       );
-      yield* Effect.sleep('200 millis');
 
       // The first transaction writes its event and stays open while a later one commits.
       const isWritten = yield* Deferred.make<void>();
@@ -428,9 +427,11 @@ describe('postgres backend events', () => {
       ]);
 
       // Resuming after `first` replays `second`, although `second` was committed earlier.
-      const replayed = yield* backend
-        .events(queue, { after: seen[0]?.id })
-        .pipe(Stream.take(1), Stream.runCollect, Effect.timeout('5 seconds'));
+      const replayed = yield* Stream.unwrap(backend.subscribe(queue, { after: seen[0]?.id })).pipe(
+        Stream.take(1),
+        Stream.runCollect,
+        Effect.timeout('5 seconds'),
+      );
       expect(replayed.map((event) => event.jobId)).toEqual(['second']);
       yield* backend.obliterate(queue);
     }),
@@ -448,7 +449,7 @@ describe('postgres backend events', () => {
           yield* outsideTransaction(sql, backend.add(queue, [newJob('a')]));
           const events = yield* outsideTransaction(
             sql,
-            backend.events(queue, { after: '0-0' }).pipe(Stream.take(1), Stream.runCollect),
+            Stream.unwrap(backend.subscribe(queue, { after: '0-0' })).pipe(Stream.take(1), Stream.runCollect),
           ).pipe(Effect.timeout('5 seconds'));
           expect(events.map((event) => event.jobId)).toEqual(['a']);
         }),
@@ -468,16 +469,12 @@ describe('postgres backend events', () => {
         Effect.gen(function* () {
           yield* backend.add(queue, [newJob('under-way')]);
           yield* outsideTransaction(sql, backend.add(queue, [newJob('before')]));
-          const events = yield* outsideTransaction(
-            sql,
-            backend.events(queue).pipe(Stream.take(2), Stream.runCollect, Effect.forkChild),
-          );
-          yield* Effect.sleep('200 millis');
+          const events = yield* outsideTransaction(sql, backend.subscribe(queue));
           yield* outsideTransaction(sql, backend.add(queue, [newJob('after')]));
           return events;
         }),
       );
-      const events = yield* Fiber.join(live).pipe(Effect.timeout('5 seconds'));
+      const events = yield* live.pipe(Stream.take(2), Stream.runCollect, Effect.timeout('5 seconds'));
       expect(events.map((event) => event.jobId)).toEqual(['under-way', 'after']);
       yield* backend.obliterate(queue);
     }),
@@ -489,8 +486,7 @@ describe('postgres backend events', () => {
       const backend = yield* QueueBackend;
       const sql = yield* SqlClient.SqlClient;
       const queue = uniqueQueueName('pg-event');
-      const events = yield* backend.events(queue).pipe(Stream.take(1), Stream.runCollect, Effect.forkChild);
-      yield* Effect.sleep('200 millis');
+      const events = yield* backend.subscribe(queue);
       yield* sql
         .withTransaction(
           Effect.gen(function* () {
@@ -500,7 +496,7 @@ describe('postgres backend events', () => {
         )
         .pipe(Effect.flip);
       yield* backend.add(queue, [newJob('committed')]);
-      const [event, ...rest] = yield* Fiber.join(events).pipe(Effect.timeout('5 seconds'));
+      const [event, ...rest] = yield* events.pipe(Stream.take(1), Stream.runCollect, Effect.timeout('5 seconds'));
       expect([event?.type, event?.jobId]).toEqual([QueueEventType.ADDED, 'committed']);
       expect(rest).toEqual([]);
       yield* backend.obliterate(queue);
@@ -518,15 +514,18 @@ describe('postgres backend events', () => {
         SELECT ${queue}, xid::text::xid8, 'added', xid::text, 0 FROM generate_series(901, 1050) AS xid
       `;
       // More than one batch, so a cursor that has moved past an event never comes back for it.
-      const replayed = yield* backend
-        .events(queue, { after: '0-0' })
-        .pipe(Stream.take(150), Stream.runCollect, Effect.timeout('5 seconds'));
+      const replayed = yield* Stream.unwrap(backend.subscribe(queue, { after: '0-0' })).pipe(
+        Stream.take(150),
+        Stream.runCollect,
+        Effect.timeout('5 seconds'),
+      );
       expect(replayed.map((event) => event.jobId)).toEqual(Array.from({ length: 150 }, (_, i) => String(901 + i)));
 
-      const live = yield* backend.events(queue).pipe(Stream.take(1), Stream.runCollect, Effect.forkChild);
-      yield* Effect.sleep('200 millis');
+      const live = yield* backend.subscribe(queue);
       yield* backend.add(queue, [newJob('new')]);
-      expect((yield* Fiber.join(live).pipe(Effect.timeout('5 seconds'))).map((event) => event.jobId)).toEqual(['new']);
+      expect(
+        (yield* live.pipe(Stream.take(1), Stream.runCollect, Effect.timeout('5 seconds'))).map((event) => event.jobId),
+      ).toEqual(['new']);
       yield* backend.obliterate(queue);
     }),
   );
@@ -535,9 +534,10 @@ describe('postgres backend events', () => {
     'rejects an event id that is not one of its own',
     Effect.gen(function* () {
       const backend = yield* QueueBackend;
-      const error = yield* backend
-        .events(uniqueQueueName('pg-event'), { after: 'not-an-id' })
-        .pipe(Stream.runCollect, Effect.flip);
+      const error = yield* Stream.unwrap(backend.subscribe(uniqueQueueName('pg-event'), { after: 'not-an-id' })).pipe(
+        Stream.runCollect,
+        Effect.flip,
+      );
       expect(error).toBeInstanceOf(QueueBackendError);
     }),
   );
@@ -1671,7 +1671,7 @@ describe('postgres backend when its connections drop', () => {
           const logger = Logger.make(({ fiber }) => {
             loggedQueues.push(fiber.getRef(References.CurrentLogAnnotations)['queue']);
           });
-          const fiber = yield* backend.events(queue).pipe(
+          const fiber = yield* Stream.unwrap(backend.subscribe(queue)).pipe(
             Stream.runForEach((event) => Effect.sync(() => seen.push(event))),
             Effect.provide(Logger.layer([logger])),
             Effect.forkChild,

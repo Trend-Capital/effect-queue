@@ -585,7 +585,7 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         const logger = Logger.make(({ fiber }) => {
           loggedQueues.push(fiber.getRef(References.CurrentLogAnnotations)['queue']);
         });
-        const fiber = yield* backend.events(queue).pipe(
+        const fiber = yield* Stream.unwrap(backend.subscribe(queue)).pipe(
           Stream.runForEach((event) => Effect.sync(() => seen.push(event))),
           Effect.provide(Logger.layer([logger])),
           Effect.forkChild,
@@ -668,7 +668,7 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         const backend = yield* QueueBackend;
         const queue = uniqueQueueName('redis-drop');
         const seen: Array<QueueEvent> = [];
-        const fiber = yield* backend.events(queue).pipe(
+        const fiber = yield* Stream.unwrap(backend.subscribe(queue)).pipe(
           Stream.runForEach((event) => Effect.sync(() => seen.push(event))),
           Effect.forkChild,
         );

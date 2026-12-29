@@ -390,12 +390,11 @@ for (const [backendName, backend] of Object.entries(BACKENDS)) {
 
     it('publishes events of its own', async () => {
       const { queue } = await start();
-      const events = queue.events()[Symbol.asyncIterator]();
-      const next = events.next();
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await using events = await queue.subscribe();
       await queue.publishEvent('imported', { jobId: 'a' });
-      expect((await next).value).toMatchObject({ type: 'custom', detail: 'imported', jobId: 'a' });
-      await events.return?.();
+      expect(await events[Symbol.asyncIterator]().next()).toMatchObject({
+        value: { type: 'custom', detail: 'imported', jobId: 'a' },
+      });
     });
 
     it('waits for the job in progress when the app closes, before anything it uses is destroyed', async () => {

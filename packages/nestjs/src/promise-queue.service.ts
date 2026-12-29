@@ -10,6 +10,7 @@ import type {
   CleanableState,
   DispatchOptions,
   EditResult,
+  EventOptions,
   FinishedState,
   ExecuteOptions,
   GroupDispatchItem,
@@ -49,7 +50,7 @@ import type {
 import type { AnyJobType } from './job-processor.type.ts';
 import { takeJob } from './promise-lease.service.ts';
 import type { PromiseLease } from './promise-lease.service.ts';
-import type { QueueRuntime } from './queue-runtime.service.ts';
+import type { QueueRuntime, Subscription } from './queue-runtime.service.ts';
 import { getQueueToken } from './token.util.ts';
 import type { QueueReference } from './token.util.ts';
 
@@ -200,10 +201,20 @@ export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>,
   /** Sends an event of your own, of the type `custom`, to everyone who reads the queue's `events`. */
   readonly publishEvent: (detail: string, options?: { readonly jobId?: string | undefined }) => Promise<void>;
   /**
-   * The queue's events from now on, or from after an event id. Leaving the `for await` loop ends the stream,
+   * The queue's events from when the loop starts, or from after an event id. Leaving the `for await` loop ends the stream,
    * and closing the app ends the loop.
    */
-  readonly events: (options?: { readonly after?: string | undefined }) => AsyncIterable<QueueEvent>;
+  readonly events: (options?: EventOptions) => AsyncIterable<QueueEvent>;
+  /**
+   * The same, but this resolves once it listens, so that nothing is missed of what happens next.
+   *
+   * ```ts
+   * await using events = await queue.subscribe();
+   * await queue.dispatch(LeadProcess, { leadId });
+   * for await (const event of events) { ... }
+   * ```
+   */
+  readonly subscribe: (options?: EventOptions & WithSignal) => Promise<Subscription<QueueEvent>>;
   /** Stores a schedule that adds jobs of `type`, or changes the one with this id. The workers of the queue run it. */
   readonly upsertSchedule: <U extends T>(
     type: U,
@@ -296,6 +307,7 @@ export function makePromiseQueue<T extends AnyJobType, Field extends string, Nam
     getWorkers: async () => await run(group.getWorkers()),
     publishEvent: async (detail, options) => await run(group.publishEvent(detail, options)),
     events: (options) => runtime.iterate(group.events(options)),
+    subscribe: async ({ signal, ...options } = {}) => await runtime.subscribe(group.subscribe(options), signal),
     obliterate: async () => await run(group.obliterate()),
   };
 }

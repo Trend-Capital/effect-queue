@@ -959,7 +959,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             ),
           );
           // A client whose event stream stays silent: the completion never reaches it.
-          const deaf = yield* wrapBackend(() => ({ events: () => Stream.never }));
+          const deaf = yield* wrapBackend(() => ({ subscribe: () => Effect.succeed(Stream.never) }));
           const client = yield* startProcess(withBackend(engineLayer(engine), deaf));
           const executionId = yield* worker.run(Patient.execute({ id: 'a' }, { discard: true }));
           yield* awaitResult(worker.run(Patient.poll(executionId)), 'Suspended');
@@ -1672,7 +1672,7 @@ describe('Starting workflows on memory with TestClock', () => {
             Order.toLayer(({ id }) => Effect.succeed(`done ${id}`)),
           ),
         );
-        const deaf = yield* wrapBackend(() => ({ events: () => Stream.never }));
+        const deaf = yield* wrapBackend(() => ({ subscribe: () => Effect.succeed(Stream.never) }));
         const client = yield* startProcess(withBackend(engineLayer(engine), deaf));
         const waiting = yield* client.run(Order.execute({ id: 'a' })).pipe(Effect.forkScoped);
         yield* settle;
@@ -1704,7 +1704,7 @@ describe('Starting workflows on memory with TestClock', () => {
         );
         let reads = 0;
         const deaf = yield* wrapBackend((backend) => ({
-          events: () => Stream.never,
+          subscribe: () => Effect.succeed(Stream.never),
           getState: (...args) => Effect.suspend(() => (reads++, backend.getState(...args))),
         }));
         const client = yield* startProcess(withBackend(engineLayer(engine), deaf));

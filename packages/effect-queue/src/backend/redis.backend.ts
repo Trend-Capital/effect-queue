@@ -372,63 +372,61 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
         Effect.map((released) => released === 1),
       ),
 
-    events: (queue, options) => {
+    subscribe: (queue, options) => {
       const streamKey = `${prefixOf(queue)}events`;
-      return Stream.unwrap(
-        Effect.gen(function* () {
-          const after = options?.after;
-          if (after !== undefined && !EVENT_ID.test(after)) {
-            return yield* new QueueBackendError({ message: `Redis backend: invalid event id ${after}` });
-          }
-          let lastId = after ?? (yield* latestEventId(streamKey));
-          const connection = yield* makeReplaceableConnection();
-          // Suspended so each read sends the latest `lastId`.
-          const read = Effect.suspend(() =>
-            Effect.flatMap(connection.get, (reserved) =>
-              run(
-                reserved.send(
-                  'XREAD',
-                  'COUNT',
-                  String(EVENT_BATCH),
-                  'BLOCK',
-                  String(EVENT_BLOCK_MS),
-                  'STREAMS',
-                  streamKey,
-                  lastId,
-                ),
-                'read events',
-              ).pipe(
-                // A connection can die without a word, when a host or a proxy goes away. This one only waits for replies, so
-                // it would wait on that for ever.
-                Effect.timeoutOrElse({
-                  duration: EVENT_BLOCK_MS + REPLY_GRACE_MS,
-                  orElse: () =>
-                    Effect.fail(new QueueBackendError({ message: 'Redis stopped answering an event stream' })),
-                }),
+      return Effect.gen(function* () {
+        const after = options?.after;
+        if (after !== undefined && !EVENT_ID.test(after)) {
+          return yield* new QueueBackendError({ message: `Redis backend: invalid event id ${after}` });
+        }
+        let lastId = after ?? (yield* latestEventId(streamKey));
+        const connection = yield* makeReplaceableConnection();
+        // Suspended so each read sends the latest `lastId`.
+        const read = Effect.suspend(() =>
+          Effect.flatMap(connection.get, (reserved) =>
+            run(
+              reserved.send(
+                'XREAD',
+                'COUNT',
+                String(EVENT_BATCH),
+                'BLOCK',
+                String(EVENT_BLOCK_MS),
+                'STREAMS',
+                streamKey,
+                lastId,
               ),
+              'read events',
+            ).pipe(
+              // A connection can die without a word, when a host or a proxy goes away. This one only waits for replies, so
+              // it would wait on that for ever.
+              Effect.timeoutOrElse({
+                duration: EVENT_BLOCK_MS + REPLY_GRACE_MS,
+                orElse: () =>
+                  Effect.fail(new QueueBackendError({ message: 'Redis stopped answering an event stream' })),
+              }),
             ),
-          ).pipe(
-            Effect.map((reply) => {
-              const events = parseStreamReply(reply);
-              const last = events.at(-1);
-              if (last !== undefined) {
-                lastId = last.id;
-              }
-              return events;
-            }),
-            // A dropped connection is replaced, and the next read resumes after the last event delivered.
-            Effect.catchTag('QueueBackendError', (error) =>
-              Effect.logError('Reading events failed; reconnecting', error).pipe(
-                Effect.annotateLogs({ queue }),
-                Effect.andThen(connection.discard),
-                Effect.andThen(Effect.sleep(EVENT_RETRY_DELAY)),
-                Effect.as<ReadonlyArray<QueueEvent>>([]),
-              ),
+          ),
+        ).pipe(
+          Effect.map((reply) => {
+            const events = parseStreamReply(reply);
+            const last = events.at(-1);
+            if (last !== undefined) {
+              lastId = last.id;
+            }
+            return events;
+          }),
+          // A dropped connection is replaced, and the next read resumes after the last event delivered.
+          Effect.catchTag('QueueBackendError', (error) =>
+            Effect.logError('Reading events failed; reconnecting', error).pipe(
+              Effect.annotateLogs({ queue }),
+              Effect.andThen(connection.discard),
+              Effect.andThen(Effect.sleep(EVENT_RETRY_DELAY)),
+              Effect.as<ReadonlyArray<QueueEvent>>([]),
             ),
-          );
-          return Stream.fromEffectRepeat(read).pipe(Stream.flatMap(Stream.fromIterable));
-        }),
-      );
+          ),
+        );
+        return Stream.fromEffectRepeat(read).pipe(Stream.flatMap(Stream.fromIterable));
+      });
     },
 
     getState: (queue, group, keys) =>

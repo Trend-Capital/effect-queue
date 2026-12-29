@@ -131,15 +131,12 @@ export function compareEventIds(left: string, right: string): number {
   return 0;
 }
 
-/**
- * Subscribes to the queue's events and returns an Effect that yields the next `count` of them. With no `after`, the
- * stream starts "from now", so this waits for it to find its starting point before the caller emits anything.
- */
+/** Subscribes to the queue's events and returns an Effect that yields the next `count` of them. */
 export function collectEvents(queue: string, count: number, options?: { readonly after?: string | undefined }) {
   return Effect.gen(function* () {
     const backend = yield* QueueBackend;
-    const fiber = yield* backend.events(queue, options).pipe(Stream.take(count), Stream.runCollect, Effect.forkChild);
-    yield* Effect.sleep('100 millis');
+    const events = yield* backend.subscribe(queue, options);
+    const fiber = yield* events.pipe(Stream.take(count), Stream.runCollect, Effect.forkChild);
     // oxlint-disable-next-line effecttsgo/return-effect-in-gen -- the caller emits first, then waits with this
     return Fiber.join(fiber).pipe(Effect.timeout(Duration.seconds(5)));
   });

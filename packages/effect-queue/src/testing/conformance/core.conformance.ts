@@ -1,4 +1,5 @@
 import { Duration, Effect, Fiber, Option, Stream } from 'effect';
+import type { Scope } from 'effect';
 import { LockLostError, QueueBackend } from '../../backend/queue-backend.service.ts';
 import type { QueueBackendError, StateCheck } from '../../backend/queue-backend.service.ts';
 import { JobState, QueueEventType } from '../../job/job.type.ts';
@@ -32,7 +33,11 @@ import { expect, uniqueQueueName } from './suite.util.ts';
 import type { Suite } from './suite.util.ts';
 
 export function coreConformance({ describe, it, name }: Suite): void {
-  function test(title: string, body: (queue: string) => Effect.Effect<void, unknown, QueueBackend>, timeout = 10_000) {
+  function test(
+    title: string,
+    body: (queue: string) => Effect.Effect<void, unknown, QueueBackend | Scope.Scope>,
+    timeout = 10_000,
+  ) {
     it(title, body(uniqueQueueName('core')), timeout);
   }
 
@@ -619,13 +624,12 @@ export function coreConformance({ describe, it, name }: Suite): void {
       test('emits lifecycle events in order', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;
-          const fiber = yield* backend.events(queue).pipe(Stream.take(4), Stream.runCollect, Effect.forkChild);
-          yield* Effect.sleep('100 millis');
+          const lifecycle = yield* collectEvents(queue, 4);
           yield* backend.add(queue, [newJob('a')]);
           expectClaimed(yield* claim(queue, 't1'));
           yield* backend.updateProgress(queue, { id: 'a', token: 't1', progress: '50' });
           yield* backend.complete(queue, { id: 'a', token: 't1', result: 'null', retention: false });
-          const events = yield* Fiber.join(fiber).pipe(Effect.timeout(Duration.seconds(5)));
+          const events = yield* lifecycle;
           expect(events.map((event) => [event.type, event.jobId])).toEqual([
             [QueueEventType.ADDED, 'a'],
             [QueueEventType.ACTIVE, 'a'],
@@ -638,25 +642,34 @@ export function coreConformance({ describe, it, name }: Suite): void {
       test('resumes after a given event id', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;
-          const first = yield* backend.events(queue).pipe(Stream.take(1), Stream.runCollect, Effect.forkChild);
-          yield* Effect.sleep('100 millis');
+          const first = yield* collectEvents(queue, 1);
           yield* backend.add(queue, [newJob('a')]);
-          const [added] = yield* Fiber.join(first);
+          const [added] = yield* first;
           yield* backend.add(queue, [newJob('b')]);
-          const replay = yield* backend
-            .events(queue, { after: added?.id })
-            .pipe(Stream.take(1), Stream.runCollect, Effect.timeout(Duration.seconds(5)));
+          const replay = yield* Effect.flatten(collectEvents(queue, 1, { after: added?.id }));
           expect(replay.map((event) => event.jobId)).toEqual(['b']);
+        }));
+
+      test('has every event from when it has subscribed, though nobody reads yet', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const events = yield* backend.subscribe(queue);
+              yield* backend.add(queue, [newJob('a'), newJob('b')]);
+              const seen = yield* events.pipe(Stream.take(2), Stream.runCollect, Effect.timeout(Duration.seconds(5)));
+              expect(seen.map(({ jobId }) => jobId)).toEqual(['a', 'b']);
+              yield* backend.obliterate(queue);
+            }),
+          ).pipe(Effect.repeat({ times: 19 }));
         }));
 
       test('rejects an event id that is not one of its own', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;
           for (const after of ['not-an-id', '', '12-x', ' 1']) {
-            const error = yield* backend
-              .events(queue, { after })
-              .pipe(Stream.take(1), Stream.runCollect, Effect.timeout(Duration.seconds(5)), Effect.flip);
-            expect([after, (error as { readonly _tag?: string })._tag]).toEqual([after, 'QueueBackendError']);
+            const error = yield* Effect.flip(backend.subscribe(queue, { after }));
+            expect([after, error._tag]).toEqual([after, 'QueueBackendError']);
           }
         }));
     });

@@ -311,29 +311,28 @@ function makeMemoryBackend(observe: ((queue: MemoryQueue) => void) | undefined):
         return key !== undefined;
       }),
 
-    events: (name, options) =>
-      options?.after !== undefined && !/^\d+$/.test(options.after)
-        ? Stream.fail(new QueueBackendError({ message: `Memory backend: invalid event id ${options.after}` }))
-        : Stream.callback<QueueEvent>((output) =>
-            Effect.acquireRelease(
-              withQueue(name, (state) => {
-                const after = options?.after === undefined ? undefined : Number(options.after);
-                if (after !== undefined) {
-                  for (const event of state.events) {
-                    if (Number(event.id) > after) {
-                      Queue.offerUnsafe(output, event);
-                    }
-                  }
-                }
-                const listener: EventListener = (event) => {
-                  Queue.offerUnsafe(output, event);
-                };
-                state.listeners.add(listener);
-                return () => state.listeners.delete(listener);
-              }),
-              (unsubscribe) => Effect.sync(unsubscribe),
-            ),
-          ),
+    subscribe: (name, options) =>
+      Effect.gen(function* () {
+        const after = options?.after;
+        if (after !== undefined && !/^\d+$/.test(after)) {
+          return yield* new QueueBackendError({ message: `Memory backend: invalid event id ${after}` });
+        }
+        const output = yield* Queue.unbounded<QueueEvent>();
+        const listener: EventListener = (event) => {
+          Queue.offerUnsafe(output, event);
+        };
+        yield* Effect.acquireRelease(
+          withQueue(name, (state) => {
+            if (after !== undefined) {
+              state.events.filter(({ id }) => Number(id) > Number(after)).forEach(listener);
+            }
+            state.listeners.add(listener);
+            return () => state.listeners.delete(listener);
+          }),
+          (unsubscribe) => Effect.sync(unsubscribe),
+        );
+        return Stream.fromQueue(output);
+      }),
 
     getState: (name, group, keys) =>
       withQueue(name, (state) => {

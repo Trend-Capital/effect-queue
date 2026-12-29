@@ -877,7 +877,7 @@ describe('QueueWorkflowEngine during a read outage', () => {
           ),
         );
         // A client that never hears of a finished run: its event stream stays silent.
-        const deaf = yield* wrapBackend(() => ({ events: () => Stream.never }));
+        const deaf = yield* wrapBackend(() => ({ subscribe: () => Effect.succeed(Stream.never) }));
         const client = yield* startProcess(withBackend(engineLayer(engine), deaf));
         const [waited, result] = yield* timed(client.run(Patient.execute({ id: 'a' })));
         expect(result).toBe('done a');

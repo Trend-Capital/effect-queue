@@ -226,7 +226,7 @@ export class QueueLifecycle implements OnModuleInit, OnApplicationBootstrap, OnM
   }
 
   private listen<Event>(source: EventSource<Event>): Listening {
-    const { listeners, name, onEvent = () => Effect.void, settle = Effect.void } = source;
+    const { listeners, name, onEvent = () => Effect.void } = source;
     const tell = async (event: Event) => {
       await Promise.all(
         listeners
@@ -250,8 +250,6 @@ export class QueueLifecycle implements OnModuleInit, OnApplicationBootstrap, OnM
           Cause.hasInterruptsOnly(cause) ? Effect.void : Effect.logError(`Nothing listens to ${name} any more`, cause),
         ),
       );
-    return Effect.flatMap(source.open, (events) =>
-      Effect.andThen(Effect.forkScoped(listen(events), { startImmediately: true }), settle),
-    );
+    return Effect.flatMap(source.open, (events) => Effect.forkScoped(listen(events), { startImmediately: true }));
   }
 }

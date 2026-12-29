@@ -1,4 +1,5 @@
 import { Effect } from 'effect';
+import type { Scope } from 'effect';
 import type {
   DueSchedule,
   Firing,
@@ -89,7 +90,7 @@ export function scheduleConformance({ describe, it, name }: Suite): void {
   describe(`schedules on ${name}`, () => {
     function test(
       title: string,
-      body: (queue: string) => Effect.Effect<void, unknown, QueueBackend>,
+      body: (queue: string) => Effect.Effect<void, unknown, QueueBackend | Scope.Scope>,
       timeout = 20_000,
     ) {
       it(title, body(uniqueQueueName('schedule')), timeout);

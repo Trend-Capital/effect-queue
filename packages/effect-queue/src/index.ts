@@ -5,6 +5,7 @@
 export * as JobQueue from './queue/job-queue.definition.ts';
 export type {
   DispatchItem,
+  EventOptions,
   GroupDispatchItem,
   GroupJob,
   JobPageOptions,

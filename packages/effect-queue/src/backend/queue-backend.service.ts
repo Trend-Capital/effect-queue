@@ -375,11 +375,14 @@ type CoreOperations = {
    */
   readonly releaseDeduplication: (queue: string, id: string) => Effect.Effect<boolean, QueueBackendError>;
 
-  /** Events from now on, or from just after the event id `after`. Bounded: old events are trimmed. */
-  readonly events: (
+  /**
+   * Reads the queue's events for the lifetime of the scope. The stream gives every event from after this has ended, or from
+   * just after the event id `after`. Bounded: old events are trimmed. It is for one reader.
+   */
+  readonly subscribe: (
     queue: string,
     options?: { readonly after?: string | undefined },
-  ) => Stream.Stream<QueueEvent, QueueBackendError>;
+  ) => Effect.Effect<Stream.Stream<QueueEvent, QueueBackendError>, QueueBackendError, Scope.Scope>;
 
   /**
    * Reads keys of one state group; a key that was never written is `undefined`. State is small durable values kept

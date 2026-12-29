@@ -954,8 +954,9 @@ export function wakeFreed(state: MemoryQueue, now: number): void {
   }
 }
 
+/** Wakes a worker for a waiting job: to claim it, or to hear until when time holds back its lane. */
 export function wakeIfReady(state: MemoryQueue): void {
-  if (isReady(state)) {
+  if (isReady(state) || (state.lanes.held.length > 0 && nextDueOf(state) !== state.awaitedDue)) {
     wake(state);
   }
 }

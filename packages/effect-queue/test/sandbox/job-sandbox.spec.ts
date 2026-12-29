@@ -14,6 +14,7 @@ import * as Sandbox from '../../src/sandbox/job.sandbox.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { FarStore, RejectedError, SANDBOX_QUEUE, TaskResult } from '../fixture/sandbox.fixture.ts';
 import { runTest, tracerLayer, uniqueQueueName } from '../support/effect-test.util.ts';
+import { eventually } from '../support/job-test.util.ts';
 import { awaitState, makeQueue, PLATFORMS, sandboxLayer } from './sandbox-platform.util.ts';
 import type { TaskQueue } from './sandbox-platform.util.ts';
 
@@ -156,6 +157,14 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
         const job = yield* awaitState(queue, id, JobState.COMPLETED);
         expect(job.attemptsMade).toBe(1);
         expect(job.attemptsStarted).toBe(2);
+      }));
+
+    test('carries the scope of a RateLimitedError, which stops only the lane', (queue) =>
+      Effect.gen(function* () {
+        const { id } = yield* queue.dispatch({ kind: 'lane-limited' }, { lane: 'a' });
+        yield* eventually(queue.getLane('a'), ({ rateLimitDelay }) => rateLimitDelay > 0, '10 seconds');
+        expect(yield* queue.getRateLimitDelay()).toBe(0);
+        expect(yield* awaitState(queue, id, JobState.COMPLETED)).toMatchObject({ attemptsMade: 1, attemptsStarted: 2 });
       }));
 
     test('forwards progress from the sandbox', (queue) =>

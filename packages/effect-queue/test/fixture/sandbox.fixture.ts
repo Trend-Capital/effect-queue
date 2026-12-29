@@ -102,6 +102,11 @@ export function handleTask({ attempt, id, log, payload, queue, record, updatePro
           return yield* new RateLimitedError({ delay: '300 millis', reason: 'status 429' });
         }
         break;
+      case 'lane-limited':
+        if (record.attemptsStarted === 1) {
+          return yield* new RateLimitedError({ delay: '300 millis', scope: 'lane' });
+        }
+        break;
       case 'fail-then-later':
         if (record.attemptsStarted === 1) {
           return yield* Effect.fail(new Error('task failed in the sandbox'));

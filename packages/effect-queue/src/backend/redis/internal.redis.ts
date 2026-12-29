@@ -10,7 +10,8 @@ import { QueueBackendError } from '../queue-backend.service.ts';
 import type { NewJob } from '../queue-backend.service.ts';
 import type { RetentionArgs } from '../redis.lua.ts';
 
-const TAGS = ';tags=';
+/** Between a job's options and its tags. */
+export const TAGS = ';tags=';
 
 export type RedisInternals = ReturnType<typeof makeRedisInternals>;
 

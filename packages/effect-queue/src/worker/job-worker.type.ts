@@ -2,7 +2,7 @@ import type { Duration, Effect, Stream } from 'effect';
 import type { CancelOptions, CancelResult } from '../backend/contract/cancel.type.ts';
 import type { LockLostError, QueueBackendError } from '../backend/queue-backend.service.ts';
 import type { Any as AnyJobType } from '../job/job-type.definition.ts';
-import type { JobRecord, Retention } from '../job/job.type.ts';
+import type { JobRecord, JobScheduleReference, Retention } from '../job/job.type.ts';
 import type { SlotPool } from './slot.worker.ts';
 
 /** What a handler sees for the job it is processing. */
@@ -13,6 +13,8 @@ export type JobContext<Payload> = {
   readonly attempt: number;
   readonly maxAttempts: number;
   readonly record: JobRecord;
+  /** For the job of a stored schedule: which one, and when this run was due, which may be a while ago. */
+  readonly schedule: JobScheduleReference | undefined;
   /** Stores progress (any JSON value) on the job and emits a progress event. */
   readonly updateProgress: (progress: unknown) => Effect.Effect<void, QueueBackendError | LockLostError>;
 };
@@ -117,7 +119,8 @@ export type JobWorker = {
   readonly queue: string;
   /**
    * Stops claiming, on this worker only: `queue.pause()` stops all of them. Its jobs go on. Once this returns no further
-   * job starts: it waits for a claim that is under way, whose jobs still run.
+   * job starts: it waits for a claim that is under way, whose jobs still run. The worker still fires the queue's
+   * schedules, whose jobs are for the others.
    */
   readonly pause: Effect.Effect<void>;
   /** Claims again. Does nothing if the worker is not paused. */

@@ -39,6 +39,20 @@ export type {
 export * as JobScheduler from './scheduler/job.scheduler.ts';
 export type { JobSchedulerOptions } from './scheduler/job.scheduler.ts';
 export type { JobSchedule } from './scheduler/job-schedule.util.ts';
+export { InvalidScheduleError } from './scheduler/stored-schedule.scheduler.ts';
+export type {
+  GroupSchedule,
+  GroupScheduleOptions,
+  ScheduleJobOptions,
+  SchedulePage,
+  SchedulePageOptions,
+  StoredSchedule,
+  StoredScheduleOptions,
+  SyncResult,
+  UnreadableSchedule,
+  UpsertResult,
+} from './scheduler/stored-schedule.scheduler.ts';
+export type { ScheduleTimes } from './scheduler/schedule-timing.util.ts';
 export * as JobMetric from './job/job.metric.ts';
 export * as MemoryBackend from './backend/memory.backend.ts';
 export type { CancelOptions, CancelResult } from './backend/contract/cancel.type.ts';
@@ -52,6 +66,17 @@ export type {
   RetryResult,
 } from './backend/contract/control.type.ts';
 export type { PriorityCount, RecordSearch, RecordSearchPage } from './backend/contract/search.type.ts';
+export type {
+  DueSchedule,
+  Firing,
+  FiringOutcome,
+  PutSchedulesResult,
+  ScheduleGroupVersion,
+  SchedulePut,
+  ScheduleRecord,
+  ScheduleTemplate,
+  ScheduleTiming,
+} from './backend/contract/schedule.type.ts';
 export { LockLostError, QueueBackend, QueueBackendError } from './backend/queue-backend.service.ts';
 export type {
   AddFlowResult,
@@ -85,6 +110,7 @@ export type {
   JobPage,
   JobRecord,
   JobReference,
+  JobScheduleReference,
   QueueEvent,
   Retention,
   StoredJobOptions,

@@ -94,6 +94,18 @@ export function packTags(tags: JobTags): string {
   return (name === undefined ? fields : [`+${packTag(NAME_FIELD, name)}`, ...fields]).join(',');
 }
 
+/** What `packTags` wrote. Of the index, only the fields that have a value are in it. */
+export function unpackTags(packed: string): JobTags {
+  const indexed = packed.split(',').filter((tag) => tag.startsWith('+'));
+  const nameTag = `+${NAME_FIELD}:`;
+  const name = indexed.find((tag) => tag.startsWith(nameTag));
+  return {
+    metadata: unpackMetadata(packed),
+    index: indexed.map((tag) => tag.slice(1, tag.indexOf(':'))).filter((field) => field !== NAME_FIELD),
+    name: name === undefined ? undefined : unescapeValue(name.slice(nameTag.length)),
+  };
+}
+
 /** The metadata in what `packTags` wrote. */
 export function unpackMetadata(packed: string): JobMetadata | undefined {
   const fields = packed.split(',').flatMap((tag): ReadonlyArray<readonly [string, string]> => {

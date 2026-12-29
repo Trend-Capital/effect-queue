@@ -1,5 +1,6 @@
 import { Data, Effect } from 'effect';
 import type { SqlError } from 'effect/sql';
+import type { JobTags } from '../../job/job-metadata.util.ts';
 import type { StoredJobOptions } from '../../job/job.type.ts';
 import type {
   Firing,
@@ -23,7 +24,9 @@ type TemplateRow = {
   readonly data: string;
   readonly options: string;
   readonly priority: Int;
+  readonly is_lifo: boolean;
   readonly deduplication: string | null;
+  readonly tags: string | null;
   readonly job_name: string | null;
   readonly due_at: Int | null;
   readonly runs: Int;
@@ -50,7 +53,7 @@ export function scheduleOperations(internals: PostgresInternals, addJobs: AddJob
   const { begin, inIds, names, now, readNow, scheduleGroupTable, scheduleTable, sequence, sql } = internals;
 
   const columns = sql.literal(
-    'id, revision, timing, data, options, priority, deduplication, job_name, grp, is_paused, due_at, runs, last_due_at, created_at',
+    'id, revision, timing, data, options, priority, is_lifo, deduplication, tags, job_name, grp, is_paused, due_at, runs, last_due_at, created_at',
   );
 
   /** Wakes a worker to hear of a schedule. Also while the queue is paused, which stops claims and not schedules. */
@@ -114,23 +117,25 @@ export function scheduleOperations(internals: PostgresInternals, addJobs: AddJob
           data: schedule.data,
           options: JSON.stringify(schedule.options),
           priority: Math.floor(schedule.priority),
+          is_lifo: schedule.isLifo === true,
           deduplication: schedule.deduplication === undefined ? null : JSON.stringify(schedule.deduplication),
+          tags: schedule.tags === undefined ? null : JSON.stringify(schedule.tags),
           job_name: schedule.jobName ?? null,
           is_paused: schedule.isPaused,
           due_at: schedule.dueAt === 'now' ? at : (schedule.dueAt ?? null),
         })),
       );
       const written = yield* sql`
-        INSERT INTO ${scheduleTable} AS s (queue, id, revision, timing, data, options, priority, deduplication, job_name,
-          is_paused, due_at, grp, created_at)
-        SELECT ${queue}, i.id, nextval(${sequence}::regclass), i.timing, i.data, i.options, i.priority, i.deduplication,
-          i.job_name, i.is_paused, i.due_at, ${group?.name ?? null}, ${at}
-        FROM json_to_recordset(${input}::json) AS i(id text, timing text, data text, options text, priority integer,
-          deduplication text, job_name text, is_paused boolean, due_at bigint)
+        INSERT INTO ${scheduleTable} AS s (queue, id, revision, timing, data, options, priority, is_lifo, deduplication, tags,
+          job_name, is_paused, due_at, grp, created_at)
+        SELECT ${queue}, i.id, nextval(${sequence}::regclass), i.timing, i.data, i.options, i.priority, i.is_lifo, i.deduplication,
+          i.tags, i.job_name, i.is_paused, i.due_at, ${group?.name ?? null}, ${at}
+        FROM json_to_recordset(${input}::json) AS i(id text, timing text, data text, options text, priority integer, is_lifo boolean,
+          deduplication text, tags text, job_name text, is_paused boolean, due_at bigint)
         ORDER BY i.id COLLATE "C"
         ON CONFLICT (queue, id) DO UPDATE SET revision = EXCLUDED.revision, timing = EXCLUDED.timing,
-          data = EXCLUDED.data, options = EXCLUDED.options, priority = EXCLUDED.priority,
-          deduplication = EXCLUDED.deduplication, job_name = EXCLUDED.job_name, is_paused = EXCLUDED.is_paused,
+          data = EXCLUDED.data, options = EXCLUDED.options, priority = EXCLUDED.priority, is_lifo = EXCLUDED.is_lifo,
+          deduplication = EXCLUDED.deduplication, tags = EXCLUDED.tags, job_name = EXCLUDED.job_name, is_paused = EXCLUDED.is_paused,
           due_at = EXCLUDED.due_at, grp = COALESCE(EXCLUDED.grp, s.grp)
         -- One that was not there to be locked above was created since.
         WHERE s.id = ANY(ARRAY(SELECT json_array_elements_text(${JSON.stringify([...stored.keys()])}::json)))
@@ -155,7 +160,7 @@ export function scheduleOperations(internals: PostgresInternals, addJobs: AddJob
       const at = yield* begin;
       // A schedule that is locked is being fired by another worker, or changed.
       const rows = yield* sql<TemplateRow>`
-        SELECT id, revision, timing, data, options, priority, deduplication, job_name, due_at, runs FROM ${scheduleTable}
+        SELECT ${columns} FROM ${scheduleTable}
         WHERE queue = ${queue} AND ${inIds(firings.map(({ id }) => id))}
         FOR UPDATE SKIP LOCKED
       `;
@@ -200,17 +205,29 @@ export function scheduleOperations(internals: PostgresInternals, addJobs: AddJob
   }
 
   return {
-    getSchedules: (queue, ids) =>
+    getSchedules: (queue, ids, group) =>
       run(
         Effect.gen(function* () {
-          const rows = yield* sql<ScheduleRow & { readonly now: Int }>`
-            SELECT ${columns}, ${now} AS now FROM ${scheduleTable} WHERE queue = ${queue} AND ${inIds(ids)}
+          // The version first: the schedules may then be those of a later one, but never of an earlier one.
+          const [state] = yield* sql<{ readonly now: Int; readonly version: Int | null }>`
+            SELECT ${now} AS now, (
+              SELECT version FROM ${scheduleGroupTable} WHERE queue = ${queue} AND name = ${group ?? ''}
+            ) AS version
+          `;
+          const rows = yield* sql<ScheduleRow>`
+            SELECT ${columns} FROM ${scheduleTable} WHERE queue = ${queue} AND (${inIds(ids)} OR grp = ${group ?? null})
           `;
           const found = new Map(rows.map((row) => [row.id, toSchedule(row)]));
-          const [first] = rows;
           return {
-            now: first === undefined ? yield* readNow : Number(first.now),
+            now: Number(state?.now ?? 0),
             schedules: ids.map((id) => found.get(id)),
+            group:
+              group === undefined
+                ? undefined
+                : {
+                    version: optionalNumber(state?.version ?? null),
+                    ids: rows.filter((row) => row.grp === group).map(({ id }) => id),
+                  },
           };
         }),
         'read schedules',
@@ -302,19 +319,21 @@ export function scheduleOperations(internals: PostgresInternals, addJobs: AddJob
   };
 }
 
-function toTemplate({ data, deduplication, job_name, options, priority }: TemplateRow) {
+function toTemplate({ data, deduplication, is_lifo, job_name, options, priority, tags }: TemplateRow) {
   return {
     data,
     options: JSON.parse(options) as StoredJobOptions,
     priority: Number(priority),
+    isLifo: is_lifo ? true : undefined,
     deduplication: deduplication === null ? undefined : (JSON.parse(deduplication) as NewDeduplication),
+    tags: tags === null ? undefined : (JSON.parse(tags) as JobTags),
     jobName: job_name ?? undefined,
   };
 }
 
 function toJob(row: TemplateRow, jobId: string, dueAt: number): NewJob {
-  const { jobName: _, options, ...template } = toTemplate(row);
-  return { ...template, id: jobId, options: { ...options, schedule: { id: row.id, dueAt } }, delayMs: 0 };
+  const { jobName: _, options, tags, ...template } = toTemplate(row);
+  return { ...tags, ...template, id: jobId, options: { ...options, schedule: { id: row.id, dueAt } }, delayMs: 0 };
 }
 
 function toSchedule(row: ScheduleRow): ScheduleRecord {

@@ -1,5 +1,6 @@
 import { Effect } from 'effect';
 import { Redis } from 'effect/persistence';
+import { packTags, unpackTags } from '../../job/job-metadata.util.ts';
 import { packJobOptions, packScheduleId } from '../../job/job-options-codec.util.ts';
 import type { DeduplicationMode } from '../../job/job.type.ts';
 import type {
@@ -12,7 +13,7 @@ import type {
   ScheduleTiming,
 } from '../contract/schedule.type.ts';
 import { ADD_JOBS, PRELUDE } from '../redis.lua.ts';
-import { parseOptions, toFieldMap, whole } from './internal.redis.ts';
+import { parseOptions, priorityCode, TAGS, toFieldMap, whole } from './internal.redis.ts';
 import type { RedisInternals } from './internal.redis.ts';
 
 /** `spread` as a whole number, because clients print fractions in their own ways. */
@@ -58,27 +59,37 @@ end
 `;
 
 const RUN_SCHEDULES = `${ADD_JOBS}
-local TEMPLATE = { 'data', 'options', 'priority', 'dedupId', 'dedupMode', 'dedupTtl', 'dedupExtend', 'revision', 'dueAt' }
+local TEMPLATE = { 'data', 'options', 'priority', 'dedupId', 'dedupMode', 'dedupTtl', 'dedupExtend', 'revision', 'dueAt', 'tags' }
 
 -- Adds a job of a schedule, like addJob. encodedId is the schedule's id as the job's options hold it.
 local function addRun(schedule, encodedId, jobId, dueAt)
   local options = schedule[2] .. ';schedule=' .. dueAt .. '/' .. encodedId
+  if schedule[10] then
+    options = options .. '${TAGS}' .. schedule[10]
+  end
   return addJob(jobId, schedule[1], options, tonumber(schedule[3]), 0, '', schedule[4] or '', schedule[5] or '',
     tonumber(schedule[6] or '0'), schedule[7] == '1')
 end
 `;
 
-/** ARGV: prefix, ids. Returns the time, then the fields and values of each schedule, or nothing when there is none. */
-const getScript = Redis.script((prefix: string, ids: ReadonlyArray<string>) => [prefix, ...ids], {
+/**
+ * ARGV: prefix, group (or empty), ids. Returns the time, the group's version (or empty), the ids in it, then the fields
+ * and values of each schedule, or nothing when there is none.
+ */
+const getScript = Redis.script((prefix: string, group: string, ids: ReadonlyArray<string>) => [prefix, group, ...ids], {
   numberOfKeys: 0,
   lua: `${PRELUDE}${SCHEDULES}
-local result = { int(now) }
-for i = 2, #ARGV do
-  result[i] = redis.call('HGETALL', scheduleKey(ARGV[i]))
+local result = { int(now), '', {} }
+if ARGV[2] ~= '' then
+  result[2] = redis.call('HGET', key('schedule-groups'), ARGV[2]) or ''
+  result[3] = redis.call('ZRANGE', groupKey(ARGV[2]), 0, -1)
+end
+for i = 3, #ARGV do
+  result[i + 1] = redis.call('HGETALL', scheduleKey(ARGV[i]))
 end
 return result
 `,
-}).withReturnType<readonly [string, ...Array<ReadonlyArray<string>>]>();
+}).withReturnType<readonly [string, string, ReadonlyArray<string>, ...Array<ReadonlyArray<string>>]>();
 
 /** ARGV: prefix, group (or empty), the id to start after (or empty), limit. Returns id, fields and values in turn. */
 const listScript = Redis.script(
@@ -98,12 +109,12 @@ return result
   },
 ).withReturnType<ReadonlyArray<string | ReadonlyArray<string>>>();
 
-const PUT_ARGS = 13;
+const PUT_ARGS = 14;
 
 /**
  * ARGV: prefix, '1' if it writes a group, the group, its version (or empty), then for each schedule: id, ifRevision,
- * dueAt (empty for none, or 'now'), '1' if it is paused, timing, data, options, priority, job name (or empty), then its
- * deduplication: key (or empty), mode, ttlMs, whether to extend. Returns 'conflict', 'outdated' or the ids it removed.
+ * dueAt (empty for none, or 'now'), '1' if it is paused, timing, data, options, `priorityCode`, job name (or empty), then its
+ * deduplication: key (or empty), mode, ttlMs, whether to extend, and last its tags (or empty). Returns 'conflict', 'outdated' or the ids it removed.
  */
 const putScript = Redis.script(
   (prefix: string, group: ReadonlyArray<string | number>, puts: ReadonlyArray<string | number>) => [
@@ -151,7 +162,7 @@ end
 for i = 5, #ARGV, ${PUT_ARGS} do
   local id, schedule = ARGV[i], scheduleKey(ARGV[i])
   redis.call('HSETNX', schedule, 'createdAt', int(now))
-  redis.call('HDEL', schedule, 'paused', 'jobName', 'dedupId', 'dedupMode', 'dedupTtl', 'dedupExtend')
+  redis.call('HDEL', schedule, 'paused', 'jobName', 'tags', 'dedupId', 'dedupMode', 'dedupTtl', 'dedupExtend')
   redis.call('HSET', schedule, 'timing', ARGV[i + 4], 'data', ARGV[i + 5], 'options', ARGV[i + 6], 'priority', ARGV[i + 7])
   if ARGV[i + 3] == '1' then
     redis.call('HSET', schedule, 'paused', '1')
@@ -162,6 +173,9 @@ for i = 5, #ARGV, ${PUT_ARGS} do
   if ARGV[i + 9] ~= '' then
     redis.call('HSET', schedule, 'dedupId', ARGV[i + 9], 'dedupMode', ARGV[i + 10], 'dedupTtl', ARGV[i + 11],
       'dedupExtend', ARGV[i + 12])
+  end
+  if ARGV[i + 13] ~= '' then
+    redis.call('HSET', schedule, 'tags', ARGV[i + 13])
   end
   redis.call('ZADD', key('schedules'), 0, id)
   if isGroup then
@@ -293,11 +307,15 @@ export function scheduleOperations({ prefixOf, redis, run }: RedisInternals): Sc
   const due = redis.eval(dueScript);
   const fire = redis.eval(fireScript);
   return {
-    getSchedules: (queue, ids) =>
-      run(get(prefixOf(queue), ids), 'read schedules').pipe(
-        Effect.map(([now, ...found]) => ({
+    getSchedules: (queue, ids, group = '') =>
+      run(get(prefixOf(queue), group, ids), 'read schedules').pipe(
+        Effect.map(([now, version, members, ...found]) => ({
           now: Number(now),
           schedules: ids.map((id, i) => parseSchedule(id, found[i] ?? [])),
+          group:
+            group === ''
+              ? undefined
+              : { version: String(version) === '' ? undefined : Number(version), ids: members.map(String) },
         })),
       ),
 
@@ -381,12 +399,13 @@ function putArgs(put: SchedulePut): ReadonlyArray<string | number> {
     JSON.stringify(put.timing),
     put.data,
     packJobOptions(put.options),
-    Math.floor(put.priority),
+    priorityCode(put),
     put.jobName ?? '',
     deduplication?.id ?? '',
     deduplication?.mode ?? '',
     whole(deduplication?.ttlMs ?? 0),
     deduplication?.isExtended === true ? 1 : 0,
+    put.tags === undefined ? '' : packTags(put.tags),
   ];
 }
 
@@ -401,6 +420,7 @@ function parseSchedule(id: string, fields: ReadonlyArray<string>): ScheduleRecor
   const map = toFieldMap(fields);
   const text = (field: string) => map.get(field);
   const optionalNumber = (field: string) => (map.has(field) ? Number(map.get(field)) : undefined);
+  const place = Number(text('priority'));
   const dedupId = text('dedupId');
   const mode = text('dedupMode') as DeduplicationMode;
   return {
@@ -409,7 +429,9 @@ function parseSchedule(id: string, fields: ReadonlyArray<string>): ScheduleRecor
     timing: JSON.parse(text('timing') ?? '{}') as ScheduleTiming,
     data: text('data') ?? 'null',
     options: parseOptions(text('options') ?? ''),
-    priority: Number(text('priority')),
+    priority: place < 0 ? -1 - place : place,
+    isLifo: place < 0 ? true : undefined,
+    tags: map.has('tags') ? unpackTags(text('tags') ?? '') : undefined,
     jobName: text('jobName'),
     group: text('group'),
     isPaused: text('paused') === '1',

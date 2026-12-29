@@ -3,7 +3,7 @@ import type { SqlError, Statement } from 'effect/sql';
 import type { LimitOperations, StoredLimits } from '../contract/limits.type.ts';
 import { rateLimitDelay, roomFor, windowAt } from '../limits.util.ts';
 import type { RateState } from '../limits.util.ts';
-import type { ClaimResult, Limiter } from '../queue-backend.service.ts';
+import type { ClaimOutcome, Limiter } from '../queue-backend.service.ts';
 import { optionalNumber, run, whole } from './internal.postgres.ts';
 import type { Int, PostgresInternals } from './internal.postgres.ts';
 
@@ -86,7 +86,7 @@ export function makeAdmission({ jobTable, now, queueTable, sql }: PostgresIntern
   }
 
   /** The answer to a claim that gets no job, or undefined if it may get some. */
-  function refusal(row: LimitRow, limiter: Limiter | undefined, work: Work): ClaimResult | undefined {
+  function refusal(row: LimitRow, limiter: Limiter | undefined, work: Work): ClaimOutcome | undefined {
     const { active, at, hasReady, nextDue } = work;
     const limits = limitsOf(row);
     const nextDelayedInMs = nextDue === undefined ? undefined : nextDue - at;
@@ -112,7 +112,7 @@ export function makeAdmission({ jobTable, now, queueTable, sql }: PostgresIntern
     queue: string,
     row: LimitRow,
     limiter: Limiter | undefined,
-  ): Effect.Effect<Admission | ClaimResult, SqlError.SqlError> {
+  ): Effect.Effect<Admission | ClaimOutcome, SqlError.SqlError> {
     return Effect.gen(function* () {
       const early = refusal(row, limiter, yield* readWork(queue, limitsOf(row)));
       if (early !== undefined) {

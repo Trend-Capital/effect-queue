@@ -1,4 +1,5 @@
 import type { Effect } from 'effect';
+import type { JobTags } from '../../job/job-metadata.util.ts';
 import type { StoredJobOptions } from '../../job/job.type.ts';
 import type { AddResult, NewDeduplication, QueueBackendError } from '../queue-backend.service.ts';
 
@@ -27,7 +28,11 @@ export type ScheduleTemplate = {
   readonly data: string;
   readonly options: StoredJobOptions;
   readonly priority: number;
+  /** `NewJob.isLifo` of its jobs. */
+  readonly isLifo?: boolean | undefined;
   readonly deduplication?: NewDeduplication | undefined;
+  /** What its jobs can be found by, if anything. */
+  readonly tags?: JobTags | undefined;
   /** The name of the job's type, on a queue that holds several. */
   readonly jobName?: string | undefined;
 };
@@ -93,12 +98,20 @@ export type Firing = Pick<DueSchedule, 'id' | 'revision' | 'dueAt'> & {
 export type FiringOutcome = 'added' | 'absorbed' | 'skipped' | 'refused';
 
 export type ScheduleOperations = {
-  /** Reads schedules, with the store's time: what a change of one is worked out from. */
+  /**
+   * Reads schedules, with the store's time: what a change of one is worked out from. With a `group`, also what the store
+   * has of that: the version that wrote it last, and the ids of its schedules, in no order.
+   */
   readonly getSchedules: (
     queue: string,
     ids: ReadonlyArray<string>,
+    group?: string,
   ) => Effect.Effect<
-    { readonly now: number; readonly schedules: ReadonlyArray<ScheduleRecord | undefined> },
+    {
+      readonly now: number;
+      readonly schedules: ReadonlyArray<ScheduleRecord | undefined>;
+      readonly group: { readonly version: number | undefined; readonly ids: ReadonlyArray<string> } | undefined;
+    },
     QueueBackendError
   >;
 

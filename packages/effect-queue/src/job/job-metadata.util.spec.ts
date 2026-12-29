@@ -6,6 +6,7 @@ import {
   mergeMetadata,
   packTags,
   unpackMetadata,
+  unpackTags,
 } from './job-metadata.util.ts';
 
 describe('invalidMetadata', () => {
@@ -35,6 +36,8 @@ describe('packTags', () => {
     expect(packed).toBe('+:mail,+tenant:acme,-note:n');
     expect(unpackMetadata(packed)).toEqual({ tenant: 'acme', note: 'n' });
     expect(unpackMetadata(packTags({ name: 'mail' }))).toBeUndefined();
+    expect(unpackTags(packed)).toEqual({ metadata: { tenant: 'acme', note: 'n' }, index: ['tenant'], name: 'mail' });
+    expect(unpackTags(packTags({ name: 'a;b' }))).toEqual({ metadata: undefined, index: [], name: 'a;b' });
   });
 
   it('keeps any value apart from what separates it', () => {

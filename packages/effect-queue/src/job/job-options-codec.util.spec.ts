@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest';
-import { packJobOptions, unpackJobOptions } from './job-options-codec.util.ts';
+import { packJobOptions, packScheduleId, unpackJobOptions } from './job-options-codec.util.ts';
 import { DEFAULT_JOB_OPTIONS } from './job.type.ts';
 import type { StoredJobOptions } from './job.type.ts';
 
@@ -33,6 +33,10 @@ describe('packJobOptions', () => {
       { attempts: 2, backoff: { type: 'fixed', delay: 10 }, removeOnComplete: {}, removeOnFail: { count: 1 } },
     ],
     ['a timeout', { ...DEFAULT_JOB_OPTIONS, timeoutMs: 1_500 }],
+    [
+      'the schedule of a job, whatever its id',
+      { ...DEFAULT_JOB_OPTIONS, schedule: { id: 'a;b=c/d%2F ü😀', dueAt: 8.64e15 }, removeOnCancel: true },
+    ],
     ['an option that few jobs have', { ...DEFAULT_JOB_OPTIONS, removeOnCancel: { count: 0, age: 5 } }],
   ])('gives back %s', (_, options) => {
     expect(unpackJobOptions(packJobOptions(options))).toEqual(options);
@@ -42,6 +46,11 @@ describe('packJobOptions', () => {
     const plain = packJobOptions(DEFAULT_JOB_OPTIONS);
     expect(packJobOptions({ ...DEFAULT_JOB_OPTIONS, removeOnCancel: true })).toBe(`${plain};cancel=1`);
     expect(packJobOptions({ ...DEFAULT_JOB_OPTIONS, removeOnCancel: undefined })).toBe(plain);
+    // The scripts write this one themselves.
+    const schedule = { id: 'a;b', dueAt: 60_000 };
+    expect(packJobOptions({ ...DEFAULT_JOB_OPTIONS, schedule })).toBe(
+      `${plain};schedule=60000/${packScheduleId('a;b')}`,
+    );
   });
 
   it('ignores options it does not know, wherever they are', () => {

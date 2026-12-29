@@ -114,7 +114,9 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
             data: '{"text":"line\\nbreak; and = signs"}',
             options: { ...OPTIONS, removeOnComplete: { age: 5, count: 3 }, removeOnCancel: true },
             priority: 12,
+            isLifo: true,
             jobName: 'send:mail',
+            tags: { metadata: { tenant: 'a,b;c%', source: '' }, index: ['tenant'], name: 'send:mail' },
             deduplication: { id: 'key', mode: 'throttle', ttlMs: 5_000, isExtended: true },
           });
           const plain = newSchedule('plain', { dueAt: 8.64e15, deduplication: { id: 'k', mode: 'keep-last' } });
@@ -136,6 +138,7 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
             deduplication: { id: 'k', mode: 'keep-last' },
           });
           expect(answer.schedules[2]?.jobName).toBeUndefined();
+          expect(answer.schedules[2]?.isLifo).toBeUndefined();
         }));
 
       test('replaces every part of a schedule but its runs and its group', (queue) =>
@@ -315,6 +318,24 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
           expect(yield* backend.getCounts(queue)).toEqual({ ...NO_JOBS, active: 1 });
         }));
 
+      test('adds jobs that a search finds by the tags of the schedule, also one that was triggered', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const tags = { metadata: { tenant: 'a;b', source: 'x' }, index: ['tenant'], name: 'mail' };
+          const options = { ...OPTIONS, removeOnCancel: true, timeoutMs: 5_000 };
+          const { due, firing } = yield* aboutToFire(queue, { tags, options });
+          yield* fire(queue, [firing]);
+          yield* backend.triggerSchedule(queue, 'nightly', 'by-hand');
+          for (const query of [{ name: 'mail' }, { metadata: { tenant: 'a;b' } }]) {
+            const { jobs } = yield* backend.search(queue, { ...query, order: 'asc', limit: 10 });
+            expect(jobs.map(({ id }) => id).toSorted()).toEqual(['by-hand', `nightly:${due.dueAt}`]);
+            expect(jobs.map(({ metadata }) => metadata)).toEqual([tags.metadata, tags.metadata]);
+            expect(jobs.map((job) => job.options)).toEqual(
+              jobs.map((job) => ({ ...options, schedule: { id: 'nightly', dueAt: job.options.schedule?.dueAt } })),
+            );
+          }
+        }));
+
       test('wakes a sleeping worker for the job', (queue) =>
         Effect.scoped(
           Effect.gen(function* () {
@@ -413,6 +434,21 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
           expect(schedule.dueAt).toBeUndefined();
           expect(schedule).toMatchObject({ runs: 1, isPaused: false });
           expect((yield* claim(queue, 't')).nextScheduleInMs).toBeUndefined();
+        }));
+
+      test('puts the job in front of its priority if the schedule says so', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const { due, firing } = yield* aboutToFire(queue, { priority: 3, isLifo: true });
+          yield* backend.add(queue, [
+            { id: 'same', data: '1', options: OPTIONS, priority: 3, delayMs: 0 },
+            { id: 'first', data: '1', options: OPTIONS, priority: 0, delayMs: 0 },
+          ]);
+          yield* fire(queue, [firing]);
+          yield* backend.triggerSchedule(queue, 'nightly', 'triggered');
+          const waiting = yield* backend.getJobs(queue, JobState.WAITING, { offset: 0, limit: 10 });
+          expect(waiting.map(({ id }) => id)).toEqual(['first', 'triggered', `nightly:${due.dueAt}`, 'same']);
+          expect(waiting[2]?.priority).toBe(3);
         }));
 
       test('adds no second job while the last one holds the deduplication key', (queue) =>

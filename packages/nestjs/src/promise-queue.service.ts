@@ -1,6 +1,7 @@
 import { Inject } from '@nestjs/common';
 import { Effect, Option } from 'effect';
 import type { Duration } from 'effect';
+import { JobScheduler } from 'effect-queue';
 import type {
   AddResult,
   CancelOptions,
@@ -11,6 +12,8 @@ import type {
   FinishedState,
   GroupDispatchItem,
   GroupJob,
+  GroupSchedule,
+  GroupScheduleOptions,
   JobCounts,
   JobPage,
   JobPageOptions,
@@ -26,6 +29,11 @@ import type {
   RetryResult,
   StoredQueueLimits,
   TakeOptions,
+  SchedulePage,
+  SchedulePageOptions,
+  StoredScheduleOptions,
+  SyncResult,
+  UpsertResult,
 } from 'effect-queue';
 import type { AnyJobType } from './job-processor.type.ts';
 import { takeJob } from './promise-lease.service.ts';
@@ -40,7 +48,8 @@ type SearchOf<Group> = Group extends { readonly search: (options: infer Options)
 
 /**
  * A queue as Nest code uses it: `JobQueueGroup` with promises. Rejections are the library's own errors
- * (`InvalidJobOptionsError`, `InvalidLimitsError`, `SchemaError`, `QueueBackendError`). Write it as `PromiseQueue<typeof Work>`.
+ * (`InvalidJobOptionsError`, `InvalidLimitsError`, `InvalidScheduleError`, `SchemaError`, `QueueBackendError`). Write it as
+ * `PromiseQueue<typeof Work>`.
  */
 export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>, AnyJobType>> = {
   readonly name: string;
@@ -129,7 +138,30 @@ export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>,
    * and closing the app ends the loop.
    */
   readonly events: (options?: { readonly after?: string | undefined }) => AsyncIterable<QueueEvent>;
-  /** Deletes every job and setting of this queue. */
+  /** Stores a schedule that adds jobs of `type`, or changes the one with this id. The workers of the queue run it. */
+  readonly upsertSchedule: <U extends T>(
+    type: U,
+    schedule: StoredScheduleOptions<U['payload']['Type']>,
+  ) => Promise<UpsertResult>;
+  /**
+   * Makes the stored schedules of a named group the ones that are given, and removes the others that it has. For the
+   * schedules that the app declares in code, when it starts. A lower `version` than the last one does nothing.
+   */
+  readonly syncSchedules: (
+    group: string,
+    schedules: ReadonlyArray<GroupScheduleOptions<T>>,
+    options?: { readonly version?: number | undefined },
+  ) => Promise<SyncResult>;
+  readonly getSchedule: (id: string) => Promise<GroupSchedule<T> | undefined>;
+  readonly listSchedules: (page?: SchedulePageOptions) => Promise<SchedulePage<GroupSchedule<T>>>;
+  /** Removes a schedule. Jobs that it added stay. Returns false if there is none with this id. */
+  readonly removeSchedule: (id: string) => Promise<boolean>;
+  /** Adds a job of the schedule now. Its next run stays when it is. */
+  readonly triggerSchedule: (id: string) => Promise<AddResult | undefined>;
+  readonly pauseSchedule: (id: string) => Promise<boolean>;
+  /** Lets a schedule run again from its next due time on. */
+  readonly resumeSchedule: (id: string) => Promise<boolean>;
+  /** Deletes every job, schedule and setting of this queue. */
   readonly obliterate: () => Promise<void>;
 };
 
@@ -172,6 +204,14 @@ export function makePromiseQueue<T extends AnyJobType, Field extends string, Nam
     rateLimit: async (duration) => await run(group.rateLimit(duration)),
     getRateLimitDelay: async () => await run(group.getRateLimitDelay()),
     clearRateLimit: async () => await run(group.clearRateLimit()),
+    upsertSchedule: async (type, schedule) => await run(JobScheduler.upsert(group.producer(type), schedule)),
+    syncSchedules: async (name, schedules, options) => await run(JobScheduler.sync(group, name, schedules, options)),
+    getSchedule: async (id) => await run(Effect.map(JobScheduler.get(group, id), Option.getOrUndefined)),
+    listSchedules: async (page) => await run(JobScheduler.list(group, page)),
+    removeSchedule: async (id) => await run(JobScheduler.remove(group, id)),
+    triggerSchedule: async (id) => await run(Effect.map(JobScheduler.trigger(group, id), Option.getOrUndefined)),
+    pauseSchedule: async (id) => await run(JobScheduler.pause(group, id)),
+    resumeSchedule: async (id) => await run(JobScheduler.resume(group, id)),
     events: (options) => runtime.iterate(group.events(options)),
     obliterate: async () => await run(group.obliterate()),
   };

@@ -12,8 +12,18 @@ import type { MemoryInternals, MemoryQueue } from './internal.memory.ts';
 
 export function scheduleOperations({ withQueue }: MemoryInternals): ScheduleOperations {
   return {
-    getSchedules: (name, ids) =>
-      withQueue(name, (state, now) => ({ now, schedules: ids.map((id) => state.schedules.get(id)) })),
+    getSchedules: (name, ids, group) =>
+      withQueue(name, (state, now) => ({
+        now,
+        schedules: ids.map((id) => state.schedules.get(id)),
+        group:
+          group === undefined
+            ? undefined
+            : {
+                version: state.scheduleGroups.get(group),
+                ids: [...state.schedules.values()].filter((other) => other.group === group).map(({ id }) => id),
+              },
+      })),
 
     listSchedules: (name, { after, group, limit }) =>
       withQueue(name, (state) =>
@@ -143,6 +153,16 @@ function noteDue(state: MemoryQueue): void {
   state.scheduleDue = first === Infinity ? undefined : first;
 }
 
-function toJob({ data, deduplication, id, options, priority }: ScheduleRecord, jobId: string, dueAt: number): NewJob {
-  return { id: jobId, data, options: { ...options, schedule: { id, dueAt } }, priority, delayMs: 0, deduplication };
+function toJob(schedule: ScheduleRecord, jobId: string, dueAt: number): NewJob {
+  const { data, deduplication, id, isLifo, options, priority, tags } = schedule;
+  return {
+    ...tags,
+    id: jobId,
+    data,
+    options: { ...options, schedule: { id, dueAt } },
+    priority,
+    isLifo,
+    delayMs: 0,
+    deduplication,
+  };
 }

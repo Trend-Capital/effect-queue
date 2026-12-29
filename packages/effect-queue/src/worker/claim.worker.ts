@@ -70,12 +70,14 @@ export type Claimer = Effect.Success<ReturnType<typeof makeClaimer>>;
 
 /**
  * Makes the claim loop, with what controls it: it waits for a free slot, claims jobs for all that are free and starts
- * them, or waits for work if there is none. `forkJob` runs a job in a fiber of its own, which outlives the loop.
+ * them, or waits for work if there is none. `noteSchedule` hears from each claim when the first schedule is due.
+ * `forkJob` runs a job in a fiber of its own, which outlives the loop.
  */
 export function makeClaimer(
   internals: WorkerInternals,
   slots: SlotPool,
   isStartingPaused: boolean,
+  noteSchedule: (nextInMs: number | undefined) => void,
   forkJob: (job: InFlight) => Fiber.Fiber<unknown>,
 ) {
   const { backend, config, inFlight, loseLock, notify, queue, until, workerId } = internals;
@@ -173,6 +175,9 @@ export function makeClaimer(
         );
       }
       const { jobs, lapsesAt, result } = Option.getOrElse(answer, () => FAILED_CLAIM);
+      if (result !== undefined) {
+        noteSchedule(result.nextScheduleInMs);
+      }
       for (const record of jobs) {
         const earlier = inFlight.get(record.id);
         // One that is being settled ends by itself: the store may have settled it, and been given its id again since.

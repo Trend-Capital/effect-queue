@@ -123,6 +123,29 @@ describe('nextFireTime', () => {
     expect(next(at('2026-10-25T02:00:00Z'))).toBe(at('2026-10-26T02:00:00Z'));
   });
 
+  it('runs once at a time of day that happens twice, and at the next one that exists for one that does not', () => {
+    // Europe/Berlin has 02:00 to 03:00 twice on 2026-10-25, and not at all on 2026-03-29.
+    const next = nextFireTime({ cron: '30 2 * * *', timeZone: 'Europe/Berlin' });
+    expect(next(at('2026-10-24T12:00:00Z'))).toBe(at('2026-10-25T00:30:00Z'));
+    expect(next(at('2026-10-25T00:30:00Z'))).toBe(at('2026-10-26T01:30:00Z'));
+    expect(next(at('2026-03-28T12:00:00Z'))).toBe(at('2026-03-29T01:30:00Z'));
+    expect(next(at('2026-03-29T01:30:00Z'))).toBe(at('2026-03-30T00:30:00Z'));
+  });
+
+  it.each(['*/20 * * * *', '*/20 */1 * * *', '*/20 0-23 * * *'])(
+    'goes on through the hour that happens twice for every hour of the day: %s',
+    (cron) => {
+      const next = nextFireTime({ cron, timeZone: 'Europe/Berlin' });
+      for (const start of ['2026-10-24T22:00:00Z', '2026-03-28T22:00:00Z']) {
+        let cursor = at(start);
+        for (let i = 0; i < 24; i++) {
+          expect(next(cursor)).toBe(cursor + 20 * 60_000);
+          cursor = next(cursor);
+        }
+      }
+    },
+  );
+
   it('reads the same expression differently in different time zones', () => {
     const after = at('2026-11-10T10:00:00Z');
     expect(nextFireTime({ cron: '0 9 * * *', timeZone: 'America/New_York' })(after)).toBe(at('2026-11-10T14:00:00Z'));

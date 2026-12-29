@@ -62,7 +62,17 @@ function restorePostgres(prefix: string) {
     const sql = yield* SqlClient.SqlClient;
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
-        for (const table of ['job', 'event', 'queue', 'state', 'deduplication', 'child', 'index']) {
+        for (const table of [
+          'job',
+          'event',
+          'queue',
+          'state',
+          'deduplication',
+          'child',
+          'index',
+          'schedule',
+          'schedule_group',
+        ]) {
           yield* sql`DROP TABLE IF EXISTS ${sql(`${prefix}${table}`)}`.unprepared;
         }
         yield* sql`DROP SEQUENCE IF EXISTS ${sql(`${prefix}sequence`)}`.unprepared;
@@ -140,6 +150,16 @@ function checkJobs(queue: string) {
     expect(yield* search({ state: JobState.WAITING })).toEqual(['failed']);
     yield* backend.add(queue, [newJob('new', { metadata: { tenant: 'acme' }, index: ['tenant'] })]);
     expect(yield* search({ metadata: { tenant: 'acme' } })).toEqual(['new']);
+    // It had no schedules yet.
+    const schedule = { id: 's', timing: { everyMs: 1_000 }, data: '{}', options: OPTIONS, priority: 0 };
+    yield* backend.putSchedules(queue, [{ ...schedule, ifRevision: 0, dueAt: 'now', isPaused: false }]);
+    const { schedules } = yield* backend.getDueSchedules(queue, { limit: 10, spread: 0 });
+    const firings = schedules.map(({ dueAt, id, revision }) => ({ id, revision, dueAt, nextAt: undefined }));
+    const fired = yield* backend.fireSchedules(
+      queue,
+      firings.map((firing) => ({ ...firing, isSkipped: false })),
+    );
+    expect(fired).toEqual({ outcomes: ['added'], nextInMs: undefined });
   });
 }
 

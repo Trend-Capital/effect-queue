@@ -161,6 +161,30 @@ const leads = await this.flows.getChildren(Work, job.id, Work);
 
 The library's README describes what happens when a child fails.
 
+## Schedules
+
+Schedules are stored in the queue, and its workers run them: once per due time, however many instances the app has.
+There is no need for `@nestjs/schedule`. Declare the ones that the code knows when the app starts:
+
+```ts
+@Injectable()
+export class Schedules implements OnApplicationBootstrap {
+  constructor(@InjectQueue(Work) private readonly queue: PromiseQueue<typeof Work>) {}
+
+  public async onApplicationBootstrap(): Promise<void> {
+    // Also removes the ones that an earlier version of the app declared here and this one does not.
+    await this.queue.syncSchedules('app', [
+      { type: ReportSend, id: 'nightly', cron: '0 3 * * *', timeZone: 'Europe/Berlin', payload: { kind: 'daily' } },
+      { type: LeadProcess, id: 'poll', every: '30 seconds', payload: { leadId: 0 } },
+    ]);
+  }
+}
+```
+
+`upsertSchedule`, `getSchedule`, `listSchedules`, `pauseSchedule`, `resumeSchedule`, `triggerSchedule` and
+`removeSchedule` are for schedules that come from users or an admin page. A processor finds the time that its run was
+due in `job.schedule`. The library's README has the options and what happens to missed runs.
+
 ## Shutdown
 
 Call `app.enableShutdownHooks()` for this to happen on a signal. The app's workers are the first thing to stop, all at
@@ -191,5 +215,4 @@ Use the memory backend, or replace a queue: `overrideProvider(getQueueToken(Work
 - Dispatches are not linked to spans made with OpenTelemetry outside Effect.
 - To keep jobs with the same subject from piling up, dispatch with `deduplication: { id, mode }`. The library's README
   describes the modes.
-- For cron, dispatch from `@nestjs/schedule` with a fixed `jobId`. A tick is then skipped while the last job still
-  exists, so give the job type `removeOnComplete: true` and `removeOnFail: true`.
+- `queue.obliterate()` deletes the schedules too.

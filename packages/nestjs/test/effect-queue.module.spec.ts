@@ -452,6 +452,37 @@ for (const [backendName, backend] of Object.entries(BACKENDS)) {
       expect(await queue.trimEvents(0)).toBeGreaterThan(0);
     });
 
+    it('stores schedules that its workers run, and changes them', async () => {
+      const { log, queue } = await start();
+      const digest = { id: 'digest', cron: '0 3 * * *', timeZone: 'Europe/Berlin', payload: { leadId: 1 } };
+      expect(await queue.upsertSchedule(LeadProcess, digest)).toBe('added');
+      expect(await queue.upsertSchedule(LeadProcess, digest)).toBe('unchanged');
+      expect(
+        await queue.syncSchedules('app', [
+          { type: LeadProcess, id: 'once', every: '1 hour', immediately: true, payload: { leadId: 7 } },
+          { type: ClickCheck, id: 'clicks', every: '1 day', payload: { clickId: 'c' } },
+        ]),
+      ).toMatchObject({ added: ['once', 'clicks'], removed: [] });
+      await vi.waitFor(() => expect(log).toContain('lead 7 done'), 5_000);
+
+      expect((await queue.listSchedules({ group: 'app' })).schedules.map(({ id, name }) => [id, name])).toEqual([
+        ['clicks', 'click-check'],
+        ['once', 'lead-process'],
+      ]);
+      expect(await queue.getSchedule('digest')).toMatchObject({ name: 'lead-process', payload: { leadId: 1 } });
+      expect(await queue.pauseSchedule('digest')).toBe(true);
+      expect((await queue.getSchedule('digest'))?.dueAt).toBeUndefined();
+      expect(await queue.triggerSchedule('digest')).toMatchObject({ isDuplicate: false });
+      await vi.waitFor(() => expect(log).toContain('lead 1 done'), 5_000);
+      expect(await queue.resumeSchedule('digest')).toBe(true);
+      expect(await queue.removeSchedule('digest')).toBe(true);
+      expect(await queue.getSchedule('digest')).toBeUndefined();
+      expect(await queue.triggerSchedule('digest')).toBeUndefined();
+      await expect(queue.upsertSchedule(LeadProcess, { ...digest, cron: 'daily' })).rejects.toMatchObject({
+        _tag: 'InvalidScheduleError',
+      });
+    });
+
     it("streams the queue's events as an async iterable", async () => {
       const { queue } = await start();
       const seen: Array<string> = [];

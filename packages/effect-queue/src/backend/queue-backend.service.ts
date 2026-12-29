@@ -108,33 +108,33 @@ export type Limiter = {
   readonly durationMs: number;
 };
 
-export type ClaimResult = {
+export type ClaimResult = ClaimOutcome & {
   /**
    * How long until a stored schedule of the queue is due: 0 if one is, and undefined if there is none. Whether the queue
    * has jobs, is paused or limited makes no difference to that.
    */
   readonly nextScheduleInMs?: number | undefined;
-} &
+};
+
+export type ClaimOutcome =
   /**
    * One to `count` jobs, in claim order. Each is ACTIVE, locked with the claim's token, and its `attemptsStarted`
    * already counts this claim.
    */
-  (
-    | { readonly _tag: 'Claimed'; readonly jobs: readonly [JobRecord, ...Array<JobRecord>] }
-    /** Nothing ready. `nextDelayedInMs` is when the earliest delayed job becomes due, if any. */
-    | { readonly _tag: 'Empty'; readonly nextDelayedInMs: number | undefined }
-    /**
-     * There are jobs, but a rate limit lets none be claimed for `retryInMs`. With `isQueueWide` it is one of the queue's own,
-     * and a waiter is woken if that changes. Without, it is the claim's `limiter`, which only time gives room.
-     */
-    | { readonly _tag: 'RateLimited'; readonly retryInMs: number; readonly isQueueWide?: boolean | undefined }
-    /**
-     * There are jobs, but as many are ACTIVE as the queue's `concurrency` allows. A waiter is woken when one of them ends, or
-     * the limit is raised. `nextDelayedInMs` is as for `Empty`.
-     */
-    | { readonly _tag: 'AtCapacity'; readonly nextDelayedInMs: number | undefined }
-    | { readonly _tag: 'Paused' }
-  );
+  | { readonly _tag: 'Claimed'; readonly jobs: readonly [JobRecord, ...Array<JobRecord>] }
+  /** Nothing ready. `nextDelayedInMs` is when the earliest delayed job becomes due, if any. */
+  | { readonly _tag: 'Empty'; readonly nextDelayedInMs: number | undefined }
+  /**
+   * There are jobs, but a rate limit lets none be claimed for `retryInMs`. With `isQueueWide` it is one of the queue's own,
+   * and a waiter is woken if that changes. Without, it is the claim's `limiter`, which only time gives room.
+   */
+  | { readonly _tag: 'RateLimited'; readonly retryInMs: number; readonly isQueueWide?: boolean | undefined }
+  /**
+   * There are jobs, but as many are ACTIVE as the queue's `concurrency` allows. A waiter is woken when one of them ends, or
+   * the limit is raised. `nextDelayedInMs` is as for `Empty`.
+   */
+  | { readonly _tag: 'AtCapacity'; readonly nextDelayedInMs: number | undefined }
+  | { readonly _tag: 'Paused' };
 
 export type Lock = {
   readonly id: string;

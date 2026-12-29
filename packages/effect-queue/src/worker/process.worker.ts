@@ -44,6 +44,7 @@ export function makeOpenJob<P extends Schema.Constraint, Res extends Schema.Cons
     attempt: job.record.attemptsMade + 1,
     maxAttempts: job.record.options.attempts,
     record: job.record,
+    schedule: job.record.options.schedule,
     updateProgress: (progress) =>
       backend.updateProgress(queue.name, {
         id: job.id,

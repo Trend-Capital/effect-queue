@@ -7,6 +7,18 @@ import type { JobProducer } from '../queue/job-queue.definition.ts';
 import { nextFireTime } from './job-schedule.util.ts';
 import type { JobSchedule } from './job-schedule.util.ts';
 
+export {
+  get,
+  InvalidScheduleError,
+  list,
+  pause,
+  remove,
+  resume,
+  sync,
+  trigger,
+  upsert,
+} from './stored-schedule.scheduler.ts';
+
 const ERROR_RETRY_DELAY = Duration.seconds(1);
 /** The latest time a Date can hold. */
 const MAX_FIRE_TIME = 8.64e15;

@@ -23,6 +23,7 @@ import type {
 } from './job-worker.type.ts';
 import { holdLocks } from './lock.worker.ts';
 import { makeProcessJob } from './process.worker.ts';
+import { makeScheduleRunner } from './schedule.worker.ts';
 import { makeSettlement } from './settle.worker.ts';
 import { makeSlotPool } from './slot.worker.ts';
 import { sweepStalled } from './stalled.worker.ts';
@@ -216,6 +217,9 @@ function start<P extends Schema.Constraint, Res extends Schema.Constraint, Err e
       );
       yield* Effect.forkScoped(watchCancelRequests(internals));
 
+      const schedules = makeScheduleRunner(internals);
+      yield* Effect.forkScoped(schedules.run);
+
       const slots = slotsFor(options.concurrency);
       const settlement = makeSettlement(internals, queue, options.backoff, naming, slots.leaveUnconfirmed);
       const processJob = makeProcessJob(internals, queue, handler, settlement, naming);
@@ -231,7 +235,7 @@ function start<P extends Schema.Constraint, Res extends Schema.Constraint, Err e
         );
         return Effect.runForkWith(jobContext)(processJob(job));
       };
-      const claimer = yield* makeClaimer(internals, slots, options.startPaused ?? false, forkJob);
+      const claimer = yield* makeClaimer(internals, slots, options.startPaused ?? false, schedules.note, forkJob);
 
       let claiming: Fiber.Fiber<never> | undefined;
       let hasEnded = false;

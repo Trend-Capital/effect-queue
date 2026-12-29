@@ -367,7 +367,17 @@ function tablesUnder(sql: SqlClient.SqlClient, prefix: string) {
 function dropTablesAfterwards(sql: SqlClient.SqlClient, prefix: string) {
   return Effect.addFinalizer(() =>
     Effect.gen(function* () {
-      for (const table of ['job', 'event', 'queue', 'state', 'deduplication', 'child', 'index']) {
+      for (const table of [
+        'job',
+        'event',
+        'queue',
+        'state',
+        'deduplication',
+        'child',
+        'index',
+        'schedule',
+        'schedule_group',
+      ]) {
         yield* sql`DROP TABLE IF EXISTS ${sql(`${prefix}${table}`)}`.unprepared;
       }
       yield* sql`DROP SEQUENCE IF EXISTS ${sql(`${prefix}sequence`)}`.unprepared;
@@ -1298,7 +1308,19 @@ describe('postgres backend on a host that freezes', () => {
 });
 
 describe('postgres backend schema', () => {
-  const TABLES = ['child', 'deduplication', 'event', 'event_id_seq', 'index', 'job', 'queue', 'sequence', 'state'];
+  const TABLES = [
+    'child',
+    'deduplication',
+    'event',
+    'event_id_seq',
+    'index',
+    'job',
+    'queue',
+    'schedule',
+    'schedule_group',
+    'sequence',
+    'state',
+  ];
 
   function test(title: string, body: Effect.Effect<void, unknown, SqlClient.SqlClient | Scope.Scope>) {
     it.live(title, () => runTest(POSTGRES_CLIENT, body), 30_000);

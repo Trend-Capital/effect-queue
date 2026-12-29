@@ -51,8 +51,8 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *                      in `nextId`, `nextData`, `nextOptions`, `nextPriority`, `nextDelay` and `nextTrace`
  *   dedups     zset    the deduplication keys in use, scored by when they expire (+inf for those that do not)
  *   schedules  zset    the ids of the schedules, all scored 0, so sorted by id
- *   schedule:<id> hash a schedule: revision, timing, data, options, priority, createdAt, runs, and if there is one:
- *                      jobName, group, dueAt, lastDueAt, paused, dedupId, dedupMode, dedupTtl and dedupExtend
+ *   schedule:<id> hash a schedule: revision, timing, data, options, priority (a priorityCode), createdAt, runs, and if there is one:
+ *                      jobName, tags, group, dueAt, lastDueAt, paused, dedupId, dedupMode, dedupTtl and dedupExtend
  *   due-schedules zset the schedules that have a due time, scored by it
  *   schedule-groups hash the declared groups of schedules, with the version that wrote them last, or nothing
  *   schedule-group:<name> zset the ids of a group's schedules, like schedules

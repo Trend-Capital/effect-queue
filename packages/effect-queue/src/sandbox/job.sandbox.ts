@@ -376,6 +376,7 @@ function processInSandbox<
       attempt: record.attemptsMade + 1,
       maxAttempts: record.options.attempts,
       record,
+      schedule: record.options.schedule,
       updateProgress: (progress) =>
         Effect.sync(() => {
           Queue.offerUnsafe(output, { _tag: 'Progress', value: JSON.stringify(progress) ?? 'null' });

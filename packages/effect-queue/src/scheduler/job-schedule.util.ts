@@ -45,10 +45,20 @@ export function nextFireTime(schedule: JobSchedule): (after: number) => number {
   return (after) => Cron.next(cron, after).getTime();
 }
 
-function parseCron(expression: string, timeZone: string): Cron.Cron {
+/**
+ * Reads a cron expression. A time of day that the clocks go over twice is due once, the first time, unless the
+ * expression is for every hour of the day: that one goes by the hours that pass, so it is due in both.
+ */
+export function parseCron(expression: string, timeZone: string): Cron.Cron {
+  const cron = parseWith(expression, timeZone, 'earlier');
+  const isEveryHour = cron.hours.size === 0 || cron.hours.size === 24;
+  return isEveryHour ? parseWith(expression, timeZone, 'both') : cron;
+}
+
+function parseWith(expression: string, timeZone: string, onDstOverlap: 'earlier' | 'both'): Cron.Cron {
   let parsed: Result.Result<Cron.Cron, Cron.CronParseError>;
   try {
-    parsed = Cron.parse(expression, timeZone);
+    parsed = Cron.parse(expression, timeZone, { onDstOverlap });
   } catch (error) {
     throw new RangeError(`JobScheduler: invalid time zone ${timeZone}: ${String(error)}`);
   }

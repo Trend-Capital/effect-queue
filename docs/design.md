@@ -56,11 +56,13 @@ JobWorker.make(queue, handler, options)               -- scoped; returns a handl
   ├─ lock lapse fiber (interrupts a handler whose lock must have lapsed, when the store does not answer)
   ├─ stalled-job sweep fiber (throttled across workers by the backend)
   ├─ cancel check fiber (asks once a second which running jobs are to be cancelled; interrupts their handlers)
+  ├─ schedule fiber (sleeps until the first schedule is due, then fires; every claim tells it when that is)
   └─ settles each job: complete / retry / fail, from the handler's Exit; the store answers what the job became
 QueueBackend (service)
   ├─ MemoryBackend   -- process-local, Clock-driven (works with TestClock)
   ├─ RedisBackend    -- effect-queue/redis; atomic Lua per transition, Redis TIME for all timestamps
   └─ PostgresBackend -- effect-queue/postgres; SqlClient; SKIP LOCKED claims, LISTEN/NOTIFY wake-ups, clock_timestamp()
+JobScheduler.upsert / sync / get / list / remove / trigger / pause / resume -- schedules in the store, run by the workers
 JobScheduler.run(queue, { id, cron | every, payload }) -- scoped; dispatches each fire time as a delayed job
   └─ fire times from the store clock (QueueBackend.time); run id `<id>:<fire time>` dedupes across processes
 Sandbox                                                -- effect-queue/sandbox; run the handler in a thread or process pool
@@ -153,19 +155,43 @@ What follows from it:
   retention, settles the deduplication key (adding what `keep-last` put aside), and tells the parent. They are in one
   function per backend: `endJob` in Lua and in memory, `settleEnded` on Postgres, and completing next to them.
 
+### Schedules
+
+A schedule is a row of its own, not a job. It has a `revision`, a number that the queue never uses twice and that
+everything that happens to the schedule changes, its runs too. A worker fires in two calls: it reads what is due, works
+out in TypeScript when each is due next, and sends both back. The store acts only if the schedule still has the
+revision and the due time that the worker saw.
+
+| From        | By                                        | To                                                       |
+| ----------- | ----------------------------------------- | -------------------------------------------------------- |
+| due         | firing, with its revision and due time    | due at the next time, or ended; its job is added         |
+| due         | the same, later than `maxLateness`        | due at the next time, or ended; no job                   |
+| any         | firing, with another revision or due time | unchanged, `refused`                                     |
+| any or none | upsert, sync, resume, with its revision   | due at the time that was worked out, or paused, or ended |
+| any or none | the same with another revision            | unchanged, `Conflict`: the caller reads again            |
+| any         | pause                                     | paused, without a due time                               |
+| any         | remove, or a sync of its group without it | (none)                                                   |
+
+- **One job per due time** follows from the revision and not from the job's id, so it holds when the job is long gone. A
+  worker that dies before the second call has done nothing, and one that dies after it has done all.
+- **A schedule that is removed and made again cannot repeat a run.** Its revision is new, and a due time is only
+  accepted if it is in the future by the store's clock or is the one that the schedule has.
+
 ### Lock order on Postgres
 
 A transaction takes its row locks in this order, and one kind only after the kinds above it. Two transactions that both
 do cannot wait for each other.
 
-1. **The queue's row**, for a claim of a queue with limits, and for a release that stops the queue.
-2. **Jobs.** Several jobs of one flow by `abs(sequence)`, from the highest to the lowest. A child is always added after its
+1. **Schedules**: first the row of the group, then the schedules by id. Firing takes them with `SKIP LOCKED`, and adds its
+   jobs after. Nothing that holds a queue, job, key or child ever takes a schedule.
+2. **The queue's row**, for a claim of a queue with limits, and for a release that stops the queue.
+3. **Jobs.** Several jobs of one flow by `abs(sequence)`, from the highest to the lowest. A child is always added after its
    parent, so that is from child to parent, which is also the order in which ending a child reaches its parents. The
    sequence of a LIFO job is negative, hence `abs`. What locks several jobs at once and is not a claim (which skips locked
    rows) says `ORDER BY abs(sequence) DESC FOR UPDATE`.
-3. **Deduplication keys**, sorted. A job of a flow has none, so no step has to go from a key to a parent.
-4. **Records of children**, only with the parent locked.
-5. **Index rows**, only with their job locked or added in the same transaction. No two jobs share one.
+4. **Deduplication keys**, sorted. A job of a flow has none, so no step has to go from a key to a parent.
+5. **Records of children**, only with the parent locked.
+6. **Index rows**, only with their job locked or added in the same transaction. No two jobs share one.
 
 - A claim with a worker's `limiter` on a queue without limits goes the other way round: it has locked waiting jobs when it
   comes to the queue's row. Nobody waits for those jobs while they hold the row, as claims skip locked jobs.
@@ -406,12 +432,23 @@ do cannot wait for each other.
 - **Limits per key** (a tenant's share of a queue) would go where a claim now computes how many jobs it may take:
   `claimJobs` in Lua, `admit` in `limits.postgres.ts`, and `claim` in memory. They also have to choose which jobs, and
   `wakeFreed` has to wake for a key that gets a slot back while the queue has room.
-- **Schedulers are stateless processes on top of dispatch, not store state.** Rather than keeping schedulers in the
-  store and creating the next run inside the claim, a scheduler computes fire times with Effect's `Cron` (or an
-  epoch-aligned interval) from the store clock, and dispatches each run as a delayed job with the id
-  `<id>:<fire time>`, one fire time ahead. Custom-id dedup makes any number of scheduler processes safe, and no
-  backend needs scheduler-specific code. The cost: missed fire times are not caught up, and with
-  `removeOnComplete: true` a run can repeat if a scheduler starts within a round trip of it.
+- **Stored schedules are fired by every worker, without a lease.** A lease would save calls, but a holder that crashes
+  would delay every run by the rest of it. All workers sleep until the due time and the store lets one through; when many
+  are due at once, a worker that finds most of its page taken goes on at a random place among the rest. Claims
+  carry the next due time (a field of the queue's hash on Redis, an index lookup on Postgres), so nobody polls: a queue
+  without schedules costs no call, and one with schedules two per worker and due time.
+- **The next run is a due time, not a job that waits.** BullMQ keeps it as a delayed job and makes the one after when it is
+  processed. So a chain can end when that job is removed or its id is taken, and a queue that stands still
+  stops its schedules. Here they add jobs also while the queue is paused or limited.
+- **Cron is worked out in the worker**, not in the store: neither Lua nor SQL knows time zones as Effect's `Cron` does.
+  A worker that cannot read a schedule, such as an old one with a newer kind, logs that and leaves it to others.
+- **An expression for every hour goes through a clock change without a hole.** `Cron` leaves out the second pass of an hour
+  that comes twice. That is right for a time of day and wrong for every 15 minutes, so those get `onDstOverlap: 'both'`.
+- **`JobScheduler.run` stays what it was**, a process on top of dispatch that stores nothing but the next job. It can compute
+  a payload for each run, which a store cannot, and it ends with its process. It computes fire times from the store
+  clock and dispatches each run as a delayed job with the id `<id>:<fire time>`, one fire time ahead. The cost: missed
+  fire times are not caught up, and with `removeOnComplete: true` a run can repeat if a scheduler starts within a round
+  trip of it.
 - **Observability is Effect's, not ours.** Spans, `Metric`s and `ErrorReporter` reports go wherever the app's
   exporters send them. If a tracer is installed, the dispatch span is stored on the job as a W3C `traceparent` (an
   opaque string to the backend) and each attempt's span links to it, the OpenTelemetry convention for messaging; `trace: 'parent'` makes

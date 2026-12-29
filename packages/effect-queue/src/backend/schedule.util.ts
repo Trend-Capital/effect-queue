@@ -10,8 +10,8 @@ export function pageStart(count: number, limit: number, spread: number): number 
 
 /** The order of Redis and of Postgres' "C" collation. JavaScript's own is another one beyond the basic plane. */
 export function compareCodePoints(left: string, right: string): number {
-  const a = [...left];
-  const b = [...right];
+  const a = Array.from(left);
+  const b = Array.from(right);
   for (let i = 0; i < Math.min(a.length, b.length); i++) {
     const difference = (a[i]?.codePointAt(0) ?? 0) - (b[i]?.codePointAt(0) ?? 0);
     if (difference !== 0) {

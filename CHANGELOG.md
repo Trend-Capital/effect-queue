@@ -48,6 +48,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - **Stored schedules**, which the queue's workers run: `JobScheduler.upsert`, `sync` for those declared in code, `get`, `list`,
   `trigger`, `pause`, `resume` and `remove`, also from NestJS. A due time gives one job, whatever crashes when.
   `JobScheduler.run` and `layer`, which store nothing, stay.
+- **A relay between processes**, `effect-queue/relay`: typed topics to publish and subscribe to, retained values, and leases with
+  fencing tokens. On Redis (7 or later), on Postgres and in memory. A subscriber that missed something is told.
 - **Worker options** `name`, `startPaused`, `maxAttemptsStarted`, `removeOnComplete` and `removeOnFail`.
 - **NestJS**: `@InjectWorker` for the worker's handle, and `queue.take` for jobs by hand.
 - **Compiled packages**: ESM JavaScript with declarations and source maps, for Node 22.19 and later and for Bun.

@@ -76,6 +76,11 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   └─ one state group per execution (`<workflow>/<execution>`) in QueueBackend's state store:
        `execution` (parents, pending wake, run token, generation, latest result), `payload`,
        `activity/<name>/<attempt>`, `deferred/<name>`, `child/<child group>`
+Relay.layer({ namespace })                             -- effect-queue/relay; messages and leases between processes
+  ├─ publisher (what comes while a publish is under way goes out together in the next)
+  ├─ hub (one connection for all subscriptions of the process, open while there are any) -> a buffer for each subscriber
+  └─ leases (renewed at a third of their time, given up at nine tenths)
+RelayStore (service): MemoryRelay, RedisRelay (effect-queue/redis), PostgresRelay (effect-queue/postgres)
 ```
 
 ### Code layout
@@ -103,6 +108,10 @@ The worker is split by what it does. `worker/job.worker.ts` puts the parts toget
 which `group.worker.ts` picks by the job's type; `history.worker.ts` sends what the handler logs; `settle.worker.ts` tells
 the store the job's outcome, `lock.worker.ts` keeps the locks, and `stalled.worker.ts` recovers other workers' jobs. What
 they share is in `internal.worker.ts`; options are in `job-worker.type.ts` and `worker-options.util.ts`.
+
+The relay is all in `relay/`: `relay-store.service.ts` is what a store has to do, and `relay-store.<store>.ts` do it, for
+Redis with the scripts in `relay.lua.ts`. On top are `publish.relay.ts`, `hub.relay.ts` and `lease.relay.ts`, which
+`relay.service.ts` puts together. `relay-buffer.util.ts` decides what a slow or interrupted subscriber gets.
 
 ### State transitions
 
@@ -748,6 +757,58 @@ What it showed:
   the database an empty queue now takes 1.4 ms, and deleting 200,000 jobs delays other clients by 4.2 ms at most.
 
 Not measured: hosts on different machines, and runs of more than half a minute.
+
+## The relay
+
+What it promises is in the [README](../packages/effect-queue/README.md#relay-messages-and-leases-between-processes).
+
+- **It is a service of its own**, not a part of `QueueBackend`. The two share no data and no step, a queue does not need it, and
+  a store can have one without the other.
+- **A gap is an event in the stream, at its place.** A store that keeps everything for everybody grows without bound, so
+  something has to give. BullMQ tells the relay as a whole that it `recovered`, and does not give the retained values
+  again, so whoever follows a value has a stale one until it next changes. Here the subscriber hears of it, and gets the
+  retained values that it missed. `relay-buffer.util.ts` has these rules without any store, and is tested against a model with
+  20,000 random runs.
+- **Retained values and live messages are put in one order by the store.** The answer to a subscription has the id of the last
+  message it includes. On Redis it goes through the same inbox as the messages, on Postgres it waits until the messages up
+  to that id have come.
+- **On Redis every process has an inbox**, a stream that a publish adds to if the process listens to the topic. Its entries
+  are numbered without holes, so a missing one shows. The time to live of the inbox is the registration of the process: it cannot
+  be registered and have no inbox, or the other way round. Pub/sub would lose what is sent while a connection is down.
+- **On Postgres every process hears every message.** A notification wakes all backends that listen in the database, whatever their
+  channel, so one channel for each process costs the server as much and needs a notification for each. Many messages
+  share a notification, of up to 7,900 bytes. A bigger message is only announced, and read from the table.
+- **Publishes of a namespace take turns on Postgres**, on the row with its last id. So ids have no holes and are in the
+  order of the commits, and a process that was away reads on from its last id. Batches make up for it.
+- **Messages on Postgres are in `UNLOGGED` tables.** A commit that writes nothing else does not wait for the disk, not even
+  while it holds the lock on notifications that all commits share. Publishing a retained value does wait.
+- **A wildcard costs by the shape of patterns, not by their number.** Topics are looked up in a hash, once as they are and
+  once for each combination of wildcards that is in use, such as `-*-` for `jobs.*.progress`.
+- **How long to retain is a part of the topic**, not of each publish. After a gap a subscriber is given what is retained; if some
+  messages of a topic were and some not, it could not tell whether it has the last.
+- **A lease holder counts from before it asked**, by whichever of its two clocks has moved further, and stops at nine tenths. So
+  it has stopped before the store lets the next one in, unless the process itself stood still. Only the token helps then.
+- **A lease token on Postgres is taken under an advisory lock.** A sequence alone is not enough: an `INSERT` takes its number, then
+  waits for a release, and comes in with a number lower than that of a holder who came and went in between. A test found
+  that.
+- **Each attempt to get a lease has an id**, so one whose answer was lost is granted again, and one that was interrupted is taken
+  back.
+
+Measured against BullMQ 6.9.3 (2026-12-28; one process, one machine, Redis 7 and Postgres in containers; the ranges of three
+runs; messages of 100 bytes, 100 published at a time):
+
+| Received by all, messages/s     | Redis, ours (BunRedis) | Redis, BullMQ    | Postgres, ours     | Postgres, BullMQ |
+| ------------------------------- | ---------------------- | ---------------- | ------------------ | ---------------- |
+| One process                     | 104,000 to 107,000     | 39,000 to 49,000 | 113,000 to 121,000 | 663 (one run)    |
+| Ten processes, all listening    | 26,000 to 28,000       | 9,000 to 10,000  | 37,000 to 39,000   | 182 (one run)    |
+| 1,000 topics                    | 70,000 to 74,000       | 39,000 to 41,000 | 83,000 to 90,000   | not finished     |
+| 500 wildcard patterns           | 39,000 to 43,000       | 2,100 to 2,300   | 58,000 to 66,000   | not finished     |
+| One after another, each awaited | 6,200 to 8,700         | 6,500 to 9,800   | 5,600 to 5,900     | 622 (one run)    |
+| From publish to receipt, p50    | 0.14 ms                | 0.26 to 0.34 ms  | 0.19 to 0.21 ms    | 3.3 to 21 ms     |
+
+BullMQ on Postgres waits for the disk with every message, and the machine was busy, hence the spread. One publish after another on
+Redis is one round trip for both, and neither is faster. BullMQ checks that the process is still registered before it
+hands out a batch, which is the difference in latency.
 
 ## Next
 

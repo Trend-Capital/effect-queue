@@ -103,8 +103,8 @@ export type Probe = {
   before: Effect.Effect<void, Redis.RedisError>;
 };
 
-export function probedBackend(client: Layer.Layer<Redis.Redis, unknown>, probe: Probe) {
-  const probed = Layer.effect(
+export function probedRedis(probe: Probe): Layer.Layer<Redis.Redis, never, Redis.Redis> {
+  return Layer.effect(
     Redis.Redis,
     Effect.map(Effect.service(Redis.Redis), (redis) => ({
       ...redis,
@@ -118,7 +118,10 @@ export function probedBackend(client: Layer.Layer<Redis.Redis, unknown>, probe: 
       }) as typeof redis.eval,
     })),
   );
-  return redisBackend().pipe(Layer.provide(probed), Layer.provide(client));
+}
+
+export function probedBackend(client: Layer.Layer<Redis.Redis, unknown>, probe: Probe) {
+  return redisBackend().pipe(Layer.provide(probedRedis(probe)), Layer.provide(client));
 }
 
 /**

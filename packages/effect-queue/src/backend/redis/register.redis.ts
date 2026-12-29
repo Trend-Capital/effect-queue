@@ -1,4 +1,4 @@
-import { Clock, Effect } from 'effect';
+import { Clock, Deferred, Effect, Exit } from 'effect';
 import { flattenFlow } from '../backend.util.ts';
 import type { NewFlow, QueueBackendError, QueueBackendShape } from '../queue-backend.service.ts';
 import type { RedisInternals } from './internal.redis.ts';
@@ -16,21 +16,37 @@ export function registerQueues(backend: QueueBackendShape, internals: RedisInter
   }
   const { redis, rootPrefix } = internals;
   const listKey = `${rootPrefix}:queues`;
-  /** The queues that this process has added, and when. */
-  const registered = new Map<string, number>();
+  /** The queues that this process has added, when, and whether that is done. */
+  const registered = new Map<string, { readonly at: number; readonly done: Deferred.Deferred<void> }>();
 
-  /** Not worth failing for: it is tried again with whatever comes next. */
+  /** Not worth failing for: it is tried again with whatever comes next. Calls that come together share one command. */
   const register = (queues: Iterable<string>): Effect.Effect<void> =>
     Effect.gen(function* () {
-      const now = yield* Clock.currentTimeMillis;
-      const added = [...new Set(queues)].filter(
-        (queue) => now - (registered.get(queue) ?? -Infinity) >= REGISTERED_FOR_MS,
-      );
+      const at = yield* Clock.currentTimeMillis;
+      const names = [...new Set(queues)];
+      const added = names.filter((queue) => at - (registered.get(queue)?.at ?? -Infinity) >= REGISTERED_FOR_MS);
       if (added.length > 0) {
-        yield* redis.send('SADD', listKey, ...added);
-        added.forEach((queue) => registered.set(queue, now));
+        const entry = { at, done: Deferred.makeUnsafe<void>() };
+        added.forEach((queue) => registered.set(queue, entry));
+        // In a fiber of its own, so that whoever came first goes on first too, and may be interrupted.
+        yield* redis.send('SADD', listKey, ...added).pipe(
+          Effect.onExit((exit) => {
+            if (!Exit.isSuccess(exit)) {
+              added.filter((queue) => registered.get(queue) === entry).forEach((queue) => registered.delete(queue));
+            }
+            return Deferred.succeed(entry.done, undefined);
+          }),
+          Effect.ignore,
+          Effect.forkDetach,
+        );
       }
-    }).pipe(Effect.ignore);
+      for (const queue of names) {
+        const entry = registered.get(queue);
+        if (entry !== undefined && !Deferred.isDoneUnsafe(entry.done)) {
+          yield* Deferred.await(entry.done);
+        }
+      }
+    });
 
   const registering =
     <Args extends ReadonlyArray<unknown>, A, E, R>(

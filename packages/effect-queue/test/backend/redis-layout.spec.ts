@@ -5,13 +5,14 @@ import { Redis } from 'effect/persistence';
 import { QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
 import * as RedisBackend from '../../src/backend/redis.backend.ts';
 import type { RedisBackendOptions } from '../../src/backend/redis.backend.ts';
+import { JobState } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import { slotOf } from '../../src/redis/hash-slot.util.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { newJob } from '../support/backend-test.util.ts';
 import { runTest } from '../support/effect-test.util.ts';
 import { eventually, FAST } from '../support/job-test.util.ts';
-import { REDIS_CLIENTS } from '../support/redis.util.ts';
+import { probedRedis, REDIS_CLIENTS } from '../support/redis.util.ts';
 
 type Names = { readonly root: string; readonly orders: string; readonly mails: string };
 
@@ -138,4 +139,38 @@ describe('the keys of the Redis backend', () => {
         expect(String(exit)).toContain('is empty or has a brace');
       }),
   );
+
+  it.live('adds a queue to the list of a cluster once for many calls, which stay one batch', () => {
+    const sent: Array<string> = [];
+    const root = `t${crypto.randomUUID().slice(0, 13)}`;
+    const counted = Layer.effect(
+      Redis.Redis,
+      Effect.map(Effect.service(Redis.Redis), (redis) => ({
+        ...redis,
+        send: <A>(command: string, ...args: ReadonlyArray<string>) => {
+          sent.push(command);
+          return redis.send<A>(command, ...args);
+        },
+      })),
+    );
+    const probe = { scripts: 0, before: Effect.void };
+    const layer = RedisBackend.layer({ prefix: root, isCluster: true }).pipe(
+      Layer.provide(probedRedis(probe)),
+      Layer.provide(counted),
+      Layer.provide(REDIS_CLIENTS['BunRedis']!()),
+    );
+    return runTest(
+      layer,
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const ids = Array.from({ length: 50 }, (_, i) => `job-${i}`);
+        yield* Effect.forEach(ids, (id) => backend.add('orders', [newJob(id)]), { concurrency: 'unbounded' });
+        expect(sent).toEqual(['SADD']);
+        expect(probe.scripts).toBe(1);
+        expect(yield* backend.getQueues).toEqual(['orders']);
+        const waiting = yield* backend.getJobs('orders', JobState.WAITING, { offset: 0, limit: 100 });
+        expect(waiting.map(({ id }) => id)).toEqual(ids);
+      }),
+    );
+  });
 });

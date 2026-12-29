@@ -1,0 +1,81 @@
+import { describe, expect, it } from '@effect/vitest';
+import { Context, Effect, Layer } from 'effect';
+import { Redis } from 'effect/persistence';
+import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import { JobState } from '../../src/job/job.type.ts';
+import { claim, complete, expectClaimed, LOCK_MS, newJob } from '../support/backend-test.util.ts';
+import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
+import { REDIS_CLIENTS, redisBackend } from '../support/redis.util.ts';
+
+/**
+ * Refuses what a server refuses once it has more than its `maxmemory`: a script whose first write may take memory. The
+ * setting itself is for a whole server, which other tests use.
+ */
+const FULL = `
+local realRedis, hasWritten = redis, false
+local taking = {}
+for name in string.gmatch('SET INCRBY HSET HSETNX HINCRBY SADD ZADD RPUSH XADD', '%a+') do taking[name] = true end
+local writing = {}
+for name in string.gmatch('DEL UNLINK HDEL ZREM SREM LREM ZPOPMIN RPOP PEXPIRE LTRIM XTRIM XDEL', '%a+') do writing[name] = true end
+local function check(command)
+  if taking[command] and not hasWritten then
+    error("OOM command not allowed when used memory > 'maxmemory'.")
+  end
+  hasWritten = hasWritten or taking[command] or writing[command]
+end
+local redis = {
+  call = function(command, ...)
+    check(command)
+    return realRedis.call(command, ...)
+  end,
+  pcall = realRedis.pcall,
+}
+`;
+
+/** The backend, and another one on the same store as if that were full. */
+const makeBoth = Effect.gen(function* () {
+  const redis = yield* Redis.Redis;
+  const evaluate: typeof redis.eval = (script) =>
+    redis.eval(
+      Object.setPrototypeOf(
+        { ...script, lua: FULL + script.lua },
+        Object.getPrototypeOf(script) as object,
+      ) as typeof script,
+    );
+  const full = Layer.succeed(Redis.Redis, { ...redis, eval: evaluate });
+  const context = yield* Layer.build(redisBackend().pipe(Layer.provide(full)));
+  return { roomy: yield* QueueBackend, full: Context.get(context, QueueBackend) };
+});
+
+describe.each(Object.entries(REDIS_CLIENTS))('a Redis without memory left, over %s', (_, makeClient) => {
+  it.live('takes no job, and lets workers go on with those it has', () =>
+    runTest(
+      redisBackend().pipe(Layer.provideMerge(makeClient())),
+      Effect.gen(function* () {
+        const { full, roomy } = yield* makeBoth;
+        const queue = uniqueQueueName('full');
+        yield* roomy.add(queue, [newJob('stalled'), newJob('a'), newJob('b'), newJob('later', { delayMs: 60_000 })]);
+        expectClaimed(yield* claim(queue, 'gone', 1));
+        yield* Effect.sleep('10 millis');
+
+        const refused = yield* Effect.flip(full.add(queue, [newJob('new')]));
+        expect(String(refused.cause)).toContain('OOM');
+
+        const sweep = { maxStalledCount: 1, intervalMs: 1 };
+        expect((yield* full.recoverStalled(queue, sweep)).requeued).toEqual(['stalled']);
+        expect(expectClaimed(yield* full.claim(queue, { token: 't', lockMs: LOCK_MS })).id).toBe('stalled');
+        yield* full.complete(queue, { id: 'stalled', token: 't', result: '1', retention: true });
+        const limiter = { max: 5, durationMs: 1_000 };
+        expect(expectClaimed(yield* full.claim(queue, { token: 't', lockMs: LOCK_MS, limiter })).id).toBe('a');
+        expect(yield* full.cancel(queue, 'a', {})).toBe('requested');
+        expect(yield* complete(queue, 'a', 't')).toBe(JobState.CANCELLED);
+        yield* roomy.setLimits(queue, { concurrency: 5, rate: { max: 5, durationMs: 1_000 } });
+        expect(expectClaimed(yield* full.claim(queue, { token: 't', lockMs: LOCK_MS })).id).toBe('b');
+        yield* roomy.setLimits(queue, {});
+        // Told when the next one is due.
+        expect((yield* full.claim(queue, { token: 't', lockMs: LOCK_MS }))._tag).toBe('Empty');
+        yield* full.obliterate(queue);
+      }),
+    ),
+  );
+});

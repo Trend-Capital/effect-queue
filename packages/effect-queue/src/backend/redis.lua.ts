@@ -180,6 +180,13 @@ local function leaveActive(id, meta)
   return lane and lanes().leaveActive(lane)
 end
 
+-- Lets a script go on when Redis has no memory left, by its maxmemory. Redis then refuses a script whose first write could take
+-- more, and none that began with one that cannot. So this comes first in what has to go on for jobs to leave the store, and
+-- does nothing: there is no key of that name.
+local function insist()
+  redis.call('DEL', prefix)
+end
+
 local function holds(id, token)
   return redis.call('GET', lockKey(id)) == token
 end
@@ -777,6 +784,7 @@ end
 
 -- Notes that an active job is to be cancelled. The flag in meta costs a script that settles jobs no command of its own.
 local function requestCancel(id, reason)
+  insist()
   redis.call('HSETNX', jobKey(id), 'cancel', reason)
   redis.call('SADD', key('cancels'), id)
   redis.call('HSET', key('meta'), 'hasCancels', '1')
@@ -1173,6 +1181,7 @@ local function claimReady(meta, token, lockMs, limiterMax, limiterMs, count)
     promoteLaned(laned)
   end
   if hasLanes then
+    insist()
     hasLanes = lanes().prepare()
   end
   local nextDue
@@ -1187,6 +1196,7 @@ local function claimReady(meta, token, lockMs, limiterMax, limiterMs, count)
     if not nextDue then
       return { answer, -1 }
     end
+    insist()
     redis.call('HSET', key('meta'), 'awaitedDue', nextDue)
     return { answer, int(math.max(0, tonumber(nextDue) - now)) }
   end
@@ -1196,6 +1206,9 @@ local function claimReady(meta, token, lockMs, limiterMax, limiterMs, count)
   end
   -- How many jobs the lanes have that may run is only known once they are taken.
   local granted = hasLanes and count or math.min(count, ready)
+  if limiterMax > 0 or meta[3] then
+    insist()
+  end
   if limiterMax > 0 then
     local left = limiterMax - tonumber(redis.call('GET', key('limiter')) or '0')
     if left <= 0 then
@@ -1483,6 +1496,7 @@ export const recoverStalled = Redis.script(
   {
     numberOfKeys: 1,
     lua: `${PRELUDE}${LIMITS}
+insist()
 if not redis.call('SET', key('stalled-check'), '1', 'NX', 'PX', ARGV[3]) then
   return { {}, {}, {}, {} }
 end

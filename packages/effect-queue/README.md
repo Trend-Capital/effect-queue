@@ -1666,7 +1666,8 @@ For those of a worker see [Worker options](#worker-options).
   without. A queue whose last laned job has ended is as fast as before.
 - Redis 6.2 or later, or one of the [systems below](#clusters-failover-and-other-systems).
 - Set `maxmemory-policy noeviction`. Any other policy makes Redis delete parts of a queue when its memory is full. With it,
-  adding a job fails instead, and nothing is half done: a script gets that answer at its first write.
+  adding a job fails instead, and nothing is half done: a script gets that answer at its first write. Workers go on claiming,
+  settling and recovering jobs, so a full store empties itself as far as jobs are removed when they end.
 - An ACL user needs `~eq:* &eq:* -@all +@read +@write +@blocking +@pubsub +@connection +@scripting +time -@dangerous`, and
   neither `CONFIG` nor `KEYS`. A cluster takes `+cluster|info +cluster|slots` on top, and the user of a sentinel
   `+sentinel|get-master-addr-by-name`.

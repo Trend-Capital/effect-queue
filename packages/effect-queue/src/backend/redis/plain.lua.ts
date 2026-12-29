@@ -160,7 +160,12 @@ if settlements > 0 then
       result[n] = 1
       isEnded[id] = true
       ended[#ended + 1] = id
-      gone[#gone + 1] = locks[n]
+      if #ended == 1 then
+        -- Before all else that is written, because a Redis without memory left refuses a script that begins to take some.
+        call('DEL', locks[n])
+      else
+        gone[#gone + 1] = locks[n]
+      end
       if mode == 'remove' then
         drop(id)
       else
@@ -227,6 +232,8 @@ local claimed
 if #popped == 0 then
   claimed = { 'empty', due and tonumber(due) - now or -1 }
   if due then
+    -- As `insist` does in the whole script.
+    call('DEL', prefix)
     call('HSET', prefix .. 'meta', 'awaitedDue', due)
   end
 else

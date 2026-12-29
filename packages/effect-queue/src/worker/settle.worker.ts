@@ -104,13 +104,11 @@ export function makeSettlement<
     context,
   ) => {
     if (Exit.isSuccess(exit)) {
-      return Effect.flatMap(encodeResult(job, exit.value), (encoded) =>
-        encoded === undefined
-          ? release(job, 0, undefined)
-          : Exit.isFailure(encoded)
-            ? fail(job, `invalid result: ${describeCause(encoded.cause)}`, encoded.cause)
-            : complete(job, encoded.value, onCompletionSent && (() => onCompletionSent(job))),
-      );
+      const { value } = exit;
+      return Effect.matchCauseEffect(Effect.interruptible(queue.encodeResult(value)), {
+        onFailure: (cause) => (Cause.hasInterruptsOnly(cause) ? encodeAgain(job, value) : failResult(job, cause)),
+        onSuccess: (result) => completeWith(job, result),
+      });
     }
     const { cause } = exit;
     if (Cause.hasInterruptsOnly(cause)) {
@@ -135,31 +133,29 @@ export function makeSettlement<
       : failAttempt(job, error, cause, context);
   };
 
+  const completeWith = (job: InFlight, result: string) =>
+    complete(job, result, onCompletionSent && (() => onCompletionSent(job)));
+
+  const failResult = (job: InFlight, cause: Cause.Cause<unknown>) =>
+    fail(job, `invalid result: ${describeCause(cause)}`, cause);
+
   /**
-   * Encodes what a handler returned, which a schema can take its time for, or never end. An interrupt of the job, by a
-   * shutdown or a cancellation, does not drop the result: it is encoded once more then, with a few seconds for that. Gives
-   * undefined if they were not enough.
+   * A schema can take its time to encode a result, or never end. An interrupt of the job meanwhile, by a shutdown or a
+   * cancellation, does not drop the result: it is encoded once more, with a few seconds for that. If they are not enough,
+   * the job is put back.
    */
-  const encodeResult = (job: InFlight, value: Res['Type']) => {
-    const encodeAgain = () =>
-      Effect.flatMap(
-        callStore(job, Effect.timeoutOption(Effect.exit(queue.encodeResult(value)), STORE_GRACE_MS)),
-        (answer) => {
-          const again = Option.getOrUndefined(Option.flatten(answer));
-          return again !== undefined || job.isLockLost
-            ? Effect.succeed(again)
-            : Effect.as(
-                Effect.logWarning('The result of the job was not encoded in time; putting the job back'),
-                again,
-              );
-        },
-      );
-    return Effect.filterOrElse(
-      Effect.exit(Effect.interruptible(queue.encodeResult(value))),
-      (exit) => Exit.isSuccess(exit) || !Cause.hasInterruptsOnly(exit.cause),
-      encodeAgain,
-    );
-  };
+  const encodeAgain = (job: InFlight, value: Res['Type']) =>
+    Effect.gen(function* () {
+      const encoding = Effect.timeoutOption(Effect.exit(queue.encodeResult(value)), STORE_GRACE_MS);
+      const encoded = Option.getOrUndefined(Option.flatten(yield* callStore(job, encoding)));
+      if (encoded !== undefined) {
+        return yield* Exit.isSuccess(encoded) ? completeWith(job, encoded.value) : failResult(job, encoded.cause);
+      }
+      if (!job.isLockLost) {
+        yield* Effect.logWarning('The result of the job was not encoded in time; putting the job back');
+      }
+      return yield* release(job, 0, undefined);
+    });
 
   /** Fails a job, or retries it if it has attempts left and the failure is worth another one. */
   const failAttempt = (

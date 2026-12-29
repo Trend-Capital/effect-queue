@@ -139,6 +139,17 @@ const produce = Effect.suspend(() => {
   );
 });
 
+/**
+ * Tries until it works, but not for longer than a process that stops has: a connection that went silent in a transaction can
+ * hold what this needs for 30 seconds. What is still paused at the end of the run is resumed then.
+ */
+const inTime = <E, R>(resume: Effect.Effect<void, E, R>) =>
+  Effect.retry(resume, Schedule.spaced('500 millis')).pipe(
+    Effect.interruptible,
+    Effect.timeoutOption('5 seconds'),
+    Effect.ignore,
+  );
+
 const control = Effect.suspend(() => {
   const target = known[between(0, known.length - 1)];
   if (target === undefined) {
@@ -171,14 +182,14 @@ const control = Effect.suspend(() => {
     'pause-lane': () => {
       const lane = { lane: oneOf(LANES) };
       return Effect.andThen(queues.lane.pause(lane), Effect.sleep(between(50, 600))).pipe(
-        Effect.ensuring(Effect.ignore(Effect.retry(queues.lane.resume(lane), Schedule.spaced('500 millis')))),
+        Effect.ensuring(inTime(queues.lane.resume(lane))),
         Effect.as('paused'),
         Effect.catchTag('InvalidLimitsError', Effect.die),
       );
     },
     pause: () =>
       Effect.andThen(queue.pause(), Effect.sleep(between(50, 300))).pipe(
-        Effect.ensuring(Effect.ignore(Effect.retry(queue.resume(), Schedule.spaced('500 millis')))),
+        Effect.ensuring(inTime(queue.resume())),
         Effect.as('paused'),
       ),
   } satisfies Record<typeof what, () => Effect.Effect<unknown, unknown, QueueBackend>>;
@@ -396,9 +407,14 @@ const backend: Layer.Layer<QueueBackend, unknown> =
         Layer.provide(PgClient.layer({ url: Redacted.make(config.url), maxConnections: 12 })),
       );
 
-process.once('SIGTERM', () => {
-  journal({ type: 'phase', name: 'stopping' });
-});
+/** Built after the workers, so it closes just before them: once what the process does besides has ended. */
+const stopping = Layer.effectDiscard(
+  Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      journal({ type: 'phase', name: 'stopping' });
+    }),
+  ),
+);
 
 const program = Effect.gen(function* () {
   yield* Effect.sync(() => {
@@ -409,7 +425,7 @@ const program = Effect.gen(function* () {
   }
   return yield* Effect.never;
 }).pipe(
-  Effect.provide(Layer.mergeAll(workers, box, takers).pipe(Layer.provideMerge(backend))),
+  Effect.provide(stopping.pipe(Layer.provideMerge(Layer.mergeAll(workers, box, takers)), Layer.provideMerge(backend))),
   Effect.onExit(() =>
     Effect.sync(() => {
       journal({ type: 'phase', name: 'stopped' });

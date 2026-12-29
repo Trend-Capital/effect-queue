@@ -193,8 +193,8 @@ export function runChaos(options: ChaosOptions): Effect.Effect<ChaosReport, unkn
     type Process = Effect.Success<ReturnType<typeof start>>;
 
     let running: Array<Process> = [];
-    /** When the connections of a process went silent, if nobody closes them. */
-    const silenced = new Map<number, number>();
+    /** Processes with connections that went silent and that nobody closes. */
+    const silenced = new Set<number>();
     for (let i = 0; i < options.processes; i++) {
       running.push(yield* start(false));
     }
@@ -272,7 +272,7 @@ export function runChaos(options: ChaosOptions): Effect.Effect<ChaosReport, unkn
               proxy.cut();
               proxy.restore();
             } else if (options.store === 'postgres') {
-              silenced.set(number, Date.now());
+              silenced.add(number);
             }
           }),
       ],
@@ -348,10 +348,9 @@ export function runChaos(options: ChaosOptions): Effect.Effect<ChaosReport, unkn
     say(`drained, ${drained} jobs left`);
     // Whoever still waits for a result gets it now. Those of jobs that never came to be give up after 40 seconds.
     yield* Effect.sleep(3_000);
-    // A call of its own that `PgClient` sent over a connection that is silent since gives up after 40 seconds too.
-    const hasWaited = (number: number) => Date.now() - (silenced.get(number) ?? 0) > 45_000;
+    // Not those whose own calls can hang in `PgClient`, which waits for a COMMIT on a silent connection whatever the timeout.
     const survivors = running
-      .filter(({ number, state }) => !state.isGone && hasWaited(number))
+      .filter(({ number, state }) => !state.isGone && !silenced.has(number))
       .map(({ number }) => number);
     yield* Effect.forEach([...running, extra], stop, { concurrency: 'unbounded', discard: true });
     say('stopped');

@@ -94,7 +94,7 @@ describe('what a process logs of an outage', () => {
           );
           // The first to notice may be a heartbeat, which has nothing worse to say than a warning.
           expect(told.filter(({ level }) => level === 'Error')).toHaveLength(2);
-          expect(told.filter(({ level }) => level === 'Warn').length).toBeLessThanOrEqual(10);
+          expect(told.filter(({ level }) => level === 'Warn').length).toBeLessThanOrEqual(2);
           expect(told.filter(({ level }) => level === 'Info')).toHaveLength(2);
           for (const queue of queues) {
             const { id } = yield* queue.dispatch('after');

@@ -2,6 +2,8 @@ import { Clock, Effect } from 'effect';
 
 /** While it lasts, an outage is logged this often. */
 const REMINDER_MS = 60_000;
+/** Failures this soon after one that was logged are of the same outage, also if nobody calls steadily yet. */
+const SAME_OUTAGE_MS = 10_000;
 
 /** Whoever calls the store again and again, whatever comes of it. */
 export type StoreCaller = {
@@ -25,6 +27,8 @@ type Outage = {
   readonly steady: Set<object>;
   since: number;
   loggedAt: number;
+  /** Whether what was logged then was only a warning. */
+  isOnlyWarned: boolean;
   /** Calls that failed since `loggedAt`, and since the outage began. */
   silent: number;
   failures: number;
@@ -47,6 +51,7 @@ export function storeCaller(
     steady: new Set(),
     since: 0,
     loggedAt: Number.NEGATIVE_INFINITY,
+    isOnlyWarned: false,
     silent: 0,
     failures: 0,
   };
@@ -58,7 +63,10 @@ export function storeCaller(
     failed: (message, error) =>
       Effect.gen(function* () {
         const now = Number(yield* Clock.monotonicTimeNanos) / 1e6;
-        const isNews = steady.size === 0 && !failing.has(self);
+        // Known from somebody else who failed just now. If that was long ago, it says nothing: some call only once.
+        const isKnown =
+          failing.size > 0 && now - outage.loggedAt < SAME_OUTAGE_MS && !(outage.isOnlyWarned && level === 'Error');
+        const isNews = steady.size === 0 && !failing.has(self) && !isKnown;
         if (steady.size === 0 && isSteady) {
           outage.since = now;
           outage.failures = 0;
@@ -74,6 +82,7 @@ export function storeCaller(
         }
         const { silent } = outage;
         outage.loggedAt = now;
+        outage.isOnlyWarned = level === 'Warn';
         outage.silent = 0;
         const line = Effect.logWithLevel(level)(message, error);
         yield* isNews ? line : Effect.annotateLogs(line, { unlogged: silent });

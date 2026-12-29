@@ -1,10 +1,7 @@
-import { describe, expect, it } from '@effect/vitest';
-import { Effect, Layer } from 'effect';
-import { Redis } from 'effect/persistence';
-import type { StoredOverview } from '../../src/backend/contract/overview.type.ts';
-import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import type { NewJob } from '../../src/backend/queue-backend.service.ts';
-import * as RedisBackend from '../../src/backend/redis.backend.ts';
+import { Effect } from 'effect';
+import type { StoredOverview } from '../../backend/contract/overview.type.ts';
+import { QueueBackend } from '../../backend/queue-backend.service.ts';
+import type { NewJob } from '../../backend/queue-backend.service.ts';
 import {
   claim,
   claimMany,
@@ -13,13 +10,13 @@ import {
   finish,
   getJobOrFail,
   newJob,
+  NO_JOBS,
   OPTIONS,
   release,
   summarize,
-} from '../support/backend-test.util.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS, NO_JOBS } from '../support/job-test.util.ts';
-import { REDIS_CLIENTS } from '../support/redis.util.ts';
+} from './step.util.ts';
+import { expect, uniqueQueueName } from './suite.util.ts';
+import type { Suite } from './suite.util.ts';
 
 const APART = 300;
 
@@ -58,14 +55,13 @@ function add(queue: string, id: string, overrides: Partial<NewJob> = {}) {
   return Effect.flatMap(Effect.service(QueueBackend), (backend) => backend.add(queue, [newJob(id, overrides)]));
 }
 
-for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
+export function overviewConformance({ describe, it, name }: Suite): void {
   describe(`queue overview on ${name}`, () => {
     function test<E>(title: string, body: (queue: string) => Effect.Effect<void, E, QueueBackend>): void {
-      it.live(title, () =>
-        runTest(
-          layer,
-          Effect.suspend(() => body(uniqueQueueName())),
-        ),
+      it(
+        title,
+        Effect.suspend(() => body(uniqueQueueName('overview'))),
+        20_000,
       );
     }
 
@@ -80,6 +76,16 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
         expect(oldestWaitingMs).toBeLessThan(Date.now() - since + APART / 2);
       });
     const apart = Effect.sleep(APART);
+
+    test('has the version of the worker that started last, whoever reported last', (queue) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const versionOf = Effect.map(backend.getOverviews([queue]), ([overview]) => overview?.version);
+        yield* backend.reportWorker(queue, { ...WORKER, id: 'old', version: '1.0.0' }, 60_000);
+        yield* backend.reportWorker(queue, { ...WORKER, id: 'new', version: '1.1.0' }, 60_000);
+        yield* backend.reportWorker(queue, { ...WORKER, id: 'old', version: '1.0.0' }, 60_000);
+        expect(yield* versionOf).toBe('1.1.0');
+      }));
 
     test('has the counts, limits, pause, version and total of each queue asked for, in that order', (queue) =>
       Effect.gen(function* () {
@@ -230,28 +236,5 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
           ['paused', undefined, undefined],
         ]);
       }));
-  });
-}
-
-for (const [name, makeClient] of Object.entries(REDIS_CLIENTS)) {
-  it.live(`lists the queues that were made before queues were listed, with ${name}`, () => {
-    const prefix = `old[*]${crypto.randomUUID()}`;
-    return runTest(
-      RedisBackend.layer({ prefix }).pipe(Layer.provideMerge(makeClient())),
-      Effect.gen(function* () {
-        const backend = yield* QueueBackend;
-        const redis = yield* Redis.Redis;
-        yield* add('old', 'a');
-        yield* add('older', 'a');
-        yield* redis.send('DEL', `${prefix}:queues`);
-        yield* add('new', 'a');
-        expect(yield* backend.getQueues).toEqual(['new', 'old', 'older']);
-        yield* backend.obliterate('old');
-        expect(yield* backend.getQueues).toEqual(['new', 'older']);
-        yield* backend.obliterate('older');
-        yield* backend.obliterate('new');
-        yield* redis.send('DEL', `${prefix}:queues-complete`);
-      }),
-    );
   });
 }

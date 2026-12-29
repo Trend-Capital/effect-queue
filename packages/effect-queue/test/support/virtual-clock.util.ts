@@ -45,10 +45,13 @@ function withClock(backend: QueueBackendShape, clock: Clock.Clock): QueueBackend
   return Object.fromEntries(
     Object.entries(backend).map(([name, method]) => [
       name,
-      (...args: ReadonlyArray<unknown>) => {
-        const result = (method as (...args: ReadonlyArray<unknown>) => unknown)(...args);
-        return Effect.isEffect(result) ? Effect.provideService(result, Clock.Clock, clock) : result;
-      },
+      // One operation takes no arguments, so it is an effect and not a function.
+      Effect.isEffect(method)
+        ? Effect.provideService(method, Clock.Clock, clock)
+        : (...args: ReadonlyArray<unknown>) => {
+            const result = (method as (...args: ReadonlyArray<unknown>) => unknown)(...args);
+            return Effect.isEffect(result) ? Effect.provideService(result, Clock.Clock, clock) : result;
+          },
     ]),
   ) as unknown as QueueBackendShape;
 }

@@ -1,6 +1,7 @@
-import { Effect, Fiber, Stream } from 'effect';
+import { Effect, Fiber, Option, Stream } from 'effect';
 import type { Scope } from 'effect';
 import type { ScheduleRecord } from '../../src/backend/contract/schedule.type.ts';
+import { MINUTE_MS } from '../../src/backend/counts.util.ts';
 import { compareCodePoints } from '../../src/backend/schedule.util.ts';
 import type { JobRecord, QueueEvent } from '../../src/job/job.type.ts';
 import { answerOf, GROUPS, KEYS, makeDice, makeSteps, STATES, UNFINISHED } from './differential-step.util.ts';
@@ -33,8 +34,16 @@ function readQueue({ backend }: StoreRun, queue: string, loose: ReadonlySet<numb
     const jobs = states.flat();
     const details = yield* Effect.forEach(
       jobs,
-      ({ id }) =>
+      ({ createdAt, id, parent }) =>
         Effect.all({
+          // Whether a child still names a parent that is gone depends on which of the two the store sees to first.
+          parent:
+            parent === undefined
+              ? Effect.undefined
+              : Effect.map(backend.getJob(parent.queue, parent.id), (job) =>
+                  // Its id may belong to another job by now.
+                  Option.isSome(job) && job.value.createdAt <= createdAt ? parent : undefined,
+                ),
           children: backend.getChildren(queue, id),
           childPage: backend.getChildPage(queue, id, { from: 1, limit: 2, withJobs: true }),
           attempts: backend.getAttempts(queue, id),
@@ -42,6 +51,8 @@ function readQueue({ backend }: StoreRun, queue: string, loose: ReadonlySet<numb
         }),
       { concurrency: 3 },
     );
+    const workers = yield* backend.getWorkers([queue]);
+    const schedules = yield* backend.listSchedules(queue, { limit: 100 });
     const ids = (records: ReadonlyArray<{ readonly id: string }>) => records.map((job) => job.id);
     /** The jobs that ended together, at a time in `loose`, by id. */
     const listOf = (records: ReadonlyArray<JobRecord>) => {
@@ -72,10 +83,26 @@ function readQueue({ backend }: StoreRun, queue: string, loose: ReadonlySet<numb
       named: ids((yield* backend.search(queue, { name: 'x', order: 'desc', limit: 100 })).jobs),
       keys: yield* Effect.forEach(KEYS, (key) => backend.getDeduplicationJob(queue, key)),
       isPaused: yield* backend.isPaused(queue),
+      ended: yield* backend.getMinuteCounts(queue, 120_000).pipe(
+        Effect.map(
+          (stored) =>
+            stored && {
+              ...stored,
+              // A store may still have some of those that it need not keep.
+              minutes: stored.minutes
+                .filter(({ minute }) => minute * MINUTE_MS >= stored.completeFrom)
+                .toSorted((a, b) => a.minute - b.minute),
+            },
+        ),
+      ),
+      overview: yield* backend.getOverviews([queue]),
+      workers,
+      // What else puts a queue on the list is up to the store.
+      isListed: jobs.length + workers.length + schedules.length === 0 || (yield* backend.getQueues).includes(queue),
       limits: yield* backend.getLimits(queue),
       rateLimitDelay: yield* backend.getRateLimitDelay(queue),
       cancelRequests: [...(yield* backend.getCancelRequests(queue))].sort(),
-      schedules: withoutRevisions(yield* backend.listSchedules(queue, { limit: 100 })),
+      schedules: withoutRevisions(schedules),
       due: yield* backend
         .getDueSchedules(queue, { limit: 100, spread: 0 })
         .pipe(Effect.map(({ schedules, ...due }) => ({ ...due, schedules: withoutRevisions(schedules) }))),

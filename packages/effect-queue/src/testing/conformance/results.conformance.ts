@@ -18,6 +18,8 @@ import {
   release,
   eventually,
   awaitingEnd,
+  collectEvents,
+  summarize,
   HOLDING_MODES,
 } from './step.util.ts';
 import { expect, uniqueQueueName } from './suite.util.ts';
@@ -492,9 +494,12 @@ export function resultsConformance({ describe, it, name }: Suite): void {
           const deduplication = { id: 'key', mode: 'throttle', ttlMs: 60_000 } as const;
           yield* backend.add(queue, [newJob('first', { deduplication })]);
           yield* finish(queue, 'first', { retention: true });
+          const events = yield* collectEvents(queue, 2);
           const second = yield* backend.addAwaited(queue, newJob('second', { deduplication }));
           expect(second).toMatchObject({ id: 'first', isDuplicate: true });
           expect(yield* second.end).toEqual(NOT_FOUND);
+          yield* backend.pause(queue);
+          expect(summarize(yield* events).map(([type]) => type)).toEqual(['deduplicated', 'paused']);
         }));
 
       test('misses nothing while workers settle and delete the jobs as they come', (queue) =>

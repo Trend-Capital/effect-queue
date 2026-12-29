@@ -100,6 +100,8 @@ export function makeSteps(
    * has either of the two.
    */
   const isOneByOne = chance(0.5);
+  /** Which of a parent and its child is retried first depends on which of them ended first, so a run has either of the two. */
+  const isCancellingFlows = chance(0.5);
 
   const maybe = <A>(probability: number, value: () => A): A | undefined => (chance(probability) ? value() : undefined);
   const retention = (): Retention =>
@@ -136,7 +138,7 @@ export function makeSteps(
         backoff: { type: 'fixed', delay: 10 },
         removeOnComplete: retention(),
         removeOnFail: failureRetention(),
-        ...(chance(0.3) ? { removeOnCancel: retention() } : {}),
+        ...(chance(0.3) ? { removeOnCancel: failureRetention() } : {}),
         ...(chance(0.2) ? { recordAttempts: pick<AttemptRecording>(['failed', 'all', 'none']) } : {}),
       },
       ...(isTagged
@@ -192,7 +194,7 @@ export function makeSteps(
   };
 
   /** A step that calls one method, with arguments that are all in its label. */
-  const call = <Name extends keyof QueueBackendShape>(
+  const call = <Name extends Exclude<keyof QueueBackendShape, 'getQueues'>>(
     name: Name,
     ...args: Parameters<QueueBackendShape[Name]>
   ): Step => ({
@@ -419,7 +421,7 @@ export function makeSteps(
     [2, () => call(pick(['pause', 'resume', 'resume']), queue())],
     [2, () => call('releaseDeduplication', queue(), pick(KEYS))],
     [5, () => call('cancel', queue(), id(), { reason: maybe(0.5, () => 'why') })],
-    [2, () => withChildren(call('cancel', queue(), id(), { children: true }))],
+    [2, () => withChildren(call('cancel', queue(), id(), { children: isCancellingFlows }))],
     [1, () => call('cancelByDeduplication', queue(), pick(KEYS), {})],
     [2, () => call('promote', queue(), id())],
     [2, () => call('changeDelay', queue(), id(), delay())],
@@ -435,7 +437,14 @@ export function makeSteps(
     [1.5, () => withChildren(call('remove', queue(), id(), { children: true }))],
     [5, () => call('retryJob', queue(), id())],
     [1, () => call('promoteAll', queue())],
-    [2, () => call('retryJobs', queue(), { state: pick(FINISHED), limit: maybe(0.5, () => 1 + upTo(2)) })],
+    [
+      2,
+      () =>
+        call('retryJobs', queue(), {
+          state: pick(isCancellingFlows ? [JobState.COMPLETED, JobState.FAILED] : FINISHED),
+          limit: maybe(0.5, () => 1 + upTo(2)),
+        }),
+    ],
     [2, () => call('removeMany', queue(), times(4, id))],
     [1, () => call('drain', queue(), { delayed: maybe(0.5, () => true) })],
     [2, clean],
@@ -481,6 +490,26 @@ export function makeSteps(
     [1, () => call('pauseSchedule', queue(), pick(SCHEDULES))],
     [1, () => call('triggerSchedule', queue(), pick(SCHEDULES), id())],
     [3, fireSchedules],
+    [2, () => call('keepMinuteCounts', queue(), pick([60_000, 180_000, undefined]))],
+    [1, () => call('publishEvent', queue(), { detail: String(made++), jobId: maybe(0.5, id) })],
+    [
+      2,
+      () => {
+        const i = upTo(3);
+        const report = {
+          id: `w${i}`,
+          name: maybe(0.5, () => 'näme'),
+          host: maybe(0.5, () => 'host'),
+          processId: maybe(0.5, () => 42),
+          version: `1.${i}.0`,
+          status: pick(['running', 'paused', 'stopping'] as const),
+          concurrency: 5,
+          active: upTo(5),
+        };
+        return call('reportWorker', queue(), report, pick([10, 1_000, 100_000]));
+      },
+    ],
+    [0.5, () => call('forgetWorker', queue(), `w${upTo(3)}`)],
     [0.3, () => call('trimEvents', queue(), 0)],
   ];
   const total = weighted.reduce((sum, [weight]) => sum + weight, 0);

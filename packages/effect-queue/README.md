@@ -1409,12 +1409,15 @@ time against the real store, on queues with names of their own, and take a minut
 | Part       | Without it                                                                      |
 | ---------- | ------------------------------------------------------------------------------- |
 | `control`  | no promoting, changing, retrying, removing, draining or cleaning of stored jobs |
+| `counts`   | no `keepMinuteCounts`                                                           |
 | `flow`     | no `runChildren`, `dispatchMany` of flows, `getChildrenPage` or `detach`        |
 | `history`  | no attempts and no job logs                                                     |
 | `limits`   | no `setLimits` and `rateLimit`, and none by `RateLimitedError`                  |
+| `overview` | no `QueueMonitor`, `getOverview` and `publishEvent`                             |
 | `results`  | no `execute` and `awaitResult`                                                  |
 | `schedule` | no stored schedules. A claim must leave out `nextScheduleInMs` then             |
 | `search`   | no `search` and `getCountsByPriority`                                           |
+| `workers`  | no list of live workers. A worker logs that once and works on                   |
 
 ## Guarantees
 

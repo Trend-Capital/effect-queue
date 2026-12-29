@@ -4,7 +4,7 @@ import type { SqlError } from 'effect/sql';
 import { JobState } from '../../job/job.type.ts';
 import type { ResultOperations } from '../contract/results.type.ts';
 import { QueueBackendError } from '../queue-backend.service.ts';
-import type { AddResult } from '../queue-backend.service.ts';
+import type { AddResult, NewJob } from '../queue-backend.service.ts';
 import { MAILBOX_TTL_MS, makeResultOperations, RESULT_BATCH } from '../results-hub.util.ts';
 import type { Mailbox, RegisteredWait, Registration } from '../results-hub.util.ts';
 import { endOf, mailboxChannel, parseNext, run, toEnd } from './internal.postgres.ts';
@@ -172,6 +172,15 @@ export function resultOperations(
           ),
       );
 
+    /** Whether the dispatch's key still stands for a job, as that of `throttle` does for one that is gone. */
+    const isHeldFor = (queue: string, { deduplication }: NewJob, id: string) =>
+      deduplication === undefined
+        ? Effect.succeed(false)
+        : Effect.map(
+            sql`SELECT 1 FROM ${keyTable} WHERE queue = ${queue} AND id = ${deduplication.id} AND job_id = ${id}`,
+            (rows) => rows.length > 0,
+          );
+
     return {
       register: (queue, waits, isAgain) =>
         run(
@@ -198,7 +207,8 @@ export function resultOperations(
                 return { added, registration: 'pending' as const };
               }
               const [registration = 'pending'] = yield* registerNew(queue, [{ id: added.id, nonce }]);
-              if (registration === 'pending' || registration.state !== 'not-found' || left === 1) {
+              const isGone = registration !== 'pending' && registration.state === 'not-found';
+              if (!isGone || left === 1 || (yield* isHeldFor(queue, job, added.id))) {
                 return { added, registration };
               }
               // It ended and was deleted between the two. The next dispatch finds nothing in its way.

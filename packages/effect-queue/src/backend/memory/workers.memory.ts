@@ -9,9 +9,12 @@ export function workerOperations({ withQueue }: MemoryInternals): WorkerOperatio
     reportWorker: (name, report, ttlMs) =>
       withQueue(name, (state, now) => {
         dropDead(state, now);
-        const startedAt = state.workers.get(report.id)?.startedAt ?? now;
+        const known = state.workers.get(report.id);
+        const startedAt = known?.startedAt ?? now;
         state.workers.set(report.id, { ...report, queue: name, startedAt, lastSeenAt: now, expiresAt: now + ttlMs });
-        state.version = report.version;
+        if (known === undefined) {
+          state.version = report.version;
+        }
       }),
     forgetWorker: (name, id) =>
       withQueue(name, (state) => {

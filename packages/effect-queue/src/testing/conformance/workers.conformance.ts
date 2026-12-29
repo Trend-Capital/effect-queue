@@ -1,15 +1,8 @@
-import { describe, expect, it } from '@effect/vitest';
-import { Effect, Layer } from 'effect';
-import { Redis } from 'effect/persistence';
-import { SqlClient } from 'effect/sql';
-import type { WorkerReport } from '../../src/backend/contract/workers.type.ts';
-import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
-import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import * as RedisBackend from '../../src/backend/redis.backend.ts';
-import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
-import { ALL_BACKENDS } from '../support/job-test.util.ts';
-import { POSTGRES_CLIENT } from '../support/postgres.util.ts';
-import { REDIS_CLIENTS } from '../support/redis.util.ts';
+import { Effect } from 'effect';
+import type { WorkerReport } from '../../backend/contract/workers.type.ts';
+import { QueueBackend } from '../../backend/queue-backend.service.ts';
+import { expect, uniqueQueueName } from './suite.util.ts';
+import type { Suite } from './suite.util.ts';
 
 const TTL = 30_000;
 
@@ -32,14 +25,13 @@ const idsOf = (queue: string) =>
     Effect.map((workers) => workers.map(({ id }) => id)),
   );
 
-for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
+export function workersConformance({ describe, it, name }: Suite): void {
   describe(`live workers on ${name}`, () => {
     function test<E>(title: string, body: (queue: string) => Effect.Effect<void, E, QueueBackend>): void {
-      it.live(title, () =>
-        runTest(
-          layer,
-          Effect.suspend(() => body(uniqueQueueName())),
-        ),
+      it(
+        title,
+        Effect.suspend(() => body(uniqueQueueName('workers'))),
+        20_000,
       );
     }
 
@@ -74,17 +66,17 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
         ]);
         expect(first?.startedAt).toBe(first?.lastSeenAt);
         expect(workers[0]?.lastSeenAt).toBeGreaterThan(first?.lastSeenAt ?? Infinity);
-        expect(yield* idsOf(uniqueQueueName())).toEqual([]);
+        expect(yield* idsOf(uniqueQueueName('workers'))).toEqual([]);
       }));
 
     test('are read for several queues at once, queue by queue', (queue) =>
       Effect.gen(function* () {
         const backend = yield* QueueBackend;
-        const other = uniqueQueueName();
+        const other = uniqueQueueName('workers');
         yield* backend.reportWorker(queue, report('a'), TTL);
         yield* backend.reportWorker(other, report('a'), TTL);
         yield* backend.reportWorker(other, report('b'), TTL);
-        const workers = yield* backend.getWorkers([other, uniqueQueueName(), queue]);
+        const workers = yield* backend.getWorkers([other, uniqueQueueName('workers'), queue]);
         expect(workers.map((worker) => worker.queue)).toEqual([other, other, queue]);
         expect(yield* backend.getWorkers([])).toEqual([]);
       }));
@@ -102,7 +94,9 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
         expect(yield* idsOf(queue)).toEqual(['alive']);
         // It was only slow. It starts again as far as anyone can tell.
         yield* backend.reportWorker(queue, report('crashed'), TTL);
-        expect(yield* idsOf(queue)).toEqual(['alive', 'crashed']);
+        const workers = yield* backend.getWorkers([queue]);
+        expect(workers.map(({ id }) => id)).toEqual(['alive', 'crashed']);
+        expect(workers[1]?.startedAt).toBe(workers[1]?.lastSeenAt);
       }));
 
     test('are gone with the queue, until they report again', (queue) =>
@@ -116,38 +110,3 @@ for (const [name, layer] of Object.entries(ALL_BACKENDS)) {
       }));
   });
 }
-
-for (const [name, makeClient] of Object.entries(REDIS_CLIENTS)) {
-  it.live(`nothing is left of dead workers in Redis with ${name}`, () =>
-    runTest(
-      RedisBackend.layer().pipe(Layer.provideMerge(makeClient())),
-      Effect.gen(function* () {
-        const backend = yield* QueueBackend;
-        const redis = yield* Redis.Redis;
-        const queue = uniqueQueueName();
-        yield* backend.reportWorker(queue, report('dead'), 50);
-        yield* backend.reportWorker(queue, report('dying'), 400);
-        yield* Effect.sleep('70 millis');
-        yield* backend.reportWorker(queue, report('dying'), 400);
-        expect(yield* redis.send('HLEN', `eq:{${queue}}:workers`)).toBe(1);
-        yield* Effect.sleep('450 millis');
-        expect(yield* redis.send('KEYS', `eq:{${queue}}:worker*`)).toEqual([]);
-      }),
-    ),
-  );
-}
-
-it.live('nothing is left of dead workers in Postgres once another one starts, on any queue', () =>
-  runTest(
-    PostgresBackend.layer().pipe(Layer.provideMerge(POSTGRES_CLIENT)),
-    Effect.gen(function* () {
-      const backend = yield* QueueBackend;
-      const sql = yield* SqlClient.SqlClient;
-      const queue = uniqueQueueName();
-      yield* backend.reportWorker(queue, report('dead'), 20);
-      yield* Effect.sleep('40 millis');
-      yield* backend.reportWorker(uniqueQueueName(), report('new'), TTL);
-      expect(yield* sql`SELECT id FROM eq_worker WHERE queue = ${queue}`).toEqual([]);
-    }),
-  ),
-);

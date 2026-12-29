@@ -33,7 +33,7 @@ export function workerOperations({ now, queueTable, sql, workerTable }: Postgres
             )
             UPDATE ${workerTable}
             SET report = ${packed}, seen_at = clock.now, expires_at = clock.now + ${whole(ttlMs)}
-            FROM clock WHERE queue = ${queue} AND id = ${report.id}
+            FROM clock WHERE queue = ${queue} AND id = ${report.id} AND expires_at > clock.now
             RETURNING id
           `;
           if (seen.length > 0) {
@@ -49,7 +49,8 @@ export function workerOperations({ now, queueTable, sql, workerTable }: Postgres
             INSERT INTO ${workerTable} (queue, id, report, started_at, seen_at, expires_at)
             SELECT ${queue}, ${report.id}, ${packed}, now, now, now + ${whole(ttlMs)}
             FROM (SELECT ${now} AS now) AS clock
-            ON CONFLICT (queue, id) DO NOTHING
+            ON CONFLICT (queue, id) DO UPDATE SET report = EXCLUDED.report, started_at = EXCLUDED.started_at,
+              seen_at = EXCLUDED.seen_at, expires_at = EXCLUDED.expires_at
           `;
           yield* sql`
             INSERT INTO ${queueTable} AS q (name, version) VALUES (${queue}, ${report.version})

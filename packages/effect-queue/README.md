@@ -339,7 +339,7 @@ Everything goes through Effect's own tracer, metrics and error reporter, so inst
 (`effect/observability` has OTLP and Prometheus) and the queue shows up there.
 
 **Tracing.** `dispatch` runs in an `effect-queue.dispatch` span (kind `producer`), and the job stores it as a W3C
-`traceparent`. Each attempt runs in an `effect-queue.process` span (kind `consumer`) that links back to it, so you can
+`traceparent` if a tracer is installed. Each attempt runs in an `effect-queue.process` span (kind `consumer`) that links back to it, so you can
 jump from a request to the jobs it dispatched. Links rather than parenthood are the OpenTelemetry convention for
 messaging: a delayed or retried job may run hours later. Pass `trace: 'parent'` to the worker to continue the
 dispatcher's trace instead. Sandboxed handlers inherit the span over RPC.
@@ -600,6 +600,8 @@ undefined; a page before that can be short or empty.
   that is cut off interrupts its handlers when their locks must have lapsed.
 - **Crash recovery.** Locks expire after `lockDuration` (30 s) unless renewed. A throttled sweep requeues jobs whose
   lock expired, and fails one that stalls more than `maxStalledCount` times.
+- **A process that crashes runs its unconfirmed jobs again**: those in progress, and up to `concurrency` more that had
+  completed while the store had yet to confirm it. A worker does not wait for that answer to start its next job.
 - **Ordering.** Lower `priority` first, FIFO within a priority. Released and stalled jobs keep their original place.
 - **Time comes from the store**, never the client clock: Redis `TIME`, or `Clock` in memory, which works with
   `TestClock`. Clock skew between hosts does not shift delays.

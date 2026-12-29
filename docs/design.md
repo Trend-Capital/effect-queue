@@ -87,13 +87,23 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
 - **Every claim gets a fresh lock token.** Complete, retry, fail, progress and lock extension all check it, so a
   handler whose lock lapsed cannot settle a job another worker has re-claimed. Effect fixed exactly this bug in
   PersistedQueue after 4.0.5.
-- **One claim fills every free slot.** A worker claims sequentially, so before this its throughput was capped at one
-  job per claim round trip whatever its `concurrency` (measured: about 6k jobs/s on Redis and 500 on Postgres at any
-  concurrency). Now the worker waits for one free slot, takes every other free slot, and claims that many jobs in one
-  atomic call (one Lua script, one Postgres transaction). The batch adapts to load: the longer a claim takes, the
-  more slots free up meanwhile. A batch shares the claim's lock token, which is safe because every settlement checks
-  the job id and the token together. Under a limiter a batch gets what is left of the window. The alternative, having the
-  completing call claim the next job, would touch every settlement of every backend.
+- **One claim fills every free slot.** A worker claims sequentially, so its throughput would be capped at one job per
+  round trip whatever its `concurrency`. So the worker waits for one free slot, takes every other free slot, and claims
+  that many jobs in one atomic call (one Lua script, one Postgres transaction). The batch adapts to load: the longer a
+  claim takes, the more slots free up meanwhile. A batch shares the claim's lock token, which is safe because every
+  settlement checks the job id and the token together. Under a limiter a batch gets what is left of the window.
+- **A completed job leaves its slot before the store confirms it**, so the next claim does not wait a round trip for
+  that answer. At most `concurrency` completions are unconfirmed at a time; beyond that a job keeps its slot, so a slow
+  store holds the worker up instead of piling up. Its lock is renewed until the answer is in, and a shutdown waits for
+  it. Retried and failed jobs keep their slot until they are settled.
+- **Redis settles in batches, together with the next claim.** Settlements that arrive at about the same time go out in
+  one script, and a claim sent meanwhile rides along at its end. So a worker with one slot runs one script per job, and
+  one with twenty slots about one per twenty jobs. It is a detail of that backend: a settlement is still its own call
+  with its own answer, only the jobs whose lock was lost are refused, and the script is one atomic step as before.
+- **A job on Redis is stored small.** A new job is a hash of two fields: its payload, and one string with its priority,
+  sequence, creation time and packed options. Counters appear once they are not zero, a waiting job has no `state`,
+  and ids are 22 characters instead of the 36 of a UUID, because Redis keeps each id in several places. That took a job
+  with a 200-byte payload from about 1,500 bytes to 670. The options are packed as in `job-options-codec.util.ts`.
 - **Retry decisions are made in TypeScript, settlements in the store**: the worker computes the backoff
   and the backend applies the move atomically. So a worker can also take a `backoff` function, for curves the stored
   options cannot express. It is a worker option and not a job option because a function cannot be stored with a job.
@@ -162,8 +172,8 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   backend needs scheduler-specific code. The cost: missed fire times are not caught up, and with
   `removeOnComplete: true` a run can repeat if a scheduler starts within a round trip of it.
 - **Observability is Effect's, not ours.** Spans, `Metric`s and `ErrorReporter` reports go wherever the app's
-  exporters send them. The dispatch span is stored on the job as a W3C `traceparent` (an opaque string to the
-  backend) and each attempt's span links to it, the OpenTelemetry convention for messaging; `trace: 'parent'` makes
+  exporters send them. If a tracer is installed, the dispatch span is stored on the job as a W3C `traceparent` (an
+  opaque string to the backend) and each attempt's span links to it, the OpenTelemetry convention for messaging; `trace: 'parent'` makes
   it a child instead. Only failures that end a job are reported, with the original cause, so error trackers group
   them by the handler's own error.
 - **Postgres `add` joins the caller's transaction.** It is one statement on the `SqlClient` in context, with

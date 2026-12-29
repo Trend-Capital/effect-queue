@@ -10,6 +10,7 @@ import type { AttemptNote } from '../contract/history.type.ts';
 import type { StoredLimits } from '../contract/limits.type.ts';
 import type { JobEnd } from '../contract/results.type.ts';
 import type { ScheduleRecord } from '../contract/schedule.type.ts';
+import { isEnd } from '../counts.util.ts';
 import type { RateState } from '../limits.util.ts';
 import { LockLostError } from '../queue-backend.service.ts';
 import type {
@@ -22,6 +23,8 @@ import type {
   NewJob,
   StateEntry,
 } from '../queue-backend.service.ts';
+import { countEnded } from './counts.memory.ts';
+import type { MemoryCounts } from './counts.memory.ts';
 
 const PRIORITY_SHIFT = 2 ** 32;
 const MAX_EVENTS = 10_000;
@@ -130,6 +133,8 @@ export type MemoryQueue = {
   scheduleRevision: number;
   /** When the first schedule is due, so that a claim need not look for it. */
   scheduleDue: number | undefined;
+  /** The jobs that ended, by the minute, if the queue counts them. */
+  counts: MemoryCounts | undefined;
 };
 
 export type MemoryInternals = ReturnType<typeof makeMemoryInternals>;
@@ -177,6 +182,7 @@ export function makeMemoryInternals() {
         scheduleGroups: new Map(),
         scheduleRevision: 0,
         scheduleDue: undefined,
+        counts: undefined,
       };
       queues.set(name, state);
       return state;
@@ -976,5 +982,8 @@ export function emit(
   }
   for (const listener of state.listeners) {
     listener(event);
+  }
+  if (state.counts !== undefined && isEnd(type)) {
+    countEnded(state.counts, type, now);
   }
 }

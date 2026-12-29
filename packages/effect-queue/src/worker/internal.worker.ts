@@ -185,8 +185,8 @@ export function makeWorkerInternals(
     const duration = Metric.withAttributes(jobDuration, attributes);
     const settled = memoize((outcome: JobOutcome) => Metric.withAttributes(jobsSettled, { ...attributes, outcome }));
     return {
-      waited: (millis: number) => wait.updateUnsafe(millis, context),
-      ran: (millis: number) => duration.updateUnsafe(millis, context),
+      waited: (millis: number) => wait.updateUnsafe(millis / 1000, context),
+      ran: (millis: number) => duration.updateUnsafe(millis / 1000, context),
       settledAs: (outcome: JobOutcome) => settled(outcome).updateUnsafe(1, context),
     };
   });

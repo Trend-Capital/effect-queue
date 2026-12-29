@@ -13,6 +13,7 @@ import * as Lua from './redis.lua.ts';
 import type { ClaimArgs, SettlementArgs } from './redis.lua.ts';
 import { cancelOperations } from './redis/cancel.redis.ts';
 import { controlOperations } from './redis/control.redis.ts';
+import { countOperations } from './redis/counts.redis.ts';
 import { makeRedisFlows } from './redis/flow.redis.ts';
 import { historyOperations } from './redis/history.redis.ts';
 import { jobArgs, makeRedisInternals, parseJob, retentionArgs, toFieldMap, whole } from './redis/internal.redis.ts';
@@ -481,6 +482,7 @@ function makeRedisBackend(internals: RedisInternals): Omit<QueueBackendShape, ke
 
     ...cancelOperations(internals),
     ...limitOperations(internals),
+    ...countOperations(internals),
     ...searchOperations(internals),
     ...controlOperations(internals),
     ...flows.operations,

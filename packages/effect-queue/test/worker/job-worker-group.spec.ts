@@ -234,12 +234,15 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         for (const id of [
           'effect_queue_jobs_dispatched_total',
           'effect_queue_jobs_settled_total',
-          'effect_queue_job_duration_ms',
-          'effect_queue_job_wait_ms',
+          'effect_queue_job_duration_seconds',
+          'effect_queue_job_wait_seconds',
         ]) {
           expect([id, yield* total(id, 'lead-process'), yield* total(id, 'click-check')]).toEqual([id, 1, 2]);
         }
-        expect(spans.map((span) => span.attributes.get('jobName'))).toEqual(['click-check', 'click-check']);
+        expect(spans.map((span) => span.attributes.get('effect_queue.job.name'))).toEqual([
+          'click-check',
+          'click-check',
+        ]);
       }).pipe(Effect.provideService(Metric.MetricRegistry, new Map())),
     );
 
@@ -262,7 +265,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         const settled = yield* eventually(
           Effect.map(Metric.snapshot, (snapshots) =>
             snapshots
-              .filter(({ id }) => id === 'effect_queue_jobs_settled_total' || id === 'effect_queue_job_wait_ms')
+              .filter(({ id }) => id === 'effect_queue_jobs_settled_total' || id === 'effect_queue_job_wait_seconds')
               .map(({ attributes }) => `${attributes?.['job']} ${attributes?.['outcome'] ?? 'waited'}`)
               .sort(),
           ),

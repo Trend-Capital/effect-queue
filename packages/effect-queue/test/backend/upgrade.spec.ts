@@ -77,6 +77,7 @@ function restorePostgres(prefix: string) {
           'schedule_group',
           'wait',
           'mailbox',
+          'count',
         ]) {
           yield* sql`DROP TABLE IF EXISTS ${sql(`${prefix}${table}`)}`.unprepared;
         }

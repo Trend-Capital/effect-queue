@@ -40,11 +40,14 @@ import type {
   QueueEvent,
   StoredJobOptions,
 } from '../job/job.type.ts';
+import { sendAttributes, spanName } from '../job/messaging-span.util.ts';
 import { currentTraceContext } from '../job/trace-context.util.ts';
 import { cancelMethods } from './cancel.queue.ts';
 import type { CancelMethods } from './cancel.queue.ts';
 import { controlMethods } from './control.queue.ts';
 import type { ControlMethods } from './control.queue.ts';
+import { countMethods } from './counts.queue.ts';
+import type { CountMethods } from './counts.queue.ts';
 import { historyMethods } from './history.queue.ts';
 import type { HistoryMethods } from './history.queue.ts';
 import { InvalidJobOptionsError } from './invalid-job-options.error.ts';
@@ -60,6 +63,7 @@ export { InvalidSearchError } from '../backend/search.util.ts';
 export { InvalidJobOptionsError } from './invalid-job-options.error.ts';
 export { MAX_PRIORITY } from '../job/job-priority.util.ts';
 export { DEFAULT_JOB_OPTIONS } from '../job/job.type.ts';
+export { InvalidMinuteCountsError } from './counts.queue.ts';
 export { InvalidLimitsError } from './limits.queue.ts';
 
 export type DispatchItem<Payload> = {
@@ -82,7 +86,7 @@ export type JobPageOptions = {
 };
 
 /** What a queue and a group both get from the slices of the store. */
-type SharedMethods = CancelMethods & ControlMethods & HistoryMethods & LimitMethods & SearchMethods;
+type SharedMethods = CancelMethods & ControlMethods & CountMethods & HistoryMethods & LimitMethods & SearchMethods;
 
 /** What a queue gets from them. */
 type QueueMethods<
@@ -385,9 +389,10 @@ function make<
       : Effect.fail(new InvalidJobOptionsError({ message: invalid }));
   };
 
-  /** Checks and encodes jobs, and has `add` store them. */
+  /** Checks and encodes jobs, and has `add` store them. The span of a batch has its size, and any other its job's id. */
   const dispatchWith = <A extends AddResult, Services>(
     items: ReadonlyArray<DispatchItem<P['Type']>>,
+    isBatch: boolean,
     add: (
       backend: QueueBackendShape,
       jobs: ReadonlyArray<NewJob>,
@@ -401,6 +406,10 @@ function make<
       const now = yield* Clock.currentTimeMillis;
       const traceContext = yield* currentTraceContext;
       const jobs = yield* Effect.forEach(items, (item) => toNewJob(item, now, traceContext));
+      const [first] = jobs;
+      if (!isBatch && first !== undefined) {
+        yield* Effect.annotateCurrentSpan('messaging.message.id', first.id);
+      }
       const results = yield* add(backend, jobs);
       const added = jobNames.filter((_, i) => results[i]?.isDuplicate === false);
       for (const jobName of new Set(added)) {
@@ -409,18 +418,22 @@ function make<
       }
       return results;
     }).pipe(
-      Effect.withSpan('effect-queue.dispatch', {
+      Effect.withSpan(spanName('send', name), {
         kind: 'producer',
-        attributes: { queue: name, count: items.length, ...(isOneType ? { jobName: firstName } : {}) },
+        attributes: sendAttributes({
+          queue: name,
+          count: isBatch ? items.length : undefined,
+          jobName: isOneType ? firstName : undefined,
+        }),
       }),
     );
   };
 
-  const dispatchMany = (items: ReadonlyArray<DispatchItem<P['Type']>>) =>
-    dispatchWith(items, (backend, jobs) => backend.add(name, jobs));
+  const dispatchAll = (items: ReadonlyArray<DispatchItem<P['Type']>>, isBatch: boolean) =>
+    dispatchWith(items, isBatch, (backend, jobs) => backend.add(name, jobs));
 
   const dispatchAwaited = (payload: P['Type'], options: DispatchOptions) =>
-    dispatchWith([{ payload, options }], (backend, jobs) =>
+    dispatchWith([{ payload, options }], false, (backend, jobs) =>
       Effect.forEach(jobs, (job) => backend.addAwaited(name, job)),
     ).pipe(
       Effect.flatMap(([awaited]) =>
@@ -457,8 +470,8 @@ function make<
     retryable,
     defaults,
     dispatch: (payload, options) =>
-      Effect.map(dispatchMany([{ payload, options }]), ([result]) => result ?? { id: '', isDuplicate: false }),
-    dispatchMany,
+      Effect.map(dispatchAll([{ payload, options }], false), ([result]) => result ?? { id: '', isDuplicate: false }),
+    dispatchMany: (items) => dispatchAll(items, true),
     prepare: (payload, options) =>
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
@@ -517,6 +530,7 @@ function make<
     ...cancelMethods(name),
     ...historyMethods(name),
     ...limitMethods(name),
+    ...countMethods(name),
     ...searchMethods(name),
     ...controlMethods(name),
     ...resultMethods<P, R, E>({ name, decodeResult, decodeError, dispatchAwaited }),
@@ -836,6 +850,7 @@ export function group<
     ...cancelMethods(name),
     ...historyMethods(name),
     ...limitMethods(name),
+    ...countMethods(name),
     ...searchMethods(name),
     ...controlMethods(name),
     jobs: config.jobs,

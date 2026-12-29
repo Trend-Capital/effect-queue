@@ -418,7 +418,7 @@ const Worker = JobWorker.layerGroup(
 - `getJob` and `getJobs` return jobs with a `name` that narrows `payload`, `result` and `error`. Counts, pausing, removing and
   events work on the whole group.
 - `Work.producer(LeadProcess)` dispatches one type only. Pass it to `JobScheduler` to schedule that type.
-- Metrics carry the type's name as `job`, except the counts of stalled jobs and of jobs cancelled before they ran; logs and spans carry it as `jobName`.
+- Metrics carry the type's name as `job`, except the counts of stalled jobs and of jobs cancelled before they ran; logs carry it as `jobName` and spans as `effect_queue.job.name`.
 - A worker puts back a job whose type it does not know for 5 seconds, without counting an attempt, and logs a warning.
   So during a rolling deploy an old worker does not fail a new type's jobs. A type that no worker handles any more is
   put back until its jobs are removed. `getJob` fails on such a job, and `getJobs` lists it as
@@ -886,11 +886,23 @@ const NightlyReport = JobScheduler.layer(ReportQueue, {
 Everything goes through Effect's own tracer, metrics and error reporter, so install whichever exporter you use
 (`effect/observability` has OTLP and Prometheus) and the queue shows up there.
 
-**Tracing.** `dispatch` runs in an `effect-queue.dispatch` span (kind `producer`), and the job stores it as a W3C
-`traceparent` if a tracer is installed. Each attempt runs in an `effect-queue.process` span (kind `consumer`) that links back to it, so you can
+**Tracing.** `dispatch` runs in a `send <queue>` span (kind `producer`), and the job stores it as a W3C `traceparent` if a
+tracer is installed. Each attempt runs in a `process <queue>` span (kind `consumer`) that links back to it, so you can
 jump from a request to the jobs it dispatched. Links rather than parenthood are the OpenTelemetry convention for
 messaging: a delayed or retried job may run hours later. Pass `trace: 'parent'` to the worker to continue the
 dispatcher's trace instead. Sandboxed handlers inherit the span over RPC.
+
+The names and attributes follow OpenTelemetry's semantic conventions for messaging (1.45):
+
+| Attribute                                              | Value                                          |
+| ------------------------------------------------------ | ---------------------------------------------- |
+| `messaging.system.name`                                | `effect_queue`                                 |
+| `messaging.operation.name`, `messaging.operation.type` | `send` or `process`                            |
+| `messaging.destination.name`                           | the queue; for a flow, its root's              |
+| `messaging.message.id`                                 | the job's id, except for a batch or a flow     |
+| `messaging.batch.message_count`                        | the number of jobs in `dispatchMany` or a flow |
+| `effect_queue.job.attempt`                             | the attempt's number, from 1                   |
+| `effect_queue.job.name`                                | the job type, in a group                       |
 
 **Metrics** (`JobMetric`), each with a `queue` attribute:
 
@@ -900,8 +912,29 @@ dispatcher's trace instead. Sandboxed handlers inherit the span over RPC.
 | `effect_queue_jobs_settled_total`    | counter   | `outcome`: `completed`, `retried`, `released`, `suspended` (waits for children it added), `failed`, `cancelled` |
 | `effect_queue_jobs_stalled_total`    | counter   | `outcome`: `requeued`, `failed`, `cancelled`                                                                    |
 | `effect_queue_jobs_cancelled_total`  | counter   | jobs that `cancel` ended while they were not running                                                            |
-| `effect_queue_job_duration_ms`       | histogram | handler run time per attempt                                                                                    |
-| `effect_queue_job_wait_ms`           | histogram | time from a job becoming due to its first claim (queueing delay)                                                |
+| `effect_queue_job_duration_seconds`  | histogram | handler run time per attempt                                                                                    |
+| `effect_queue_job_wait_seconds`      | histogram | time from a job becoming due to its first claim (queueing delay)                                                |
+
+They count what this process did. For what happened to a queue as a whole, ask its store:
+
+**Counts per minute.** The store can count the jobs that end, for a chart or an alert that needs no metrics server:
+
+```ts
+yield* EmailQueue.keepMinuteCounts('14 days'); // once, from any process; `false` stops it and deletes the counts
+
+const counts = yield* EmailQueue.getMinuteCounts({ last: '6 hours' }); // undefined if the queue keeps none
+counts?.minutes; // [{ startsAt, completed, failed, cancelled, isPartial }, …], the oldest first
+counts?.total; // { completed, failed, cancelled } since counts.since
+```
+
+- A job is counted in the step that ends it, by the store. So the counts have the jobs of every worker, the ones that the
+  stalled sweep or a child failed, and the ones that were cancelled, and a crash loses or repeats none.
+- `minutes` has no gaps, and ends with the current minute. `isPartial` marks that one, and the one in which the counting
+  began. There is nothing from before that: `minutes` begins later than you asked for.
+- A job settled by a process from before this feature is not counted, so upgrade a queue's workers first.
+- Retried attempts are not counted. A job that you retry after it failed ends twice, and counts twice.
+- A queue that does not count pays nothing for it. One that does pays two writes per batch of settled jobs on Redis and
+  at most 2 kB per hour; on Postgres it adds to a row in the statement that ends the job, and never waits for a lock.
 
 **Error reporting.** When a job fails for good (attempts used up, `UnrecoverableError`, an invalid payload or result,
 or the stalled sweep giving up on it), the worker passes the cause to `ErrorReporter.report`. Install a reporter to

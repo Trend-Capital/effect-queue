@@ -71,7 +71,7 @@ type RunningWorker = JobWorker & {
  *
  * A job that is cancelled while it runs is interrupted, and ends cancelled whatever the outcome.
  *
- * Observability: each attempt runs in an `effect-queue.process` span tied to the dispatcher's span (see `trace`),
+ * Observability: each attempt runs in a `process <queue>` span tied to the dispatcher's span (see `trace`),
  * settlements and handler times are recorded as metrics (`JobMetric`), and the cause of every job that fails for
  * good is passed to `ErrorReporter.report`, with `queue`, `workerId` and `jobId` in the fiber's log annotations.
  */

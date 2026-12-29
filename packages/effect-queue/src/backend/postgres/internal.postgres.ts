@@ -8,8 +8,10 @@ import { JobState, QueueEventType } from '../../job/job.type.ts';
 import { cancelledReason, childFailedReason, delayFrom, dueCode, REMOVED_REASON } from '../backend.util.ts';
 import type { FinishedState, RemoveResult } from '../contract/control.type.ts';
 import type { JobEnd } from '../contract/results.type.ts';
+import { isEnd } from '../counts.util.ts';
 import { QueueBackendError } from '../queue-backend.service.ts';
 import type { AddResult, NewDeduplication, NewJob } from '../queue-backend.service.ts';
+import { makeCounting } from './counts.postgres.ts';
 
 const MAX_EVENTS = 10_000;
 /** Events are trimmed when an inserted event id is a multiple of this, so trimming stays approximate and cheap. */
@@ -170,6 +172,7 @@ export type Names = {
   readonly scheduleGroup: string;
   readonly wait: string;
   readonly mailbox: string;
+  readonly count: string;
   readonly indexes: {
     readonly jobWaiting: string;
     readonly jobDelayed: string;
@@ -187,6 +190,8 @@ export type Names = {
     readonly keyNext: string;
     readonly waitJob: string;
     readonly waitAnswered: string;
+    readonly countOpen: string;
+    readonly countMinute: string;
   };
 };
 
@@ -219,6 +224,8 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
   const scheduleTable = sql(names.schedule);
   const scheduleGroupTable = sql(names.scheduleGroup);
   const waitTable = sql(names.wait);
+  const countTable = sql(names.count);
+  const counting = makeCounting(sql, { countTable, queueTable });
   const sequence = quoteIdentifier(names.sequence);
   const now = sql.literal(NOW_MS);
   const columns = (alias: string) => sql.literal(JOB_COLUMNS.map((column) => `${alias}.${column}`).join(', '));
@@ -251,13 +258,18 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
         detail: event.detail ?? null,
       })),
     );
-    return sql<{ readonly id: Int }>`
+    const isCounted = events.some(({ type }) => isEnd(type));
+    return sql<{ readonly id: Int; readonly counts_keep_ms: Int | null }>`
       INSERT INTO ${eventTable} (queue, type, job_id, detail, at)
       SELECT ${queue}, e.type, e.job_id, e.detail, ${at}
       FROM json_to_recordset(${input}::json) AS e(ord integer, type text, job_id text, detail text)
       ORDER BY e.ord
-      RETURNING id
-    `.pipe(Effect.flatMap((rows) => trimEventsAfter(queue, rows)));
+      RETURNING id, ${isCounted ? counting.keepMs(queue) : sql`NULL::bigint`} AS counts_keep_ms
+    `.pipe(
+      Effect.flatMap((rows) =>
+        Effect.andThen(counting.countEvents(queue, at, events, rows[0]), trimEventsAfter(queue, rows)),
+      ),
+    );
   }
 
   /** What to set on a job that waits or is delayed to make it due after `delay`, which may be none. */
@@ -1137,6 +1149,8 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     scheduleTable,
     scheduleGroupTable,
     waitTable,
+    countTable,
+    counting,
     sequence,
     now,
     columns,

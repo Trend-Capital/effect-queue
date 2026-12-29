@@ -98,7 +98,7 @@ example to copy:
 | `worker/cancel.worker.ts`             | what a worker does for it, if anything                   |
 | `test/backend/cancel.spec.ts`         | the behaviour of the operations, once for every backend  |
 
-`limits` and `flow` are laid out in the same way. What the transitions of a backend share is in
+`limits`, `flow` and `counts` are laid out in the same way. What the transitions of a backend share is in
 `backend/<store>/internal.<store>.ts`, and for Redis in the `PRELUDE` of `redis.lua.ts`. The
 `*.backend.ts` files have the core operations and spread the slices in.
 
@@ -222,6 +222,7 @@ do cannot wait for each other.
   transaction, or all of them are locked first, as `cancel` with `children: true` does.
 - A dispatch has its keys before it knows the job that holds one, so it goes the other way round. It takes that job with
   `SKIP LOCKED`, and rolls back and waits without its keys if it is locked.
+- The counts per minute take part in no order: what counts skips the rows that others have, and never waits.
 - Retention is the last step of a settlement: it deletes jobs in no order, and skips those that are locked, so nothing may
   be waited for after it.
 - A job locks its parent only if the parent still has a record of it. Another job can have the parent's id by now, and
@@ -588,8 +589,23 @@ do cannot wait for each other.
 - **Observability is Effect's, not ours.** Spans, `Metric`s and `ErrorReporter` reports go wherever the app's
   exporters send them. If a tracer is installed, the dispatch span is stored on the job as a W3C `traceparent` (an
   opaque string to the backend) and each attempt's span links to it, the OpenTelemetry convention for messaging; `trace: 'parent'` makes
-  it a child instead. Only failures that end a job are reported, with the original cause, so error trackers group
+  it a child instead. Span names and attributes are those of the semantic conventions for messaging (checked against 1.45),
+  and times are in seconds, as OpenTelemetry and Prometheus have them. The metrics have names of our own, not
+  `messaging.process.duration`: the conventions have none for most of them. Only failures that end a job are reported, with the original cause, so error trackers group
   them by the handler's own error.
+- **Counts per minute are kept by the store, in the step that ends a job.** BullMQ's workers ask for theirs, so the jobs
+  settled by a worker without the option are missing, and so are minutes in which nothing ends. Here the queue has the
+  setting (`keepCounts` in `meta`, `counts_keep_ms` in its row), which each settlement reads together with what it reads
+  anyway, and the reader fills the gaps from the store's clock and says which minutes are partial. The rule on every
+  backend: one count per `completed`, `failed` or `cancelled` event.
+  - On Redis a batch adds up its outcomes and writes them once, to a hash per hour that expires by itself, so nothing has
+    to be trimmed. An hour per hash keeps it a listpack, and a read of an hour touches two keys.
+  - On Postgres a row per queue and minute would make all settlements of a queue wait for each other. So a settlement
+    adds to any row of the minute that no other transaction holds (`SKIP LOCKED`), or else adds a row: as many rows as
+    settle at once. The first of a new minute merges the rows of those before into one each, adds them to the row that has
+    the total (minute 0), and deletes what is too old. The parts of the statement that count are only sent for queues that
+    this process has seen counting; as each settlement returns the setting, the one that finds out counts in a statement
+    of its own, in the same transaction.
 - **Postgres `add` joins the caller's transaction.** It is one statement on the `SqlClient` in context, with
   `pg_notify` for the wake-up, so a dispatch inside `sql.withTransaction` is committed or rolled back with the
   caller's writes, and workers are only woken on commit. It never locks the queue row, so a long caller transaction
@@ -732,7 +748,7 @@ do cannot wait for each other.
   now also sees that the record names another run, and is thrown away like a try that will be retried, so a workflow
   that fails compensates once, in the run that replaced it.
 - **Jobs the engine adds carry the trace context** of the span that started, woke or scheduled, as dispatched jobs
-  do, so a run's `effect-queue.process` span links back to it. They are added with state writes and not through
+  do, so a run's `process` span links back to it. They are added with state writes and not through
   `dispatch`, so they do not count in `effect_queue_jobs_dispatched_total`.
 - **Tests run on Vitest, on the Bun runtime.** `@effect/vitest` is what Effect documents and tests itself with
   (`it.effect` with `TestClock`, `it.live`), and Effect's CI runs its Bun package the same way

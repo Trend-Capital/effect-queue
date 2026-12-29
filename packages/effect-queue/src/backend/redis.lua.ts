@@ -1,6 +1,7 @@
 import { Redis } from 'effect/persistence';
 import { MAX_ATTEMPTS_KEPT } from '../job/job-history.type.ts';
 import { REMOVED_REASON } from './backend.util.ts';
+import { DROP_COUNTS } from './redis/counts.lua.ts';
 import { LIMITS } from './redis/limits.lua.ts';
 import { MAILBOX_TTL_MS } from './results-hub.util.ts';
 
@@ -47,6 +48,9 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *                      `hasCancels` while `cancels` has any, `hasIndex` once a job was indexed, `hasHistory` once one had
  *                      an `attempts` or `logs` key, the queue's own limits as in `LIMITS`, `scheduleDue`, when the first
  *                      schedule is due, and the last revision of a schedule
+ *   counts     hash    if jobs that end are counted, by `keepCounts` in meta (ms): `since` when, `completeFrom`, and the
+ *                      totals `c` (completed), `f` (failed) and `x` (cancelled)
+ *   counts:<hour> hash the counts of an hour since the epoch: `<minute><c, f or x>`. It expires
  *   marker     list    at most one wake-up token for idle workers
  *   limiter    string  claims in the current window of the workers' `limiter`
  *   stalled-check string  throttles the stalled sweep across workers
@@ -321,13 +325,43 @@ local function applyRetention(list, id, mode, count, age)
   end
 end
 
+-- By queue: how long it keeps counts per minute, or false if it has none. finishScore reads it along, so that a queue that
+-- counts nothing pays no command for it. While a batch is settled, counted has what to add at its end.
+local keepCounts, counted = {}, nil
+
+local function addCounts(outcomes)
+  local minute = math.floor(now / 60000)
+  local hour = key('counts:' .. int(math.floor(minute / 60)))
+  for outcome, amount in pairs(outcomes) do
+    redis.call('HINCRBY', key('counts'), outcome, amount)
+    if redis.call('HINCRBY', hour, minute % 60 .. outcome, amount) == amount then
+      redis.call('PEXPIREAT', hour, int(math.floor(minute / 60 + 1) * 3600000 + tonumber(keepCounts[prefix])))
+    end
+  end
+end
+
+-- For a job that just ended as 'c' (completed), 'f' (failed) or 'x' (cancelled), once keepCounts is known.
+local function countEnd(outcome)
+  if not keepCounts[prefix] then
+    return
+  end
+  if counted then
+    counted[prefix] = counted[prefix] or {}
+    counted[prefix][outcome] = (counted[prefix][outcome] or 0) + 1
+  else
+    addCounts({ [outcome] = 1 })
+  end
+end
+
 -- Finished jobs are scored by finish time in microsecond-sized slots, and each score is at least one above the last,
 -- so jobs finishing in the same millisecond keep their finish order (equal scores would sort by id). 1.8e15 is still
 -- exact in a double.
 local function finishScore()
-  local last = finishScores and finishScores[prefix]
-    or prefix == ARGV[1] and lastScore
-    or tonumber(redis.call('HGET', key('meta'), 'finishScore') or '0')
+  local last = finishScores and finishScores[prefix] or prefix == ARGV[1] and lastScore
+  if not last then
+    local meta = redis.call('HMGET', key('meta'), 'finishScore', 'keepCounts')
+    last, keepCounts[prefix] = tonumber(meta[1] or '0'), meta[2]
+  end
   local score = math.max(now * 1000, last + 1)
   if finishScores then
     finishScores[prefix] = score
@@ -637,6 +671,7 @@ endJob = function(state, id, reason, mode, count, age, err)
   end
   redis.call('ZADD', key(state), finishScore(), id)
   emit(state, id, reason)
+  countEnd(state == 'failed' and 'f' or 'x')
   answer(id, job[2], state, reason, err)
   settleKey(id, job[1], false)
   applyRetention(state, id, mode, count, age)
@@ -1093,7 +1128,7 @@ export const settleAndClaim = Redis.script(
   {
     numberOfKeys: 0,
     lua: `${PRELUDE}${CLAIM_JOBS}
-finishScores, trims = {}, {}
+finishScores, trims, counted = {}, {}, {}
 
 local function completeJob(id, result, mode, count, age, note)
   local job = redis.call('HMGET', jobKey(id), 'made', 'dedup', 'parentQueue', 'parentId', 'childPosition', 'awaited')
@@ -1109,6 +1144,7 @@ local function completeJob(id, result, mode, count, age, note)
     applyRetention('completed', id, mode, count, age)
   end
   emit('completed', id, nil)
+  countEnd('c')
   answer(id, job[6], 'completed', result)
   settleKey(id, job[2], false)
   settleParent(id, { job[3], job[4], job[5] }, 'completed', result)
@@ -1140,10 +1176,11 @@ local settlements = tonumber(ARGV[2])
 local canBeCancelled = false
 local limits
 if settlements > 0 then
-  local meta = redis.call('HMGET', key('meta'), 'finishScore', 'hasCancels', 'hasIndex', 'hasHistory', 'limits')
+  local meta = redis.call(
+    'HMGET', key('meta'), 'finishScore', 'hasCancels', 'hasIndex', 'hasHistory', 'limits', 'keepCounts')
   lastScore, canBeCancelled = tonumber(meta[1] or '0'), meta[2] == '1'
   hasIndex[prefix], histories[prefix] = meta[3] == '1', meta[4] == '1'
-  limits = meta[5]
+  limits, keepCounts[prefix] = meta[5], meta[6]
 end
 local i = 3
 for _ = 1, settlements do
@@ -1180,6 +1217,11 @@ end
 for queue, score in pairs(finishScores) do
   redis.call('HSET', queue .. 'meta', 'finishScore', int(score))
 end
+for queue, outcomes in pairs(counted) do
+  prefix = queue
+  addCounts(outcomes)
+end
+prefix = ARGV[1]
 trimAll()
 if #ARGV >= i then
   result[#result + 1] = claimJobs(
@@ -1528,7 +1570,7 @@ redis.call('ZREM', key('groups'), ARGV[2])
  */
 export const obliterate = Redis.script((prefix: string, limit: number) => [prefix, limit], {
   numberOfKeys: 0,
-  lua: `${PRELUDE}
+  lua: `${PRELUDE}${DROP_COUNTS}
 local left = tonumber(ARGV[2])
 local _, own = splitPrefix()
 -- Drops the jobs in ids[1], ids[1 + step] and so on, which are in no list any more. All are deleted before any parent
@@ -1583,6 +1625,7 @@ end
 for _, group in ipairs(redis.call('HKEYS', key('schedule-groups'))) do
   redis.call('UNLINK', key('schedule-group:' .. group))
 end
+dropCounts()
 redis.call('UNLINK', key('cancels'), key('kept'), key('spawns'), key('meta'), key('marker'), key('limiter'), key('stalled-check'), key('events'),
   key('due-schedules'), key('schedule-groups'))
 return 1

@@ -1,6 +1,19 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Effect, ErrorReporter, Exit, Layer, Logger, Metric, Option, References, Schedule, Schema } from 'effect';
-import type { Duration, Scope, Tracer } from 'effect';
+import {
+  Effect,
+  ErrorReporter,
+  Exit,
+  Layer,
+  Logger,
+  Metric,
+  Option,
+  References,
+  Schedule,
+  Schema,
+  Tracer,
+} from 'effect';
+import type { Duration, Scope } from 'effect';
+import { PrometheusMetrics } from 'effect/observability';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import { QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
 import * as JobFlow from '../../src/flow/job-flow.definition.ts';
@@ -127,8 +140,8 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
       Effect.gen(function* () {
         const { dispatcher, request, span } = yield* processSpanOf({});
         expect(dispatcher.traceId).toBe(request.traceId);
-        expect(dispatcher.spanId).not.toBe(request.spanId); // the effect-queue.dispatch span, a child of the request
-        expect(span.name).toBe('effect-queue.process');
+        expect(dispatcher.spanId).not.toBe(request.spanId); // the dispatch's own span, a child of the request
+        expect(span.name).toMatch(/^process report-build-/);
         expect(span.kind).toBe('consumer');
         expect(span.traceId).not.toBe(request.traceId);
         expect(span.links.map((link) => link.span.spanId)).toEqual([dispatcher.spanId]);
@@ -205,8 +218,8 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
         expect(settled('released')).toBe(1);
         expect(settled('failed')).toBe(1);
         // One run per attempt: ok, flaky twice, broken, later twice.
-        expect(histogramCount(snapshots, 'effect_queue_job_duration_ms', queue.name)).toBe(6);
-        expect(histogramCount(snapshots, 'effect_queue_job_wait_ms', queue.name)).toBe(4);
+        expect(histogramCount(snapshots, 'effect_queue_job_duration_seconds', queue.name)).toBe(6);
+        expect(histogramCount(snapshots, 'effect_queue_job_wait_seconds', queue.name)).toBe(4);
       }).pipe(Effect.provideService(Metric.MetricRegistry, new Map())),
     );
 
@@ -225,8 +238,8 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
         );
         const last = yield* awaitState(child, 'job', JobState.COMPLETED);
         const built = yield* awaitState(parent, 'job', JobState.COMPLETED);
-        expect(histogramSum(yield* Metric.snapshot, 'effect_queue_job_wait_ms', parent.name)).toBe(
-          (built?.processedAt ?? 0) - (last?.finishedAt ?? 0),
+        expect(histogramSum(yield* Metric.snapshot, 'effect_queue_job_wait_seconds', parent.name)).toBe(
+          ((built?.processedAt ?? 0) - (last?.finishedAt ?? 0)) / 1000,
         );
       }).pipe(Effect.provideService(Metric.MetricRegistry, new Map())),
     );
@@ -306,14 +319,22 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
           throw new Error('dispatch ran outside a span');
         }
         for (const span of spans) {
-          expect(span.name).toBe('effect-queue.dispatch');
+          expect(span.name).toBe(`send ${queue.name}`);
           expect(span.kind).toBe('producer');
-          expect(span.attributes.get('queue')).toBe(queue.name);
+          expect(Object.fromEntries(span.attributes)).toMatchObject({
+            'messaging.system.name': 'effect_queue',
+            'messaging.operation.name': 'send',
+            'messaging.operation.type': 'send',
+            'messaging.destination.name': queue.name,
+          });
           expect(span.status._tag).toBe('Ended');
           expect(span.status._tag === 'Ended' && Exit.isSuccess(span.status.exit)).toBe(true);
         }
-        expect(singleSpan.attributes.get('count')).toBe(1);
-        expect(batchSpan.attributes.get('count')).toBe(3);
+        // One message has its id and no batch size, and a batch the other way round.
+        expect(singleSpan.attributes.get('messaging.message.id')).toBe(single.id);
+        expect(singleSpan.attributes.has('messaging.batch.message_count')).toBe(false);
+        expect(batchSpan.attributes.get('messaging.batch.message_count')).toBe(3);
+        expect(batchSpan.attributes.has('messaging.message.id')).toBe(false);
         expect(batchSpan.traceId).not.toBe(singleSpan.traceId);
 
         const stored = Option.getOrThrow(yield* queue.getJob(single.id)).traceContext;
@@ -323,6 +344,46 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
           expect(Option.getOrThrow(yield* queue.getJob(id)).traceContext).toBe(toTraceContext(batchSpan));
         }
       }),
+    );
+
+    test(
+      "dispatches a flow in one producer span, named after its root's queue",
+      Effect.gen(function* () {
+        const parent = makeQueue();
+        const child = makeQueue();
+        const recorded: Array<Tracer.Span> = [];
+        const recordingTracer = Tracer.make({
+          span: (options) => {
+            const span = Tracer.nativeTracer.span(options);
+            recorded.push(span);
+            return span;
+          },
+        });
+        const { id } = yield* JobFlow.dispatch(
+          JobFlow.job(parent, { kind: 'ok' }, { children: [JobFlow.job(child, { kind: 'ok' })] }),
+        ).pipe(Effect.provideService(Tracer.Tracer, recordingTracer));
+        const sends = recorded.filter(({ kind }) => kind === 'producer'); // the others are Postgres's own
+        const [span] = sends;
+        expect(sends).toHaveLength(1);
+        expect(span?.name).toBe(`send ${parent.name}`);
+        expect(span?.attributes.get('messaging.destination.name')).toBe(parent.name);
+        expect(span?.attributes.get('messaging.batch.message_count')).toBe(2);
+        expect(Option.getOrThrow(yield* parent.getJob(id)).traceContext).toBe(span && toTraceContext(span));
+      }),
+    );
+
+    test(
+      'exports times in seconds, with the unit where each exporter looks for it',
+      Effect.gen(function* () {
+        const queue = makeQueue();
+        yield* JobWorker.run(queue, () => Effect.succeed('ok'), FAST).pipe(Effect.forkScoped);
+        const { id } = yield* queue.dispatch({ kind: 'ok' });
+        yield* awaitState(queue, id, JobState.COMPLETED);
+        const text = yield* PrometheusMetrics.format();
+        expect(text).toContain(`effect_queue_job_duration_seconds_count{queue="${queue.name}"} 1`);
+        const duration = (yield* Metric.snapshot).find(({ id: name }) => name === 'effect_queue_job_duration_seconds');
+        expect(duration?.attributes?.['unit']).toBe('seconds');
+      }).pipe(Effect.provideService(Metric.MetricRegistry, new Map())),
     );
 
     test(
@@ -350,12 +411,17 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
           throw new Error('the handler did not run twice');
         }
         expect(failed.spanId).not.toBe(succeeded.spanId);
-        expect(spans.map((span) => span.attributes.get('attempt'))).toEqual([1, 2]);
+        expect(spans.map((span) => span.attributes.get('effect_queue.job.attempt'))).toEqual([1, 2]);
         for (const span of spans) {
-          expect(span.name).toBe('effect-queue.process');
+          expect(span.name).toBe(`process ${queue.name}`);
           expect(span.kind).toBe('consumer');
-          expect(span.attributes.get('queue')).toBe(queue.name);
-          expect(span.attributes.get('jobId')).toBe(id);
+          expect(Object.fromEntries(span.attributes)).toMatchObject({
+            'messaging.system.name': 'effect_queue',
+            'messaging.operation.name': 'process',
+            'messaging.operation.type': 'process',
+            'messaging.destination.name': queue.name,
+            'messaging.message.id': id,
+          });
           expect(span.links.map((link) => link.span.spanId)).toEqual([dispatcher.spanId]);
           expect(span.status._tag).toBe('Ended');
         }
@@ -394,8 +460,8 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
         // The sweep failed the job; no worker settled it.
         expect(settled('failed')).toBe(0);
         // Only the recovered job ran, and neither was claimed for the first time by this worker.
-        expect(histogramCount(snapshots, 'effect_queue_job_duration_ms', queue.name)).toBe(1);
-        expect(histogramCount(snapshots, 'effect_queue_job_wait_ms', queue.name)).toBe(0);
+        expect(histogramCount(snapshots, 'effect_queue_job_duration_seconds', queue.name)).toBe(1);
+        expect(histogramCount(snapshots, 'effect_queue_job_wait_seconds', queue.name)).toBe(0);
       }).pipe(Effect.provideService(Metric.MetricRegistry, new Map())),
     );
 

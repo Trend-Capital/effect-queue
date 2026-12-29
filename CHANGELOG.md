@@ -18,6 +18,9 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - Upgrade every process of a queue before you use what its older ones do not know: `cancel`, `awaitResult`, `setLimits` and `rateLimit`, an
   `index`, `at`, `order: 'lifo'` and, on Redis, attempts and job logs. The README says for each what goes wrong otherwise. Without them, what is stored
   is what the older version reads and writes. Old and new processes side by side have not been tested.
+  `awaitResult` and `execute`, an `index`, `at`, `order: 'lifo'`, `keepMinuteCounts` and, on Redis, attempts and job logs. The
+  README says for each what goes wrong otherwise. Without them, what is stored is what the older version reads and writes. Old
+  and new processes side by side have not been tested.
 
 ### Breaking
 
@@ -26,6 +29,11 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - `retryJob` also takes completed and cancelled jobs, which it used to leave alone.
 - There is a new job state and event, `cancelled`. `getCounts` includes it, and a `switch` over all states needs a case for it.
 - An implementation of `QueueBackend` of your own has more operations to provide.
+- The metrics `effect_queue_job_duration_ms` and `effect_queue_job_wait_ms` are now `effect_queue_job_duration_seconds` and
+  `effect_queue_job_wait_seconds`, and in seconds.
+- Spans are named after OpenTelemetry's conventions: `send <queue>` and `process <queue>`, no longer `effect-queue.dispatch` and
+  `effect-queue.process`. Their attributes are `messaging.destination.name` for `queue`, `messaging.message.id` for `jobId`,
+  `messaging.batch.message_count` for `count`, `effect_queue.job.attempt` for `attempt` and `effect_queue.job.name` for `jobName`.
 
 ### Added
 
@@ -39,6 +47,7 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   first payload.
 - **Search** jobs by state, name, creation time and indexed metadata, with stable pages. `getCountsByPriority`, and `order` for
   `getJobs`.
+- **Counts per minute** of the jobs that end, kept by the store for as long as you say: `keepMinuteCounts`, `getMinuteCounts`.
 - **Typed errors**: an `error` schema on a queue or a job type stores what a handler failed with and gives it back decoded.
   `retryable` decides which of them are worth another attempt.
 - **Wait for a result**: `execute` dispatches and waits, `awaitResult` waits for a job by its id, from any process and also from

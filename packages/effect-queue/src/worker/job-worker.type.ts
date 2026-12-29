@@ -84,7 +84,7 @@ export type JobWorkerOptions<Payload = unknown> = {
    */
   readonly backoff?: ((job: JobContext<Payload>, error: unknown) => Duration.Input | undefined) | undefined;
   /**
-   * How each attempt's `effect-queue.process` span relates to the span that dispatched the job. `'link'` (the
+   * How each attempt's span relates to the span that dispatched the job. `'link'` (the
    * default) starts a new trace with a link back to the dispatcher, as OpenTelemetry recommends for messaging: a
    * delayed or retried job may run long after the request that dispatched it. `'parent'` continues the
    * dispatcher's trace instead.

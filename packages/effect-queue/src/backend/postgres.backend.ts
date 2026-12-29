@@ -9,9 +9,11 @@ import { JobState, QueueEventType } from '../job/job.type.ts';
 import { delayFrom, dueCode, stalledReason } from './backend.util.ts';
 import type { AttemptNote } from './contract/history.type.ts';
 import type { ResultOperations } from './contract/results.type.ts';
+import { MINUTE_MS, NO_ENDED } from './counts.util.ts';
 import { packNote } from './history.util.ts';
 import { cancelOperations } from './postgres/cancel.postgres.ts';
 import { controlOperations } from './postgres/control.postgres.ts';
+import { countOperations } from './postgres/counts.postgres.ts';
 import { flowOperations } from './postgres/flow.postgres.ts';
 import { historyOperations } from './postgres/history.postgres.ts';
 import {
@@ -100,6 +102,9 @@ const ADDED_QUEUE_COLUMNS = {
   rate_started_at: 'bigint NOT NULL DEFAULT 0',
   rate_count: 'bigint NOT NULL DEFAULT 0',
   stopped_until: 'bigint NOT NULL DEFAULT 0',
+  counts_keep_ms: 'bigint',
+  counts_since: 'bigint',
+  counts_complete_from: 'bigint',
 } as const;
 
 /** The same for the state table. Groups written before it was added are listed last. */
@@ -190,6 +195,8 @@ function makePostgresBackend(
     scheduleTable,
     scheduleGroupTable,
     scheduleDue,
+    countTable,
+    counting,
     sequence,
     now,
     columns,
@@ -289,6 +296,12 @@ function makePostgresBackend(
     );
   }
 
+  /**
+   * The queues that count the jobs that end, by the last settlement here. It only spares the others the parts of the
+   * statement that count: what the queue's row says decides, and each settlement returns it.
+   */
+  const countedQueues = new Set<string>();
+
   function finishJob(
     queue: string,
     options: {
@@ -310,9 +323,17 @@ function makePostgresBackend(
         isCompleted && note === undefined
           ? sql``
           : sql`, attempts = ${withAttempt(outcome, sql`clock.now`, packNote(note))}`;
+      const isCounted = countedQueues.has(queue);
       // One statement, because every job pays for each round trip that settling it takes.
       const [job] = yield* sql<
-        LinkedRow & AwaitedRow & Pick<JobRow, 'deduplication_id'> & { readonly now: Int; readonly event_id: Int }
+        LinkedRow &
+          AwaitedRow &
+          Pick<JobRow, 'deduplication_id'> & {
+            readonly now: Int;
+            readonly event_id: Int;
+            readonly counts_keep_ms: Int | null;
+            readonly opened_id: Int | null;
+          }
       >`
         WITH clock AS (SELECT ${now} AS now, ${yield* limitIdle(sql)} AS idle_limit),
         finished AS (
@@ -330,7 +351,24 @@ function makePostgresBackend(
           FROM finished
           RETURNING id
         )
-        SELECT finished.*, (SELECT id FROM recorded) AS event_id, (
+        ${
+          isCounted
+            ? sql`, ${counting.counted(
+                queue,
+                sql`(SELECT now / ${sql.literal(String(MINUTE_MS))} FROM clock)`,
+                sql`
+                  FROM (
+                    SELECT ${isCompleted ? 1 : 0}::bigint AS completed, ${isCompleted ? 0 : 1}::bigint AS failed,
+                      0 AS cancelled
+                    FROM finished
+                  ) AS one
+                  WHERE ${counting.keepMs(queue)} IS NOT NULL
+                `,
+              )}`
+            : sql``
+        }
+        SELECT finished.*, (SELECT id FROM recorded) AS event_id, ${counting.keepMs(queue)} AS counts_keep_ms,
+        ${isCounted ? sql`(SELECT id FROM opened)` : sql`NULL::bigint`} AS opened_id, (
           SELECT count(pg_notify(${channelOf(names.prefix, queue)}, '')) FROM ${queueTable} AS q
           WHERE q.name = ${queue} AND NOT q.is_paused AND ${hasFreedWork(queue, sql`finished.now`)}
         ) AS woken
@@ -340,6 +378,14 @@ function makePostgresBackend(
         return undefined;
       }
       const at = Number(job.now);
+      if (job.counts_keep_ms === null) {
+        countedQueues.delete(queue);
+      } else if (!isCounted) {
+        countedQueues.add(queue);
+        yield* counting.countEnded(queue, at, { ...NO_ENDED, [state]: 1 });
+      } else if (job.opened_id !== null) {
+        yield* counting.tidy(queue, at);
+      }
       yield* trimEventsAfter(queue, [{ id: job.event_id }]);
       yield* settleKey(queue, job, at);
       yield* answer(
@@ -1234,6 +1280,7 @@ function makePostgresBackend(
     ...cancelOperations(internals),
     ...searchOperations(internals),
     ...limitOperations(internals),
+    ...countOperations(internals),
     ...controlOperations(internals),
     ...flowOperations(internals),
     ...wakeOperations(),
@@ -1275,6 +1322,7 @@ function makePostgresBackend(
               `;
               yield* deleteLogs(logged);
               yield* sql`DELETE FROM ${indexTable} WHERE queue = ${queue}`;
+              yield* sql`DELETE FROM ${countTable} WHERE queue = ${queue}`;
               yield* sql`DELETE FROM ${childTable} WHERE parent_queue = ${queue}`;
               yield* sql`DELETE FROM ${keyTable} WHERE queue = ${queue}`;
               yield* sql`DELETE FROM ${stateTable} WHERE queue = ${queue}`;
@@ -1309,6 +1357,7 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
     names.scheduleGroup,
     names.wait,
     names.mailbox,
+    names.count,
     ...Object.values(names.indexes),
   ];
   const job = sql(names.job);
@@ -1651,6 +1700,28 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
       CREATE INDEX IF NOT EXISTS ${sql(index.jobCancelRequested)} ON ${job} (queue) WHERE cancel_reason IS NOT NULL
     `.unprepared,
     );
+    // Half of each page is left free, so that adding to a count seldom writes to the indexes.
+    yield* step(
+      sql`
+      CREATE TABLE IF NOT EXISTS ${sql(names.count)} (
+        id bigserial PRIMARY KEY,
+        queue text NOT NULL,
+        minute bigint NOT NULL,
+        is_closed boolean NOT NULL DEFAULT false,
+        completed bigint NOT NULL DEFAULT 0,
+        failed bigint NOT NULL DEFAULT 0,
+        cancelled bigint NOT NULL DEFAULT 0
+      ) WITH (fillfactor = 50)
+    `.unprepared,
+    );
+    yield* step(
+      sql`
+      CREATE INDEX IF NOT EXISTS ${sql(index.countOpen)} ON ${sql(names.count)} (queue, minute) WHERE NOT is_closed
+    `.unprepared,
+    );
+    yield* step(
+      sql`CREATE INDEX IF NOT EXISTS ${sql(index.countMinute)} ON ${sql(names.count)} (queue, minute)`.unprepared,
+    );
     yield* step(sql`CREATE INDEX IF NOT EXISTS ${sql(index.eventRead)} ON ${event} (queue, xid, id)`.unprepared);
     yield* step(sql`CREATE INDEX IF NOT EXISTS ${sql(index.eventTrim)} ON ${event} (queue, id)`.unprepared);
   });
@@ -1672,6 +1743,7 @@ function tableNames(prefix: string): Names {
     scheduleGroup: `${prefix}schedule_group`,
     wait: `${prefix}wait`,
     mailbox: `${prefix}mailbox`,
+    count: `${prefix}count`,
     indexes: {
       jobWaiting: `${prefix}job_waiting`,
       jobDelayed: `${prefix}job_delayed`,
@@ -1689,6 +1761,8 @@ function tableNames(prefix: string): Names {
       keyNext: `${prefix}deduplication_next`,
       waitJob: `${prefix}wait_job`,
       waitAnswered: `${prefix}wait_answered`,
+      countOpen: `${prefix}count_open`,
+      countMinute: `${prefix}count_minute`,
     },
   };
 }

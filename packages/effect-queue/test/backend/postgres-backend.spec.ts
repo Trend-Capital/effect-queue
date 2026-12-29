@@ -380,6 +380,7 @@ function dropTablesAfterwards(sql: SqlClient.SqlClient, prefix: string) {
         'schedule_group',
         'wait',
         'mailbox',
+        'count',
       ]) {
         yield* sql`DROP TABLE IF EXISTS ${sql(`${prefix}${table}`)}`.unprepared;
       }
@@ -1339,6 +1340,8 @@ describe('postgres backend on a host that freezes', () => {
 describe('postgres backend schema', () => {
   const TABLES = [
     'child',
+    'count',
+    'count_id_seq',
     'deduplication',
     'event',
     'event_id_seq',

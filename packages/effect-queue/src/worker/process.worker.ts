@@ -4,6 +4,7 @@ import type { LockLostError, QueueBackendError } from '../backend/queue-backend.
 import { describeCause } from '../job/job-failure.util.ts';
 import { UnrecoverableError } from '../job/job.error.ts';
 import type { JobRecord } from '../job/job.type.ts';
+import { processAttributes, spanName } from '../job/messaging-span.util.ts';
 import { fromTraceContext } from '../job/trace-context.util.ts';
 import type { JobQueue } from '../queue/job-queue.definition.ts';
 import { capturingLogs, logOf, SkippedLines } from './history.worker.ts';
@@ -116,13 +117,14 @@ export function makeProcessJob<
   const { config, currentTimeMillis, metricsOf } = internals;
   const openJob = makeOpenJob(internals, queue, settlement, naming);
 
+  const name = spanName('process', queue.name);
   const spanOptions = (record: JobRecord, attempt: number, jobName: string | undefined) => {
     const dispatcher = Option.getOrUndefined(fromTraceContext(record.traceContext));
     return {
       kind: 'consumer' as const,
       // It would only show this file.
       captureStackTrace: false,
-      attributes: { queue: queue.name, jobId: record.id, attempt, ...(jobName === undefined ? {} : { jobName }) },
+      attributes: processAttributes(queue.name, record.id, attempt, jobName),
       // A root, or it would join the trace of whatever span the worker was started in.
       ...(dispatcher === undefined
         ? { root: true }
@@ -140,7 +142,7 @@ export function makeProcessJob<
       attemptTimeout(config.timeout, job.record.options.timeoutMs),
     ).pipe(
       config.captureLogs ? capturingLogs(logOf(internals, job)) : identity,
-      Effect.withSpan('effect-queue.process', spanOptions(job.record, context.attempt, job.name)),
+      Effect.withSpan(name, spanOptions(job.record, context.attempt, job.name)),
     );
     return annotateJobName(job)(
       Effect.flatMap(Effect.exit(restore(attempt)), (exit) => {

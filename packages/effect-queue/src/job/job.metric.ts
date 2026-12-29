@@ -24,7 +24,11 @@ export enum StalledOutcome {
   CANCELLED = 'cancelled',
 }
 
-const MILLIS_BOUNDARIES = Metric.exponentialBoundaries({ start: 1, factor: 2, count: 24 });
+// From a millisecond to more than two hours.
+const SECONDS_BOUNDARIES = Metric.exponentialBoundaries({ start: 0.001, factor: 2, count: 24 });
+
+// Effect's OTLP exporter sends it as the metric's unit, and its Prometheus one leaves it out: the name has it there.
+const SECONDS = { unit: 'seconds' };
 
 /** Jobs added, by `queue`. Duplicate ids are not counted. */
 export const jobsDispatched = Metric.counter('effect_queue_jobs_dispatched_total', {
@@ -53,14 +57,16 @@ export const jobsStalled = Metric.counter('effect_queue_jobs_stalled_total', {
   incremental: true,
 });
 
-/** How long each attempt's handler ran, in milliseconds, by `queue`. */
-export const jobDuration = Metric.histogram('effect_queue_job_duration_ms', {
-  description: 'Handler run time per attempt, in milliseconds',
-  boundaries: MILLIS_BOUNDARIES,
+/** How long each attempt's handler ran, in seconds, by `queue`. */
+export const jobDuration = Metric.histogram('effect_queue_job_duration_seconds', {
+  description: 'Handler run time per attempt, in seconds',
+  boundaries: SECONDS_BOUNDARIES,
+  attributes: SECONDS,
 });
 
-/** How long a job waited between becoming due and its first claim, in milliseconds, by `queue`. */
-export const jobWait = Metric.histogram('effect_queue_job_wait_ms', {
-  description: 'Time from a job becoming due to its first claim, in milliseconds',
-  boundaries: MILLIS_BOUNDARIES,
+/** How long a job waited between becoming due and its first claim, in seconds, by `queue`. */
+export const jobWait = Metric.histogram('effect_queue_job_wait_seconds', {
+  description: 'Time from a job becoming due to its first claim, in seconds',
+  boundaries: SECONDS_BOUNDARIES,
+  attributes: SECONDS,
 });

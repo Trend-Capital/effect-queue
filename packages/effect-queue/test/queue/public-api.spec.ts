@@ -160,6 +160,7 @@ describe('public API', () => {
     expect(typeof JobQueue.InvalidJobOptionsError).toBe('function');
     expect(typeof JobQueue.InvalidLimitsError).toBe('function');
     expect(typeof JobScheduler.InvalidScheduleError).toBe('function');
+    expect(typeof JobQueue.InvalidMinuteCountsError).toBe('function');
     expect(Object.keys(JobMetric).sort()).toEqual([
       'JobOutcome',
       'StalledOutcome',

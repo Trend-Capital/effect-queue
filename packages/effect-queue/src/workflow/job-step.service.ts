@@ -104,5 +104,5 @@ export function run<P extends Schema.Constraint, R extends Schema.Constraint>(
     );
     const result = Option.isSome(known) ? yield* known.value : yield* DurableDeferred.await(deferred);
     return yield* Effect.orDie(target.decodeResult(result));
-  }).pipe(Effect.withSpan(name, { attributes: { queue: target.name } }));
+  }).pipe(Effect.withSpan(name, { attributes: { 'messaging.destination.name': target.name } }));
 }

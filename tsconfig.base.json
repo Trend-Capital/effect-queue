@@ -31,6 +31,7 @@
         "allowedUnstableApis": [
           "effect/ErrorReporter",
           "effect/http",
+          "effect/observability",
           "effect/persistence",
           "effect/rpc",
           "effect/sql",

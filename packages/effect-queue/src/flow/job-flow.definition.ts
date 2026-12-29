@@ -3,6 +3,7 @@ import type { Schema } from 'effect';
 import { QueueBackend } from '../backend/queue-backend.service.ts';
 import type { AddResult, QueueBackendError } from '../backend/queue-backend.service.ts';
 import type { ChildFailurePolicy, DispatchOptions } from '../job/job.type.ts';
+import { sendAttributes, spanName } from '../job/messaging-span.util.ts';
 import { InvalidJobOptionsError } from '../queue/job-queue.definition.ts';
 import type { JobProducer } from '../queue/job-queue.definition.ts';
 import type { OutcomeDecoder } from './child.flow.ts';
@@ -21,6 +22,8 @@ export type FlowJobOptions = Omit<DispatchOptions, 'deduplication'>;
  * `DecodeR` are the job's result and error, and what decoding them needs.
  */
 export type JobFlow<out R = never, out Result = unknown, out E = unknown, out DecodeR = unknown> = {
+  /** The queue that the job is on. */
+  readonly queue: string;
   readonly prepare: Effect.Effect<PreparedFlow, Schema.SchemaError | InvalidJobOptionsError, R>;
   readonly outcome: OutcomeDecoder<Result, E, DecodeR>;
 };
@@ -58,6 +61,7 @@ export function job<
 > {
   const children = (config.children ?? []) as ReadonlyArray<JobFlow<ServicesOf<Children[number]>>>;
   return {
+    queue: target.name,
     outcome: target,
     prepare: Effect.gen(function* () {
       const prepared = yield* target.prepare(payload, config.options);
@@ -96,13 +100,16 @@ export function dispatchMany<R = never>(
   QueueBackendError | Schema.SchemaError | InvalidJobOptionsError,
   QueueBackend | R
 > {
+  const [first] = flows;
+  // A batch for several queues has no destination to name.
+  const queue = flows.every((flow) => flow.queue === first?.queue) ? first?.queue : undefined;
   return Effect.gen(function* () {
     const backend = yield* QueueBackend;
     const roots = yield* Effect.forEach(flows, (flow) => flow.prepare);
     if (roots.length === 0) {
       return [];
     }
-    yield* Effect.annotateCurrentSpan({ queue: roots[0]?.queue, count: flowsIn(roots).length });
+    yield* Effect.annotateCurrentSpan(sendAttributes({ queue, count: flowsIn(roots).length }));
     const repeated = repeatedId(roots);
     if (repeated !== undefined) {
       return yield* new InvalidJobOptionsError({ message: repeated });
@@ -116,5 +123,5 @@ export function dispatchMany<R = never>(
     const results = roots.map((root, i) => ({ id: root.job.id, isDuplicate: added.isDuplicate[i] === true }));
     yield* countDispatched(roots.filter((_, i) => results[i]?.isDuplicate === false));
     return results;
-  }).pipe(Effect.withSpan('effect-queue.dispatch', { kind: 'producer' }));
+  }).pipe(Effect.withSpan(spanName('send', queue), { kind: 'producer' }));
 }

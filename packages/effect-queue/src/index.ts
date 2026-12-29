@@ -12,6 +12,7 @@ export type {
   JobQueueGroup,
   PreparedJob,
 } from './queue/job-queue.definition.ts';
+export type { MinuteCount, MinuteCounts } from './queue/counts.queue.ts';
 export type { QueueLimits, StoredQueueLimits } from './queue/limits.queue.ts';
 export type { JobSearch, JobSearchPage } from './queue/search.queue.ts';
 export type { AwaitResultError, AwaitResultOptions, ExecuteOptions } from './queue/results.queue.ts';
@@ -69,6 +70,7 @@ export type {
   SuspendResult,
 } from './backend/contract/flow.type.ts';
 export type { AttemptNote, LogPageOptions } from './backend/contract/history.type.ts';
+export type { EndedCounts, StoredCounts } from './backend/contract/counts.type.ts';
 export type { StoredLimits } from './backend/contract/limits.type.ts';
 export type {
   CleanableState,

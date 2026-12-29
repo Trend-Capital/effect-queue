@@ -134,11 +134,11 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
         expect(yield* app.run(Order.execute({ id: 'a' }))).toBe('done');
 
         expect(spans).toHaveLength(1);
-        const process = spans.flatMap(ancestry).find((span) => span.name === 'effect-queue.process');
+        const process = spans.flatMap(ancestry).find((span) => span.name === `process ${engine}`);
         expect(process?.kind).toBe('consumer');
-        expect(process?.attributes.get('queue')).toBe(engine);
-        expect(process?.attributes.get('jobId')).toBe(`run/0/Order/${executionId}`);
-        expect(process?.attributes.get('attempt')).toBe(1);
+        expect(process?.attributes.get('messaging.destination.name')).toBe(engine);
+        expect(process?.attributes.get('messaging.message.id')).toBe(`run/0/Order/${executionId}`);
+        expect(process?.attributes.get('effect_queue.job.attempt')).toBe(1);
         expect(process?.status._tag).toBe('Ended');
         expect(process?.status._tag === 'Ended' && Exit.isSuccess(process.status.exit)).toBe(true);
       }));
@@ -214,8 +214,8 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
         expect(settled(snapshots, 'retried')).toBe(0);
         expect(settled(snapshots, 'released')).toBe(0);
         expect(settled(snapshots, 'failed')).toBe(0);
-        expect(histogramCount(snapshots, 'effect_queue_job_duration_ms', engine)).toBe(3);
-        expect(histogramCount(snapshots, 'effect_queue_job_wait_ms', engine)).toBe(3);
+        expect(histogramCount(snapshots, 'effect_queue_job_duration_seconds', engine)).toBe(3);
+        expect(histogramCount(snapshots, 'effect_queue_job_wait_seconds', engine)).toBe(3);
         // The engine adds its jobs with its state writes, not through `dispatch`, which is what this counts.
         expect(counterValue(snapshots, 'effect_queue_jobs_dispatched_total', { queue: engine })).toBe(0);
       }).pipe(Effect.provideService(Metric.MetricRegistry, new Map())));

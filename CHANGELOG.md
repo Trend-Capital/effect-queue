@@ -141,6 +141,9 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   at once.
 - On Postgres, delayed jobs that came due stayed `delayed` while their queue was full or rate limited. `clearRateLimit` did not
   start a new window. A child that failed its parent on the same queue could be deleted at once although `removeOnFail` kept it.
+- When jobs failed together on Redis and one of them held a `keep-last` key with a dispatch waiting, `removeOnFail` could keep one
+  job fewer than it should.
+- `removeMany` on Postgres left a dispatch that had waited for the `keep-last` key of a job removed before it in the same call.
 - `retryJobs` left out a parent whose failed child it retried after it, on Redis and in memory.
   - A `JobStep` whose job was detached, or whose job on the engine's queue was removed, never ended. It fails with a
     `JobStepError`.

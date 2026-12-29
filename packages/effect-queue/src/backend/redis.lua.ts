@@ -692,6 +692,10 @@ endJob = function(state, id, reason, mode, count, age, err)
   if err then
     redis.call('HSET', jobKey(id), 'error', err)
   end
+  if trims and job[1] then
+    -- Its key may bring a trim forward, which must not count this job among those to keep.
+    trimAll()
+  end
   redis.call('ZADD', key(state), finishScore(), id)
   emit(state, id, reason)
   countEnd(state == 'failed' and 'f' or 'x')

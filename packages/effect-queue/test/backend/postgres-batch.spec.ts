@@ -196,6 +196,21 @@ describe('postgres backend batches', () => {
       }
     }));
 
+  test('goes by the shortest of the ages that jobs which finish together are kept for', (queue) =>
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      yield* add(queue, 3);
+      const [old = '', short = '', long = ''] = yield* claim(queue, 3);
+      yield* complete(queue, old);
+      yield* Effect.sleep('20 millis');
+      yield* Effect.all(
+        [complete(queue, short, 'worker', { age: 10 }), complete(queue, long, 'worker', { age: 60_000 })],
+        { concurrency: 'unbounded' },
+      );
+      const jobs = yield* backend.getJobs(queue, JobState.COMPLETED, { offset: 0, limit: 10 });
+      expect(jobs.map((job) => job.id)).toEqual([long, short]);
+    }));
+
   test('does what comes with the end of a job that is more than its row', (queue) =>
     Effect.gen(function* () {
       const backend = yield* QueueBackend;

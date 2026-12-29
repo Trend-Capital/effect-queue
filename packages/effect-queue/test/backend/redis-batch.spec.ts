@@ -93,6 +93,19 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         expect(finished.map((job) => job.id)).toEqual(ids.toReversed());
       }));
 
+    test('counts the jobs to keep as if each had failed alone, also when one frees a key that a dispatch waits for', (queue) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const deduplication = { id: 'key', mode: 'keep-last' } as const;
+        yield* backend.add(queue, [newJob('first'), { ...newJob('second'), deduplication }]);
+        yield* backend.claim(queue, { token: 'worker', lockMs: LOCK_MS, count: 2 });
+        yield* backend.add(queue, [{ ...newJob('next'), deduplication }]);
+        const fail = (id: string, count: number) =>
+          backend.fail(queue, { id, token: 'worker', reason: 'no', retention: { count } });
+        yield* Effect.all([fail('first', 1), fail('second', 2)], { concurrency: 'unbounded' });
+        expect(yield* backend.getCounts(queue)).toMatchObject({ failed: 2, waiting: 1 });
+      }));
+
     test('splits a batch over several scripts when it is big', (queue, probe) =>
       Effect.gen(function* () {
         const backend = yield* QueueBackend;

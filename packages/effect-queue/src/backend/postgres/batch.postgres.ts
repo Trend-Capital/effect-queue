@@ -303,8 +303,12 @@ export function batchOperations(internals: PostgresInternals, single: SingleOper
         ? dueTrims(queue, JobState.COMPLETED, options.retention, { at, finish: finishes.get(ord), isAlone: true })
         : [],
     );
-    // The last one with a limit does what those before it would.
-    const last = [...new Map(trims.map((trim) => [`${trim.count}/${trim.before === undefined}`, trim])).values()];
+    // The last one with a count, and the shortest age, do what the others would.
+    const counts = new Map(trims.flatMap((trim) => (trim.count === undefined ? [] : [[trim.count, trim]])));
+    const [shortest] = trims
+      .filter((trim) => trim.before !== undefined)
+      .sort((a, b) => (b.before ?? 0) - (a.before ?? 0));
+    const last = [...counts.values(), ...(shortest === undefined ? [] : [shortest])];
     const settled = batch.filter((_, ord) => finishes.has(ord));
     const left = batch.filter((_, ord) => !finishes.has(ord));
     if (row?.keeps_counts === true) {

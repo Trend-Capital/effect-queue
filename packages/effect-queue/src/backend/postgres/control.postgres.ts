@@ -442,6 +442,7 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
             `;
             const isAlone = new Map(found.map((job) => [job.id, job.is_alone]));
             const results: Array<RemoveResult> = [];
+            let hasRemoved = false;
             // In order, because removing a job can end others: as many as possible together, up to one that goes alone.
             for (let at = 0; at < chunk.length;) {
               const next = chunk.findIndex((id, i) => i >= at && isAlone.get(id) === true);
@@ -449,14 +450,29 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
               const removed = new Set(
                 ids.length === 0 ? [] : yield* removeThose(selection, [...new Set(ids)], 'added'),
               );
+              // The removal of a job may have added one that waited for its key.
+              const missing = removed.size > 0 || hasRemoved ? ids.filter((id) => !isAlone.has(id)) : [];
+              const added =
+                missing.length === 0
+                  ? []
+                  : yield* sql<{ readonly id: string }>`
+                      SELECT id FROM ${jobTable} WHERE queue = ${queue} AND ${inIds(missing)}
+                    `;
+              const addedIds = new Set(added.map((job) => job.id));
               for (const id of ids) {
-                const isRemoved = removed.delete(id);
-                // One that is still there has changed since it was found.
-                results.push(isRemoved ? 'removed' : isAlone.has(id) ? yield* removeJob(queue, id) : 'not-found');
+                if (removed.delete(id)) {
+                  hasRemoved = true;
+                  results.push('removed');
+                } else {
+                  // One that was found and is still there has changed since.
+                  const isThere = isAlone.has(id) || (hasRemoved && addedIds.has(id));
+                  results.push(isThere ? yield* removeJob(queue, id) : 'not-found');
+                }
               }
               const alone = next === -1 ? undefined : chunk[next];
               if (alone !== undefined) {
                 results.push(yield* removeJob(queue, alone));
+                hasRemoved = true;
               }
               at += ids.length + 1;
             }

@@ -737,6 +737,29 @@ export function controlConformance({ describe, it, name }: Suite): void {
           ]);
         }));
 
+      test('removeMany also removes a dispatch that waited for the key of a job before it', (queue) =>
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const deduplication = { id: 'key', mode: 'keep-last' } as const;
+          const arrange = Effect.gen(function* () {
+            yield* backend.add(queue, [newJob('first', { deduplication }), newJob('other')]);
+            const [active] = [yield* backend.claim(queue, { token: 't', lockMs: 60_000 })];
+            expect(active._tag).toBe('Claimed');
+            yield* backend.add(queue, [newJob('next', { deduplication })]);
+            yield* backend.retry(queue, { id: 'first', token: 't', delayMs: 0, reason: undefined, isAttempt: false });
+          });
+          yield* arrange;
+          // In order: it is not there before the first is gone.
+          expect(yield* backend.removeMany(queue, ['next', 'first', 'missing', 'next', 'other'])).toEqual([
+            'not-found',
+            'removed',
+            'not-found',
+            'removed',
+            'removed',
+          ]);
+          expect(yield* backend.getCounts(queue)).toEqual(NO_JOBS);
+        }));
+
       test('drain takes the parents that it puts in line, and leaves those that wait for a child elsewhere', (queue) =>
         Effect.gen(function* () {
           const backend = yield* QueueBackend;

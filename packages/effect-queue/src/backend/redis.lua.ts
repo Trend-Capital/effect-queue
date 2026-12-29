@@ -968,13 +968,17 @@ export const ADD = `${PRELUDE}${ADD_JOBS}
 return addJobs(at, #ARGV, results, hasNew)
 `;
 
+const ADD_FROM = addPlainFirst(ADD);
+
 /**
  * ARGV: prefix, then the jobs, as `addJobs` takes them. Returns what it returns, or nothing if each job was added as
  * itself.
  */
 export const add = Redis.script((prefix: string, args: ReadonlyArray<string | number>) => [prefix, prefix, ...args], {
   numberOfKeys: 1,
-  lua: addPlainFirst(ADD),
+  lua: `${ADD_FROM}
+return addFrom(2)
+`,
 }).withReturnType<ReadonlyArray<string | number>>();
 
 /** Whether a key of the state group at `stateKey` holds a value, or is not there if `isThere` is '0'. */
@@ -1008,8 +1012,9 @@ export const putState = Redis.script(
   ) => [prefix, prefix, group, writes.length / 3, checks.length / 3, ...writes, ...checks, ...jobs],
   {
     numberOfKeys: 1,
-    lua: `${PRELUDE}${ADD_JOBS}${STATE_CHECK}
-local stateKey = key('state:' .. ARGV[2])
+    lua: `${ADD_FROM}${STATE_CHECK}
+-- Without the prelude: a workflow runs this twice for each of its steps.
+local stateKey, groups = ARGV[1] .. 'state:' .. ARGV[2], ARGV[1] .. 'groups'
 local last = 4 + tonumber(ARGV[3]) * 3
 local lastCheck = last + tonumber(ARGV[4]) * 3
 for i = 5, last, 3 do
@@ -1027,11 +1032,15 @@ for i = 5, last, 3 do
   redis.call('HSET', stateKey, 'd:' .. ARGV[i], ARGV[i + 1])
   redis.call('HINCRBY', stateKey, 'v:' .. ARGV[i], 1)
 end
-if last > 4 and not redis.call('ZSCORE', key('groups'), ARGV[2]) then
-  local newest = redis.call('ZREVRANGE', key('groups'), 0, 0, 'WITHSCORES')
-  redis.call('ZADD', key('groups'), int(math.max(now * 1000, tonumber(newest[2] or '0') + 1)), ARGV[2])
+if last > 4 and not redis.call('ZSCORE', groups, ARGV[2]) then
+  local newest = redis.call('ZREVRANGE', groups, 0, 0, 'WITHSCORES')
+  local time = redis.call('TIME')
+  local millis = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+  redis.call('ZADD', groups, string.format('%.0f', math.max(millis * 1000, tonumber(newest[2] or '0') + 1)), ARGV[2])
 end
-addJobs(lastCheck + 1, #ARGV)
+if lastCheck < #ARGV then
+  addFrom(lastCheck + 1)
+end
 return 1
 `,
   },
@@ -1642,12 +1651,13 @@ export const removeState = Redis.script(
   (prefix: string, group: string, check: ReadonlyArray<string | number>) => [prefix, prefix, group, ...check],
   {
     numberOfKeys: 1,
-    lua: `${PRELUDE}${STATE_CHECK}
-if ARGV[3] and not holds(key('state:' .. ARGV[2]), ARGV[3], ARGV[4], ARGV[5]) then
+    lua: `${STATE_CHECK}
+local stateKey = ARGV[1] .. 'state:' .. ARGV[2]
+if ARGV[3] and not holds(stateKey, ARGV[3], ARGV[4], ARGV[5]) then
   return
 end
-redis.call('UNLINK', key('state:' .. ARGV[2]))
-redis.call('ZREM', key('groups'), ARGV[2])
+redis.call('UNLINK', stateKey)
+redis.call('ZREM', ARGV[1] .. 'groups', ARGV[2])
 `,
   },
 );

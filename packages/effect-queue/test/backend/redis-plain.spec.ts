@@ -2,7 +2,6 @@ import { describe, expect, it } from '@effect/vitest';
 import { ADD, add, SETTLE_AND_CLAIM, settleAndClaim } from '../../src/backend/redis.lua.ts';
 import type { ClaimArgs, SettlementArgs } from '../../src/backend/redis.lua.ts';
 import { packStoredTags, retentionArgs } from '../../src/backend/redis/internal.redis.ts';
-import { addPlainFirst, settlePlainFirst } from '../../src/backend/redis/plain.lua.ts';
 import { packJobOptions } from '../../src/job/job-options-codec.util.ts';
 import { DEFAULT_JOB_OPTIONS } from '../../src/job/job.type.ts';
 import type { Retention } from '../../src/job/job.type.ts';
@@ -23,7 +22,7 @@ function atFixedTime(lua: string): string {
     .replaceAll(/redis\.call\('PTTL', key\('limiter'\)\)/g, '7');
 }
 
-const PLAIN_FIRST = { add: atFixedTime(addPlainFirst(ADD)), settle: atFixedTime(settlePlainFirst(SETTLE_AND_CLAIM)) };
+const PLAIN_FIRST = { add: atFixedTime(add.lua), settle: atFixedTime(settleAndClaim.lua) };
 /** The same scripts without what they do for plain jobs. */
 const WHOLE = {
   add: atFixedTime(`local at, results, hasNew = 2, {}, false\n${ADD}`),
@@ -270,10 +269,5 @@ describe('redis scripts for plain jobs', () => {
       claims += (await compare(seed)).claims;
     }
     expect(claims).toBeGreaterThan(SEEDS * 5);
-  });
-
-  it('runs what the backend runs', () => {
-    expect(add.lua).toBe(addPlainFirst(ADD));
-    expect(settleAndClaim.lua).toBe(settlePlainFirst(SETTLE_AND_CLAIM));
   });
 });

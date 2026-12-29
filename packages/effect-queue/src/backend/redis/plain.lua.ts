@@ -29,33 +29,36 @@ end
 `;
 
 /**
- * Adds jobs, as `ADD_JOBS` says. A plain job is one that is due at once, first-in, first-out, without a deduplication key
- * or tags, on a queue that had a job before. `rest(at, results, hasNew)` adds those from ARGV[at] on.
+ * Defines `addFrom(first)`, which adds the jobs from ARGV[first] on, as `ADD_JOBS` says. A plain job is one that is due
+ * at once, first-in, first-out, without a deduplication key or tags, on a queue that had a job before.
+ * `rest(at, results, hasNew)` adds those from ARGV[at] on. It needs no prelude.
  *
  * Returns nothing if each job was added as itself, which the caller can tell from the jobs.
  */
 export function addPlainFirst(rest: string): string {
   return `
+local function addFrom(first)
 local function rest(at, results, hasNew)
 ${rest}
 end
 ${HEAD}
 local meta = call('HMGET', prefix .. 'meta', 'paused', 'limits', 'sequence')
 if not meta[3] then
-  return rest(2, {}, false)
+  return rest(first, {}, false)
 end
-local last = 1
+local last = first - 1
 while last < #ARGV and ARGV[last + 5] == '0' and ARGV[last + 7] == '' and string.sub(ARGV[last + 4], 1, 1) ~= '-'
   and not string.find(ARGV[last + 3], ';tags=', 1, true) do
   last = last + 10
 end
 local results, places = {}, {}
 local areAllNew = true
-if last > 1 then
-  local reserved = call('HINCRBY', prefix .. 'meta', 'sequence', (last - 1) / 10)
-  local sequence = reserved - (last - 1) / 10
+if last > first then
+  local count = (last + 1 - first) / 10
+  local reserved = call('HINCRBY', prefix .. 'meta', 'sequence', count)
+  local sequence = reserved - count
   local events = prefix .. 'events'
-  for i = 2, last, 10 do
+  for i = first, last, 10 do
     local id = ARGV[i]
     local jobKey = prefix .. 'job:' .. id
     results[#results + 1] = id
@@ -92,6 +95,7 @@ if #places > 0 and meta[1] ~= '1' and call('LLEN', prefix .. 'marker') == 0 then
   call('RPUSH', prefix .. 'marker', '1')
 end
 return areAllNew and {} or results
+end
 `;
 }
 

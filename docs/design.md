@@ -232,6 +232,10 @@ do cannot wait for each other.
 - One case is left to Postgres's deadlock detection: a child that ends and is deleted at once (`removeOnComplete: true`)
   while its parent, which runs after a `continue`, adds a job with the same id. The child wants the parent, and the parent
   waits to see whether the id becomes free. One of the two is rolled back after a second, and its worker tries again.
+- **An upgrade of the schema locks whole tables, so each of its statements is a transaction of its own.** In one transaction it
+  held one table while it waited for the next, against jobs that use the same tables in another order: with four loops of
+  dispatches and claims, 29 of 30 upgrades ended in a deadlock, and now none of 15. Each statement can run again, so a start that
+  is cut short is finished by the next. A start that waited for another looks again first, and mostly finds nothing to do.
 - What was read before a lock is taken may be old once it is. So the statement that takes the lock has the condition in
   it (Postgres checks it again after the wait), or the transaction reads again.
 

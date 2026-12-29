@@ -15,6 +15,9 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   `awaitResult` and `execute`, an `index`, `at`, `order: 'lifo'` and, on Redis, attempts and job logs. The README says for
   each what goes wrong otherwise. Without them, what is stored is what the older version reads and writes. Old and new
   processes side by side have not been tested.
+- Upgrade every process of a queue before you use what its older ones do not know: `cancel`, `awaitResult`, `setLimits` and `rateLimit`, an
+  `index`, `at`, `order: 'lifo'` and, on Redis, attempts and job logs. The README says for each what goes wrong otherwise. Without them, what is stored
+  is what the older version reads and writes. Old and new processes side by side have not been tested.
 
 ### Breaking
 
@@ -48,6 +51,8 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   the error with its stack and causes. `recordAttempts` makes it all runs, or none.
 - **Job logs**: `log` in a handler, `getLogs` and `clearLogs`. `keepLogs` says how many lines are kept. The worker option
   `captureLogs` adds what the handler logs with `Effect.log`.
+- **Wait for a result**: `awaitResult(id)` from any process, and `execute`, which dispatches and waits. Both give the decoded
+  result or a typed error, also if the job is deleted as it ends.
 - **Stored schedules**, which the queue's workers run: `JobScheduler.upsert`, `sync` for those declared in code, `get`, `list`,
   `trigger`, `pause`, `resume` and `remove`, also from NestJS. A due time gives one job, whatever crashes when.
   `JobScheduler.run` and `layer`, which store nothing, stay.
@@ -70,3 +75,5 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
   its credentials. Describing an error that refers to the same objects many times over no longer blocks the worker.
 - On Postgres, `events()` could begin with events from before the call, while any transaction on the server was open.
 - A cron expression for every hour, such as `*/15 * * * *`, left out an hour when the clocks go back.
+- A new version that starts on a Postgres database while others work on it upgrades the tables without a deadlock. Before, the
+  start, a dispatch or a claim could fail.

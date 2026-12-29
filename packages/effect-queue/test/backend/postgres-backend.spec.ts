@@ -30,6 +30,7 @@ import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { awaitState, eventually, FAST, NO_JOBS } from '../support/job-test.util.ts';
+import { awaitBlocked, outside } from '../support/postgres-lock.util.ts';
 import { freezingProxy, namedPostgresClient, POSTGRES_BACKENDS, POSTGRES_CLIENT } from '../support/postgres.util.ts';
 import { backendConformance } from './backend.conformance.ts';
 
@@ -1376,6 +1377,67 @@ describe('postgres backend schema', () => {
       const later = yield* backendUnder(prefix);
       expect(yield* later.getCounts(queue)).toEqual({ ...NO_JOBS, waiting: 4 });
       expect(yield* tablesUnder(sql, prefix)).toEqual(TABLES);
+    }),
+  );
+
+  test(
+    'locks no table when another start has created what was missing',
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const prefix = uniquePrefix('race');
+      yield* dropTablesAfterwards(sql, prefix);
+      yield* backendUnder(prefix);
+      const [table, index] = [sql(`${prefix}job`), sql(`${prefix}job_waiting`)];
+      yield* sql`DROP INDEX ${index}`.unprepared;
+
+      const second = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          // This stands for the first start, which goes on to use the tables while the second is still waiting for it.
+          const [session] = yield* sql<{ readonly pid: number }>`
+            SELECT pg_backend_pid() AS pid
+            FROM (SELECT pg_advisory_xact_lock(hashtext('effect-queue'), hashtext(${prefix}))) AS lock
+          `;
+          const starting = yield* Effect.forkScoped(outside(sql, backendUnder(prefix)));
+          yield* awaitBlocked(sql, session?.pid ?? 0);
+          yield* sql`CREATE INDEX ${index} ON ${table} (queue, priority, sequence) WHERE state = 'waiting'`.unprepared;
+          return starting;
+        }),
+      );
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* sql`SELECT count(*) FROM ${table}`;
+          yield* Fiber.join(second).pipe(Effect.timeout('5 seconds'));
+        }),
+      );
+    }),
+  );
+
+  test(
+    'upgrades the schema of a running queue without a deadlock',
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const prefix = uniquePrefix('live');
+      yield* dropTablesAfterwards(sql, prefix);
+      const queue = uniqueQueueName('pg-live');
+      const backend = yield* backendUnder(prefix);
+      const handled = yield* Ref.make(0);
+      // Each uses the tables in its own order: a dispatch, and a claim.
+      const work = Effect.gen(function* () {
+        yield* backend.add(queue, [newJob(crypto.randomUUID())]);
+        yield* backend.claim(queue, { token: 't', lockMs: 60_000, count: 2 });
+        yield* Ref.update(handled, (count) => count + 1);
+      }).pipe(Effect.forever);
+      const workers = yield* Effect.forkScoped(Effect.all([work, work, work, work], { concurrency: 'unbounded' }));
+
+      for (const missing of ['job_waiting', 'schedule_list', 'event_trim', 'schedule_due', 'state_list']) {
+        yield* sql`DROP INDEX ${sql(`${prefix}${missing}`)}`.unprepared;
+        const before = yield* Ref.get(handled);
+        yield* eventually(Ref.get(handled), (count) => count > before + 8);
+        yield* backendUnder(prefix);
+      }
+      // Any failure of theirs would have ended them.
+      expect(workers.pollUnsafe()).toBeUndefined();
+      yield* Fiber.interrupt(workers);
     }),
   );
 

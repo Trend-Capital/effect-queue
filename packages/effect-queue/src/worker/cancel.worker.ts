@@ -1,6 +1,7 @@
 import { Effect } from 'effect';
 import type { Fiber } from 'effect';
-import type { QueueBackend, QueueBackendError } from '../backend/queue-backend.service.ts';
+import type { CancelResult } from '../backend/contract/cancel.type.ts';
+import type { QueueBackendError, QueueBackendShape } from '../backend/queue-backend.service.ts';
 
 /** How often a busy worker asks which of its jobs are to be cancelled. An idle one does not ask. */
 export const CANCEL_CHECK_INTERVAL = '1 second';
@@ -19,7 +20,7 @@ type RunningJob = {
  * may not. So a job is not lost if this acts on an old answer.
  */
 export function interruptCancelled(
-  backend: QueueBackend['Service'],
+  backend: QueueBackendShape,
   queue: string,
   running: ReadonlyMap<string, RunningJob>,
 ): Effect.Effect<void, QueueBackendError> {
@@ -42,5 +43,24 @@ export function interruptCancelled(
         { discard: true },
       );
     });
+  });
+}
+
+/** Interrupts the job right away if `cancellation` finds that it runs, and that is here. */
+export function cancelRunning(
+  running: ReadonlyMap<string, RunningJob>,
+  id: string,
+  cancellation: Effect.Effect<CancelResult, QueueBackendError>,
+): Effect.Effect<CancelResult, QueueBackendError> {
+  return Effect.suspend(() => {
+    // Taken before the store is asked, as above.
+    const job = running.get(id);
+    return Effect.tap(cancellation, (result) =>
+      Effect.sync(() => {
+        if (result === 'requested' && job !== undefined && running.get(id) === job && !job.isSettling) {
+          job.fiber?.interruptUnsafe();
+        }
+      }),
+    );
   });
 }

@@ -1,43 +1,61 @@
-import { Clock, Effect, Fiber, FiberSet, Layer, Option, Schedule } from 'effect';
+import { Cause, Clock, Context, Effect, Exit, Fiber, Layer, Option, References, Schedule, Scope, Stream } from 'effect';
 import type { Schema } from 'effect';
 import { QueueBackend } from '../backend/queue-backend.service.ts';
 import type { Any as AnyJobType } from '../job/job-type.definition.ts';
-import { envelopeName } from '../queue/job-envelope.util.ts';
 import type { JobQueue, JobQueueGroup } from '../queue/job-queue.definition.ts';
-import { CANCEL_CHECK_INTERVAL, interruptCancelled } from './cancel.worker.ts';
-import { makeClaimLoop } from './claim.worker.ts';
-import { abandonable, logBackendError, makeWorkerInternals, STORE_GRACE_MS } from './internal.worker.ts';
+import { CANCEL_CHECK_INTERVAL, cancelRunning, interruptCancelled } from './cancel.worker.ts';
+import { makeClaimer } from './claim.worker.ts';
+import type { Claimer } from './claim.worker.ts';
+import { dispatchByName, namingOf } from './group.worker.ts';
+import { abandonable, CurrentRun, logBackendError, makeWorkerInternals, STORE_GRACE_MS } from './internal.worker.ts';
+import type { InFlight, WorkerInternals } from './internal.worker.ts';
+import { JobWorkerStatus } from './job-worker.type.ts';
 import type {
-  GroupHandler,
   GroupHandlers,
-  GroupJobContext,
   HandlerServices,
-  JobContext,
   JobHandler,
   JobNaming,
+  JobWorker,
   JobWorkerOptions,
+  JobWorkerState,
   NoOtherHandlers,
+  SharedConcurrency,
 } from './job-worker.type.ts';
 import { holdLocks } from './lock.worker.ts';
 import { makeProcessJob } from './process.worker.ts';
-import { makeSlots } from './slot.worker.ts';
+import { makeSettlement } from './settle.worker.ts';
+import { makeSlotPool } from './slot.worker.ts';
 import { sweepStalled } from './stalled.worker.ts';
-import { resolveOptions } from './worker-options.util.ts';
+import { integerOption, resolveOptions, slotsFor } from './worker-options.util.ts';
 
+export { JobWorkerStatus } from './job-worker.type.ts';
 export type {
+  ActiveJob,
   GroupHandler,
   GroupHandlers,
   GroupJobContext,
   JobContext,
   JobHandler,
+  JobWorker,
   JobWorkerOptions,
+  JobWorkerState,
+  SharedConcurrency,
 } from './job-worker.type.ts';
 export { JobTimeoutError } from './process.worker.ts';
 export { JobStalledError } from './stalled.worker.ts';
 
+/** What `run` needs of a worker besides what everyone gets. */
+type RunningWorker = JobWorker & {
+  /** Only ends if a defect stops the claiming. */
+  readonly join: Effect.Effect<never>;
+};
+
 /**
- * Processes jobs from `queue` until interrupted. On interruption it stops claiming, waits up to `shutdownTimeout`
- * for in-flight jobs, then interrupts the rest, which puts them back without counting an attempt.
+ * Starts a worker that processes jobs from `queue` until the scope closes, and returns a handle to control it.
+ *
+ * When the scope closes it stops claiming, waits up to `shutdownTimeout` for in-flight jobs, then interrupts the rest,
+ * which puts them back without counting an attempt. A handler may close that scope itself: the worker then waits for its
+ * other jobs only, and that handler's outcome is still settled if it returns before its lock lapses.
  *
  * The handler's outcome decides what happens to the job:
  * - success: completed, with the result encoded by the queue's result schema;
@@ -53,6 +71,36 @@ export { JobStalledError } from './stalled.worker.ts';
  * settlements and handler times are recorded as metrics (`JobMetric`), and the cause of every job that fails for
  * good is passed to `ErrorReporter.report`, with `queue`, `workerId` and `jobId` in the fiber's log annotations.
  */
+export function make<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R>(
+  queue: JobQueue<P, Res, Err>,
+  handler: JobHandler<P['Type'], Res['Type'], E, R>,
+  options: JobWorkerOptions<P['Type']> = {},
+): Effect.Effect<
+  JobWorker,
+  never,
+  Scope.Scope | QueueBackend | R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
+> {
+  return start(queue, handler, options, undefined);
+}
+
+/**
+ * `make` for a group: each job goes to the handler for its type, and all types share this worker's concurrency. The
+ * group's metrics, logs and spans carry the job type's name.
+ *
+ * A job of a type that is not in the group is put back for 5 seconds without counting an attempt, with a warning:
+ * during a rolling deploy, a newer process may have dispatched it for a newer worker.
+ *
+ * Throws a RangeError, before it starts, if `handlers` does not have exactly one handler per job type.
+ */
+export function makeGroup<T extends AnyJobType, Handlers extends GroupHandlers<T>>(
+  group: JobQueueGroup<T>,
+  handlers: Handlers & NoOtherHandlers<T, Handlers>,
+  options: Omit<JobWorkerOptions, 'backoff'> = {},
+): Effect.Effect<JobWorker, never, Scope.Scope | GroupServices<T, Handlers>> {
+  return startGroup(group, handlers, options);
+}
+
+/** `make`, as an Effect that runs until it is interrupted. */
 export function run<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R>(
   queue: JobQueue<P, Res, Err>,
   handler: JobHandler<P['Type'], Res['Type'], E, R>,
@@ -62,104 +110,101 @@ export function run<P extends Schema.Constraint, Res extends Schema.Constraint, 
   never,
   QueueBackend | R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
 > {
-  return processQueue(queue, handler, options, undefined);
+  return Effect.scoped(Effect.flatMap(start(queue, handler, options, undefined), ({ join }) => join));
 }
 
-/**
- * `run` for a group: each job goes to the handler for its type, and all types share this worker's concurrency. The
- * group's metrics, logs and spans carry the job type's name.
- *
- * A job of a type that is not in the group is put back for 5 seconds without counting an attempt, with a warning:
- * during a rolling deploy, a newer process may have dispatched it for a newer worker.
- *
- * Throws a RangeError, before it starts, if `handlers` does not have exactly one handler per job type.
- */
+/** `makeGroup`, as an Effect that runs until it is interrupted. */
 export function runGroup<T extends AnyJobType, Handlers extends GroupHandlers<T>>(
   group: JobQueueGroup<T>,
   handlers: Handlers & NoOtherHandlers<T, Handlers>,
   options: Omit<JobWorkerOptions, 'backoff'> = {},
-): Effect.Effect<
+): Effect.Effect<never, never, GroupServices<T, Handlers>> {
+  return Effect.scoped(Effect.flatMap(startGroup(group, handlers, options), ({ join }) => join));
+}
+
+/** `make` as a layer: the worker starts when the layer is built and shuts down gracefully when it is released. */
+export function layer<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R>(
+  queue: JobQueue<P, Res, Err>,
+  handler: JobHandler<P['Type'], Res['Type'], E, R>,
+  options: JobWorkerOptions<P['Type']> = {},
+): Layer.Layer<
   never,
   never,
+  QueueBackend | R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
+> {
+  return Layer.effectDiscard(make(queue, handler, options));
+}
+
+/** `makeGroup` as a layer: the worker starts when the layer is built and shuts down gracefully when it is released. */
+export function layerGroup<T extends AnyJobType, Handlers extends GroupHandlers<T>>(
+  group: JobQueueGroup<T>,
+  handlers: Handlers & NoOtherHandlers<T, Handlers>,
+  options: Omit<JobWorkerOptions, 'backoff'> = {},
+): Layer.Layer<never, never, GroupServices<T, Handlers>> {
+  return Layer.effectDiscard(startGroup(group, handlers, options));
+}
+
+/**
+ * One concurrency for several workers of this process, on any queues: pass it as the `concurrency` of each. Workers that
+ * all have jobs waiting take turns.
+ */
+export function sharedConcurrency(concurrency: number): SharedConcurrency {
+  return { slots: makeSlotPool(integerOption('concurrency', concurrency, 1)) };
+}
+
+type GroupServices<T extends AnyJobType, Handlers> =
   | QueueBackend
   | HandlerServices<Handlers>
   | T['payload']['DecodingServices']
   | T['result']['EncodingServices']
-  | T['error']['EncodingServices']
-> {
-  type Services = HandlerServices<Handlers>;
-  const byName = new Map(Object.entries(handlers) as ReadonlyArray<[string, GroupHandler<T, unknown, Services>]>);
-  const names = new Set<string>(group.jobs.map((type) => type.name));
-  const missing = [...names].filter((name) => !byName.has(name));
-  const extra = [...byName.keys()].filter((name) => !names.has(name));
-  if (missing.length + extra.length > 0) {
-    const problems = [
-      ...missing.map((name) => `no handler for ${name}`),
-      ...extra.map((name) => `${name} is not one of its job types`),
-    ];
-    throw new RangeError(`JobWorker.runGroup(${group.name}): ${problems.join(', ')}`);
-  }
+  | T['error']['EncodingServices'];
+
+function startGroup<T extends AnyJobType, Handlers extends GroupHandlers<T>>(
+  group: JobQueueGroup<T>,
+  handlers: Handlers,
+  options: Omit<JobWorkerOptions, 'backoff'>,
+): Effect.Effect<RunningWorker, never, Scope.Scope | GroupServices<T, Handlers>> {
+  const { backoff, handler } = dispatchByName(group, handlers);
   const queue: JobQueue<
     (typeof group.queue)['payload'],
     (typeof group.queue)['result'],
     (typeof group.queue)['error']
   > = group.queue;
-  type Payload = (typeof group.queue)['payload']['Type'];
-  type Result = (typeof group.queue)['result']['Type'];
-  const toGroupContext = (job: JobContext<Payload>): GroupJobContext<T> => ({
-    ...job,
-    name: job.payload.name,
-    payload: job.payload.payload,
-  });
-  const handle = (job: JobContext<Payload>): Effect.Effect<Result, unknown, Services> => {
-    const { name } = job.payload;
-    const entry = byName.get(name);
-    return entry === undefined
-      ? Effect.die(new Error(`no handler for ${name}`))
-      : Effect.map(entry.handler(toGroupContext(job)), (result) => ({ name, result }) as Result);
-  };
-  return processQueue(
-    queue,
-    handle,
-    { ...options, backoff: (job, error) => byName.get(job.payload.name)?.backoff?.(toGroupContext(job), error) },
-    {
-      nameOf: (payload) => payload.name,
-      storedNameOf: envelopeName,
-      isKnown: (name) => names.has(name),
-      toError: (name, error) => ({ name, error }),
-    },
-  );
+  return start(queue, handler, { ...options, backoff }, namingOf(group));
 }
 
-function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R>(
+function start<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R>(
   queue: JobQueue<P, Res, Err>,
   handler: JobHandler<P['Type'], Res['Type'], E, R>,
   options: JobWorkerOptions<P['Type']>,
   naming: JobNaming<P['Type']> | undefined,
 ): Effect.Effect<
+  RunningWorker,
   never,
-  never,
-  QueueBackend | R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
+  Scope.Scope | QueueBackend | R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
 > {
   const config = resolveOptions(options);
-  return Effect.scoped(
-    Effect.gen(function* () {
-      const internals = makeWorkerInternals(
-        yield* QueueBackend,
-        queue.name,
-        config,
-        yield* Clock.Clock,
-        yield* Effect.context(),
-      );
+  return Effect.gen(function* () {
+    const internals = makeWorkerInternals(
+      yield* QueueBackend,
+      queue.name,
+      config,
+      yield* Clock.Clock,
+      yield* Effect.context(),
+    );
+    const annotations = {
+      queue: queue.name,
+      workerId: internals.workerId,
+      ...(config.name === undefined ? {} : { workerName: config.name }),
+    };
+    // For every log line and error report of the worker, from here on by the fibers it forks.
+    return yield* Effect.annotateLogs(setUp(internals), annotations);
+  });
+
+  function setUp(internals: WorkerInternals) {
+    return Effect.gen(function* () {
       const { backend, inFlight } = internals;
-      /** The jobs, and the fiber that claims them. */
-      const jobFibers = yield* FiberSet.make<unknown>();
-      const annotations = { queue: queue.name, workerId: internals.workerId };
-      // For every log line and error report of this fiber and the ones it forks, but not of the scope's finalizers.
-      yield* Effect.annotateLogsScoped(annotations);
-      const fork = yield* FiberSet.runtime(jobFibers)<
-        R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
-      >();
+      const scope = yield* Effect.scope;
 
       yield* holdLocks(internals);
       yield* abandonable(sweepStalled(internals)).pipe(
@@ -175,79 +220,146 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
         Effect.forkScoped,
       );
 
-      // Finalizers run in reverse order, so this runs before the lock renewal, stalled sweep and cancel checks
-      // stop: in-flight jobs get `shutdownTimeout` to finish, and to end once they are interrupted, with their locks
-      // still renewed.
-      yield* Effect.addFinalizer(() =>
-        Effect.gen(function* () {
-          const startedAt = internals.monotonicMillis();
-          const isDrained = yield* FiberSet.awaitEmpty(jobFibers).pipe(
-            Effect.timeoutOption(config.shutdownTimeout),
-            Effect.map(Option.isSome),
-          );
-          if (isDrained) {
-            return;
-          }
-          if (inFlight.size > 0) {
-            yield* Effect.logWarning(`Interrupting ${inFlight.size} job(s) still running after the shutdown timeout`);
-          }
-          const giveUpOverdue = Effect.sync(() => internals.giveUpOverdueCalls(startedAt));
-          yield* FiberSet.clear(jobFibers).pipe(
-            // Again for the jobs of a claim that was only answered now.
-            Effect.andThen(FiberSet.size(jobFibers)),
-            Effect.repeat({ until: (left) => left === 0 }),
-            Effect.raceFirst(giveUpOverdue.pipe(Effect.repeat(Schedule.spaced('100 millis')))),
-          );
-        }).pipe(Effect.annotateLogs(annotations)),
-      );
+      const slots = slotsFor(options.concurrency);
+      const settlement = makeSettlement(internals, queue, options.backoff, naming, slots.leaveUnconfirmed);
+      const processJob = makeProcessJob(internals, queue, handler, settlement, naming);
+      const context = yield* Effect.context<
+        R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
+      >();
+      const annotations = yield* References.CurrentLogAnnotations;
+      // A context per job costs less than an Effect around each that provides the same.
+      const forkJob = (job: InFlight) => {
+        const jobContext = context.pipe(
+          Context.add(References.CurrentLogAnnotations, { ...annotations, jobId: job.id }),
+          Context.add(CurrentRun, job),
+        );
+        return Effect.runForkWith(jobContext)(processJob(job));
+      };
+      const claimer = yield* makeClaimer(internals, slots, options.startPaused ?? false, forkJob);
 
-      const slots = makeSlots(config.concurrency);
-      const processJob = makeProcessJob(internals, slots, queue, handler, options.backoff, naming);
-      const claimLoop = yield* makeClaimLoop(internals, slots, (record, job) => fork(processJob(record, job)));
+      let claiming: Fiber.Fiber<never> | undefined;
+      let hasEnded = false;
+      let isStopping = false;
+      const state = (): JobWorkerState => {
+        const jobs = claimer.jobs();
+        return {
+          status:
+            isStopping || hasEnded
+              ? hasEnded && jobs.length === 0
+                ? JobWorkerStatus.STOPPED
+                : JobWorkerStatus.STOPPING
+              : claimer.isPaused()
+                ? JobWorkerStatus.PAUSED
+                : JobWorkerStatus.RUNNING,
+          concurrency: slots.concurrency(),
+          active: jobs.filter((job) => !job.hasLeftSlot).length,
+        };
+      };
 
-      yield* Effect.logDebug('Worker started');
-      // Uninterruptible until the claiming fiber is sure to be stopped: over a store that answers at once it runs jobs
-      // before `fork` returns, and one of those may be what stops this worker.
-      return yield* Effect.uninterruptibleMask((restore) =>
+      // Finalizers run in reverse order, so this runs before the lock renewal, stalled sweep and cancel checks stop:
+      // in-flight jobs get `shutdownTimeout` to finish, and to end once they are interrupted, with their locks still
+      // renewed. Added to the scope as it is, for `shutDown` to see the context of whoever closes it.
+      yield* Scope.addFinalizer(
+        scope,
         Effect.suspend(() => {
-          // In the set, so that shutdown waits for the claim under way as for a job, but not for ever.
-          const claimer = fork(claimLoop);
-          return Effect.ensuring(
-            restore(Fiber.join(claimer)),
-            Effect.sync(() => claimer.interruptUnsafe()),
+          isStopping = true;
+          internals.notify();
+          claiming?.interruptUnsafe();
+          return shutDown(internals, claimer, () => claiming === undefined || hasEnded).pipe(
+            Effect.provideService(References.CurrentLogAnnotations, annotations),
           );
         }),
       );
-    }),
-  );
+
+      yield* Effect.logDebug('Worker started');
+      // In one step with noting its fiber, and claiming only after it: over a store that answers at once it runs jobs
+      // right away, and one of those may be what stops this worker.
+      const fiber = yield* Effect.sync(() => {
+        const forked = Effect.runForkWith(context)(Effect.andThen(Effect.yieldNow, claimer.loop));
+        claiming = forked;
+        forked.addObserver((exit) => {
+          hasEnded = true;
+          internals.notify();
+          if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause)) {
+            Effect.runForkWith(context)(
+              Effect.logFatal('The worker claims no more jobs because of a defect', exit.cause),
+            );
+          }
+        });
+        return forked;
+      });
+
+      const worker: RunningWorker = {
+        id: internals.workerId,
+        name: config.name,
+        queue: queue.name,
+        pause: claimer.pause,
+        resume: claimer.resume,
+        setConcurrency: (concurrency) => {
+          integerOption('concurrency', concurrency, 1);
+          return Effect.sync(() => {
+            slots.setConcurrency(concurrency);
+            internals.notify();
+          });
+        },
+        activeJobs: Effect.sync(() =>
+          claimer
+            .jobs()
+            .filter((job) => !job.hasLeftSlot)
+            .map(({ id, name, record }) => ({
+              id,
+              name,
+              attempt: record.attemptsMade + 1,
+              startedAt: record.processedAt ?? record.createdAt,
+            })),
+        ),
+        cancel: (id, cancelOptions) =>
+          cancelRunning(inFlight, id, Effect.provideService(queue.cancel(id, cancelOptions), QueueBackend, backend)),
+        awaitIdle: claimer.awaitIdle(() => hasEnded),
+        state: Effect.sync(state),
+        changes: Stream.paginate(undefined as JobWorkerState | undefined, (last) =>
+          Effect.map(
+            internals.until(() => !isSameState(state(), last)),
+            () => {
+              const now = state();
+              return [[now], now.status === JobWorkerStatus.STOPPED ? Option.none() : Option.some(now)] as const;
+            },
+          ),
+        ),
+        join: Fiber.join(fiber),
+      };
+      return worker;
+    });
+  }
 }
 
-/** `run` as a layer: the worker starts when the layer is built and shuts down gracefully when it is released. */
-export function layer<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R>(
-  queue: JobQueue<P, Res, Err>,
-  handler: JobHandler<P['Type'], Res['Type'], E, R>,
-  options: JobWorkerOptions<P['Type']> = {},
-): Layer.Layer<
-  never,
-  never,
-  QueueBackend | R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']
-> {
-  return Layer.effectDiscard(Effect.forkScoped(run(queue, handler, options)));
+/**
+ * Waits up to `shutdownTimeout` for the jobs and the claim under way, then interrupts them and waits on. A claim or a
+ * settlement that the store does not answer is given up after a while.
+ */
+function shutDown(internals: WorkerInternals, claimer: Claimer, hasEnded: () => boolean): Effect.Effect<void> {
+  return Effect.withFiber((closer) => {
+    const own = closer.getRef(CurrentRun);
+    // A handler that closes its own worker cannot be waited for: it waits for this.
+    const others = () => claimer.jobs().filter((job) => job !== own);
+    const awaitEnd = internals.until(() => hasEnded() && others().length === 0);
+    const startedAt = internals.monotonicMillis();
+    return Effect.gen(function* () {
+      const isDrained = yield* Effect.timeoutOption(awaitEnd, internals.config.shutdownTimeout);
+      if (Option.isSome(isDrained)) {
+        return;
+      }
+      const running = others();
+      if (running.length > 0) {
+        yield* Effect.logWarning(`Interrupting ${running.length} job(s) still running after the shutdown timeout`);
+      }
+      claimer.interruptJobs(running);
+      const giveUpOverdue = Effect.sync(() => internals.giveUpOverdueCalls(startedAt));
+      yield* Effect.raceFirst(awaitEnd, giveUpOverdue.pipe(Effect.repeat(Schedule.spaced('100 millis'))));
+    }).pipe(Effect.andThen(claimer.passOnWake), Effect.asVoid);
+  });
 }
 
-/** `runGroup` as a layer: the worker starts when the layer is built and shuts down gracefully when it is released. */
-export function layerGroup<T extends AnyJobType, Handlers extends GroupHandlers<T>>(
-  group: JobQueueGroup<T>,
-  handlers: Handlers & NoOtherHandlers<T, Handlers>,
-  options: Omit<JobWorkerOptions, 'backoff'> = {},
-): Layer.Layer<
-  never,
-  never,
-  | QueueBackend
-  | HandlerServices<Handlers>
-  | T['payload']['DecodingServices']
-  | T['result']['EncodingServices']
-  | T['error']['EncodingServices']
-> {
-  return Layer.effectDiscard(Effect.forkScoped(runGroup(group, handlers, options)));
+function isSameState(state: JobWorkerState, last: JobWorkerState | undefined): boolean {
+  return state.status === last?.status && state.concurrency === last.concurrency && state.active === last.active;
 }

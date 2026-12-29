@@ -1,59 +1,89 @@
 import { Duration, Formatter } from 'effect';
 import type { Limiter } from '../backend/queue-backend.service.ts';
-import { toMillis } from '../job/job-options.util.ts';
-import type { JobWorkerOptions } from './job-worker.type.ts';
+import { invalidRetention, toMillis } from '../job/job-options.util.ts';
+import type { Retention } from '../job/job.type.ts';
+import type { JobWorkerOptions, SharedConcurrency } from './job-worker.type.ts';
+import { makeSlotPool } from './slot.worker.ts';
+import type { SlotPool } from './slot.worker.ts';
 
 export type ResolvedOptions = {
-  readonly concurrency: number;
+  readonly name: string | undefined;
   readonly lockMs: number;
   readonly renewInterval: Duration.Duration;
   readonly stalledInterval: Duration.Duration;
   readonly maxStalledCount: number;
+  readonly maxAttemptsStarted: number;
   readonly limiter: Limiter | undefined;
   readonly blockTimeoutMs: number;
   readonly shutdownTimeout: Duration.Duration;
   readonly timeout: Duration.Duration | undefined;
+  readonly removeOnComplete: Retention | undefined;
+  readonly removeOnFail: Retention | undefined;
   readonly trace: 'link' | 'parent';
 };
 
 /** Validates worker options. Throws a RangeError for a misconfigured worker, before it starts. */
 export function resolveOptions<Payload>(options: JobWorkerOptions<Payload>): ResolvedOptions {
-  const millis = (name: string, input: Duration.Input | undefined, fallback: number, minimum = 1): number => {
-    if (input === undefined) {
-      return fallback;
-    }
-    const value = toMillis(input);
-    if (value === undefined || value < minimum) {
-      throw new RangeError(
-        `JobWorker: ${name} must be a finite duration of at least ${minimum}ms, got ${Formatter.format(input)}`,
-      );
-    }
-    return value;
-  };
-  const integer = (name: string, value: number, minimum: number): number => {
-    if (!Number.isSafeInteger(value) || value < minimum) {
-      throw new RangeError(`JobWorker: ${name} must be an integer of at least ${minimum}, got ${value}`);
-    }
-    return value;
-  };
-  const lockMs = millis('lockDuration', options.lockDuration, 30_000);
-  const timeoutMs = options.timeout === undefined ? undefined : millis('timeout', options.timeout, 0);
+  const lockMs = millisOption('lockDuration', options.lockDuration, 30_000);
+  const timeoutMs = options.timeout === undefined ? undefined : millisOption('timeout', options.timeout, 0);
+  if (options.concurrency === undefined || typeof options.concurrency === 'number') {
+    integerOption('concurrency', options.concurrency ?? 1, 1);
+  }
   return {
-    concurrency: integer('concurrency', options.concurrency ?? 1, 1),
+    name: options.name,
     lockMs,
-    renewInterval: Duration.millis(millis('lockRenewInterval', options.lockRenewInterval, Math.ceil(lockMs / 3))),
-    stalledInterval: Duration.millis(millis('stalledInterval', options.stalledInterval, 30_000)),
-    maxStalledCount: integer('maxStalledCount', options.maxStalledCount ?? 1, 0),
+    renewInterval: Duration.millis(millisOption('lockRenewInterval', options.lockRenewInterval, Math.ceil(lockMs / 3))),
+    stalledInterval: Duration.millis(millisOption('stalledInterval', options.stalledInterval, 30_000)),
+    maxStalledCount: integerOption('maxStalledCount', options.maxStalledCount ?? 1, 0),
+    maxAttemptsStarted:
+      options.maxAttemptsStarted === undefined
+        ? Infinity
+        : integerOption('maxAttemptsStarted', options.maxAttemptsStarted, 1),
     limiter:
       options.limiter === undefined
         ? undefined
         : {
-            max: integer('limiter.max', options.limiter.max, 1),
-            durationMs: millis('limiter.duration', options.limiter.duration, 1_000),
+            max: integerOption('limiter.max', options.limiter.max, 1),
+            durationMs: millisOption('limiter.duration', options.limiter.duration, 1_000),
           },
-    blockTimeoutMs: millis('blockTimeout', options.blockTimeout, 5_000, 10),
-    shutdownTimeout: Duration.millis(millis('shutdownTimeout', options.shutdownTimeout, 30_000, 0)),
+    blockTimeoutMs: millisOption('blockTimeout', options.blockTimeout, 5_000, 10),
+    shutdownTimeout: Duration.millis(millisOption('shutdownTimeout', options.shutdownTimeout, 30_000, 0)),
     timeout: timeoutMs === undefined ? undefined : Duration.millis(timeoutMs),
+    removeOnComplete: retentionOption('removeOnComplete', options.removeOnComplete),
+    removeOnFail: retentionOption('removeOnFail', options.removeOnFail),
     trace: options.trace ?? 'link',
   };
+}
+
+/** The slots of a worker with this `concurrency`: its own, unless it shares them. */
+export function slotsFor(concurrency: number | SharedConcurrency | undefined): SlotPool {
+  return typeof concurrency === 'object' ? concurrency.slots : makeSlotPool(concurrency ?? 1);
+}
+
+export function millisOption(name: string, input: Duration.Input | undefined, fallback: number, minimum = 1): number {
+  if (input === undefined) {
+    return fallback;
+  }
+  const value = toMillis(input);
+  if (value === undefined || value < minimum) {
+    throw new RangeError(
+      `JobWorker: ${name} must be a finite duration of at least ${minimum}ms, got ${Formatter.format(input)}`,
+    );
+  }
+  return value;
+}
+
+export function integerOption(name: string, value: number, minimum: number): number {
+  if (!Number.isSafeInteger(value) || value < minimum) {
+    throw new RangeError(`JobWorker: ${name} must be an integer of at least ${minimum}, got ${value}`);
+  }
+  return value;
+}
+
+function retentionOption(name: string, retention: Retention | undefined): Retention | undefined {
+  const invalid = retention === undefined ? undefined : invalidRetention(name, retention);
+  if (invalid !== undefined) {
+    throw new RangeError(`JobWorker: ${invalid}`);
+  }
+  return retention;
 }

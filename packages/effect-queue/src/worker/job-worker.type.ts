@@ -1,7 +1,9 @@
-import type { Duration, Effect } from 'effect';
+import type { Duration, Effect, Stream } from 'effect';
+import type { CancelOptions, CancelResult } from '../backend/contract/cancel.type.ts';
 import type { LockLostError, QueueBackendError } from '../backend/queue-backend.service.ts';
 import type { Any as AnyJobType } from '../job/job-type.definition.ts';
-import type { JobRecord } from '../job/job.type.ts';
+import type { JobRecord, Retention } from '../job/job.type.ts';
+import type { SlotPool } from './slot.worker.ts';
 
 /** What a handler sees for the job it is processing. */
 export type JobContext<Payload> = {
@@ -18,8 +20,12 @@ export type JobContext<Payload> = {
 export type JobHandler<Payload, Result, E, R> = (job: JobContext<Payload>) => Effect.Effect<Result, E, R>;
 
 export type JobWorkerOptions<Payload = unknown> = {
-  /** Jobs processed at once by this worker. Defaults to 1. */
-  readonly concurrency?: number | undefined;
+  /** What to call this worker, in its logs. Need not be unique. */
+  readonly name?: string | undefined;
+  /** Jobs processed at once by this worker, or what it shares with other workers. Defaults to 1. */
+  readonly concurrency?: number | SharedConcurrency | undefined;
+  /** Claim nothing until `resume`. */
+  readonly startPaused?: boolean | undefined;
   /** How long a claim holds its lock without renewal. Defaults to 30 seconds. */
   readonly lockDuration?: Duration.Input | undefined;
   /** How often held locks are renewed. Defaults to a third of `lockDuration`. */
@@ -28,6 +34,12 @@ export type JobWorkerOptions<Payload = unknown> = {
   readonly stalledInterval?: Duration.Input | undefined;
   /** Stalls a job survives before it is failed. Defaults to 1. */
   readonly maxStalledCount?: number | undefined;
+  /**
+   * Times a job may be started before it is failed without running its handler. Unlike the job's `attempts`, this
+   * counts every start: also those that ended in a release (`RetryLaterError`, shutdown) or a stall. No limit by
+   * default.
+   */
+  readonly maxAttemptsStarted?: number | undefined;
   /** Claims allowed per window, across every worker on the queue. */
   readonly limiter?: { readonly max: number; readonly duration: Duration.Input } | undefined;
   /** Longest idle wait before polling again. Defaults to 5 seconds. */
@@ -40,6 +52,13 @@ export type JobWorkerOptions<Payload = unknown> = {
    * own: the shorter one applies.
    */
   readonly timeout?: Duration.Input | undefined;
+  /**
+   * What to keep of the jobs this worker completes, for those that neither the dispatch nor the queue definition gave a
+   * `removeOnComplete`. One that asks for exactly the library's default counts as not asking.
+   */
+  readonly removeOnComplete?: Retention | undefined;
+  /** The same for `removeOnFail`. The stalled sweep goes by the job's own. */
+  readonly removeOnFail?: Retention | undefined;
   /**
    * How long to wait before retrying a failed attempt, for delays the job's own `backoff` cannot express. `job.attempt`
    * is the attempt that failed, and `error` its failure or defect. Return undefined to use the job's `backoff`; that
@@ -54,6 +73,69 @@ export type JobWorkerOptions<Payload = unknown> = {
    * dispatcher's trace instead.
    */
   readonly trace?: 'link' | 'parent' | undefined;
+};
+
+/** Made by `JobWorker.sharedConcurrency`. */
+export type SharedConcurrency = { readonly slots: SlotPool };
+
+export enum JobWorkerStatus {
+  RUNNING = 'running',
+  /** By `pause` on the worker. A worker of a queue that is paused is still `RUNNING`. */
+  PAUSED = 'paused',
+  /** Its scope closes: it claims no more, and waits for its jobs. */
+  STOPPING = 'stopping',
+  STOPPED = 'stopped',
+}
+
+export type JobWorkerState = {
+  readonly status: JobWorkerStatus;
+  /** For a shared concurrency, that of all the workers together. */
+  readonly concurrency: number;
+  /** How many of its jobs take up a slot. More than `concurrency` for a while after that was lowered. */
+  readonly active: number;
+};
+
+/** A job that takes up a slot of the worker. */
+export type ActiveJob = {
+  readonly id: string;
+  /** The job type's name. Undefined for a queue that is not a group. */
+  readonly name: string | undefined;
+  /** 1 on the first attempt. */
+  readonly attempt: number;
+  /** When it was claimed, by the store's clock. */
+  readonly startedAt: number;
+};
+
+/** A running worker, made by `JobWorker.make`. It stops, gracefully, when the scope it was made in closes. */
+export type JobWorker = {
+  /** Unique to this worker. */
+  readonly id: string;
+  readonly name: string | undefined;
+  readonly queue: string;
+  /**
+   * Stops claiming, on this worker only: `queue.pause()` stops all of them. Its jobs go on. Once this returns no further
+   * job starts: it waits for a claim that is under way, whose jobs still run.
+   */
+  readonly pause: Effect.Effect<void>;
+  /** Claims again. Does nothing if the worker is not paused. */
+  readonly resume: Effect.Effect<void>;
+  /**
+   * Changes how many jobs run at once, for every worker that shares the concurrency. Jobs over a lower one run to their
+   * end. Throws a RangeError if it is not an integer of at least 1.
+   */
+  readonly setConcurrency: (concurrency: number) => Effect.Effect<void>;
+  readonly activeJobs: Effect.Effect<ReadonlyArray<ActiveJob>>;
+  /** `cancel` of the queue, but a job that this worker runs is interrupted at once. */
+  readonly cancel: (id: string, options?: CancelOptions) => Effect.Effect<CancelResult, QueueBackendError>;
+  /**
+   * Waits until this worker has nothing to do: it runs no job, and a claim sent after this was called found none that is
+   * ready. So whatever was ready has run. A paused worker only has to be done with its jobs. Never returns to a handler
+   * of this worker, nor under a load that never lets up.
+   */
+  readonly awaitIdle: Effect.Effect<void>;
+  readonly state: Effect.Effect<JobWorkerState>;
+  /** The state now and after each change, ending after `STOPPED`. A slow reader gets the latest and skips the rest. */
+  readonly changes: Stream.Stream<JobWorkerState>;
 };
 
 /** What a group's handler sees: the job, with its type's name. `record.data` is the group's stored form. */

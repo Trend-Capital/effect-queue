@@ -1,9 +1,11 @@
-import { Duration, Effect, Exit, Fiber, Metric, Option } from 'effect';
-import type { Clock, Context } from 'effect';
+import { Context, Duration, Effect, Exit, Metric, Option } from 'effect';
+import type { Fiber } from 'effect';
+import type { Clock } from 'effect';
 import type { QueueBackendError, QueueBackendShape } from '../backend/queue-backend.service.ts';
 import { generateJobId } from '../job/job-id.util.ts';
 import { jobDuration, jobsSettled, jobWait } from '../job/job.metric.ts';
 import type { JobOutcome } from '../job/job.metric.ts';
+import type { JobRecord } from '../job/job.type.ts';
 import type { ResolvedOptions } from './worker-options.util.ts';
 
 export const BACKEND_RETRY_DELAY = Duration.seconds(1);
@@ -17,20 +19,47 @@ export const STORE_GRACE_MS = 5_000;
 export type InFlight = {
   readonly id: string;
   readonly token: string;
+  /** The job as it was claimed. */
+  readonly record: JobRecord;
   /** When its lock must have lapsed, by the monotonic clock, unless a renewal is confirmed before. */
   lapsesAt: number;
   /** Set when the lock was lost, so the job is abandoned rather than settled. */
   isLockLost: boolean;
   /** The handler is done with it, and the store is being told the outcome. */
   isSettling: boolean;
+  /** The store was told the outcome before, without an answer. */
+  isAnswerMissing: boolean;
   /** Its slot is free for another job. */
   hasLeftSlot: boolean;
   /** It left its slot before the store confirmed its completion. */
   isUnconfirmed: boolean;
   /** The job type's name, once the payload is read. Undefined for a queue that is not a group. */
   name: string | undefined;
+  /** What to interrupt when the job is taken away from this run. */
   fiber: Fiber.Fiber<unknown> | undefined;
 };
+
+/** The job whose handler a fiber runs for, also if the handler forked it. */
+export const CurrentRun = Context.Reference<InFlight | undefined>('effect-queue/JobWorker/CurrentRun', {
+  defaultValue: () => undefined,
+});
+
+/** A job that was just claimed. */
+export function toInFlight(record: JobRecord, token: string, lapsesAt: number): InFlight {
+  return {
+    id: record.id,
+    token,
+    record,
+    lapsesAt,
+    isLockLost: false,
+    isSettling: false,
+    isAnswerMissing: false,
+    hasLeftSlot: false,
+    isUnconfirmed: false,
+    name: undefined,
+    fiber: undefined,
+  };
+}
 
 /** A call to the store that is not interrupted, only given up. */
 type StoreCall = {
@@ -52,6 +81,7 @@ export function makeWorkerInternals(
   clock: Clock.Clock,
   context: Context.Context<never>,
 ) {
+  /** The jobs of this worker's latest claim of each id. */
   const inFlight = new Map<string, InFlight>();
   /** The claim under way, by its token, and the settlements under way, by their job. */
   const storeCalls = new Map<string | InFlight, StoreCall>();
@@ -131,9 +161,7 @@ export function makeWorkerInternals(
         return;
       }
       yield* Effect.logWarning(message).pipe(Effect.annotateLogs({ jobId: job.id }));
-      if (job.fiber !== undefined) {
-        yield* Fiber.interrupt(job.fiber).pipe(Effect.forkDetach);
-      }
+      job.fiber?.interruptUnsafe();
     });
   }
 
@@ -159,6 +187,7 @@ export function makeWorkerInternals(
     currentTimeMillis: () => clock.currentTimeMillisUnsafe(),
     monotonicMillis,
     notify,
+    until,
     /** Waits for a job, so that an idle worker need not look after any. */
     awaitJob: until(() => inFlight.size > 0),
     callStore,

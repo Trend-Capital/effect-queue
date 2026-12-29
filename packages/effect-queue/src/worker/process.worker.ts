@@ -1,19 +1,90 @@
-import { Cause, Data, Duration, Effect, Exit, Option } from 'effect';
+import { Cause, Data, Duration, Effect, Option } from 'effect';
 import type { Schema } from 'effect';
+import type { LockLostError, QueueBackendError } from '../backend/queue-backend.service.ts';
 import { describeCause } from '../job/job-failure.util.ts';
+import { UnrecoverableError } from '../job/job.error.ts';
 import type { JobRecord } from '../job/job.type.ts';
 import { fromTraceContext } from '../job/trace-context.util.ts';
 import type { JobQueue } from '../queue/job-queue.definition.ts';
 import { annotateJobName } from './internal.worker.ts';
 import type { InFlight, WorkerInternals } from './internal.worker.ts';
-import type { JobContext, JobHandler, JobNaming, JobWorkerOptions } from './job-worker.type.ts';
-import { makeSettlement } from './settle.worker.ts';
-import type { Slots } from './slot.worker.ts';
+import type { JobContext, JobHandler, JobNaming } from './job-worker.type.ts';
+import { logUnsettled } from './settle.worker.ts';
+import type { Settlement } from './settle.worker.ts';
 
 /** The handler ran longer than the `timeout` of the job or the worker. */
 export class JobTimeoutError extends Data.TaggedError('JobTimeoutError')<{
   readonly message: string;
 }> {}
+
+type Restore = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
+
+/**
+ * Makes what reads a claimed job for whoever works on it. A job that is not to be worked on is settled right away, and
+ * gives undefined: its payload does not decode, it was started too often, or its type is one this worker does not know.
+ */
+export function makeOpenJob<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint>(
+  { backend, config, metricsOf }: WorkerInternals,
+  queue: JobQueue<P, Res, Err>,
+  settlement: Settlement<P['Type'], Res['EncodingServices'] | Err['EncodingServices']>,
+  naming: JobNaming<P['Type']> | undefined,
+): (
+  job: InFlight,
+  restore: Restore,
+) => Effect.Effect<JobContext<P['Type']> | undefined, QueueBackendError | LockLostError, P['DecodingServices']> {
+  const countWait = ({ name, record }: InFlight) => {
+    if (record.attemptsStarted === 1 && record.processedAt !== undefined) {
+      metricsOf(name).waited(Math.max(0, record.processedAt - (record.processAt ?? record.createdAt)));
+    }
+  };
+
+  const contextOf = (job: InFlight, payload: P['Type']): JobContext<P['Type']> => ({
+    id: job.id,
+    payload,
+    attempt: job.record.attemptsMade + 1,
+    maxAttempts: job.record.options.attempts,
+    record: job.record,
+    updateProgress: (progress) =>
+      backend.updateProgress(queue.name, {
+        id: job.id,
+        token: job.token,
+        progress: JSON.stringify(progress) ?? 'null',
+      }),
+  });
+
+  const settleUnread = (job: InFlight, cause: Cause.Cause<unknown>) => {
+    if (Cause.hasInterruptsOnly(cause)) {
+      return settlement.release(job, 0, undefined);
+    }
+    if (job.name !== undefined && naming?.isKnown(job.name) === false) {
+      return settlement.releaseUnknown(job, job.name);
+    }
+    return annotateJobName(job)(settlement.fail(job, `invalid payload: ${describeCause(cause)}`, cause));
+  };
+
+  return (job, restore) =>
+    Effect.matchCauseEffect(restore(queue.decodePayload(job.record.data)), {
+      onFailure: (cause) => {
+        job.name = naming?.storedNameOf(job.record.data);
+        countWait(job);
+        return Effect.as(settleUnread(job, cause), undefined);
+      },
+      onSuccess: (payload) => {
+        job.name = naming?.nameOf(payload);
+        countWait(job);
+        if (job.record.attemptsStarted > config.maxAttemptsStarted) {
+          const error = new UnrecoverableError({
+            message: `job was started more than ${config.maxAttemptsStarted} time(s)`,
+          });
+          return Effect.as(
+            annotateJobName(job)(settlement.fail(job, describeCause(Cause.fail(error)), Cause.fail(error))),
+            undefined,
+          );
+        }
+        return Effect.succeed(contextOf(job, payload));
+      },
+    });
+}
 
 /** Makes what runs one claimed job: its handler, and then the settlement that the handler's outcome asks for. */
 export function makeProcessJob<
@@ -24,19 +95,17 @@ export function makeProcessJob<
   R,
 >(
   internals: WorkerInternals,
-  slots: Slots,
   queue: JobQueue<P, Res, Err>,
   handler: JobHandler<P['Type'], Res['Type'], E, R>,
-  backoff: JobWorkerOptions<P['Type']>['backoff'],
+  settlement: Settlement<P['Type'], Res['EncodingServices'] | Err['EncodingServices']>,
   naming: JobNaming<P['Type']> | undefined,
 ): (
-  record: JobRecord,
   job: InFlight,
 ) => Effect.Effect<void, never, R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']> {
-  const { backend, config, currentTimeMillis, metricsOf } = internals;
-  const { releaseUnknown, settle, settleFailure } = makeSettlement(internals, slots, queue, backoff, naming);
+  const { config, currentTimeMillis, metricsOf } = internals;
+  const openJob = makeOpenJob(internals, queue, settlement, naming);
 
-  const processSpanOptions = (record: JobRecord, attempt: number, jobName: string | undefined) => {
+  const spanOptions = (record: JobRecord, attempt: number, jobName: string | undefined) => {
     const dispatcher = Option.getOrUndefined(fromTraceContext(record.traceContext));
     return {
       kind: 'consumer' as const,
@@ -52,56 +121,27 @@ export function makeProcessJob<
     };
   };
 
-  return (record, job) =>
-    Effect.uninterruptibleMask((restore) =>
-      Effect.gen(function* () {
-        const decoded = yield* Effect.exit(restore(queue.decodePayload(record.data)));
-        job.name = Exit.isSuccess(decoded) ? naming?.nameOf(decoded.value) : naming?.storedNameOf(record.data);
-        const metrics = metricsOf(job.name);
-        if (record.attemptsStarted === 1 && record.processedAt !== undefined) {
-          const dueAt = record.processAt ?? record.createdAt;
-          metrics.waited(Math.max(0, record.processedAt - dueAt));
-        }
-        if (Exit.isFailure(decoded)) {
-          if (Cause.hasInterruptsOnly(decoded.cause)) {
-            return yield* settle(record, job, decoded, undefined);
-          }
-          if (job.name !== undefined && naming?.isKnown(job.name) === false) {
-            return yield* releaseUnknown(record, job, job.name);
-          }
-          const reason = `invalid payload: ${describeCause(decoded.cause)}`;
-          return yield* settleFailure(record, job, reason, decoded.cause).pipe(annotateJobName(job));
-        }
-        const jobContext: JobContext<P['Type']> = {
-          id: record.id,
-          payload: decoded.value,
-          attempt: record.attemptsMade + 1,
-          maxAttempts: record.options.attempts,
-          record,
-          updateProgress: (progress) =>
-            backend.updateProgress(queue.name, {
-              id: record.id,
-              token: job.token,
-              progress: JSON.stringify(progress) ?? 'null',
-            }),
-        };
-        const startedAt = currentTimeMillis();
-        const exit = yield* Effect.exit(
-          restore(
-            // Suspended, so a handler that throws before returning its Effect fails the attempt like any defect.
-            withTimeout(
-              Effect.suspend(() => handler(jobContext)),
-              attemptTimeout(config.timeout, record.options.timeoutMs),
-            ).pipe(
-              Effect.withSpan('effect-queue.process', processSpanOptions(record, jobContext.attempt, job.name)),
-              annotateJobName(job),
-            ),
-          ),
-        );
-        metrics.ran(currentTimeMillis() - startedAt);
-        yield* settle(record, job, exit, jobContext).pipe(annotateJobName(job));
+  const runHandler = (job: InFlight, context: JobContext<P['Type']>, restore: Restore) => {
+    const startedAt = currentTimeMillis();
+    // Suspended, so a handler that throws before returning its Effect fails the attempt like any defect.
+    const attempt = withTimeout(
+      Effect.suspend(() => handler(context)),
+      attemptTimeout(config.timeout, job.record.options.timeoutMs),
+    ).pipe(Effect.withSpan('effect-queue.process', spanOptions(job.record, context.attempt, job.name)));
+    return annotateJobName(job)(
+      Effect.flatMap(Effect.exit(restore(attempt)), (exit) => {
+        metricsOf(job.name).ran(currentTimeMillis() - startedAt);
+        return job.isLockLost ? Effect.void : settlement.settle(job, exit, context);
       }),
-    ).pipe(Effect.annotateLogs({ jobId: record.id }));
+    );
+  };
+
+  return (job) =>
+    Effect.uninterruptibleMask((restore) =>
+      Effect.flatMap(openJob(job, restore), (context) =>
+        context === undefined ? Effect.void : runHandler(job, context, restore),
+      ).pipe(Effect.matchEffect({ onSuccess: () => Effect.void, onFailure: (error) => logUnsettled(job, error) })),
+    );
 }
 
 /** The shorter of the worker's timeout and the job's own. */

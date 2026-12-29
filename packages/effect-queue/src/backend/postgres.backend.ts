@@ -33,6 +33,7 @@ import type {
   NewEvent,
 } from './postgres/internal.postgres.ts';
 import { placeColumns, searchOperations } from './postgres/search.postgres.ts';
+import { wakeOperations } from './postgres/wake.postgres.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
 import type {
   AddFlowResult,
@@ -1283,6 +1284,7 @@ function makePostgresBackend(
 
     ...cancelOperations(internals),
     ...searchOperations(internals),
+    ...wakeOperations(),
 
     obliterate: (queue) =>
       run(

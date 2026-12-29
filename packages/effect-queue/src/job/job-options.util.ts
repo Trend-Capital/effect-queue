@@ -78,7 +78,7 @@ function invalidBackoff(backoff: Backoff): string | undefined {
   return undefined;
 }
 
-function invalidRetention(name: string, retention: Retention): string | undefined {
+export function invalidRetention(name: string, retention: Retention): string | undefined {
   if (typeof retention === 'boolean') {
     return undefined;
   }

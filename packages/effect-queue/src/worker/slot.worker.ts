@@ -1,20 +1,30 @@
-import { Effect } from 'effect';
 import type { InFlight } from './internal.worker.ts';
 
-export type Slots = ReturnType<typeof makeSlots>;
+/** Places for jobs that run at once, for one worker or shared by several. Plain calls: every job goes through them. */
+export type SlotPool = ReturnType<typeof makeSlotPool>;
 
-/** The places for jobs that run at once. Plain calls: every job goes through them. */
-export function makeSlots(concurrency: number) {
-  let free = concurrency;
+export function makeSlotPool(initial: number) {
+  let concurrency = initial;
+  /** Below zero while more jobs run than a lowered concurrency allows. */
+  let free = initial;
   /** Completed jobs that left their slot before the store confirmed it. */
   let unconfirmed = 0;
-  let onFree: (() => void) | undefined;
+  /** Who waits for a slot, first come first served. Whoever is called takes every free slot, or calls `callNext`. */
+  const line = new Set<() => void>();
+
+  function callNext(): void {
+    if (free > 0) {
+      for (const next of line) {
+        line.delete(next);
+        next();
+        return;
+      }
+    }
+  }
 
   function release(count: number): void {
     free += count;
-    const wake = onFree;
-    onFree = undefined;
-    wake?.();
+    callNext();
   }
 
   /** Frees the job's slot, once. */
@@ -26,21 +36,22 @@ export function makeSlots(concurrency: number) {
   }
 
   return {
+    line,
+    callNext,
     release,
+    hasFree: (): boolean => free > 0,
+    concurrency: (): number => concurrency,
 
-    awaitFree: Effect.callback<void>((resume) => {
-      if (free > 0) {
-        resume(Effect.void);
-        return;
-      }
-      // Jobs that finish together leave their slots one by one, so the others get a turn to: one claim can fill them all.
-      onFree = () => resume(concurrency > 1 ? Effect.yieldNow : Effect.void);
-    }),
+    setConcurrency: (value: number): void => {
+      free += value - concurrency;
+      concurrency = value;
+      callNext();
+    },
 
     /** Takes every free slot, and returns how many. */
     takeFree: (): number => {
-      const taken = free;
-      free = 0;
+      const taken = Math.max(0, free);
+      free -= taken;
       return taken;
     },
 

@@ -27,6 +27,7 @@ import {
   whole,
 } from './redis/internal.redis.ts';
 import { searchOperations } from './redis/search.redis.ts';
+import { wakeOperations } from './redis/wake.redis.ts';
 import { defaultOrder } from './search.util.ts';
 
 const EVENT_BLOCK_MS = 5_000;
@@ -495,6 +496,7 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
 
     ...cancelOperations(internals),
     ...searchOperations(internals),
+    ...wakeOperations(internals),
 
     // In batches, so that a big queue never holds up the server's other clients for long.
     obliterate: (queue) =>

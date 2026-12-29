@@ -1,56 +1,110 @@
-import { Duration, Effect, Option } from 'effect';
-import type { Fiber, Scope } from 'effect';
+import { Cause, Duration, Effect, Exit, Fiber, Option } from 'effect';
 import type { ClaimResult } from '../backend/queue-backend.service.ts';
 import type { JobRecord } from '../job/job.type.ts';
-import { BACKEND_RETRY_DELAY } from './internal.worker.ts';
+import { abandonable, BACKEND_RETRY_DELAY, toInFlight } from './internal.worker.ts';
 import type { InFlight, WorkerInternals } from './internal.worker.ts';
-import type { Slots } from './slot.worker.ts';
+import type { SlotPool } from './slot.worker.ts';
 import { makeResilientWaiter } from './waiter.worker.ts';
 
+/** The claim loop did not claim. */
+const NOT_NOW = 'not-now';
+
+export type Claimer = Effect.Success<ReturnType<typeof makeClaimer>>;
+
 /**
- * Makes the claim loop: it waits for a free slot, claims jobs for all that are free and starts them, or waits for work if
- * there is none. `forkJob` runs a job in a fiber of its own, which outlives this loop.
+ * Makes the claim loop, with what controls it: it waits for a free slot, claims jobs for all that are free and starts
+ * them, or waits for work if there is none. `forkJob` runs a job in a fiber of its own, which outlives the loop.
  */
-export function makeClaimLoop(
+export function makeClaimer(
   internals: WorkerInternals,
-  slots: Slots,
-  forkJob: (record: JobRecord, job: InFlight) => Fiber.Fiber<unknown>,
-): Effect.Effect<Effect.Effect<never>, never, Scope.Scope> {
-  const { backend, callStore, config, inFlight, loseLock, monotonicMillis, notify, queue, workerId } = internals;
+  slots: SlotPool,
+  isStartingPaused: boolean,
+  forkJob: (job: InFlight) => Fiber.Fiber<unknown>,
+) {
+  const { backend, callStore, config, inFlight, loseLock, monotonicMillis, notify, queue, until, workerId } = internals;
+  /** Jobs that this worker has claimed again, after their lock lapsed, before their first run ended. */
+  const displaced = new Set<InFlight>();
+  let isPaused = isStartingPaused;
+  let isInterrupting = false;
+
+  /** How many claims were sent. The number is that of the latest. */
   let claims = 0;
+  let isClaiming = false;
+  /** The latest claim that found nothing to run. */
+  let emptyClaim = 0;
+  /** The latest claim when the last job ended. */
+  let claimsAtLastEnd = 0;
+  /**
+   * The store counts on this worker: its last claim was told of nothing or of a time to wait for, and the store may tell
+   * nobody else of what comes next.
+   */
+  let isCountedOn = false;
+  /** Makes the loop look again whether it is its turn, while it waits for that. */
+  let lookAgain: (() => void) | undefined;
+  /** Ends the wait for work, for a claim right away. */
+  let stopWaiting: (() => void) | undefined;
+
+  const awaitTurn = Effect.callback<void>((resume) => {
+    const look = () => {
+      if (isPaused) {
+        // `resume` looks again. Whoever is next in line may have a use for the slot.
+        slots.callNext();
+      } else if (slots.hasFree()) {
+        lookAgain = undefined;
+        // Jobs that finish together leave their slots one by one, so the others get a turn to: one claim can fill them
+        // all.
+        resume(slots.concurrency() > 1 ? Effect.yieldNow : Effect.void);
+      } else {
+        slots.line.add(look);
+      }
+    };
+    lookAgain = look;
+    look();
+    return Effect.sync(() => {
+      lookAgain = undefined;
+      slots.line.delete(look);
+      slots.callNext();
+    });
+  });
 
   const startJob = (record: JobRecord, token: string, lapsesAt: number) => {
-    const job: InFlight = {
-      id: record.id,
-      token,
-      lapsesAt,
-      isLockLost: false,
-      isSettling: false,
-      hasLeftSlot: false,
-      isUnconfirmed: false,
-      name: undefined,
-      fiber: undefined,
-    };
-    inFlight.set(record.id, job);
+    const job = toInFlight(record, token, lapsesAt);
+    const earlier = inFlight.get(job.id);
+    if (earlier !== undefined) {
+      displaced.add(earlier);
+    }
+    inFlight.set(job.id, job);
     notify();
-    job.fiber = forkJob(record, job);
-    job.fiber.addObserver(() => {
-      // Only its own entry: this worker may have claimed the job again since, after this claim's lock lapsed.
-      if (inFlight.get(record.id) === job) {
-        inFlight.delete(record.id);
+    const fiber = forkJob(job);
+    job.fiber = fiber;
+    if (isInterrupting) {
+      fiber.interruptUnsafe();
+    }
+    fiber.addObserver(() => {
+      if (!displaced.delete(job)) {
+        inFlight.delete(job.id);
       }
+      claimsAtLastEnd = claims;
       slots.end(job);
+      notify();
     });
   };
 
   /**
    * Claims a job for every free slot, so that one round trip to the store can fill them all. Uninterruptible, so
-   * shutdown can never land between claiming a job and tracking it. Returns undefined if the claim failed.
+   * shutdown can never land between claiming a job and tracking it. Returns undefined if the claim failed, and
+   * `NOT_NOW` if none was sent, because the worker is paused or has no free slot.
    */
   const claim = Effect.uninterruptible(
     Effect.gen(function* () {
+      if (isPaused || !slots.hasFree()) {
+        return NOT_NOW;
+      }
       const count = slots.takeFree();
-      const token = `${workerId}:${++claims}`;
+      const number = ++claims;
+      isClaiming = true;
+      isCountedOn = false;
+      const token = `${workerId}:${number}`;
       const sentAt = monotonicMillis();
       const answer = yield* callStore(
         token,
@@ -86,9 +140,15 @@ export function makeClaimLoop(
         }
         startJob(record, token, lapsesAt);
       }
+      if (result?._tag === 'Empty' || result?._tag === 'Paused') {
+        emptyClaim = number;
+      }
+      isClaiming = false;
+      isCountedOn = result?._tag !== 'Claimed';
       if (jobs.length < count) {
         slots.release(count - jobs.length);
       }
+      notify();
       return result;
     }),
   );
@@ -117,10 +177,47 @@ export function makeClaimLoop(
       ),
     );
 
-  return Effect.map(makeResilientWaiter(backend, queue), (waiter) =>
-    Effect.gen(function* () {
-      yield* slots.awaitFree;
+  /** Lets another worker know of what the store told only this one, if it did. */
+  const passOnWake = Effect.suspend(() => {
+    if (!isCountedOn) {
+      return Effect.void;
+    }
+    isCountedOn = false;
+    return abandonable(backend.wake(queue)).pipe(
+      Effect.timeoutOption('1 second'),
+      // Without it, the other worker finds out for itself, by the end of its `blockTimeout`.
+      Effect.ignore,
+    );
+  });
+
+  return Effect.map(makeResilientWaiter(backend, queue), (waiter) => {
+    const waitForWork = (timeoutMs: number) =>
+      Effect.withFiber<void>((caller) =>
+        Effect.callback((resume) => {
+          // In a fiber of its own, for `stopWaiting` to end the wait and not the loop.
+          const wait = Effect.runForkWith(caller.context)(waiter.await(timeoutMs));
+          stopWaiting = () => {
+            stopWaiting = undefined;
+            wait.interruptUnsafe();
+          };
+          wait.addObserver((exit) => {
+            stopWaiting = undefined;
+            resume(Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause) ? exit : Effect.void);
+          });
+          notify();
+          return Fiber.interrupt(wait);
+        }),
+      );
+
+    const loop = Effect.gen(function* () {
       const result = yield* claim;
+      if (result === NOT_NOW) {
+        if (isCountedOn) {
+          yield* passOnWake;
+          yield* waiter.release;
+        }
+        return yield* awaitTurn;
+      }
       switch (result?._tag) {
         case undefined:
           return yield* Effect.sleep(BACKEND_RETRY_DELAY);
@@ -129,10 +226,67 @@ export function makeClaimLoop(
         case 'RateLimited':
           return yield* Effect.sleep(Duration.millis(result.retryInMs));
         case 'Paused':
-          return yield* waiter.await(config.blockTimeoutMs);
+          return yield* waitForWork(config.blockTimeoutMs);
         case 'Empty':
-          return yield* waiter.await(Math.min(config.blockTimeoutMs, result.nextDelayedInMs ?? Infinity));
+          return yield* waitForWork(Math.min(config.blockTimeoutMs, result.nextDelayedInMs ?? Infinity));
       }
-    }).pipe(Effect.forever),
-  );
+    }).pipe(
+      Effect.forever,
+      Effect.onExit(() =>
+        Effect.sync(() => {
+          isClaiming = false;
+          // It may have been called for a slot that it no longer takes.
+          slots.callNext();
+        }),
+      ),
+    );
+
+    return {
+      loop,
+      passOnWake,
+      jobs: (): ReadonlyArray<InFlight> => [...inFlight.values(), ...displaced],
+      isPaused: () => isPaused,
+
+      pause: Effect.suspend(() => {
+        isPaused = true;
+        if (lookAgain !== undefined) {
+          slots.line.delete(lookAgain);
+        }
+        notify();
+        return until(() => !isClaiming);
+      }),
+
+      resume: Effect.sync(() => {
+        if (isPaused) {
+          isPaused = false;
+          notify();
+          lookAgain?.();
+        }
+      }),
+
+      /** Interrupts the jobs, and those of a claim that is only answered later. */
+      interruptJobs: (jobs: ReadonlyArray<InFlight>): void => {
+        isInterrupting = true;
+        for (const job of jobs) {
+          job.fiber?.interruptUnsafe();
+        }
+      },
+
+      /** See `JobWorker.awaitIdle`. `isEnded` says whether the loop is over. */
+      awaitIdle: (isEnded: () => boolean) =>
+        Effect.suspend(() => {
+          const claimsBefore = claims;
+          return until(() => {
+            if (isClaiming || inFlight.size + displaced.size > 0) {
+              return false;
+            }
+            if (isPaused || isEnded() || emptyClaim > Math.max(claimsBefore, claimsAtLastEnd)) {
+              return true;
+            }
+            stopWaiting?.();
+            return false;
+          });
+        }),
+    };
+  });
 }

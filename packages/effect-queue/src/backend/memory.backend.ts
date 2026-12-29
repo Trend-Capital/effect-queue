@@ -36,6 +36,7 @@ import {
 } from './memory/internal.memory.ts';
 import type { EventListener } from './memory/internal.memory.ts';
 import { searchOperations } from './memory/search.memory.ts';
+import { wakeOperations } from './memory/wake.memory.ts';
 import { QueueBackend, QueueBackendError } from './queue-backend.service.ts';
 import type {
   ClaimResult,
@@ -378,6 +379,7 @@ function makeMemoryBackend(): QueueBackendShape {
 
     ...cancelOperations(internals),
     ...searchOperations(internals),
+    ...wakeOperations(internals),
 
     obliterate: (name) =>
       withQueue(name, (state, now) => {

@@ -14,6 +14,7 @@ import type {
 } from '../job/job.type.ts';
 import type { CancelOperations } from './contract/cancel.type.ts';
 import type { SearchOperations } from './contract/search.type.ts';
+import type { WakeOperations } from './contract/wake.type.ts';
 
 export class QueueBackendError extends Schema.TaggedError<QueueBackendError, { readonly brand: unique symbol }>()(
   'QueueBackendError',
@@ -169,7 +170,7 @@ export type Waiter = {
  *
  * A group of operations that belong together has a type of its own in `contract/`, and a file per backend.
  */
-export type QueueBackendShape = CoreOperations & CancelOperations & SearchOperations;
+export type QueueBackendShape = CoreOperations & CancelOperations & SearchOperations & WakeOperations;
 
 type CoreOperations = {
   /** The store's clock, in epoch milliseconds: the clock that delays and due times are measured against. */

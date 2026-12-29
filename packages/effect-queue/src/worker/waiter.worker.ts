@@ -1,15 +1,31 @@
 import { Effect, Exit, Scope } from 'effect';
 import { QueueBackendError } from '../backend/queue-backend.service.ts';
-import type { QueueBackend, Waiter } from '../backend/queue-backend.service.ts';
+import type { QueueBackendShape, Waiter } from '../backend/queue-backend.service.ts';
 import { BACKEND_RETRY_DELAY, STORE_GRACE_MS } from './internal.worker.ts';
+
+/** Waits for work with a waiter of the store, and fails if the store does not end the wait in time. */
+export function awaitWork(waiter: Waiter, timeoutMs: number): Effect.Effect<void, QueueBackendError> {
+  return Effect.timeoutOrElse(waiter.await(timeoutMs), {
+    duration: timeoutMs + STORE_GRACE_MS,
+    orElse: () => Effect.fail(new QueueBackendError({ message: 'The store did not end a wait in time' })),
+  });
+}
+
+export type ResilientWaiter = {
+  /** Waits for work, however the store fares. A wait that is interrupted may leave its connection of no use. */
+  readonly await: (timeoutMs: number) => Effect.Effect<void>;
+  /** Gives up the connection until the next wait. */
+  readonly release: Effect.Effect<void>;
+};
 
 /** A waiter that reconnects: a dropped blocking connection is replaced instead of stopping the worker. */
 export function makeResilientWaiter(
-  backend: QueueBackend['Service'],
+  backend: QueueBackendShape,
   queue: string,
-): Effect.Effect<{ readonly await: (timeoutMs: number) => Effect.Effect<void> }, never, Scope.Scope> {
+): Effect.Effect<ResilientWaiter, never, Scope.Scope> {
   return Effect.gen(function* () {
-    const parent = yield* Effect.scope;
+    // Its own scope closes at its place among the worker's finalizers, and not before the wait is over.
+    const parent = yield* Scope.fork(yield* Effect.scope);
     let current: { readonly waiter: Waiter; readonly scope: Scope.Closeable } | undefined;
 
     const acquire = Effect.gen(function* () {
@@ -25,28 +41,25 @@ export function makeResilientWaiter(
       return waiter;
     });
 
-    const discard = Effect.suspend(() => {
+    const release = Effect.suspend(() => {
       const stale = current;
       current = undefined;
       return stale === undefined ? Effect.void : Scope.close(stale.scope, Exit.void);
     });
 
     return {
-      await: (timeoutMs: number) =>
+      await: (timeoutMs) =>
         acquire.pipe(
-          Effect.flatMap((waiter) =>
-            Effect.timeoutOrElse(waiter.await(timeoutMs), {
-              duration: timeoutMs + STORE_GRACE_MS,
-              orElse: () => Effect.fail(new QueueBackendError({ message: 'The store did not end a wait in time' })),
-            }),
-          ),
+          Effect.flatMap((waiter) => awaitWork(waiter, timeoutMs)),
+          Effect.onInterrupt(() => release),
           Effect.catchTag('QueueBackendError', (error) =>
             Effect.logError('Waiting for work failed; reconnecting', error).pipe(
-              Effect.andThen(discard),
+              Effect.andThen(release),
               Effect.andThen(Effect.sleep(BACKEND_RETRY_DELAY)),
             ),
           ),
         ),
+      release,
     };
   });
 }

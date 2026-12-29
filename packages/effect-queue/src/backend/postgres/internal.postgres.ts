@@ -46,6 +46,12 @@ export function storedStates(state: JobState): ReadonlyArray<string> {
   return state === JobState.WAITING ? [`'${state}'`, `'${LANED}'`] : [`'${state}'`];
 }
 
+/** A condition for each of them, with which Postgres can read the jobs in the order that lists have. */
+export function inStoredState(state: JobState): ReadonlyArray<string> {
+  // As the index has it that `jobLanedOrder` names.
+  return storedStates(state).map((stored) => `state = ${stored}${stored === `'${LANED}'` ? ' AND sequence <> 0' : ''}`);
+}
+
 /** The state of a job from the one that it is stored with. */
 export function stateOf(stored: string): JobState {
   return stored === LANED ? JobState.WAITING : (stored as JobState);

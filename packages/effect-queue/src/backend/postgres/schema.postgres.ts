@@ -1,4 +1,4 @@
-import { NOW_MS } from './internal.postgres.ts';
+import { isActive, NOW_MS } from './internal.postgres.ts';
 import type { Names } from './internal.postgres.ts';
 import type { PostgresSchema } from './migration.postgres.ts';
 import { quoteIdentifier, quoteText } from './sql-text.util.ts';
@@ -331,8 +331,10 @@ END $$`,
     indexOn(indexes.waitAnswered, `${wait} (mailbox, nonce) WHERE state IS NOT NULL`),
     indexOn(indexes.jobWaiting, `${job} (queue, priority, sequence) WHERE state = 'waiting'`),
     indexOn(indexes.jobLaned, `${job} (queue, lane, priority, sequence) WHERE state = 'laned'`),
-    indexOn(indexes.jobLanedOrder, `${job} (queue, priority, sequence) WHERE state = 'laned'`),
-    indexOn(indexes.jobLaneActive, `${job} (queue, lane) WHERE state = 'active' AND lane IS NOT NULL`),
+    // Always true, but it keeps Postgres from looking for the jobs of one lane here.
+    indexOn(indexes.jobLanedOrder, `${job} (queue, priority, sequence) WHERE state = 'laned' AND sequence <> 0`),
+    // Unlike the index of all active jobs, which it would otherwise take for the smaller one.
+    indexOn(indexes.jobLaneActive, `${job} (queue, lane) WHERE ${isActive('state')} AND lane IS NOT NULL`),
     indexOn(indexes.laneTurn, `${lane} (queue, turn) WHERE turn IS NOT NULL`),
     indexOn(indexes.laneHeld, `${lane} (queue, held_until, name) WHERE held_until IS NOT NULL`),
     indexOn(indexes.laneEnd, `${lane} (queue, ends_at) WHERE ends_at IS NOT NULL`),

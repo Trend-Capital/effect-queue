@@ -5,7 +5,7 @@ import { JobState } from '../../job/job.type.ts';
 import type { SearchOperations } from '../contract/search.type.ts';
 import { decodeCursor, encodeCursor, orderOf, SEARCH_SCAN } from '../search.util.ts';
 import type { SearchOrder } from '../search.util.ts';
-import { run, storedStates, toRecord } from './internal.postgres.ts';
+import { inStoredState, run, storedStates, toRecord } from './internal.postgres.ts';
 import type { Int, JobRow, PostgresInternals } from './internal.postgres.ts';
 
 /** The place of a job: up to three numbers, in the columns `p0`, `p1` and `p2`. */
@@ -45,7 +45,7 @@ export function searchOperations(internals: PostgresInternals): SearchOperations
 
   // The state is a literal, so that a plan made for any parameters can use the partial index.
   const inState = (queue: string, state: JobState) =>
-    storedStates(state).map((stored) => sql`queue = ${queue} AND state = ${sql.literal(stored)}`);
+    inStoredState(state).map((isStored) => sql`queue = ${queue} AND ${sql.literal(isStored)}`);
 
   /** The rows of some queries together. */
   const allOf = (queries: ReadonlyArray<Statement.Fragment>) =>

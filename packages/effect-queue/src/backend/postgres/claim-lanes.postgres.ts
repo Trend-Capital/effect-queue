@@ -40,7 +40,8 @@ export function makeLaneClaim(internals: PostgresInternals) {
   ): Effect.Effect<ClaimOutcome, SqlError.SqlError> =>
     Effect.gen(function* (): Effect.fn.Return<ClaimOutcome, SqlError.SqlError> {
       const [row] = yield* sql<LimitRow & LaneQueueRow>`
-        SELECT ${limitColumns}, q.lane_channel, q.lane_limits, q.lane_turn, q.lane_free_turn, q.lane_first_turn
+        SELECT ${limitColumns}, q.lane_channel, q.lane_limits, q.lane_turn, q.lane_free_turn, q.lane_first_turn,
+          ${yield* lanes.preferIndexes} AS settings
         FROM ${queueTable} AS q WHERE q.name = ${queue} FOR UPDATE
       `;
       if (row === undefined) {

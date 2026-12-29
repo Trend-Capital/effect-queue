@@ -5,7 +5,7 @@ import type { OverviewOperations } from '../contract/overview.type.ts';
 import { countsBy } from '../overview.util.ts';
 import { endedIn, SUMS } from './counts.postgres.ts';
 import type { CountRow } from './counts.postgres.ts';
-import { run, stateOf, storedStates } from './internal.postgres.ts';
+import { inStoredState, run, stateOf } from './internal.postgres.ts';
 import type { Int, PostgresInternals } from './internal.postgres.ts';
 import type { LaneQueueRow } from './lanes.postgres.ts';
 import { allLimitsOf } from './limits.postgres.ts';
@@ -42,36 +42,36 @@ export function overviewOperations(internals: PostgresInternals): OverviewOperat
   `;
 
   /** Ordered by all of the index, or Postgres may read and sort the whole queue while it has no statistics of the table. */
-  const lowerPriority = (stored: string, condition: Statement.Fragment) => sql`
-    SELECT priority FROM ${jobTable} WHERE queue = asked.name AND state = ${sql.literal(stored)} AND ${condition}
+  const lowerPriority = (isStored: string, condition: Statement.Fragment) => sql`
+    SELECT priority FROM ${jobTable} WHERE queue = asked.name AND ${sql.literal(isStored)} AND ${condition}
     ORDER BY priority DESC, sequence DESC LIMIT 1
   `;
 
-  const firstOf = (stored: string, condition: string, order: string) => sql`
+  const firstOf = (isStored: string, condition: string, order: string) => sql`
     SELECT GREATEST(created_at, process_at, processed_at) AS since FROM ${jobTable}
-    WHERE queue = asked.name AND state = ${sql.literal(stored)} AND priority = lowest.priority AND ${sql.literal(condition)}
+    WHERE queue = asked.name AND ${sql.literal(isStored)} AND priority = lowest.priority AND ${sql.literal(condition)}
     ORDER BY priority ${sql.literal(order)}, sequence ${sql.literal(order)} LIMIT ${LOOKED_AT}
   `;
 
   /** Since when the first jobs of each priority have waited. Last-in, first-out jobs have numbers that count down. */
-  const waitingSince = (stored: string) => sql`(
+  const waitingSince = (isStored: string) => sql`(
     WITH RECURSIVE priorities AS (
-      (${lowerPriority(stored, sql`true`)})
+      (${lowerPriority(isStored, sql`true`)})
       UNION ALL
-      SELECT (${lowerPriority(stored, sql`priority < priorities.priority`)}) FROM priorities
+      SELECT (${lowerPriority(isStored, sql`priority < priorities.priority`)}) FROM priorities
       WHERE priorities.priority IS NOT NULL
     )
     SELECT waiting.since
     FROM (SELECT priority FROM priorities WHERE priority IS NOT NULL LIMIT ${PRIORITIES}) AS lowest
     CROSS JOIN LATERAL (
-      (${firstOf(stored, 'sequence >= 0', 'ASC')}) UNION ALL (${firstOf(stored, 'sequence < 0', 'DESC')})
+      (${firstOf(isStored, 'sequence >= 0', 'ASC')}) UNION ALL (${firstOf(isStored, 'sequence < 0', 'DESC')})
     ) AS waiting
   )`;
 
   /** When the job began to wait that has waited the longest. */
   const oldest = sql`
     SELECT min(since) AS since FROM (
-      ${sql.join(' UNION ALL ', false)(storedStates(JobState.WAITING).map(waitingSince))}
+      ${sql.join(' UNION ALL ', false)(inStoredState(JobState.WAITING).map(waitingSince))}
       UNION ALL
       (
         SELECT process_at FROM ${jobTable} WHERE queue = asked.name AND state = 'delayed'

@@ -1,10 +1,10 @@
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import type { SqlError, Statement } from 'effect/sql';
 import type { LaneOperations, StoredLane, StoredLaneLimits } from '../contract/lanes.type.ts';
 import { rateLimitDelay, roomFor, windowAt } from '../limits.util.ts';
 import type { RateState } from '../limits.util.ts';
 import { compareCodePoints } from '../schedule.util.ts';
-import { BATCH, LANED, optionalNumber, run, whole } from './internal.postgres.ts';
+import { BATCH, isActive, LANED, optionalNumber, run, whole } from './internal.postgres.ts';
 import type { Int, PostgresInternals } from './internal.postgres.ts';
 
 /** The changes that one look at them takes: some ten milliseconds of the server's time. */
@@ -125,6 +125,23 @@ export type OpenLanes = {
 export function makeLanes(internals: PostgresInternals) {
   const { jobTable, laneChangeTable, laneTable, queueTable, sql } = internals;
   const isLaned = sql.literal(`state = '${LANED}'`);
+  const isActiveJob = sql.literal(isActive('state'));
+
+  /**
+   * An expression that a statement selects before the others of its transaction. These read a few entries of an index in its
+   * order. Without statistics of a table, Postgres expects to find as few anywhere, and may read all of a queue and sort it.
+   * In a transaction of the caller's it does nothing.
+   */
+  const preferIndexes = Effect.map(Effect.serviceOption(sql.transactionService), (transaction) =>
+    Option.isSome(transaction) && transaction.value[1] === 0
+      ? sql.literal(
+          // Without compiling either, for which what is left looks expensive enough.
+          ['jit', 'enable_seqscan', 'enable_bitmapscan', 'enable_sort']
+            .map((setting) => `set_config('${setting}', 'off', true)`)
+            .join(' || '),
+        )
+      : sql`NULL`,
+  );
 
   /** The lanes of a queue whose row was locked at the time `at`. None is read yet. */
   function openLanes(queue: string, row: Partial<LaneQueueRow>, at: number): OpenLanes {
@@ -187,10 +204,13 @@ export function makeLanes(internals: PostgresInternals) {
             ) AS counted
           ) AS waiting,
           CASE WHEN COALESCE(l.limits, ${JSON.stringify(open.limits)})::json ->> 'concurrency' IS NOT NULL THEN (
-            SELECT count(*) FROM ${jobTable} WHERE queue = ${queue} AND state = 'active' AND lane = found.name
+            SELECT count(*) FROM ${jobTable} WHERE queue = ${queue} AND ${isActiveJob} AND lane = found.name
           ) END AS active
         FROM found
-        LEFT JOIN ${laneTable} AS l ON l.queue = ${queue} AND l.name = found.name
+        -- One by one: for a join, Postgres reads all lanes of the queue.
+        LEFT JOIN LATERAL (
+          SELECT * FROM ${laneTable} WHERE queue = ${queue} AND name = found.name OFFSET 0
+        ) AS l ON true
         LEFT JOIN changed ON changed.name = found.name
       `;
       if (count > 0) {
@@ -396,6 +416,21 @@ export function makeLanes(internals: PostgresInternals) {
     );
   }
 
+  /** The names of the lanes with waiting jobs. Goes from one to the next in the index, and not through all jobs. */
+  function waitingLanes(queue: string, after: string, limit: number): Statement.Fragment {
+    const next = (from: Statement.Fragment) => sql`
+      SELECT lane FROM ${jobTable} WHERE queue = ${queue} AND ${isLaned} AND lane > ${from} ORDER BY lane LIMIT 1
+    `;
+    return sql`
+      WITH RECURSIVE names AS (
+        SELECT (${next(sql`${after}`)}) AS name, 1 AS n
+        UNION ALL
+        SELECT (${next(sql`names.name`)}), n + 1 FROM names WHERE names.name IS NOT NULL AND n < ${limit}
+      )
+      SELECT name FROM names WHERE name IS NOT NULL LIMIT ${limit}
+    `;
+  }
+
   /** Locks the row of a queue, which is made if there is none, and brings its lanes up to date. */
   function lockLanes(
     queue: string,
@@ -405,8 +440,8 @@ export function makeLanes(internals: PostgresInternals) {
     return Effect.gen(function* () {
       yield* sql`INSERT INTO ${queueTable} (name) VALUES (${queue}) ON CONFLICT (name) DO NOTHING`;
       const [row] = yield* sql<LaneQueueRow>`
-        SELECT lane_channel, lane_limits, lane_turn, lane_free_turn, lane_first_turn FROM ${queueTable}
-        WHERE name = ${queue} FOR UPDATE
+        SELECT lane_channel, lane_limits, lane_turn, lane_free_turn, lane_first_turn, ${yield* preferIndexes} AS settings
+        FROM ${queueTable} WHERE name = ${queue} FOR UPDATE
       `;
       const open = openLanes(queue, row ?? {}, at);
       yield* look(open, 0, names);
@@ -450,8 +485,7 @@ export function makeLanes(internals: PostgresInternals) {
       let isLast = false;
       while (!isLast) {
         const rows: ReadonlyArray<{ readonly name: string }> = yield* sql<{ readonly name: string }>`
-          SELECT name FROM ${laneTable} WHERE queue = ${queue} AND name > ${after} AND is_waiting
-          ORDER BY name LIMIT ${PLACED}
+          ${waitingLanes(queue, after, PLACED)}
         `;
         open.byName.clear();
         yield* load(open, 0, { isClaim: false, withChanges: false, names: rows.map(({ name }) => name) });
@@ -469,13 +503,14 @@ export function makeLanes(internals: PostgresInternals) {
     });
   }
 
-  return { openLanes, look, take, close, nextHeld, changeLane, setLimits };
+  return { openLanes, look, take, close, nextHeld, changeLane, setLimits, waitingLanes, preferIndexes };
 }
 
 export function laneOperations(internals: PostgresInternals): LaneOperations {
   const { begin, jobTable, laneTable, now, queueTable, sql, wake } = internals;
-  const { changeLane } = makeLanes(internals);
+  const { changeLane, waitingLanes } = makeLanes(internals);
   const isLaned = sql.literal(`state = '${LANED}'`);
+  const isActiveJob = sql.literal(isActive('state'));
 
   /** Changes what a lane has of its own, and wakes a worker if that lets it go on, now or later. */
   const change = (queue: string, name: string, action: string, f: (lane: Lane, at: number) => void) =>
@@ -506,8 +541,10 @@ export function laneOperations(internals: PostgresInternals): LaneOperations {
         SELECT ${now} AS at, (SELECT lane_limits FROM ${queueTable} WHERE name = ${queue}) AS lane_limits, found.name,
           l.turn, l.held_until, l.rate_started_at, l.rate_count, l.stopped_until, l.is_paused, l.limits,
           (SELECT count(*) FROM ${jobTable} WHERE queue = ${queue} AND ${isLaned} AND lane = found.name) AS waiting,
-          (SELECT count(*) FROM ${jobTable} WHERE queue = ${queue} AND state = 'active' AND lane = found.name) AS active
-        FROM found LEFT JOIN ${laneTable} AS l ON l.queue = ${queue} AND l.name = found.name
+          (SELECT count(*) FROM ${jobTable} WHERE queue = ${queue} AND ${isActiveJob} AND lane = found.name) AS active
+        FROM found LEFT JOIN LATERAL (
+          SELECT * FROM ${laneTable} WHERE queue = ${queue} AND name = found.name OFFSET 0
+        ) AS l ON true
         ORDER BY found.name
       `,
       'read lanes',
@@ -554,23 +591,7 @@ export function laneOperations(internals: PostgresInternals): LaneOperations {
         ([lane]) =>
           lane ?? { lane: name, waiting: 0, active: 0, isPaused: false, limits: undefined, rateLimitDelay: 0 },
       ),
-    // Goes from one name to the next in the index, and not through all jobs.
-    listLanes: (queue, { after = '', limit }) => {
-      const next = (from: Statement.Fragment) => sql`
-        SELECT lane FROM ${jobTable} WHERE queue = ${queue} AND ${isLaned} AND lane > ${from} ORDER BY lane LIMIT 1
-      `;
-      return describe(
-        queue,
-        sql`
-          WITH RECURSIVE names AS (
-            SELECT (${next(sql`${after}`)}) AS name, 1 AS n
-            UNION ALL
-            SELECT (${next(sql`names.name`)}), n + 1 FROM names WHERE names.name IS NOT NULL AND n < ${limit}
-          )
-          SELECT name FROM names WHERE name IS NOT NULL LIMIT ${limit}
-        `,
-      );
-    },
+    listLanes: (queue, { after = '', limit }) => describe(queue, waitingLanes(queue, after, limit)),
   };
 }
 

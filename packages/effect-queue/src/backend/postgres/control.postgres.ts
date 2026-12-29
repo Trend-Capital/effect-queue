@@ -11,7 +11,16 @@ import type {
 } from '../contract/control.type.ts';
 import { isReporterQueue } from '../link.util.ts';
 import type { QueueBackendError } from '../queue-backend.service.ts';
-import { parseNext, retryGrown, run, stateOf, storedStates, tagColumns, whole } from './internal.postgres.ts';
+import {
+  inStoredState,
+  parseNext,
+  retryGrown,
+  run,
+  stateOf,
+  storedStates,
+  tagColumns,
+  whole,
+} from './internal.postgres.ts';
 import type {
   IndexedRow,
   Int,
@@ -205,10 +214,10 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
       false,
     )(
       states.flatMap((state) =>
-        storedStates(state).map(
-          (stored) => sql`(
+        inStoredState(state).map(
+          (isStored) => sql`(
             SELECT id, ${isAlone} AS is_alone FROM ${jobTable}
-            WHERE queue = ${queue} AND state = ${sql.literal(stored)} AND ${condition}
+            WHERE queue = ${queue} AND ${sql.literal(isStored)} AND ${condition}
             ORDER BY ${sql.literal(ORDER[state])}
             LIMIT ${Math.min(SCAN, limit)}
           )`,

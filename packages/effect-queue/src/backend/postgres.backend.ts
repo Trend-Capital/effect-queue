@@ -23,6 +23,7 @@ import { historyOperations } from './postgres/history.postgres.ts';
 import {
   BATCH,
   channelOf,
+  inStoredState,
   LANED,
   limitIdle,
   makePostgresInternals,
@@ -32,7 +33,6 @@ import {
   run,
   stateOf,
   storable,
-  storedStates,
   tagColumns,
   toRecord,
   TreeGrownError,
@@ -1142,18 +1142,18 @@ function makePostgresBackend(
       const places = placeColumns(state).map((column) => sql`${sql.literal(`j.${column}`)} ${direction}`);
       const from = Math.max(0, Math.floor(offset));
       const size = Math.floor(limit);
-      const list = (stored: string, skipped: number, count: number) => sql<JobRow>`
+      const list = (isStored: string, skipped: number, count: number) => sql<JobRow>`
         SELECT ${columns('j')} FROM ${jobTable} AS j
-        WHERE j.queue = ${queue} AND j.state = ${sql.literal(stored)}
+        WHERE j.queue = ${queue} AND ${sql.literal(isStored)}
         ORDER BY ${sql.csv(places)}
         OFFSET ${skipped}
         LIMIT ${count}
       `;
       if (state !== JobState.WAITING) {
-        return run(list(`'${state}'`, from, size), 'list jobs').pipe(Effect.map((rows) => rows.map(toRecord)));
+        return run(list(`state = '${state}'`, from, size), 'list jobs').pipe(Effect.map((rows) => rows.map(toRecord)));
       }
       // First those without a lane, or last if the order is the other way around.
-      const parts = order === 'asc' ? storedStates(state) : storedStates(state).toReversed();
+      const parts = order === 'asc' ? inStoredState(state) : inStoredState(state).toReversed();
       return run(
         Effect.gen(function* () {
           const [first = '', second = ''] = parts;
@@ -1165,7 +1165,7 @@ function makePostgresBackend(
             head.length > 0 || from === 0
               ? []
               : yield* sql<{ readonly count: Int }>`
-                  SELECT count(*) AS count FROM ${jobTable} WHERE queue = ${queue} AND state = ${sql.literal(first)}
+                  SELECT count(*) AS count FROM ${jobTable} WHERE queue = ${queue} AND ${sql.literal(first)}
                 `;
           const tail = yield* list(second, Math.max(0, from - Number(skipped?.count ?? from)), size - head.length);
           return [...head, ...tail];

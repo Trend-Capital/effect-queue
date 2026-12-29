@@ -39,10 +39,6 @@ Research behind these decisions: [`research/README.md`](../research/README.md).
 - **Durable workflows without a cluster.** Effect's `WorkflowEngine` service, implemented on `QueueBackend`, so
   `effect/workflow` programs get Temporal-style durability from the queue's own Redis or Postgres.
 
-## Non-goals (for now)
-
-- Flows over several hash slots of a Redis Cluster, or over several stores. See "Redis on several servers" for what that needs.
-
 ## Architecture
 
 ```
@@ -1116,7 +1112,8 @@ What follows from it:
 
 `delivery-faults.spec.ts` has each call that a link makes go wrong in turn, in five ways: refused, answered and the answer
 lost, a store that goes down, a program that stops and goes on, and one that goes on after everything about it is forgotten.
-That is in memory. On Redis and Postgres it does so with the second and the fourth.
+That is in memory. On Redis and Postgres it does so with the second and the fourth. All five
+also passed between two slots of a Redis 7 cluster, in a run by hand.
 `delivery-process.spec.ts` kills and stops real processes, and cuts connections.
 
 Measured (2026-12-28; one busy machine, Redis 7 and Postgres in containers, one program):
@@ -1223,20 +1220,11 @@ The CPU to add a job falls to 5 µs once the process is warm, after some 20,000 
   minute for a queue, before it writes.
 - **Scores become text in Lua with `textOf`.** Redis gives them to scripts as text, Dragonfly as numbers, which Lua prints with
   14 digits.
-- **A flow over several slots, or stores, needs an outbox.** That is a protocol of its own, since no script can do both sides. What
-  there is to build on, and what is missing:
-  - Up: the script that ends a child writes `<parent queue>, <parent id>, <child id>, <outcome>` to an outbox in the child's
-    slot, if the parent is elsewhere. Workers of the child's queue pass entries on and delete them after. Receiving one twice
-    does no harm already: the parent's record has the state of each child, and only a pending one changes. The entry has to
-    have the result, as the child may be deleted by then.
-  - Down: a parent is added first, waiting for its children, with the list of those to add in an outbox of its own slot. An id that
-    exists counts as added. So `Conflict` can no longer mean that nothing was written, and the ids of all queues have to be
-    checked before, which another process can still get ahead of.
-  - The same way down for `cancel` and `remove` with children, `retryJob` of a parent, `detach`, the failure policies and
-    `obliterate`. Each is one step today, and others can see it half done then.
-  - Something has to find entries of a process that died: the stalled sweep, as for the parts of a big flow.
-  - `checkTogether` in `internal.redis.ts` is the place that refuses such flows now. A plain job must pay nothing: whether the parent
-    is elsewhere is known from its prefix.
+- **A flow over several slots is a flow over several stores**, each in a slot. No script can do both sides, so it needs an outbox,
+  and [flows across stores](#flows-across-stores) have one. Slots of one store are not linked by themselves: every parent's queue
+  would need a sender and a connection of its own, and a dispatch would no longer say that an id is taken.
+- **`checkTogether` in `internal.redis.ts` refuses what is not in one slot**, with an error that `isPermanent`. If a sender gets such
+  an error, the child fails with it. Any other error is tried again.
 - **The failover specs are in `test/redis-system`** and stop, freeze and swap servers under load. Which jobs a replica has is
   known from `WAIT` after a write: those must all survive. They run in containers, by `bun run test:redis-systems`, with the
   rest of the Redis specs against the same system. `.github/workflows/redis-systems.yml` does that every week.

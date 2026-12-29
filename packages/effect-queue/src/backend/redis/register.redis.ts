@@ -44,7 +44,7 @@ export function registerQueues(backend: QueueBackendShape, internals: RedisInter
     add: registering(backend.add),
     addAwaited: registering(backend.addAwaited),
     addFlow: (flow) => Effect.andThen(register(queuesOf([flow])), backend.addFlow(flow)),
-    addFlows: (flows) => Effect.andThen(register(queuesOf(flows)), backend.addFlows(flows)),
+    addFlows: (flows, options) => Effect.andThen(register(queuesOf(flows)), backend.addFlows(flows, options)),
     suspend: (queue, options) =>
       Effect.andThen(register([queue, ...queuesOf(options.children)]), backend.suspend(queue, options)),
     putState: registering(backend.putState),

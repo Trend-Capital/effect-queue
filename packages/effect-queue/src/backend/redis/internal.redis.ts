@@ -7,6 +7,7 @@ import type { ChildWait, JobRecord, Retention, StoredJobOptions } from '../../jo
 import { JobState } from '../../job/job.type.ts';
 import { slotOf } from '../../redis/hash-slot.util.ts';
 import { dueCode } from '../backend.util.ts';
+import { isReporterQueue, isStandInQueue } from '../link.util.ts';
 import { QueueBackendError } from '../queue-backend.service.ts';
 import type { NewJob } from '../queue-backend.service.ts';
 import type { RetentionArgs } from '../redis.lua.ts';
@@ -58,7 +59,11 @@ export function makeRedisInternals(
           new QueueBackendError({
             message:
               `The queues "${first}" and "${stranger}" are in different hash slots, so a flow cannot have jobs on both. ` +
-              'Give them the same tag with the `hashTag` option of RedisBackend.layer',
+              (isLinkQueue(first) || isLinkQueue(stranger)
+                ? 'In a store that is linked to others, a flow and the queues that begin with "~" need the same tag'
+                : 'Give them the same tag') +
+              ' with the `hashTag` option of RedisBackend.layer',
+            isPermanent: true,
           }),
         );
   };
@@ -74,6 +79,10 @@ export function makeRedisInternals(
   }
 
   return { redis, rootPrefix, isCluster, prefixOf, checkTogether, run };
+}
+
+function isLinkQueue(queue: string): boolean {
+  return isStandInQueue(queue) || isReporterQueue(queue);
 }
 
 function rootOf(prefix: string): string {

@@ -1641,6 +1641,21 @@ A queue that gets a tag has new keys, so it starts out empty: let it run dry bef
 puts all queues in one slot, which leaves the other servers without work. The queue of a workflow engine needs the tag of
 the queues that its `JobStep`s use.
 
+**A flow over several slots is a [flow over several stores](#flows-over-several-stores)**, on one cluster:
+
+```ts
+const Emails = QueueStore.named('emails'); // the store of EmailQueue
+const Stores = Layer.merge(
+  RedisBackend.layer({ prefix: '{orders}' }),
+  QueueStore.layer(Emails, RedisBackend.layer({ prefix: '{emails}' })),
+).pipe(Layer.provide(Cluster));
+const Backend = StoreLink.layer([QueueBackend, Emails]).pipe(Layer.provideMerge(Stores));
+```
+
+In a linked store, the queues of such flows share a slot with those of the link, whose names begin with `~`. A `prefix` with
+braces does that for the whole store, and `hashTag` for some of its queues. If they do not, the dispatch fails, or the child
+does, with an error that says so.
+
 - While a slot is moved key by key, its queue stands still, for up to ten seconds. After that its commands fail until the slot
   has moved, and workers go on then. No job is lost. Redis 8.4 and Valkey 9 have a way to move a slot at once, which we have not tried.
 - `maxConnections` is per server. Size it for all workers and event streams whose queues may be on one.
@@ -1678,12 +1693,12 @@ with both clients, about 2,700 tests. On those with several servers, primaries a
 | Redis                                      | 7.4.11, 8.12.2 | everything                                 |                                                                       |
 | Redis                                      | 6.2.24         | everything but the relay                   | the relay, which needs Redis 7                                        |
 | Redis, a restricted user, without `CONFIG` | 7.4.11         | everything                                 |                                                                       |
-| Redis Cluster, 3 primaries, 3 replicas     | 7.4.11, 8.12.2 | everything, with failovers and moved slots | flows over queues without a common tag                                |
+| Redis Cluster, 3 primaries, 3 replicas     | 7.4.11, 8.12.2 | everything, with failovers and moved slots | flows over queues without a common tag, in one store                  |
 | Redis with 3 sentinels, 2 replicas         | 7.4.11         | everything, with failovers                 |                                                                       |
 | Valkey                                     | 8.1.13, 9.2.2  | everything                                 |                                                                       |
-| Valkey cluster, the same                   | 9.2.2          | everything, with failovers and moved slots | flows over queues without a common tag                                |
+| Valkey cluster, the same                   | 9.2.2          | everything, with failovers and moved slots | flows over queues without a common tag, in one store                  |
 | Valkey with 3 sentinels                    | 9.2.2          | everything, with failovers                 |                                                                       |
-| Dragonfly, with `--lock_on_hashtags`       | 2.2.1          | everything, with `isCluster: true`         | flows over queues without a common tag                                |
+| Dragonfly, with `--lock_on_hashtags`       | 2.2.1          | everything, with `isCluster: true`         | flows over queues without a common tag, in one store                  |
 | KeyDB                                      | 6.3.4          |                                            | the server itself hung during the specs, and answered no `PING` after |
 
 Dragonfly refuses scripts that touch keys which they do not declare, unless it runs with `--lock_on_hashtags` as above, and
@@ -1798,7 +1813,8 @@ const Backend = PostgresBackend.layer({ migrate: false });
 
 ## Known limitations
 
-- **On a Redis Cluster, a flow stays in one hash slot.** Its queues need [the same tag](#clusters-failover-and-other-systems).
+- **On a Redis Cluster, a flow in one store stays in one hash slot.** Its queues need [the same tag, or two
+  stores](#clusters-failover-and-other-systems).
 - **A thread can only be killed in JavaScript.** One that is inside a long native call ends after it. Its job is settled anyway
   a second after the kill. A process ends at once.
 - **Search is by exact values of fields that were indexed at dispatch.** There is no search by payload, prefix or range

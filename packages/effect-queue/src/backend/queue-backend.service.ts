@@ -32,6 +32,8 @@ export class QueueBackendError extends Schema.TaggedError<QueueBackendError, { r
   {
     message: Schema.String,
     cause: Schema.optional(Schema.Defect()),
+    /** Whether the same call fails again however often it is made, because the store cannot do what it asks for. */
+    isPermanent: Schema.optional(Schema.Boolean),
   },
 ) {}
 

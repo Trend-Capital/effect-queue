@@ -42,8 +42,12 @@ export function sendChildren(link: Link): Effect.Effect<void, never, Scope.Scope
       if (sending.length > 1 || first === undefined) {
         return yield* addEach(sending, notAfter);
       }
-      yield* addFlows([toRefusal({ reporters, standIns }, first.standIn.id, conflictReason(added), 0)], notAfter);
+      yield* refuse(first.standIn, conflictReason(added), notAfter);
     });
+
+  /** Has the child fail, unless it was sent before. */
+  const refuse = (standIn: JobRecord, reason: string, notAfter: number) =>
+    addFlows([toRefusal({ reporters, standIns }, standIn.id, reason, 0)], notAfter);
 
   const addFlows = (flows: ReadonlyArray<NewFlow>, notAfter?: number) =>
     ask(timing, children, (backend) => backend.addFlows(flows, { notAfter }));
@@ -51,9 +55,15 @@ export function sendChildren(link: Link): Effect.Effect<void, never, Scope.Scope
   /** One by one, so that a child that cannot be added keeps none of the others. */
   const addEach = (sending: ReadonlyArray<Sending>, notAfter: number): Effect.Effect<void, QueueBackendError> =>
     forEach(sending, (one) =>
-      Effect.catchTag(addAll([one], notAfter), 'QueueBackendError', (error) =>
-        Effect.logError('Could not add a child in another store; trying again later', error).pipe(
-          Effect.annotateLogs({ jobId: one.child.job.id, childQueue: one.child.queue }),
+      addAll([one], notAfter).pipe(
+        Effect.catchIf(
+          (error) => error.isPermanent === true,
+          (error) => refuse(one.standIn, error.message, notAfter),
+        ),
+        Effect.catchTag('QueueBackendError', (error) =>
+          Effect.logError('Could not add a child in another store; trying again later', error).pipe(
+            Effect.annotateLogs({ jobId: one.child.job.id, childQueue: one.child.queue }),
+          ),
         ),
       ),
     );

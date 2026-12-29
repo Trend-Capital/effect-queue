@@ -21,10 +21,10 @@ const { positionals, values } = parseArgs({
 const TESTS = 'packages/effect-queue/test';
 const say = (line: string) => process.stdout.write(`${line}\n`);
 
-/** Runs specs on a system, only for the Redis clients, and returns what Vitest says of them at the end. */
+/** Runs specs on a system, only for the Redis clients and for flows between two stores on it, and returns what Vitest says of them at the end. */
 async function test({ env }: RunningSystem, paths: ReadonlyArray<string>, extra: Record<string, string> = {}) {
   const child = Bun.spawn(
-    ['bun', 'run', '--bun', 'vitest', 'run', '-t', 'Redis', ...paths.map((path) => `${TESTS}/${path}`)],
+    ['bun', 'run', '--bun', 'vitest', 'run', '-t', 'Redis|redis to redis', ...paths.map((path) => `${TESTS}/${path}`)],
     { env: { ...process.env, ...env, ...extra }, stdout: 'pipe', stderr: 'inherit' },
   );
   const output = await new Response(child.stdout).text();
@@ -50,7 +50,7 @@ for (const name of names) {
     }
     const system = REDIS_SYSTEMS[name];
     const runs: Array<readonly [ReadonlyArray<string>, Record<string, string>]> = [
-      [['backend', 'relay'], {}],
+      [['backend', 'link', 'relay'], {}],
       // Their flows are over queues with unrelated names, which share a slot only if all do.
       [['flow', 'queue', 'worker', 'scheduler', 'monitor', 'workflow'], { REDIS_HASH_TAG: 'all' }],
       ...(system?.topology === 'single' ? [] : [[['redis-system'], {}] as const]),

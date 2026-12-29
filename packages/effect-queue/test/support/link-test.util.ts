@@ -1,4 +1,3 @@
-import { BunRedis } from '@effect/platform-bun';
 import { PgClient } from '@effect/sql-pg';
 import { Effect, Layer, Option, Redacted } from 'effect';
 import type { Cause } from 'effect';
@@ -11,7 +10,7 @@ import * as RedisBackend from '../../src/backend/redis.backend.ts';
 import type { JobState } from '../../src/job/job.type.ts';
 import { eventually } from './job-test.util.ts';
 import { POSTGRES_URL } from './postgres.util.ts';
-import { REDIS_URL } from './redis.util.ts';
+import { hasSlots, REDIS_CLIENTS } from './redis.util.ts';
 
 export const newPrefix = () => `ln${crypto.randomUUID().slice(0, 8).replaceAll('-', '')}_`;
 
@@ -21,7 +20,7 @@ function redisAfterwards(prefix: string) {
     const redis = yield* Redis.Redis;
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
-        const keys = yield* redis.send<ReadonlyArray<string>>('KEYS', `${prefix}*`);
+        const keys = yield* redis.send<ReadonlyArray<string>>('KEYS', `${hasSlots ? `{${prefix}}` : prefix}*`);
         for (let at = 0; at < keys.length; at += 1_000) {
           yield* redis.send('UNLINK', ...keys.slice(at, at + 1_000));
         }
@@ -75,9 +74,10 @@ export function ownStore(kind: StoreKind, options: OwnStoreOptions = {}): Layer.
     case 'memory':
       return Layer.fresh(MemoryBackend.layer);
     case 'redis':
-      return RedisBackend.layer({ prefix }).pipe(
+      // On a cluster, each store is in a slot of its own.
+      return RedisBackend.layer(hasSlots ? { prefix: `{${prefix}}`, isCluster: true } : { prefix }).pipe(
         Layer.provideMerge(isShared ? Layer.empty : Layer.effectDiscard(redisAfterwards(prefix))),
-        Layer.provide(BunRedis.layer({ url: url ?? REDIS_URL })),
+        Layer.provide(REDIS_CLIENTS['BunRedis']!(url)),
         Layer.fresh,
       );
     case 'postgres':

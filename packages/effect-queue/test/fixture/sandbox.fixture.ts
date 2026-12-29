@@ -1,6 +1,5 @@
 import { Effect, References, Schema } from 'effect';
 import ChildProcess from 'node:child_process';
-import { Effect, Schema } from 'effect';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import * as QueueStore from '../../src/backend/queue-store.definition.ts';
 import * as JobFlow from '../../src/flow/job-flow.definition.ts';

@@ -66,13 +66,13 @@ describe('memory backend on TestClock', () => {
       yield* backend.add(queue, [newJob('a')]);
       yield* backend.claim(queue, { token: 't1', lockMs: 30_000 });
       yield* TestClock.adjust(29_999);
-      expect(yield* sweep).toEqual({ requeued: [], failed: [] });
+      expect(yield* sweep).toEqual({ requeued: [], failed: [], cancelled: [] });
       yield* backend.updateProgress(queue, { id: 'a', token: 't1', progress: '1' });
       yield* TestClock.adjust(1);
       expect(yield* Effect.flip(backend.updateProgress(queue, { id: 'a', token: 't1', progress: '2' }))).toMatchObject({
         _tag: 'LockLostError',
       });
-      expect(yield* sweep).toEqual({ requeued: ['a'], failed: [] });
+      expect(yield* sweep).toEqual({ requeued: ['a'], failed: [], cancelled: [] });
       expect(Option.getOrThrow(yield* backend.getJob(queue, 'a')).stalledCount).toBe(1);
     }));
 
@@ -87,6 +87,7 @@ describe('memory backend on TestClock', () => {
         expect(yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 })).toEqual({
           requeued: [],
           failed: [],
+          cancelled: [],
         });
       }
       yield* backend.complete(queue, { id: 'a', token: 't1', result: 'null', retention: false });
@@ -101,9 +102,9 @@ describe('memory backend on TestClock', () => {
       yield* sweep;
       yield* backend.claim(queue, { token: 't1', lockMs: 1_000 });
       yield* TestClock.adjust(29_999);
-      expect(yield* sweep).toEqual({ requeued: [], failed: [] });
+      expect(yield* sweep).toEqual({ requeued: [], failed: [], cancelled: [] });
       yield* TestClock.adjust(1);
-      expect(yield* sweep).toEqual({ requeued: ['a'], failed: [] });
+      expect(yield* sweep).toEqual({ requeued: ['a'], failed: [], cancelled: [] });
     }));
 
   test('opens a new limiter window when the clock passes the duration', (queue) =>

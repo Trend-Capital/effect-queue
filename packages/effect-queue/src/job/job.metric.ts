@@ -1,4 +1,5 @@
-// Every metric below except `jobsStalled` also carries `job`, the job type's name, when the queue is a group.
+// When the queue is a group, every metric below except `jobsStalled` and `jobsCancelled` also carries `job`, the job
+// type's name.
 import { Metric } from 'effect';
 
 /** How a worker settled a job, the `outcome` attribute of `jobsSettled`. */
@@ -9,12 +10,16 @@ export enum JobOutcome {
   /** Put back without counting an attempt: `RetryLaterError` or interruption. */
   RELEASED = 'released',
   FAILED = 'failed',
+  /** Ended because it was asked to be cancelled while it ran, whatever its handler came to. */
+  CANCELLED = 'cancelled',
 }
 
 /** What the stalled sweep did with a job whose lock expired, the `outcome` attribute of `jobsStalled`. */
 export enum StalledOutcome {
   REQUEUED = 'requeued',
   FAILED = 'failed',
+  /** It had been asked to be cancelled. */
+  CANCELLED = 'cancelled',
 }
 
 const MILLIS_BOUNDARIES = Metric.exponentialBoundaries({ start: 1, factor: 2, count: 24 });
@@ -31,9 +36,18 @@ export const jobsSettled = Metric.counter('effect_queue_jobs_settled_total', {
   incremental: true,
 });
 
+/**
+ * Jobs that `cancel` ended while they were not running, by `queue`. The others are the outcome `cancelled` of
+ * `jobsSettled` and `jobsStalled`. The jobs that were cancelled along with one above them are not counted.
+ */
+export const jobsCancelled = Metric.counter('effect_queue_jobs_cancelled_total', {
+  description: 'Jobs cancelled while they were not running',
+  incremental: true,
+});
+
 /** Jobs recovered from crashed or stuck workers, by `queue` and `outcome` (`StalledOutcome`). */
 export const jobsStalled = Metric.counter('effect_queue_jobs_stalled_total', {
-  description: 'Jobs whose lock expired, requeued or failed by the stalled sweep',
+  description: 'Jobs whose lock expired, requeued, failed or cancelled by the stalled sweep',
   incremental: true,
 });
 

@@ -233,7 +233,9 @@ describe('JobQueue controls', () => {
           { payload: { n: 3 }, options: { jobId: 'active' } },
           { payload: { n: 4 }, options: { jobId: 'waiting' } },
           { payload: { n: 5 }, options: { jobId: 'delayed', delay: '1 minute' } },
+          { payload: { n: 8 }, options: { jobId: 'cancelled' } },
         ]);
+        expect(yield* queue.cancel('cancelled')).toBe('cancelled');
         yield* completeNext(queue, 2);
         yield* failNext(queue, 'boom');
         yield* claimNext(queue, 'held');
@@ -255,6 +257,7 @@ describe('JobQueue controls', () => {
           active: 1,
           completed: 1,
           failed: 1,
+          cancelled: 1,
         });
         for (const state of Object.values(JobState)) {
           const [job, ...rest] = (yield* queue.getJobs(state)).jobs;
@@ -348,14 +351,16 @@ describe('JobQueue controls', () => {
           { payload: { n: 3 }, options: { jobId: 'active' } },
           { payload: { n: 4 }, options: { jobId: 'waiting' } },
           { payload: { n: 5 }, options: { jobId: 'delayed', delay: '1 minute' } },
+          { payload: { n: 8 }, options: { jobId: 'cancelled' } },
         ]);
+        expect(yield* queue.cancel('cancelled')).toBe('cancelled');
         yield* completeNext(queue, 2);
         yield* failNext(queue, 'boom');
         yield* claimNext(queue, 'held');
 
         expect(yield* queue.remove('missing')).toBe('not-found');
         expect(yield* queue.remove('active')).toBe('active');
-        for (const id of ['completed', 'failed', 'waiting', 'delayed']) {
+        for (const id of ['completed', 'failed', 'cancelled', 'waiting', 'delayed']) {
           expect(yield* queue.remove(id)).toBe('removed');
           expect(yield* queue.getJob(id)).toEqual(Option.none());
           expect(yield* queue.remove(id)).toBe('not-found');
@@ -377,12 +382,14 @@ describe('JobQueue controls', () => {
           { payload: { n: 3 }, options: { jobId: 'active' } },
           { payload: { n: 4 }, options: { jobId: 'waiting' } },
           { payload: { n: 5 }, options: { jobId: 'delayed', delay: '1 minute' } },
+          { payload: { n: 8 }, options: { jobId: 'cancelled' } },
         ]);
+        expect(yield* queue.cancel('cancelled')).toBe('cancelled');
         yield* completeNext(queue, 2);
         yield* failNext(queue, 'boom');
         yield* claimNext(queue, 'held');
 
-        for (const id of ['missing', 'completed', 'active', 'waiting', 'delayed']) {
+        for (const id of ['missing', 'completed', 'cancelled', 'active', 'waiting', 'delayed']) {
           expect(yield* queue.retryJob(id)).toBe(false);
         }
         expect(yield* queue.getCounts()).toEqual({
@@ -392,6 +399,7 @@ describe('JobQueue controls', () => {
           active: 1,
           completed: 1,
           failed: 1,
+          cancelled: 1,
         });
 
         expect(yield* queue.retryJob('failed')).toBe(true);
@@ -400,7 +408,14 @@ describe('JobQueue controls', () => {
         expect(retried.attemptsMade).toBe(0);
         expect(retried.payload).toEqual({ n: 2 });
         expect(yield* queue.retryJob('failed')).toBe(false);
-        expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, waiting: 2, delayed: 1, active: 1, completed: 1 });
+        expect(yield* queue.getCounts()).toEqual({
+          ...NO_JOBS,
+          cancelled: 1,
+          waiting: 2,
+          delayed: 1,
+          active: 1,
+          completed: 1,
+        });
         // It kept its place: dispatched before `waiting`, so it is claimed first.
         expect(yield* claimNext(queue, 'again')).toBe('failed');
       }),

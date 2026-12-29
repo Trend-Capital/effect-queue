@@ -2,7 +2,7 @@ import { Effect, Option } from 'effect';
 import type { SqlClient, SqlError, Statement } from 'effect/sql';
 import type { JobRecord, Retention, StoredJobOptions } from '../../job/job.type.ts';
 import { JobState, QueueEventType } from '../../job/job.type.ts';
-import { childFailedReason } from '../backend.util.ts';
+import { cancelledReason, childFailedReason } from '../backend.util.ts';
 import { QueueBackendError } from '../queue-backend.service.ts';
 import type { AddResult, NewDeduplication, NewJob } from '../queue-backend.service.ts';
 
@@ -92,6 +92,8 @@ export type ChildRow = {
   readonly value: string | null;
 };
 
+type FinishedState = JobState.COMPLETED | JobState.FAILED | JobState.CANCELLED;
+
 export type ChildOutcome = { readonly state: 'completed' | 'failed'; readonly value: string };
 
 /** A deduplication key. `job_id` is empty in a row that was only added to lock the key. */
@@ -124,6 +126,8 @@ export type Names = {
     readonly jobDelayed: string;
     readonly jobActive: string;
     readonly jobFinished: string;
+    readonly jobCancelled: string;
+    readonly jobCancelRequested: string;
     readonly eventRead: string;
     readonly eventTrim: string;
     readonly keyExpiry: string;
@@ -219,7 +223,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
 
   function applyRetention(
     queue: string,
-    state: JobState.COMPLETED | JobState.FAILED,
+    state: FinishedState,
     id: string,
     retention: Retention,
     at: number,
@@ -282,7 +286,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
    */
   function deleteFinished(
     queue: string,
-    state: JobState.COMPLETED | JobState.FAILED,
+    state: FinishedState,
     condition: Statement.Fragment,
   ): Effect.Effect<void, SqlError.SqlError> {
     return deleteJobs(
@@ -373,7 +377,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
           WHERE queue = ${parentQueue} AND id = ${parent.id}
         `;
         yield* emit(parentQueue, at, [{ type: QueueEventType.FAILED, jobId: parent.id, detail: reason }]);
-        yield* settleFailed(parentQueue, parent, reason, at);
+        yield* settleEnded(parentQueue, parent, JobState.FAILED, reason, at);
       } else if (pending === 0) {
         const delay = Number(parent.release_delay);
         // Set without a delay as well: it is due from now, not from when it was dispatched.
@@ -391,18 +395,52 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     });
   }
 
-  /** What follows once a job has failed for good, other than its own attempt: its key, its retention and its parent. */
-  function settleFailed(
+  /** What follows once a job has failed for good or was cancelled: its key, its retention and its parent. */
+  function settleEnded(
     queue: string,
     job: FailableRow,
-    reason: string,
+    state: JobState.FAILED | JobState.CANCELLED,
+    reason: string | undefined,
     at: number,
   ): Effect.Effect<void, SqlError.SqlError> {
-    const { removeOnFail } = JSON.parse(job.options) as StoredJobOptions;
+    const { removeOnCancel, removeOnFail } = JSON.parse(job.options) as StoredJobOptions;
+    const isFailed = state === JobState.FAILED;
+    const retention = isFailed ? removeOnFail : (removeOnCancel ?? removeOnFail);
+    const value = isFailed ? (reason ?? '') : cancelledReason(reason);
     return settleKey(queue, job, at).pipe(
-      Effect.andThen(applyRetention(queue, JobState.FAILED, job.id, removeOnFail, at)),
-      Effect.andThen(settleParent(queue, job, { state: 'failed', value: reason }, at)),
+      Effect.andThen(applyRetention(queue, state, job.id, retention, at)),
+      Effect.andThen(settleParent(queue, job, { state: 'failed', value }, at)),
     );
+  }
+
+  /** Cancels a job that has a request for it and matches `condition`. Returns whether there was one. */
+  function cancelIfAsked(
+    queue: string,
+    id: string,
+    condition: Statement.Fragment,
+    at: number,
+    isStalled = false,
+  ): Effect.Effect<boolean, SqlError.SqlError> {
+    return Effect.gen(function* () {
+      const [job] = yield* sql<FailableRow & Pick<JobRow, 'failed_reason'>>`
+        UPDATE ${jobTable}
+        SET state = 'cancelled', failed_reason = NULLIF(cancel_reason, ''), cancel_reason = NULL, lock_token = NULL,
+          lock_expires_at = NULL, stalled_count = stalled_count + ${isStalled ? 1 : 0}, finished_at = ${at},
+          finish_sequence = nextval(${sequence}::regclass)
+        WHERE queue = ${queue} AND id = ${id} AND cancel_reason IS NOT NULL AND ${condition}
+        RETURNING id, options, deduplication_id, parent_queue, parent_id, child_position, failed_reason
+      `;
+      if (job === undefined) {
+        return false;
+      }
+      const reason = job.failed_reason ?? undefined;
+      yield* emit(queue, at, [
+        ...(isStalled ? [{ type: QueueEventType.STALLED, jobId: id }] : []),
+        { type: QueueEventType.CANCELLED, jobId: id, detail: reason },
+      ]);
+      yield* settleEnded(queue, job, JobState.CANCELLED, reason, at);
+      return true;
+    });
   }
 
   /** Takes a failed job that is locked back to waiting, for its turn or for its children, as if it had never run. */
@@ -412,7 +450,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
       yield* sql`
         UPDATE ${jobTable}
         SET state = ${isParent ? 'waiting-children' : 'waiting'}, attempts_made = 0, stalled_count = 0,
-          finished_at = NULL, finish_sequence = NULL
+          finished_at = NULL, finish_sequence = NULL, cancel_reason = NULL
         WHERE queue = ${queue} AND id = ${job.id}
       `;
       yield* emit(queue, at, [
@@ -595,7 +633,8 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     deleteJobs,
     changeRecord,
     settleParent,
-    settleFailed,
+    settleEnded,
+    cancelIfAsked,
     reopen,
     inIds,
     lockKeys,

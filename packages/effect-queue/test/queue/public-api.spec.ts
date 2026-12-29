@@ -134,6 +134,7 @@ describe('public API', () => {
       'StalledOutcome',
       'jobDuration',
       'jobWait',
+      'jobsCancelled',
       'jobsDispatched',
       'jobsSettled',
       'jobsStalled',
@@ -143,6 +144,7 @@ describe('public API', () => {
   it('exports the job states and event types as string enums', () => {
     expect(Object.values(JobState).map(String).sort()).toEqual([
       'active',
+      'cancelled',
       'completed',
       'delayed',
       'failed',
@@ -152,6 +154,7 @@ describe('public API', () => {
     expect(Object.values(QueueEventType).map(String).sort()).toEqual([
       'active',
       'added',
+      'cancelled',
       'completed',
       'deduplicated',
       'delayed',

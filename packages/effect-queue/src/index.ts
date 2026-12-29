@@ -30,6 +30,7 @@ export type { JobSchedulerOptions } from './scheduler/job.scheduler.ts';
 export type { JobSchedule } from './scheduler/job-schedule.util.ts';
 export * as JobMetric from './job/job.metric.ts';
 export * as MemoryBackend from './backend/memory.backend.ts';
+export type { CancelOptions, CancelResult } from './backend/contract/cancel.type.ts';
 export { LockLostError, QueueBackend, QueueBackendError } from './backend/queue-backend.service.ts';
 export type {
   AddFlowResult,

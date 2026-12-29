@@ -23,6 +23,7 @@ export const NO_JOBS: JobCounts = {
   completed: 0,
   failed: 0,
   'waiting-children': 0,
+  cancelled: 0,
 };
 
 /** Worker options that keep idle waits and the stalled sweep short, so tests settle quickly. */

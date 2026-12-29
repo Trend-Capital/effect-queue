@@ -85,7 +85,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         Effect.gen(function* () {
           const queue = makeQueue();
           const runs: Array<string> = [];
-          const settlements: Array<Exit.Exit<void, QueueBackendError | LockLostError>> = [];
+          const settlements: Array<Exit.Exit<JobState, QueueBackendError | LockLostError>> = [];
           // A worker that never renews its locks and never learns they are gone, as if it were partitioned away.
           const forgetful = yield* wrapBackend((backend) => ({
             extendLocks: () => Effect.succeed([]),
@@ -118,9 +118,8 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             Effect.sync(() => settlements.length),
             (count) => count === 1,
           );
-          const [late] = settlements;
-          expect(late !== undefined && Exit.isFailure(late)).toBe(true);
-          expect(Option.getOrUndefined(Exit.findErrorOption(late ?? Exit.void))).toBeInstanceOf(LockLostError);
+          const errors = settlements.map((exit) => Option.getOrUndefined(Exit.findErrorOption(exit)));
+          expect(errors).toEqual([expect.any(LockLostError)]);
           const job = Option.getOrThrow(yield* queue.getJob(id));
           expect(job.result).toBe('from the fast worker');
           expect(job.attemptsMade).toBe(1);
@@ -280,6 +279,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
             expect(yield* backend.recoverStalled(queue.name, { maxStalledCount: 2, intervalMs: 1 })).toEqual({
               requeued: [thrice],
               failed: [],
+              cancelled: [],
             });
           }
           const { id: once } = yield* queue.dispatch({ label: 'once' });
@@ -605,8 +605,7 @@ describe('JobWorker lock renewal', () => {
           ),
         // Settled at once, with the answer under way for a while.
         complete: (name, options) =>
-          Effect.andThen(
-            backend.complete(name, options),
+          Effect.tap(backend.complete(name, options), () =>
             eventually(
               Effect.sync(() => renewed > 0),
               (isDone) => isDone,

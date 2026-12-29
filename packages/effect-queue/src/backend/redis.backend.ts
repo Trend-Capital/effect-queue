@@ -17,6 +17,7 @@ import type {
 } from './queue-backend.service.ts';
 import * as Lua from './redis.lua.ts';
 import type { ClaimArgs, SettlementArgs } from './redis.lua.ts';
+import { cancelOperations } from './redis/cancel.redis.ts';
 import { jobArgs, makeRedisInternals, parseJob, retentionArgs, toFieldMap, whole } from './redis/internal.redis.ts';
 
 const EVENT_BLOCK_MS = 5_000;
@@ -68,11 +69,12 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
   function settle(
     queue: string,
     action: string,
+    state: JobState,
     args: SettlementArgs,
-  ): Effect.Effect<void, QueueBackendError | LockLostError> {
+  ): Effect.Effect<JobState, QueueBackendError | LockLostError> {
     return Effect.withFiber((fiber) =>
-      Effect.callback<void, QueueBackendError | LockLostError>((resume) => {
-        const settlement = { args, action, resume };
+      Effect.callback<JobState, QueueBackendError | LockLostError>((resume) => {
+        const settlement = { args, state, action, resume };
         const waiting = batches.get(queue);
         if (waiting !== undefined) {
           waiting.push(settlement);
@@ -137,9 +139,14 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
       // Whatever goes wrong, even a defect: a settlement without an answer would hold its job for ever.
       Effect.matchCause({
         onSuccess: (reply) => {
-          settlements.forEach(({ args: [, jobId], resume }, i) =>
-            resume(reply[i] === 1 ? Effect.void : Effect.fail(new LockLostError({ jobId }))),
-          );
+          settlements.forEach(({ args: [, jobId], resume, state }, i) => {
+            const outcome = reply[i];
+            resume(
+              outcome === 0
+                ? Effect.fail(new LockLostError({ jobId }))
+                : Effect.succeed(outcome === 1 ? state : (String(outcome) as JobState)),
+            );
+          });
           claim?.resume(Effect.sync(() => parseClaim(reply[settlements.length])));
         },
         onFailure: (cause) => {
@@ -243,13 +250,21 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
       })),
 
     complete: (queue, { id, result, retention, token }) =>
-      settle(queue, 'complete a job', ['complete', id, token, result, ...retentionArgs(retention)]),
+      settle(queue, 'complete a job', JobState.COMPLETED, ['complete', id, token, result, ...retentionArgs(retention)]),
 
     retry: (queue, { delayMs, id, isAttempt, reason, token }) =>
-      settle(queue, 'retry a job', ['retry', id, token, reason ?? '', whole(delayMs), isAttempt ? 1 : 0, 0]),
+      settle(queue, 'retry a job', whole(delayMs) > 0 ? JobState.DELAYED : JobState.WAITING, [
+        'retry',
+        id,
+        token,
+        reason ?? '',
+        whole(delayMs),
+        isAttempt ? 1 : 0,
+        0,
+      ]),
 
     fail: (queue, { id, reason, retention, token }) =>
-      settle(queue, 'fail a job', ['fail', id, token, reason, ...retentionArgs(retention)]),
+      settle(queue, 'fail a job', JobState.FAILED, ['fail', id, token, reason, ...retentionArgs(retention)]),
 
     extendLocks: (queue, locks, lockMs) =>
       locks.length === 0
@@ -277,7 +292,13 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
           stalledReason(maxStalledCount),
         ),
         'recover stalled jobs',
-      ).pipe(Effect.map(([requeued, failed]) => ({ requeued: requeued.map(String), failed: failed.map(String) }))),
+      ).pipe(
+        Effect.map(([requeued, failed, cancelled]) => ({
+          requeued: requeued.map(String),
+          failed: failed.map(String),
+          cancelled: cancelled.map(String),
+        })),
+      ),
 
     getJob: (queue, id) =>
       run(getJobScript(prefixOf(queue), id), 'read a job').pipe(
@@ -294,13 +315,14 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
 
     getCounts: (queue) =>
       run(getCountsScript(prefixOf(queue)), 'count jobs').pipe(
-        Effect.map(([waiting, delayed, active, completed, failed, waitingChildren]) => ({
+        Effect.map(([waiting, delayed, active, completed, failed, waitingChildren, cancelled]) => ({
           [JobState.WAITING]: Number(waiting),
           [JobState.DELAYED]: Number(delayed),
           [JobState.ACTIVE]: Number(active),
           [JobState.COMPLETED]: Number(completed),
           [JobState.FAILED]: Number(failed),
           [JobState.WAITING_CHILDREN]: Number(waitingChildren),
+          [JobState.CANCELLED]: Number(cancelled),
         })),
       ),
 
@@ -448,6 +470,8 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
 
     removeState: (queue, group) => run(removeStateScript(prefixOf(queue), group), 'remove state'),
 
+    ...cancelOperations(internals),
+
     // In batches, so that a big queue never holds up the server's other clients for long.
     obliterate: (queue) =>
       run(obliterateScript(prefixOf(queue), OBLITERATE_BATCH), 'obliterate the queue').pipe(
@@ -502,8 +526,10 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
 /** A settlement on its way to the server. */
 type Settlement = {
   readonly args: SettlementArgs;
+  /** Where it takes the job, unless the script answers something else. */
+  readonly state: JobState;
   readonly action: string;
-  readonly resume: (result: Effect.Effect<void, QueueBackendError | LockLostError>) => void;
+  readonly resume: (result: Effect.Effect<JobState, QueueBackendError | LockLostError>) => void;
 };
 
 type PendingClaim = {

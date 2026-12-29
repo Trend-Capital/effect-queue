@@ -178,6 +178,32 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         expect(error.message).toContain('removed');
       }));
 
+    test('fails when the job is cancelled, whether it runs or not', (engine) =>
+      Effect.gen(function* () {
+        for (const isRunning of [false, true]) {
+          const queue = makeQueue();
+          const app = yield* startProcess(
+            engineLayer(
+              engine,
+              Order.toLayer(() => Effect.map(step(queue, 'charge'), (result) => [result])),
+            ),
+          );
+          const orderId = String(isRunning);
+          const id = yield* app.run(Order.execute({ id: orderId }, { discard: true }));
+          yield* app.run(awaitResult(Order.poll(id), 'Suspended'));
+          if (isRunning) {
+            yield* work(queue, () => Effect.never);
+          }
+          const state = isRunning ? JobState.ACTIVE : JobState.WAITING;
+          const { jobs } = yield* eventually(queue.getJobs(state), (page) => page.jobs.length === 1);
+          const result = yield* queue.cancel(jobs[0]?.id ?? '', { reason: 'no stock' });
+          expect(result).toBe(isRunning ? 'requested' : 'cancelled');
+          const exit = yield* Effect.exit(app.run(Order.execute({ id: orderId })));
+          expect(reasonOf(exit)).toBe('cancelled: no stock');
+          yield* app.stop;
+        }
+      }));
+
     test('runs a job type of a group, and gives its own result', (engine) =>
       Effect.gen(function* () {
         const Charge = JobType.define({

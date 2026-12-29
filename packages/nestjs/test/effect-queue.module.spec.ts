@@ -275,6 +275,19 @@ for (const [backendName, backend] of Object.entries(BACKENDS)) {
       await vi.waitFor(() => expect(log).toContain('aborted'), 1_000);
     });
 
+    it('cancels a job, and aborts the signal of one that runs', async () => {
+      const { log, queue } = await start();
+      const { id } = await queue.dispatch(LeadProcess, { leadId: 1, kind: 'stuck' });
+      await vi.waitFor(() => expect(log).toHaveLength(1), 5_000);
+      expect(await queue.cancel(id, { reason: 'sold already' })).toBe('requested');
+      await vi.waitFor(async () => expect((await queue.getJob(id))?.state).toBe(JobState.CANCELLED), 5_000);
+      expect(log).toContain('aborted');
+      expect((await queue.getJob(id))?.failedReason).toBe('sold already');
+      await queue.dispatch(LeadProcess, { leadId: 2 }, { delay: '1 minute', deduplication: { id: 'lead-2' } });
+      expect(await queue.cancelByDeduplication('lead-2')).toBe('cancelled');
+      expect(await queue.cancelByDeduplication('lead-2')).toBe('not-found');
+    });
+
     it("streams the queue's events as an async iterable", async () => {
       const { queue } = await start();
       const seen: Array<string> = [];

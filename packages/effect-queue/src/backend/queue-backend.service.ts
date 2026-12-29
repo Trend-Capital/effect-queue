@@ -10,6 +10,7 @@ import type {
   Retention,
   StoredJobOptions,
 } from '../job/job.type.ts';
+import type { CancelOperations } from './contract/cancel.type.ts';
 
 export class QueueBackendError extends Schema.TaggedError<QueueBackendError, { readonly brand: unique symbol }>()(
   'QueueBackendError',
@@ -81,7 +82,7 @@ export type ChildRecord = {
   readonly state: 'pending' | 'completed' | 'failed';
   /** The child's result as JSON, once it completed. */
   readonly result: string | undefined;
-  /** Why it failed, or that it was removed before it finished. */
+  /** Why it failed, or that it was cancelled, or removed before it finished. */
   readonly failedReason: string | undefined;
 };
 
@@ -114,6 +115,8 @@ export type StalledResult = {
   readonly requeued: ReadonlyArray<string>;
   /** Jobs that stalled more than `maxStalledCount` times and were failed. */
   readonly failed: ReadonlyArray<string>;
+  /** Jobs that had been asked to be cancelled. */
+  readonly cancelled: ReadonlyArray<string>;
 };
 
 /** A value in a queue's state, with how many times its key has been written. */
@@ -153,11 +156,16 @@ export type Waiter = {
 
 /**
  * Storage for queues. Every method that moves a job is atomic. Methods that settle a held job take its lock
- * `token` and fail with `LockLostError` when the token no longer holds the job.
+ * `token` and fail with `LockLostError` when the token no longer holds the job. They return the state that the job is
+ * really in afterwards, which is not the one asked for when, say, the job was cancelled meanwhile.
  *
  * Timestamps come from the store's clock (Redis `TIME`, or `Clock` in memory), never from the caller.
+ *
+ * A group of operations that belong together has a type of its own in `contract/`, and a file per backend.
  */
-export type QueueBackendShape = {
+export type QueueBackendShape = CoreOperations & CancelOperations;
+
+type CoreOperations = {
   /** The store's clock, in epoch milliseconds: the clock that delays and due times are measured against. */
   readonly time: (queue: string) => Effect.Effect<number, QueueBackendError>;
 
@@ -207,7 +215,7 @@ export type QueueBackendShape = {
   readonly complete: (
     queue: string,
     options: Lock & { readonly result: string; readonly retention: Retention },
-  ) => Effect.Effect<void, QueueBackendError | LockLostError>;
+  ) => Effect.Effect<JobState, QueueBackendError | LockLostError>;
 
   /**
    * Puts an active job back: waiting when `delayMs` is 0, delayed otherwise. `isAttempt` false releases the job
@@ -220,12 +228,12 @@ export type QueueBackendShape = {
       readonly reason: string | undefined;
       readonly isAttempt: boolean;
     },
-  ) => Effect.Effect<void, QueueBackendError | LockLostError>;
+  ) => Effect.Effect<JobState, QueueBackendError | LockLostError>;
 
   readonly fail: (
     queue: string,
     options: Lock & { readonly reason: string; readonly retention: Retention },
-  ) => Effect.Effect<void, QueueBackendError | LockLostError>;
+  ) => Effect.Effect<JobState, QueueBackendError | LockLostError>;
 
   /** Extends every lock still held by its token. Returns the ids whose lock was lost. */
   readonly extendLocks: (
@@ -240,8 +248,8 @@ export type QueueBackendShape = {
   ) => Effect.Effect<void, QueueBackendError | LockLostError>;
 
   /**
-   * Requeues active jobs whose lock expired. Runs at most once per `intervalMs` per queue across all workers;
-   * other calls return empty results.
+   * Requeues, fails or cancels active jobs whose lock expired. Runs at most once per `intervalMs` per queue across all
+   * workers; other calls return empty results.
    */
   readonly recoverStalled: (
     queue: string,
@@ -251,9 +259,10 @@ export type QueueBackendShape = {
   readonly getJob: (queue: string, id: string) => Effect.Effect<Option.Option<JobRecord>, QueueBackendError>;
 
   /**
-   * Jobs in one state. Order: waiting, and waiting for children, in claim order; delayed by due time; active by claim time, oldest first;
-   * completed and failed newest first. Delayed jobs due at the same millisecond, and active jobs claimed in the same
-   * millisecond, are in the order they would be claimed from waiting: by priority, then insertion.
+   * Jobs in one state. Order: waiting, and waiting for children, in claim order; delayed by due time; active by claim
+   * time, oldest first; completed, failed and cancelled newest first. Delayed jobs due at the same millisecond, and
+   * active jobs claimed in the same millisecond, are in the order they would be claimed from waiting: by priority, then
+   * insertion.
    */
   readonly getJobs: (
     queue: string,

@@ -13,6 +13,11 @@ export function childFailedReason(queue: string, id: string, reason: string): st
   return `child job ${id} on ${queue} failed: ${reason}`;
 }
 
+/** Why a child that was cancelled counts as failed. The Redis scripts build the same text. */
+export function cancelledReason(reason: string | undefined): string {
+  return reason === undefined ? 'cancelled' : `cancelled: ${reason}`;
+}
+
 /** One job of a flow, with its place among the others. */
 export type FlowEntry = {
   readonly queue: string;

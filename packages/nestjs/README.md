@@ -134,8 +134,8 @@ once and before any module's `onModuleDestroy`, so jobs in progress keep their d
 wait up to `shutdownTimeout` (30 s). Set that below the time your platform gives a process to exit: Kubernetes' default
 is 30 s too.
 
-A promise cannot be stopped from outside. When `shutdownTimeout` or `timeout` runs out, or the job's lock is lost, the
-job is put back or retried and `signal` is aborted, but code that ignores the signal runs on.
+A promise cannot be stopped from outside. When `shutdownTimeout` or `timeout` runs out, the job is cancelled
+(`queue.cancel(id)`), or its lock is lost, the job is put back, retried or cancelled and `signal` is aborted, but code that ignores the signal runs on.
 
 The connection closes last: services can dispatch in their own shutdown hooks. Loops over `queue.events()` end then, and
 later calls to a queue are rejected.

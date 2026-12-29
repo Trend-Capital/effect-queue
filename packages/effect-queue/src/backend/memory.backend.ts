@@ -2,16 +2,16 @@ import { Clock, Effect, Layer, Option, Queue, Stream } from 'effect';
 import type { JobCounts, QueueEvent } from '../job/job.type.ts';
 import { JobState, QueueEventType } from '../job/job.type.ts';
 import { flattenFlow, stalledReason } from './backend.util.ts';
+import { cancelOperations } from './memory/cancel.memory.ts';
 import {
   REMOVED,
   addFlow,
   addJobs,
   applyRetention,
-  clearLock,
+  cancelIfAsked,
   detach,
   emit,
   failJob,
-  finish,
   heldKey,
   insertDelayed,
   insertReady,
@@ -21,6 +21,7 @@ import {
   liveKey,
   makeMemoryInternals,
   promoteDue,
+  release,
   reopen,
   reopenWithParent,
   settleKey,
@@ -50,7 +51,7 @@ export const layer: Layer.Layer<QueueBackend> = Layer.effect(QueueBackend, Effec
 
 function makeMemoryBackend(): QueueBackendShape {
   const internals = makeMemoryInternals();
-  const { queueState, queues, withLock, withQueue } = internals;
+  const { queueState, queues, settle, withLock, withQueue } = internals;
 
   const backend: QueueBackendShape = {
     time: () => Clock.currentTimeMillis,
@@ -121,21 +122,21 @@ function makeMemoryBackend(): QueueBackendShape {
       }),
 
     complete: (name, lock) =>
-      withLock(name, lock, (state, job, now) => {
-        finish(state, job, now);
+      settle(name, lock, (state, job, now) => {
         job.state = JobState.COMPLETED;
+        job.attemptsMade += 1;
+        job.finishedAt = now;
         job.result = lock.result;
         state.completed.push(job.id);
         emit(state, QueueEventType.COMPLETED, job.id, undefined, now);
         settleKey(state, job, now);
         applyRetention(state, 'completed', lock.retention, now);
         settleParent(state, job, { state: 'completed', result: lock.result, failedReason: undefined }, now);
+        return JobState.COMPLETED;
       }),
 
     retry: (name, lock) =>
-      withLock(name, lock, (state, job, now) => {
-        state.active.delete(job.id);
-        clearLock(job);
+      settle(name, lock, (state, job, now) => {
         if (lock.isAttempt) {
           job.attemptsMade += 1;
         }
@@ -152,11 +153,13 @@ function makeMemoryBackend(): QueueBackendShape {
           insertReady(state, job);
         }
         wake(state);
+        return job.state;
       }),
 
     fail: (name, lock) =>
-      withLock(name, lock, (state, job, now) => {
+      settle(name, lock, (state, job, now) => {
         failJob(state, job, lock.reason, lock.retention, now);
+        return JobState.FAILED;
       }),
 
     extendLocks: (name, locks, lockMs) =>
@@ -182,21 +185,23 @@ function makeMemoryBackend(): QueueBackendShape {
     recoverStalled: (name, { intervalMs, maxStalledCount }) =>
       withQueue(name, (state, now): StalledResult => {
         if (now < state.nextStalledSweepAt) {
-          return { requeued: [], failed: [] };
+          return { requeued: [], failed: [], cancelled: [] };
         }
         state.nextStalledSweepAt = now + intervalMs;
         const requeued: Array<string> = [];
         const failed: Array<string> = [];
+        const cancelled: Array<string> = [];
         for (const id of [...state.active]) {
           const job = state.jobs.get(id);
           if (job === undefined || job.lockExpiresAt > now) {
             continue;
           }
-          state.active.delete(id);
-          clearLock(job);
+          release(state, job);
           job.stalledCount += 1;
           emit(state, QueueEventType.STALLED, id, undefined, now);
-          if (job.stalledCount > maxStalledCount) {
+          if (cancelIfAsked(state, job, now)) {
+            cancelled.push(id);
+          } else if (job.stalledCount > maxStalledCount) {
             failJob(state, job, stalledReason(maxStalledCount), job.options.removeOnFail, now);
             failed.push(id);
           } else {
@@ -206,7 +211,7 @@ function makeMemoryBackend(): QueueBackendShape {
           }
         }
         wakeIfReady(state);
-        return { requeued, failed };
+        return { requeued, failed, cancelled };
       }),
 
     getJob: (name, id) => withQueue(name, (state) => Option.map(Option.fromUndefinedOr(state.jobs.get(id)), toRecord)),
@@ -226,7 +231,7 @@ function makeMemoryBackend(): QueueBackendShape {
                   ? jobs([...state.active]).sort(
                       (a, b) => (a.processedAt ?? 0) - (b.processedAt ?? 0) || a.score - b.score,
                     )
-                  : jobs((jobState === JobState.COMPLETED ? state.completed : state.failed).toReversed());
+                  : jobs(state[jobState].toReversed());
         const start = Math.max(0, Math.floor(offset));
         return ordered.slice(start, start + Math.max(0, Math.floor(limit))).map(toRecord);
       }),
@@ -239,6 +244,7 @@ function makeMemoryBackend(): QueueBackendShape {
         [JobState.COMPLETED]: state.completed.length,
         [JobState.FAILED]: state.failed.length,
         [JobState.WAITING_CHILDREN]: state.waitingChildren.length,
+        [JobState.CANCELLED]: state.cancelled.length,
       })),
 
     pause: (name) =>
@@ -377,6 +383,8 @@ function makeMemoryBackend(): QueueBackendShape {
         state.state.delete(group);
       }),
 
+    ...cancelOperations(internals),
+
     obliterate: (name) =>
       withQueue(name, (state, now) => {
         const orphans = [...state.jobs.values()].filter(
@@ -391,6 +399,7 @@ function makeMemoryBackend(): QueueBackendShape {
         state.active.clear();
         state.completed = [];
         state.failed = [];
+        state.cancelled = [];
         state.isPaused = false;
         state.awaitedDue = undefined;
         state.limiterCount = 0;

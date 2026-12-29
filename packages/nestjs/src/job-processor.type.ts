@@ -11,9 +11,9 @@ export type AnyJobType = JobType.JobType<string, SelfContained, SelfContained>;
 export type ProcessorJob<T extends AnyJobType> = Omit<GroupJobContext<T>, 'updateProgress'> & {
   readonly queueName: string;
   /**
-   * Aborted when the job is taken away from this run: the worker's `shutdownTimeout` or `timeout` ran out, or its lock
-   * was lost. The job is retried elsewhere whether or not the promise ever settles, so stop work and pass the signal
-   * on to `fetch` and the like.
+   * Aborted when the job is taken away from this run: the worker's `shutdownTimeout` or `timeout` ran out, its lock was
+   * lost, or it was cancelled. Unless it was cancelled, the job is retried elsewhere, whether or not the promise ever
+   * settles. So stop work and pass the signal on to `fetch` and the like.
    */
   readonly signal: AbortSignal;
   /** Stores progress (any JSON value) on the job and emits a progress event. */

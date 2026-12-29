@@ -47,14 +47,15 @@ Research behind these decisions: [`research/README.md`](../research/README.md).
 
 ```
 JobQueue.define({ name, payload, result, defaults })  -- typed definition, no runtime state
-  ├─ dispatch / dispatchMany / getJob / getCounts / pause / resume / remove / retryJob / events
+  ├─ dispatch / dispatchMany / getJob / getCounts / pause / resume / remove / cancel / retryJob / events
   │    encode or decode with Schema, then call QueueBackend
 JobWorker.run(queue, handler, options)                -- scoped; JobWorker.layer wraps it
   ├─ claim loop (one claim fills every free concurrency slot; blocking wait for work)
   ├─ lock renewal fiber (extends every held lock; interrupts a handler whose lock was lost)
   ├─ lock lapse fiber (interrupts a handler whose lock must have lapsed, when the store does not answer)
   ├─ stalled-job sweep fiber (throttled across workers by the backend)
-  └─ settles each job: complete / retry / fail, from the handler's Exit
+  ├─ cancel check fiber (asks once a second which running jobs are to be cancelled; interrupts their handlers)
+  └─ settles each job: complete / retry / fail, from the handler's Exit; the store answers what the job became
 QueueBackend (service)
   ├─ MemoryBackend   -- process-local, Clock-driven (works with TestClock)
   ├─ RedisBackend    -- effect-queue/redis; atomic Lua per transition, Redis TIME for all timestamps
@@ -73,7 +74,99 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
        `activity/<name>/<attempt>`, `deferred/<name>`, `child/<child group>`
 ```
 
+### Code layout
+
+A feature of the store is a slice through the layers, so that features meet in as few files as possible. `cancel` is the
+example to copy:
+
+| File                                  | What it has                                              |
+| ------------------------------------- | -------------------------------------------------------- |
+| `backend/contract/cancel.type.ts`     | the operations every backend has, with what they promise |
+| `backend/redis/cancel.redis.ts`       | its scripts, and `cancelOperations(internals)`           |
+| `backend/postgres/cancel.postgres.ts` | the same on Postgres                                     |
+| `backend/memory/cancel.memory.ts`     | the same in memory                                       |
+| `queue/cancel.queue.ts`               | the methods that `JobQueue` and `JobQueueGroup` both get |
+| `worker/cancel.worker.ts`             | what a worker does for it, if anything                   |
+| `test/backend/cancel.spec.ts`         | the behaviour of the operations, once for every backend  |
+
+What the transitions of a backend share is in `backend/<store>/internal.<store>.ts`, and for Redis in the `PRELUDE` of
+`redis.lua.ts`. The `*.backend.ts` files have the core operations and spread the slices in.
+
+### State transitions
+
+Every row is one atomic step of the store. A job is held by the token of its claim. Whatever settles it checks that
+token first, and is refused with `LockLostError` if the lock has lapsed or belongs to another claim.
+
+| From                                     | By                                     | To                                                    |
+| ---------------------------------------- | -------------------------------------- | ----------------------------------------------------- |
+| (none)                                   | dispatch                               | `waiting`, `delayed`, `waiting-children`              |
+| `delayed`                                | its due time, seen by a claim          | `waiting`                                             |
+| `waiting`                                | claim                                  | `active`                                              |
+| `waiting-children`                       | the last pending child ends            | `waiting`, or `delayed` if it has a delay             |
+| `waiting-children`                       | a child with `onFailure: 'fail'` fails | `failed`                                              |
+| `active`, held, no cancel request        | complete / fail                        | `completed` / `failed`                                |
+| `active`, held, no cancel request        | retry, release                         | `waiting`, or `delayed` if it has a delay             |
+| `active`, held, with a cancel request    | complete, fail, retry, release         | `cancelled`                                           |
+| `active`, lock lapsed, no request        | stalled sweep                          | `waiting`, or `failed` over `maxStalledCount`         |
+| `active`, lock lapsed, with a request    | stalled sweep                          | `cancelled`                                           |
+| `waiting`, `delayed`, `waiting-children` | cancel                                 | `cancelled`                                           |
+| `active`, held or not                    | cancel                                 | `active`, with a cancel request                       |
+| `completed`, `failed`, `cancelled`       | cancel                                 | unchanged                                             |
+| `failed`                                 | `retryJob`                             | `waiting`; a parent it had failed: `waiting-children` |
+| any but `active`                         | remove, retention                      | (none)                                                |
+
+What follows from it:
+
+- **The first step to end a job wins**, because each step looks at the state that the last one left. A completion before
+  the cancellation stands, and `cancel` answers `finished`. A completion after it ends the job as cancelled.
+- **A settlement answers the state it really left the job in.** The worker takes its metrics, its reports and its
+  search for a lost answer from that, never from what it asked for. So a new rule for how a job ends needs no change in
+  the worker's settling.
+- **A batch behaves like its settlements one by one, in order.** Each has its own answer, and retention keeps the same
+  jobs. Redis trims once at the end of the script, so a limit there grows by one with each job that finishes after the
+  one that set it.
+- **Every way to end a job for good does the same four things** in the same step: it emits the event, applies the
+  retention, settles the deduplication key (adding what `keep-last` put aside), and tells the parent. They are in one
+  function per backend: `endJob` in Lua and in memory, `settleEnded` on Postgres, and completing next to them.
+
+### Lock order on Postgres
+
+A transaction takes its row locks in this order, and one kind only after the kinds above it. Two transactions that both
+do cannot wait for each other.
+
+1. **Jobs.** Several jobs of one flow by `sequence`, from the highest to the lowest. A child is always added after its
+   parent, so that is from child to parent, which is also the order in which ending a child reaches its parents. What
+   locks several jobs at once and is not a claim (which skips locked rows) says `ORDER BY sequence DESC FOR UPDATE`.
+2. **Deduplication keys**, sorted. A job of a flow has none, so no step has to go from a key to a parent.
+3. **Records of children**, only with the parent locked.
+
+- A transaction ends jobs on one path to the root only. If a call ends several jobs, as a sweep does, each gets a
+  transaction, or all of them are locked first, as `cancel` with `children: true` does.
+- A dispatch has its keys before it knows the job that holds one, so it goes the other way round. It takes that job with
+  `SKIP LOCKED`, and rolls back and waits without its keys if it is locked.
+- What was read before a lock is taken may be old once it is. So the statement that takes the lock has the condition in
+  it (Postgres checks it again after the wait), or the transaction reads again.
+
 ### Decisions (and why)
+
+- **A cancellation is a request that stays with the job**, and not a message to a worker. A running job cannot be ended
+  from outside: its handler may be anywhere, and only its worker can stop it. So `cancel` stores a request on the job,
+  and from then on whatever would end its run ends it as cancelled: its completion, failure or retry, its worker's
+  shutdown, or the stalled sweep if the worker is gone. No message can be lost, because none is needed for the outcome.
+- **A busy worker asks once a second which of its jobs are to be cancelled.** That is one command per second for each
+  worker with jobs running, however many there are, and none when it is idle. The alternatives were worse: renewing the
+  locks could bring it along, but at the default of 10 s that is late, and renewing every second costs a write per job.
+  A message needs a connection that a busy worker does not have (it listens only when idle), and would still need the
+  question as a fallback, as pub/sub loses what is sent while a client reconnects.
+- **An interrupted handler is settled as one that is put back**, cancelled or not. The store knows of the request, and
+  makes it a cancellation. So the worker need not know why it was interrupted, and one that acts on an old answer puts a
+  job back in place of losing it.
+- **A cancelled child counts as a failed one**, with the reason `cancelled`, or `cancelled: <reason>`. A parent's policy
+  is about not getting a result, and it does not get one. The parent of a cancelled job is failed, not cancelled:
+  nobody asked for that.
+- **Job options that only some jobs have are stored by name.** The packed form on Redis has six places that never
+  change, and then `name=value` for each option that is set. Nothing depends on how many there are, a version that does
+  not know one leaves it out, and a job without any takes the same bytes as before.
 
 - **Optional parts are subpath exports.** The root `effect-queue` is the core (queue, worker, scheduler, metrics, the
   memory backend, the `QueueBackend` contract, errors and types) and never imports the rest. `effect-queue/redis`,
@@ -125,7 +218,7 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
 - **Deduplication keys are records of their own, not job ids.** A key names the job that holds it and how it is let go
   (`until-finished`, `throttle`, `debounce`, `keep-last`), so it can be freed before the job is gone and can outlive it.
   Every decision is made inside the store's own transition: the claim frees a `debounce` key, and whatever ends a job
-  (completing, failing, removal, the stalled sweep) frees its key and adds the dispatch that `keep-last` put aside. A
+  (completing, failing, cancelling, removal, the stalled sweep) frees its key and adds the dispatch that `keep-last` put aside. A
   crash cannot come between the two, so the last dispatch is never lost. Replacing a job that has not started changes it
   in place, so it keeps its id and its place in line; adding a new one would let a busy key push its own job back for
   ever.
@@ -135,8 +228,8 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   limit has no room for. So the dispatch rolls back, waits for the job while it holds no key, and decides again. A bulk
   dispatch locks its keys in sorted order. Dispatches without a key are still one statement, which inserts its jobs by
   id, so that two of them with the same ids do not wait for each other.
-- **A flow's parent keeps its own record of its children.** Whatever ends a child (completing, failing, removal, the
-  stalled sweep, obliterating its queue) also writes the outcome to the parent, in the same atomic step, on whichever
+- **A flow's parent keeps its own record of its children.** Whatever ends a child (completing, failing, cancelling, removal,
+  the stalled sweep, obliterating its queue) also writes the outcome to the parent, in the same atomic step, on whichever
   queue the parent is. So a parent is never left waiting by a crash, and the results outlive the children, whose
   retention is their own. On Redis this needs one script to touch the keys of several queues, which is fine without
   Cluster. The record is checked against the child's id and state before it changes, so a parent id that was used again
@@ -145,8 +238,7 @@ QueueWorkflowEngine.layer({ name })                    -- effect-queue/workflow;
   exists. If a failed parent could be put back to waiting for a child that had failed, and that child was then removed
   by its retention, it would wait for ever. So `retryJob` on the child reopens the parents above it, and on a parent
   that a child failed it does nothing.
-- **On Postgres a flow's rows are locked from child to parent**, and one transaction starts from one job. The stalled
-  sweep used to fail all its jobs in one transaction; failing jobs of one flow that way deadlocked with failures of
+- **On Postgres a flow's rows are locked from child to parent** (see the lock order above). The stalled sweep used to fail all its jobs in one transaction; failing jobs of one flow that way deadlocked with failures of
   other jobs in it, 4 times out of 4 in a test. Jobs that have a parent now get a transaction each.
 - **Blocking wake-ups, not polling.** Producers push a token onto a marker list. Idle workers block on it with `BLPOP`
   over a connection from `Redis.reserve`, so the shared connection is never stalled. A claim that leaves more work

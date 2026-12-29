@@ -1,0 +1,168 @@
+{
+  "active": {
+    "set": ["active", "held"]
+  },
+  "children:parent": {
+    "hash": {
+      "count": "2",
+      "pending": "2",
+      "failed": "0",
+      "q:0": "legacy",
+      "j:0": "child",
+      "p:0": "fail",
+      "s:0": "pending",
+      "q:1": "legacy",
+      "j:1": "optional",
+      "p:1": "ignore",
+      "s:1": "pending"
+    }
+  },
+  "completed": {
+    "zset": {
+      "completed": "1798506361165000"
+    }
+  },
+  "dedup:key": {
+    "hash": {
+      "job": "held",
+      "mode": "keep-last",
+      "nextId": "next",
+      "nextData": "{\"id\":\"next\"}",
+      "nextOptions": "3;f10;;;0;5/",
+      "nextPriority": "0",
+      "nextDelay": "0",
+      "nextTrace": ""
+    }
+  },
+  "dedups": {
+    "zset": {
+      "key": "+inf"
+    }
+  },
+  "delayed": {
+    "zset": {
+      "delayed": "1798506421167"
+    }
+  },
+  "failed": {
+    "zset": {
+      "failed": "1798506361166000"
+    }
+  },
+  "job:active": {
+    "hash": {
+      "data": "{\"id\":\"active\"}",
+      "meta": "0;3;1798506361162;3;f10;;;0;0",
+      "state": "active",
+      "processedAt": "1798506361164",
+      "started": "1"
+    }
+  },
+  "job:child": {
+    "hash": {
+      "data": "{\"id\":\"child\"}",
+      "meta": "0;10;1798506361168;3;f10;;;0;0",
+      "parentQueue": "legacy",
+      "parentId": "parent",
+      "childPosition": "0"
+    }
+  },
+  "job:completed": {
+    "hash": {
+      "data": "{\"id\":\"completed\"}",
+      "meta": "0;1;1798506361162;3;f10;;;0;0",
+      "state": "completed",
+      "processedAt": "1798506361164",
+      "started": "1",
+      "result": "\"done\"",
+      "finishedAt": "1798506361165",
+      "made": "1"
+    }
+  },
+  "job:delayed": {
+    "hash": {
+      "data": "{\"id\":\"delayed\"}",
+      "meta": "0;8;1798506361167;3;f10;;;0;0",
+      "state": "delayed",
+      "processAt": "1798506421167"
+    }
+  },
+  "job:failed": {
+    "hash": {
+      "data": "{\"id\":\"failed\"}",
+      "meta": "0;2;1798506361162;3;f10;;;0;0",
+      "state": "failed",
+      "processedAt": "1798506361164",
+      "started": "1",
+      "made": "1",
+      "failedReason": "boom",
+      "finishedAt": "1798506361166"
+    }
+  },
+  "job:held": {
+    "hash": {
+      "data": "{\"id\":\"held\"}",
+      "meta": "0;4;1798506361162;3;f10;;;0;0",
+      "dedup": "key",
+      "state": "active",
+      "processedAt": "1798506361164",
+      "started": "1"
+    }
+  },
+  "job:optional": {
+    "hash": {
+      "data": "{\"id\":\"optional\"}",
+      "meta": "0;11;1798506361168;3;f10;;;0;0",
+      "parentQueue": "legacy",
+      "parentId": "parent",
+      "childPosition": "1"
+    }
+  },
+  "job:parent": {
+    "hash": {
+      "data": "{\"id\":\"parent\"}",
+      "meta": "0;9;1798506361168;3;f10;;;0;0",
+      "releaseDelay": "0",
+      "state": "waiting-children"
+    }
+  },
+  "job:plain": {
+    "hash": {
+      "data": "{\"id\":\"plain\"}",
+      "meta": "0;5;1798506361167;3;f10;;;0;0"
+    }
+  },
+  "job:removed-on-fail": {
+    "hash": {
+      "data": "{\"id\":\"removed-on-fail\"}",
+      "meta": "0;7;1798506361167;3;f10;;;0;1"
+    }
+  },
+  "job:rich": {
+    "hash": {
+      "data": "{\"id\":\"rich\"}",
+      "meta": "7;6;1798506361167;5;e100;5000;0.5;10/60000;/60000",
+      "trace": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+    }
+  },
+  "meta": {
+    "hash": {
+      "sequence": "11",
+      "finishScore": "1798506361166000"
+    }
+  },
+  "ready": {
+    "zset": {
+      "plain": "5",
+      "removed-on-fail": "7",
+      "child": "10",
+      "optional": "11",
+      "rich": "30064771078"
+    }
+  },
+  "waiting-children": {
+    "zset": {
+      "parent": "9"
+    }
+  }
+}

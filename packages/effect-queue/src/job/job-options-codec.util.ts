@@ -1,25 +1,59 @@
 import type { Retention, StoredJobOptions } from './job.type.ts';
 
+type OptionalKey = {
+  [K in keyof StoredJobOptions]-?: undefined extends StoredJobOptions[K] ? K : never;
+}[keyof StoredJobOptions];
+
+type Part<Value> = {
+  readonly name: string;
+  readonly pack: (value: Value) => string;
+  readonly unpack: (text: string) => Value;
+};
+
+/**
+ * The options that only some jobs have. Each is written as `name=value` after the six that every job has, and only when
+ * it is set. The name has only letters, and the value no semicolon. In Lua, `optionIn(meta, name)` reads one.
+ */
+const OPTIONAL_PARTS: { readonly [K in OptionalKey]: Part<NonNullable<StoredJobOptions[K]>> } = {
+  removeOnCancel: { name: 'cancel', pack: packRetention, unpack: unpackRetention },
+};
+
+const OPTIONAL_ENTRIES = Object.entries(OPTIONAL_PARTS) as ReadonlyArray<readonly [OptionalKey, Part<unknown>]>;
+
 /**
  * Job options as one short string, for a store that keeps them with every job: `3;e1000;300000;0.25;1000/;5000/` in
- * place of 150 characters of JSON. Its parts are attempts, backoff type and delay, maxDelay, jitter, removeOnComplete and
- * removeOnFail, which comes last because a Redis script reads it.
+ * place of 150 characters of JSON. Its first parts are attempts, backoff type and delay, maxDelay, jitter,
+ * removeOnComplete and removeOnFail. Jobs are stored that way, so those stay as they are; what is new goes in
+ * `OPTIONAL_PARTS`.
  */
 export function packJobOptions(options: StoredJobOptions): string {
   const { delay, jitter, maxDelay, type } = options.backoff;
-  return [
+  const parts = [
     options.attempts,
     `${type === 'fixed' ? 'f' : 'e'}${delay}`,
     maxDelay ?? '',
     jitter ?? '',
     packRetention(options.removeOnComplete),
     packRetention(options.removeOnFail),
-  ].join(';');
+  ];
+  for (const [key, { name, pack }] of OPTIONAL_ENTRIES) {
+    if (options[key] !== undefined) {
+      parts.push(`${name}=${pack(options[key])}`);
+    }
+  }
+  return parts.join(';');
 }
 
+/** Leaves out what it does not know, which a newer version wrote. */
 export function unpackJobOptions(packed: string): StoredJobOptions {
-  const [attempts = '', backoff = '', maxDelay = '', jitter = '', removeOnComplete = '', removeOnFail = ''] =
+  const [attempts = '', backoff = '', maxDelay = '', jitter = '', removeOnComplete = '', removeOnFail = '', ...rest] =
     packed.split(';');
+  const optional: Partial<StoredJobOptions> = Object.fromEntries(
+    OPTIONAL_ENTRIES.flatMap(([key, { name, unpack }]) => {
+      const part = rest.find((text) => text.startsWith(`${name}=`));
+      return part === undefined ? [] : [[key, unpack(part.slice(name.length + 1))]];
+    }),
+  );
   return {
     attempts: Number(attempts),
     backoff: {
@@ -30,6 +64,7 @@ export function unpackJobOptions(packed: string): StoredJobOptions {
     },
     removeOnComplete: unpackRetention(removeOnComplete),
     removeOnFail: unpackRetention(removeOnFail),
+    ...optional,
   };
 }
 

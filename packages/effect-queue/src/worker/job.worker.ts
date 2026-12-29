@@ -33,6 +33,7 @@ import type { JobRecord } from '../job/job.type.ts';
 import { fromTraceContext } from '../job/trace-context.util.ts';
 import { envelopeName } from '../queue/job-envelope.util.ts';
 import type { JobQueue, JobQueueGroup } from '../queue/job-queue.definition.ts';
+import { CANCEL_CHECK_INTERVAL, interruptCancelled } from './cancel.worker.ts';
 
 const BACKEND_RETRY_DELAY = Duration.seconds(1);
 /**
@@ -43,12 +44,20 @@ const STORE_GRACE_MS = 5_000;
 /** How long a job of a type this worker does not know is put back for, so that a worker that knows it can take it. */
 const UNKNOWN_JOB_DELAY_MS = 5_000;
 
-/** The states each outcome leaves a job in. */
+/** The states each outcome leaves a job in, unless the job was to be cancelled. */
 const SETTLED_STATES: Readonly<Record<JobOutcome, ReadonlyArray<JobState>>> = {
   [JobOutcome.COMPLETED]: [JobState.COMPLETED],
   [JobOutcome.FAILED]: [JobState.FAILED],
   [JobOutcome.RETRIED]: [JobState.WAITING, JobState.DELAYED],
   [JobOutcome.RELEASED]: [JobState.WAITING, JobState.DELAYED],
+  [JobOutcome.CANCELLED]: [JobState.CANCELLED],
+};
+
+/** What became of a job whose settlement left it in a finished state, which need not be the one that was asked for. */
+const FINISHED_OUTCOMES: Partial<Record<JobState, JobOutcome>> = {
+  [JobState.COMPLETED]: JobOutcome.COMPLETED,
+  [JobState.FAILED]: JobOutcome.FAILED,
+  [JobState.CANCELLED]: JobOutcome.CANCELLED,
 };
 
 /** What a handler sees for the job it is processing. */
@@ -200,6 +209,8 @@ type StoreCall = {
  * - `RetryLaterError`: released after its delay, without counting the attempt;
  * - interruption: released at once, without counting the attempt;
  * - any other failure or defect: retried with backoff until the job's attempts run out, then failed.
+ *
+ * A job that is cancelled while it runs is interrupted, and ends cancelled whatever the outcome.
  *
  * Observability: each attempt runs in an `effect-queue.process` span tied to the dispatcher's span (see `trace`),
  * settlements and handler times are recorded as metrics (`JobMetric`), and the cause of every job that fails for
@@ -393,13 +404,16 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
           intervalMs: Duration.toMillis(config.stalledInterval),
         })
         .pipe(
-          Effect.tap(({ failed, requeued }) =>
-            requeued.length + failed.length === 0
+          Effect.tap(({ cancelled, failed, requeued }) =>
+            requeued.length + failed.length + cancelled.length === 0
               ? Effect.void
               : Effect.gen(function* () {
-                  yield* Effect.logWarning('Recovered stalled jobs').pipe(Effect.annotateLogs({ requeued, failed }));
+                  yield* Effect.logWarning('Recovered stalled jobs').pipe(
+                    Effect.annotateLogs({ requeued, failed, cancelled }),
+                  );
                   yield* count(jobsStalled, { queue: queue.name, outcome: StalledOutcome.REQUEUED }, requeued.length);
                   yield* count(jobsStalled, { queue: queue.name, outcome: StalledOutcome.FAILED }, failed.length);
+                  yield* count(jobsStalled, { queue: queue.name, outcome: StalledOutcome.CANCELLED }, cancelled.length);
                   for (const jobId of failed) {
                     const error = new JobStalledError({
                       message: `job ${jobId} stalled more than ${config.maxStalledCount} time(s)`,
@@ -414,8 +428,16 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
         );
       yield* abandonable(sweepStalled).pipe(Effect.repeat(Schedule.spaced(config.stalledInterval)), Effect.forkScoped);
 
-      // Finalizers run in reverse order, so this runs before the lock renewal and stalled sweep stop: in-flight jobs get
-      // `shutdownTimeout` to finish, and to end once they are interrupted, with their locks still renewed.
+      yield* abandonable(interruptCancelled(backend, queue.name, inFlight)).pipe(
+        Effect.timeoutOption(STORE_GRACE_MS),
+        logBackendError('read the cancel requests'),
+        Effect.repeat(Schedule.spaced(CANCEL_CHECK_INTERVAL)),
+        Effect.forkScoped,
+      );
+
+      // Finalizers run in reverse order, so this runs before the lock renewal, stalled sweep and cancel checks
+      // stop: in-flight jobs get `shutdownTimeout` to finish, and to end once they are interrupted, with their locks still
+      // renewed.
       yield* Effect.addFinalizer(() =>
         Effect.gen(function* () {
           const startedAt = monotonicMillis();
@@ -631,18 +653,19 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
 
       /**
        * Tells the store what became of a job. The job is still tracked while this retries, so its lock keeps being
-       * renewed. Giving up leaves it to the stalled sweep, which runs the handler again. Returns whether it is settled.
+       * renewed. Giving up leaves it to the stalled sweep, which runs the handler again. Returns what the
+       * store made of it, or undefined if it is not settled.
        */
       const settleAs = (
         outcome: JobOutcome,
         record: JobRecord,
         job: InFlight,
-        settlement: () => Effect.Effect<void, QueueBackendError | LockLostError>,
+        settlement: () => Effect.Effect<JobState, QueueBackendError | LockLostError>,
         onSent?: () => void,
-      ): Effect.Effect<boolean> =>
+      ): Effect.Effect<JobOutcome | undefined> =>
         Effect.gen(function* () {
           if (job.isLockLost) {
-            return false;
+            return undefined;
           }
           job.isSettling = true;
           let isAnswerMissing = false;
@@ -653,8 +676,9 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
             return attempt.pipe(
               // An earlier try may have settled the job, which ended the lock, with only its answer lost.
               Effect.catchTag('LockLostError', (error) =>
-                Effect.flatMap(wasSettledAs(outcome, record), (wasSettled) =>
-                  wasSettled ? Effect.void : Effect.fail(error),
+                Effect.flatMap(
+                  settledState(outcome, record),
+                  Option.match({ onNone: () => Effect.fail(error), onSome: Effect.succeed }),
                 ),
               ),
               Effect.retry({
@@ -667,8 +691,9 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
           });
           const answer = yield* Effect.result(callStore(job, settled, onSent));
           if (Result.isSuccess(answer) && Option.isSome(answer.success)) {
-            metricsOf(job.name).settled(outcome).updateUnsafe(1, context);
-            return true;
+            const stored = FINISHED_OUTCOMES[answer.success.value] ?? outcome;
+            metricsOf(job.name).settled(stored).updateUnsafe(1, context);
+            return stored;
           }
           if (job.isLockLost || (Result.isFailure(answer) && answer.failure._tag === 'LockLostError')) {
             yield* Effect.logWarning(
@@ -683,26 +708,31 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
               'Shutting down without an answer from the store on settling the job; the stalled sweep will recover it',
             );
           }
-          return false;
+          return undefined;
         });
 
       /**
-       * Whether the store has the job as this claim of it would have left it. Any other end of the claim shows: the
-       * stalled sweep and the next claim are counted on the job. False if it cannot be known, as for a deleted job.
+       * The job's state, if the store has the job as this claim of it would have left it. Any other end of the claim
+       * shows: the stalled sweep and the next claim are counted on the job. None if it cannot be known, as for a deleted
+       * job.
        */
-      const wasSettledAs = (outcome: JobOutcome, claimed: JobRecord) =>
+      const settledState = (outcome: JobOutcome, claimed: JobRecord) =>
         Effect.map(
           backend.getJob(queue.name, claimed.id),
-          Option.exists(
-            (job) =>
-              SETTLED_STATES[outcome].includes(job.state) &&
-              job.createdAt === claimed.createdAt &&
-              job.attemptsStarted === claimed.attemptsStarted &&
-              job.stalledCount === claimed.stalledCount,
+          Option.flatMap((job) =>
+            (SETTLED_STATES[outcome].includes(job.state) || job.state === JobState.CANCELLED) &&
+            job.createdAt === claimed.createdAt &&
+            job.attemptsStarted === claimed.attemptsStarted &&
+            job.stalledCount === claimed.stalledCount
+              ? Option.some(job.state)
+              : Option.none(),
           ),
         );
 
-      /** Fails the job for good. Only once the store accepts it is the cause reported: a lost lock means it is not ours. */
+      /**
+       * Fails the job for good. Only once the store has it as failed is the cause reported: it may be cancelled instead,
+       * and a lost lock means it is not ours.
+       */
       const settleFailure = (
         record: JobRecord,
         token: string,
@@ -712,7 +742,7 @@ function processQueue<P extends Schema.Constraint, Res extends Schema.Constraint
       ) =>
         settleAs(JobOutcome.FAILED, record, job, () =>
           backend.fail(queue.name, { id: record.id, token, reason, retention: record.options.removeOnFail }),
-        ).pipe(Effect.flatMap((isSettled) => (isSettled ? ErrorReporter.report(cause) : Effect.void)));
+        ).pipe(Effect.flatMap((stored) => (stored === JobOutcome.FAILED ? ErrorReporter.report(cause) : Effect.void)));
 
       /** Puts back a job of a type that is not in the group, for a worker that has its handler. */
       const releaseUnknown = (record: JobRecord, token: string, job: InFlight, jobName: string) =>

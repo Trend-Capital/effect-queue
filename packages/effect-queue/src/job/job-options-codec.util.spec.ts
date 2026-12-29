@@ -32,7 +32,19 @@ describe('packJobOptions', () => {
       'limits left out',
       { attempts: 2, backoff: { type: 'fixed', delay: 10 }, removeOnComplete: {}, removeOnFail: { count: 1 } },
     ],
+    ['an option that few jobs have', { ...DEFAULT_JOB_OPTIONS, removeOnCancel: { count: 0, age: 5 } }],
   ])('gives back %s', (_, options) => {
     expect(unpackJobOptions(packJobOptions(options))).toEqual(options);
+  });
+
+  it('writes an option that few jobs have after the others, with its name', () => {
+    const plain = packJobOptions(DEFAULT_JOB_OPTIONS);
+    expect(packJobOptions({ ...DEFAULT_JOB_OPTIONS, removeOnCancel: true })).toBe(`${plain};cancel=1`);
+    expect(packJobOptions({ ...DEFAULT_JOB_OPTIONS, removeOnCancel: undefined })).toBe(plain);
+  });
+
+  it('ignores options it does not know, wherever they are', () => {
+    const packed = `${packJobOptions(DEFAULT_JOB_OPTIONS)};newer=a/b=c;cancel=0;newest=`;
+    expect(unpackJobOptions(packed)).toEqual({ ...DEFAULT_JOB_OPTIONS, removeOnCancel: false });
   });
 });

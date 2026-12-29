@@ -6,6 +6,7 @@ import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import type { NewJob } from '../../src/backend/queue-backend.service.ts';
 import * as RedisBackend from '../../src/backend/redis.backend.ts';
 import { JobState } from '../../src/job/job.type.ts';
+import type { Retention } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
@@ -129,6 +130,79 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
           jobId: ids[1],
         });
         expect(Option.getOrThrow(yield* backend.getJob(queue, ids[1] ?? '')).state).toBe(JobState.ACTIVE);
+      }));
+
+    test('keeps the same finished jobs as settling them one by one', (queue, probe) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const policies: ReadonlyArray<Retention> = [
+          false,
+          false,
+          true,
+          { count: 0 },
+          { count: 1 },
+          { count: 2 },
+          { age: 60_000 },
+          { age: 60_000, count: 1 },
+        ];
+        type Settlement = { readonly retention: Retention; readonly isFailure: boolean };
+        const pick = () => policies[Math.floor(Math.random() * policies.length)] ?? false;
+        const cases: ReadonlyArray<ReadonlyArray<Settlement>> = [
+          // The second job says nothing of a limit, so it must not fall under the first one's.
+          [{ count: 1 }, false].map((retention) => ({ retention, isFailure: false })),
+          [{ count: 1 }, { count: 2 }, false].map((retention) => ({ retention, isFailure: true })),
+          ...Array.from({ length: 25 }, () =>
+            Array.from({ length: 6 }, () => ({ retention: pick(), isFailure: Math.random() < 0.3 })),
+          ),
+        ];
+        for (const [index, settlements] of cases.entries()) {
+          const settleIn = (name: string, concurrency: 1 | 'unbounded') =>
+            Effect.gen(function* () {
+              const ids = yield* claimed(name, settlements.length + 2);
+              yield* complete(name, ids.at(-1) ?? '');
+              yield* backend.fail(name, { id: ids.at(-2) ?? '', token: 'worker', reason: 'boom', retention: false });
+              probe.scripts = 0;
+              yield* Effect.forEach(
+                settlements,
+                ({ isFailure, retention }, i) => {
+                  const lock = { id: `job-${i}`, token: 'worker', retention };
+                  return isFailure
+                    ? backend.fail(name, { ...lock, reason: 'boom' })
+                    : backend.complete(name, { ...lock, result: '"ok"' });
+                },
+                { concurrency },
+              );
+              expect(probe.scripts).toBe(concurrency === 1 ? settlements.length : 1);
+              return yield* Effect.forEach([JobState.COMPLETED, JobState.FAILED], (state) =>
+                Effect.map(backend.getJobs(name, state, { offset: 0, limit: 100 }), (jobs) =>
+                  jobs.map((job) => job.id),
+                ),
+              );
+            });
+          const oneByOne = yield* settleIn(`${queue}-${index}-one`, 1);
+          const atOnce = yield* settleIn(`${queue}-${index}-all`, 'unbounded');
+          expect({ settlements, left: atOnce }).toEqual({ settlements, left: oneByOne });
+          yield* Effect.forEach(['one', 'all'], (kind) => backend.obliterate(`${queue}-${index}-${kind}`));
+        }
+      }));
+
+    test('adds what keep-last set aside under the id of a job that the same batch trims', (queue) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const deduplication = { id: 'key', mode: 'keep-last' } as const;
+        yield* backend.add(queue, [newJob('trimmed'), { ...newJob('holder'), deduplication }]);
+        yield* backend.claim(queue, { token: 'worker', lockMs: LOCK_MS, count: 2 });
+        // Set aside while its id is free, and the job that then takes the id is finished in the batch.
+        yield* backend.add(queue, [{ ...newJob('next'), deduplication }]);
+        yield* backend.add(queue, [newJob('next')]);
+        yield* backend.claim(queue, { token: 'worker', lockMs: LOCK_MS });
+        const settle = (id: string, retention: Retention) =>
+          backend.complete(queue, { id, token: 'worker', result: '"ok"', retention });
+        yield* Effect.all([settle('next', false), settle('trimmed', { count: 1 }), settle('holder', false)], {
+          concurrency: 'unbounded',
+        });
+        expect(Option.getOrThrow(yield* backend.getJob(queue, 'next')).state).toBe(JobState.WAITING);
+        expect(yield* backend.getDeduplicationJob(queue, 'key')).toBe('next');
       }));
 
     test('fails every settlement and the claim when their script fails', (queue, probe) =>

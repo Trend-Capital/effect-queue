@@ -66,6 +66,17 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
         expect(job.failedReason).toContain('task failed in the sandbox');
       }));
 
+    test('interrupts a handler whose job is cancelled, and takes the next job', (queue) =>
+      Effect.gen(function* () {
+        const { id } = yield* queue.dispatch({ kind: 'hang' });
+        yield* awaitState(queue, id, JobState.ACTIVE);
+        expect(yield* queue.cancel(id, { reason: 'enough' })).toBe('requested');
+        const job = yield* awaitState(queue, id, JobState.CANCELLED);
+        expect(job).toMatchObject({ failedReason: 'enough', attemptsMade: 0, attemptsStarted: 1 });
+        const next = yield* queue.dispatch({ kind: 'ok' });
+        yield* awaitState(queue, next.id, JobState.COMPLETED);
+      }));
+
     test('fails at once on UnrecoverableError', (queue) =>
       Effect.gen(function* () {
         const { id } = yield* queue.dispatch({ kind: 'unrecoverable' });

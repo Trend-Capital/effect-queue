@@ -15,7 +15,8 @@ export function invalidJobOptions(options: StoredJobOptions): string | undefined
   return (
     invalidBackoff(options.backoff) ??
     invalidRetention('removeOnComplete', options.removeOnComplete) ??
-    invalidRetention('removeOnFail', options.removeOnFail)
+    invalidRetention('removeOnFail', options.removeOnFail) ??
+    (options.removeOnCancel === undefined ? undefined : invalidRetention('removeOnCancel', options.removeOnCancel))
   );
 }
 

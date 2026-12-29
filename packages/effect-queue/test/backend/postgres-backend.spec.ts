@@ -982,6 +982,27 @@ describe('postgres backend cost', () => {
       expect(sweep.count).toBeLessThan(10_000);
     }));
 
+  test('cancelling, and asking what is to be cancelled, reads only the jobs in question', (sql, prefix, queue) =>
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      yield* backend.add(
+        queue,
+        Array.from({ length: 2_000 }, (_, i) => newJob(`job-${i}`)),
+      );
+      yield* backend.claim(queue, { token: 't', lockMs: 60_000, count: 500 });
+      const ask = backend.getCancelRequests(queue);
+      expect((yield* rowsRead(sql, prefix, ask)).count).toBeLessThan(20);
+      expect((yield* rowsRead(sql, prefix, backend.cancel(queue, 'job-7', {}))).value).toBe('requested');
+      const asked = yield* rowsRead(sql, prefix, ask);
+      expect(asked.value).toEqual(['job-7']);
+      expect(asked.count).toBeLessThan(20);
+      const child = (id: string) => ({ queue, job: newJob(id), children: [], onFailure: 'fail' }) as const;
+      yield* backend.addFlow({ queue, job: newJob('parent'), children: [child('a'), child('b')] });
+      const flow = yield* rowsRead(sql, prefix, backend.cancel(queue, 'parent', { children: true }));
+      expect(flow.value).toBe('cancelled');
+      expect(flow.count).toBeLessThan(100);
+    }));
+
   test('a retention age does not read the jobs it keeps', (sql, prefix) =>
     Effect.gen(function* () {
       const backend = yield* QueueBackend;
@@ -1350,6 +1371,7 @@ describe('postgres backend clock', () => {
           expect(yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 })).toEqual({
             requeued: ['a'],
             failed: [],
+            cancelled: [],
           });
           yield* backend.obliterate(queue);
         }).pipe(Effect.provide(TestClock.layer())),

@@ -2,6 +2,8 @@ import { Inject } from '@nestjs/common';
 import { Effect, Option } from 'effect';
 import type {
   AddResult,
+  CancelOptions,
+  CancelResult,
   DispatchOptions,
   GroupDispatchItem,
   GroupJob,
@@ -49,6 +51,13 @@ export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>,
   /** Frees a deduplication key before its time. Returns whether a job held it. */
   readonly releaseDeduplication: (id: string) => Promise<boolean>;
   /**
+   * Cancels a job, so that it does not run, or not again. A running one is interrupted within about a second: its
+   * handler's `signal` aborts.
+   */
+  readonly cancel: (id: string, options?: CancelOptions) => Promise<CancelResult>;
+  /** `cancel` for the job that holds a deduplication key. */
+  readonly cancelByDeduplication: (id: string, options?: Pick<CancelOptions, 'reason'>) => Promise<CancelResult>;
+  /**
    * The queue's events from now on, or from after an event id. Leaving the `for await` loop ends the stream,
    * and closing the app ends the loop.
    */
@@ -76,6 +85,8 @@ export function makePromiseQueue<T extends AnyJobType>(
     retryJob: async (id) => await run(group.retryJob(id)),
     getDeduplicationJob: async (id) => await run(Effect.map(group.getDeduplicationJob(id), Option.getOrUndefined)),
     releaseDeduplication: async (id) => await run(group.releaseDeduplication(id)),
+    cancel: async (id, options) => await run(group.cancel(id, options)),
+    cancelByDeduplication: async (id, options) => await run(group.cancelByDeduplication(id, options)),
     events: (options) => runtime.iterate(group.events(options)),
     obliterate: async () => await run(group.obliterate()),
   };

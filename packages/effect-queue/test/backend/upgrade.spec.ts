@@ -1,0 +1,167 @@
+import { describe, expect, it } from '@effect/vitest';
+import { Effect, Layer } from 'effect';
+import type { Scope } from 'effect';
+import { Redis } from 'effect/persistence';
+import { SqlClient } from 'effect/sql';
+import { readFileSync } from 'node:fs';
+import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
+import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import * as RedisBackend from '../../src/backend/redis.backend.ts';
+import { JobState } from '../../src/job/job.type.ts';
+import {
+  claimIds,
+  claimMany,
+  complete,
+  expectClaimedMany,
+  fail,
+  getJobOrFail,
+  idsIn,
+  OPTIONS,
+} from '../support/backend-test.util.ts';
+import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
+import { NO_JOBS } from '../support/job-test.util.ts';
+import { POSTGRES_CLIENT } from '../support/postgres.util.ts';
+import { REDIS_CLIENTS } from '../support/redis.util.ts';
+
+// What 7e11945 stored: the version before the first optional job option and cancelling. Every later version has to go on
+// with a store that is in this state, so these fixtures are not to be made again with later code.
+
+type RedisFixture = Record<
+  string,
+  {
+    readonly hash?: Record<string, string>;
+    readonly set?: ReadonlyArray<string>;
+    readonly zset?: Record<string, string>;
+  }
+>;
+
+function readFixture(file: string): string {
+  return readFileSync(new URL(`../fixture/${file}`, import.meta.url), 'utf8');
+}
+
+function restoreRedis(queue: string) {
+  return Effect.gen(function* () {
+    const redis = yield* Redis.Redis;
+    const fixture = readFixture('redis-7e11945.fixture.json').replaceAll('"legacy"', JSON.stringify(queue));
+    for (const [name, { hash, set, zset }] of Object.entries(JSON.parse(fixture) as RedisFixture)) {
+      const key = `eq:{${queue}}:${name}`;
+      if (hash !== undefined) {
+        yield* redis.send('HSET', key, ...Object.entries(hash).flat());
+      } else if (set !== undefined) {
+        yield* redis.send('SADD', key, ...set);
+      } else {
+        yield* redis.send('ZADD', key, ...Object.entries(zset ?? {}).flatMap(([member, score]) => [score, member]));
+      }
+    }
+  });
+}
+
+function restorePostgres(prefix: string) {
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* Effect.addFinalizer(() =>
+      Effect.gen(function* () {
+        for (const table of ['job', 'event', 'queue', 'state', 'deduplication', 'child']) {
+          yield* sql`DROP TABLE IF EXISTS ${sql(`${prefix}${table}`)}`.unprepared;
+        }
+        yield* sql`DROP SEQUENCE IF EXISTS ${sql(`${prefix}sequence`)}`.unprepared;
+      }).pipe(Effect.orDie),
+    );
+    const script = readFixture('postgres-7e11945.fixture.sql').replaceAll('legacy_', prefix);
+    for (const statement of script.split(/;\n/).filter((text) => text.trim() !== '')) {
+      yield* sql.unsafe(statement);
+    }
+  });
+}
+
+/** Reads and goes on with the jobs of the fixtures, which are the same in both stores. */
+function checkJobs(queue: string) {
+  return Effect.gen(function* () {
+    const backend = yield* QueueBackend;
+    expect(yield* backend.getCounts(queue)).toEqual({
+      ...NO_JOBS,
+      waiting: 5,
+      delayed: 1,
+      active: 2,
+      completed: 1,
+      failed: 1,
+      'waiting-children': 1,
+    });
+    expect(yield* getJobOrFail(queue, 'plain')).toMatchObject({
+      state: JobState.WAITING,
+      options: OPTIONS,
+      priority: 0,
+    });
+    expect(yield* getJobOrFail(queue, 'rich')).toMatchObject({
+      priority: 7,
+      traceContext: '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01',
+      options: {
+        attempts: 5,
+        backoff: { type: 'exponential', delay: 100, maxDelay: 5_000, jitter: 0.5 },
+        removeOnComplete: { age: 60_000, count: 10 },
+        removeOnFail: { age: 60_000 },
+      },
+    });
+    expect((yield* getJobOrFail(queue, 'removed-on-fail')).options.removeOnFail).toBe(true);
+    expect(yield* getJobOrFail(queue, 'completed')).toMatchObject({ result: '"done"', attemptsMade: 1 });
+    expect(yield* getJobOrFail(queue, 'failed')).toMatchObject({ failedReason: 'boom', attemptsMade: 1 });
+
+    // Its worker is gone. What keep-last set aside for it is added once it ends.
+    expect(yield* backend.cancel(queue, 'held', { reason: 'upgraded' })).toBe('requested');
+    const swept = yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 });
+    expect(swept).toEqual({ requeued: ['active'], failed: [], cancelled: ['held'] });
+    expect((yield* getJobOrFail(queue, 'next')).options.removeOnFail).toEqual({ count: 5 });
+
+    expect(yield* backend.cancel(queue, 'rich', {})).toBe('cancelled');
+    expect(yield* backend.cancel(queue, 'removed-on-fail', {})).toBe('cancelled');
+    expect(yield* backend.cancel(queue, 'optional', {})).toBe('cancelled');
+    expect(yield* idsIn(queue, JobState.CANCELLED)).toEqual(['optional', 'rich', 'held']);
+
+    expect(yield* claimIds(queue, 2)).toEqual(['active', 'plain']);
+    expect(yield* complete(queue, 'active', 'order-0')).toBe(JobState.COMPLETED);
+    const rest = expectClaimedMany(yield* claimMany(queue, 't', 10)).map((job) => job.id);
+    expect(rest).toEqual(['delayed', 'child', 'next']);
+    yield* fail(queue, 'child', 't');
+    expect((yield* getJobOrFail(queue, 'parent')).failedReason).toBe(`child job child on ${queue} failed: boom`);
+    expect(yield* backend.retryJob(queue, 'failed')).toBe(true);
+  });
+}
+
+for (const [client, makeClient] of Object.entries(REDIS_CLIENTS)) {
+  describe(`a Redis store of 7e11945 over ${client}`, () => {
+    const layer = RedisBackend.layer().pipe(Layer.provideMerge(makeClient()));
+    function test(title: string, body: (queue: string) => Effect.Effect<void, unknown, QueueBackend | Redis.Redis>) {
+      it.live(title, () => runTest(layer, body(uniqueQueueName('upgrade'))));
+    }
+
+    test('goes on with its jobs', (queue) => Effect.andThen(restoreRedis(queue), checkJobs(queue)));
+
+    test('stores a job without optional options in the same bytes as before', (queue) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const redis = yield* Redis.Redis;
+        yield* backend.add(queue, [{ id: 'plain', data: '{}', options: OPTIONS, priority: 0, delayMs: 0 }]);
+        const [data, meta, ...rest] = yield* redis.send<ReadonlyArray<string>>('HVALS', `eq:{${queue}}:job:plain`);
+        expect(data).toBe('{}');
+        expect(meta).toMatch(/^0;1;\d{13};3;f10;;;0;0$/);
+        expect(rest).toEqual([]);
+      }));
+  });
+}
+
+describe('a Postgres store of 7e11945', () => {
+  function test(title: string, body: Effect.Effect<void, unknown, SqlClient.SqlClient | Scope.Scope>) {
+    it.live(title, () => runTest(POSTGRES_CLIENT, body), 30_000);
+  }
+
+  test(
+    'is upgraded once, however many processes start together, and goes on with its jobs',
+    Effect.gen(function* () {
+      const prefix = `eq_upgrade_${crypto.randomUUID().slice(0, 8)}_`;
+      yield* restorePostgres(prefix);
+      const start = Effect.service(QueueBackend).pipe(Effect.provide(PostgresBackend.layer({ prefix })));
+      const [backend] = yield* Effect.all([start, start, start], { concurrency: 'unbounded' });
+      yield* checkJobs('legacy').pipe(Effect.provideService(QueueBackend, backend));
+    }),
+  );
+});

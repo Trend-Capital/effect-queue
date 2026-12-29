@@ -7,7 +7,8 @@ Conventions that lint and the type checker do not enforce.
 - **File names are kebab-case with a `.role` suffix**: `job.worker.ts`, `queue-backend.service.ts`, `redis.lua.ts`,
   `backoff.util.ts`. Roles in use: `service` (an Effect service tag and its contract), `backend` (a `QueueBackend`
   implementation), `definition`, `worker`, `scheduler`, `sandbox`, `engine`, `workflow` (a workflow definition, in
-  examples), `lua`, `type`, `error`, `metric`, `util`, and
+  examples), `lua`, `redis` / `postgres` / `memory` (one feature on one store), `queue` (a feature's `JobQueue` methods),
+  `type`, `error`, `metric`, `util`, and
   `spec` / `conformance` / `fixture` / `entry` in tests.
 - **Types sit beside their module** in `x.type.ts`. An error class is defined in the file that throws it; errors that
   user code throws (`UnrecoverableError`, `RetryLaterError`) live in `job/job.error.ts`.
@@ -40,7 +41,9 @@ Conventions that lint and the type checker do not enforce.
 - **Settlements check the lock token** and fail with `LockLostError` when it no longer holds the job.
 - **Payloads are opaque strings in the store.** Never parse them in Lua.
 - **Numbers written from Lua go through `int()`**: Lua's default number format drops digits.
-- **A new backend passes `packages/effect-queue/test/backend/backend.conformance.ts` unchanged.**
+- **A feature of the store is a slice**, as `cancel` is: see "Code layout" in `docs/design.md`.
+- **A new backend passes `packages/effect-queue/test/backend/backend.conformance.ts` and the spec of each slice
+  unchanged.**
 - **State writes are all or nothing.** `putState` checks every `ifVersion`, then writes and adds its jobs, in one
   atomic step. Code on top of it (the workflow engine) reads, decides in TypeScript and writes conditionally, starting
   over when the write is refused; it never assumes two calls happen together.

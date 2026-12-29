@@ -8,6 +8,8 @@ export enum JobState {
   FAILED = 'failed',
   /** The parent job of a flow, until its children have finished. */
   WAITING_CHILDREN = 'waiting-children',
+  /** Ended by `cancel`, before or while it ran. */
+  CANCELLED = 'cancelled',
 }
 
 /** How long to wait before a failed attempt is retried. `delay` and `maxDelay` are milliseconds. */
@@ -25,12 +27,17 @@ export type Backoff = {
  */
 export type Retention = boolean | { readonly count?: number | undefined; readonly age?: number | undefined };
 
-/** Options stored with a job. Every field is resolved, so the worker never needs the queue's defaults. */
+/**
+ * Options stored with a job. Every field is resolved, so the worker never needs the queue's defaults. An optional field
+ * takes no room on the jobs that do not set it; `job-options-codec.util.ts` says how one is stored.
+ */
 export type StoredJobOptions = {
   readonly attempts: number;
   readonly backoff: Backoff;
   readonly removeOnComplete: Retention;
   readonly removeOnFail: Retention;
+  /** `removeOnFail` applies to cancelled jobs as well when this is not set. */
+  readonly removeOnCancel?: Retention | undefined;
 };
 
 export const DEFAULT_JOB_OPTIONS: StoredJobOptions = {
@@ -101,7 +108,10 @@ export type JobRecord = {
   readonly processedAt: number | undefined;
   readonly finishedAt: number | undefined;
   readonly result: string | undefined;
-  /** The reason of the latest failed or released attempt. It stays on a job that completes on a later attempt. */
+  /**
+   * The reason of the latest failed or released attempt. It stays on a job that completes on a later attempt. On a
+   * cancelled job it is the reason given to `cancel`, if any.
+   */
   readonly failedReason: string | undefined;
   readonly progress: string | undefined;
   /** W3C `traceparent` of the span that dispatched the job, if it was dispatched inside one. */
@@ -150,6 +160,7 @@ export enum QueueEventType {
   DEDUPLICATED = 'deduplicated',
   /** A job waits for its children: it was dispatched in a flow, or a child that had failed is retried. */
   WAITING_CHILDREN = 'waiting-children',
+  CANCELLED = 'cancelled',
 }
 
 export type QueueEvent = {
@@ -158,8 +169,8 @@ export type QueueEvent = {
   readonly type: QueueEventType;
   readonly jobId: string | undefined;
   /**
-   * The reason for `failed` and `retrying`, the progress JSON, the milliseconds of a `delayed` job's delay, or the key for
-   * `deduplicated`.
+   * The reason for `failed`, `retrying` and `cancelled`, the progress JSON, the milliseconds of a
+   * `delayed` job's delay, or the key for `deduplicated`.
    */
   readonly detail: string | undefined;
   readonly timestamp: number;

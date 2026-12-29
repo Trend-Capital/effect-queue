@@ -63,6 +63,7 @@ const { id, isDuplicate } = yield* EmailQueue.dispatch(
     backoff: { type: 'exponential', delay: 1_000, maxDelay: 60_000, jitter: 0.25 },
     removeOnComplete: { count: 1_000 },
     removeOnFail: { age: 7 * 24 * 3_600_000 },
+    removeOnCancel: true, // without it, cancelled jobs are kept as removeOnFail says
   },
 );
 
@@ -92,7 +93,8 @@ yield* SyncQueue.dispatch({ userId }, { deduplication: { id: `sync-${userId}`, m
 - A replaced job keeps its id and its place in line. A dispatch with the `jobId` of an existing job stays a no-op,
   whatever its key.
 - `SyncQueue.getDeduplicationJob(key)` returns the id of the job that holds a key, and
-  `SyncQueue.releaseDeduplication(key)` frees it early. Removing the job frees it too.
+  `SyncQueue.releaseDeduplication(key)` frees it early. Removing the job frees it too. `cancelByDeduplication(key)`
+  [cancels](#cancel) the job that holds it.
 - `retryJob` does not take the key back: the retried job can run next to a newer one with the same key.
 - An absorbed dispatch emits a `deduplicated` event.
 
@@ -130,6 +132,7 @@ What the handler's outcome does to the job:
 | `UnrecoverableError`                       | failed at once                                                                               |
 | `RetryLaterError({ delay })`               | put back after `delay` **without counting the attempt** (rate limits, open circuit breakers) |
 | interrupted (shutdown, `Effect.interrupt`) | put back at once without counting the attempt                                                |
+| anything, after `cancel`                   | cancelled                                                                                    |
 | a payload or result its schema rejects     | failed at once                                                                               |
 | any other failure, defect, or `timeout`    | retried with backoff; failed once `attempts` are used up                                     |
 
@@ -205,7 +208,7 @@ const Worker = JobWorker.layerGroup(
 - `getJob` and `getJobs` return jobs with a `name` that narrows `payload` and `result`. Counts, pausing, removing and
   events work on the whole group.
 - `Work.producer(LeadProcess)` dispatches one type only. Pass it to `JobScheduler` to schedule that type.
-- Metrics carry the type's name as `job`, except the count of stalled jobs; logs and spans carry it as `jobName`.
+- Metrics carry the type's name as `job`, except the counts of stalled jobs and of jobs cancelled before they ran; logs and spans carry it as `jobName`.
 - A worker puts back a job whose type it does not know for 5 seconds, without counting an attempt, and logs a warning.
   So during a rolling deploy an old worker does not fail a new type's jobs. A type that no worker handles any more is
   put back until its jobs are removed. `getJob` fails on such a job, and `getJobs` lists it as
@@ -245,13 +248,13 @@ const handleReport = (job: JobContext<Report>) =>
   in line. Children can have children of their own. For a job type of a group, use `Work.producer(LeadProcess)`.
 - **When a child fails for good**, its parent fails at once, without running, and so does the parent's parent. The other
   children carry on. With `onFailure: 'ignore'` the parent still runs, and finds the failure among its children. A child
-  that is removed before it finished counts as failed.
+  that is [cancelled](#cancel), or removed before it finished, counts as failed.
 - **To retry a flow, retry the child that failed** (`ExportQueue.retryJob(id)`): the parents that failed because of it wait
   again. `retryJob` on such a parent returns false.
 - The children's results are stored with the parent, so they are there even if the children themselves are deleted.
 - Dispatching a flow whose root id exists is a no-op with `isDuplicate: true`. If only a child's id exists, nothing is
   added and the dispatch fails with `InvalidJobOptionsError`.
-- Removing a parent does not remove its children.
+- Removing a parent does not remove its children. `cancel(id, { children: true })` stops a whole flow.
 
 A flow is a fixed tree. For steps that depend on earlier results, loops, timers or signals, use a [workflow](#workflows).
 
@@ -282,7 +285,7 @@ The sandbox behaves like an inline handler:
 - progress, `RetryLaterError` and `UnrecoverableError` cross the boundary;
 - a handler that dies fails only its own job;
 - a thread that crashes or exits (`process.exit`) fails its job's attempt and is replaced, on Bun and Node alike;
-- an interrupted handler (worker `timeout`, lost lock, shutdown) runs its finalizers and keeps its thread. If it has not
+- an interrupted handler (worker `timeout`, `cancel`, lost lock, shutdown) runs its finalizers and keeps its thread. If it has not
   ended after 5 seconds, because it never yields for example, the thread is killed and replaced. The job is settled only
   once the handler has ended. Provide Effect's `Worker.CloseTimeout` to `Sandbox.layer` to change the 5 seconds.
 
@@ -291,9 +294,10 @@ The sandbox behaves like an inline handler:
 ```ts
 yield* EmailQueue.getJob(id); // Option<Job>: decoded payload and result, state, attempts, timestamps, progress
 yield* EmailQueue.getJobs(JobState.FAILED, { offset: 0, limit: 50 }); // { jobs, unreadable }
-yield* EmailQueue.getCounts(); // { waiting, delayed, active, completed, failed, 'waiting-children' }
+yield* EmailQueue.getCounts(); // { waiting, delayed, active, completed, failed, cancelled, 'waiting-children' }
 yield* EmailQueue.retryJob(id); // failed -> waiting, attempts reset
 yield* EmailQueue.remove(id); // any state but active
+yield* EmailQueue.cancel(id, { reason: 'unsubscribed' }); // any state: see below
 yield* EmailQueue.pause(); // and resume(), isPaused()
 yield* EmailQueue.events().pipe(Stream.runForEach(Effect.log)); // added, active, progress, completed, failed, ...
 ```
@@ -302,13 +306,36 @@ yield* EmailQueue.events().pipe(Stream.runForEach(Effect.log)); // added, active
   returns such jobs in `unreadable`, each with its stored `record` (`data` is the raw payload) and the `error`. They
   count for `offset` and `limit`. `getJob` fails with that `SchemaError`.
 - `getJobs` order: waiting (and waiting-children) in the order jobs will be claimed, delayed by due time, active by
-  claim time (oldest first), completed and failed newest first. Every backend returns the same order.
+  claim time (oldest first), completed, failed and cancelled newest first. Every backend returns the same order.
 - `failedReason` is the reason of the job's latest failed or released attempt. It stays on a job that later completes,
   so a completed job with `attemptsMade` above 1 still shows what its retries were for. It is the error's name and
   message, or its name, fields and cause if the message is empty, as in many tagged errors.
 - An `events()` stream that loses its connection logs the error, reconnects and resumes after the last event it
   delivered, so nothing is skipped or repeated. It fails only if the store cannot be reached when it starts, or for an
   `after` that is not an event id.
+
+### Cancel
+
+```ts
+const result = yield* ReportQueue.cancel(id, { reason: 'report was deleted' });
+// 'cancelled': it was not running, and will not
+// 'requested': it is running; its handler is interrupted within about a second
+// 'finished' or 'not-found': nothing changed
+```
+
+- **A cancelled job is in the state `cancelled` and never runs again.** The reason is its `failedReason`. It counts no
+  attempt, and is not passed to `ErrorReporter`.
+- **`requested` is a promise.** The request is stored with the job, so the job ends as cancelled even if the handler
+  finishes first, fails, times out, or its worker shuts down. If the worker is gone, the stalled sweep cancels the job. A
+  handler cleans up with Effect's finalizers, and the job ends once they have run.
+- Its deduplication key is freed as when it fails. A `keep-last` dispatch that was waiting for it runs next.
+- In a flow it counts as a failed child, with the reason `cancelled: report was deleted`. `cancel(id, { children: true })`
+  also cancels every unfinished job below it, on any queue, in one atomic step.
+- `cancelByDeduplication(key, { reason })` cancels the job that holds a key.
+- `removeOnCancel` says how long cancelled jobs are kept, like `removeOnFail`, which applies without it. A kept job still
+  holds its id: a dispatch with the same `jobId` stays a no-op until it is removed.
+- **Upgrade every worker before you use it.** A worker of a version without `cancel` does not see a request: it completes or
+  retries a job that is to be cancelled.
 
 ## Schedule recurring jobs
 
@@ -346,13 +373,14 @@ dispatcher's trace instead. Sandboxed handlers inherit the span over RPC.
 
 **Metrics** (`JobMetric`), each with a `queue` attribute:
 
-| Metric                               | Type      | Attributes                                                       |
-| ------------------------------------ | --------- | ---------------------------------------------------------------- |
-| `effect_queue_jobs_dispatched_total` | counter   | duplicates are not counted                                       |
-| `effect_queue_jobs_settled_total`    | counter   | `outcome`: `completed`, `retried`, `released`, `failed`          |
-| `effect_queue_jobs_stalled_total`    | counter   | `outcome`: `requeued`, `failed`                                  |
-| `effect_queue_job_duration_ms`       | histogram | handler run time per attempt                                     |
-| `effect_queue_job_wait_ms`           | histogram | time from a job becoming due to its first claim (queueing delay) |
+| Metric                               | Type      | Attributes                                                           |
+| ------------------------------------ | --------- | -------------------------------------------------------------------- |
+| `effect_queue_jobs_dispatched_total` | counter   | duplicates are not counted                                           |
+| `effect_queue_jobs_settled_total`    | counter   | `outcome`: `completed`, `retried`, `released`, `failed`, `cancelled` |
+| `effect_queue_jobs_stalled_total`    | counter   | `outcome`: `requeued`, `failed`, `cancelled`                         |
+| `effect_queue_jobs_cancelled_total`  | counter   | jobs that `cancel` ended while they were not running                 |
+| `effect_queue_job_duration_ms`       | histogram | handler run time per attempt                                         |
+| `effect_queue_job_wait_ms`           | histogram | time from a job becoming due to its first claim (queueing delay)     |
 
 **Error reporting.** When a job fails for good (attempts used up, `UnrecoverableError`, an invalid payload or result,
 or the stalled sweep giving up on it), the worker passes the cause to `ErrorReporter.report`. Install a reporter to
@@ -599,7 +627,7 @@ undefined; a page before that can be short or empty.
   that another worker has since claimed, and its handler is interrupted. That needs no answer from the store: a worker
   that is cut off interrupts its handlers when their locks must have lapsed.
 - **Crash recovery.** Locks expire after `lockDuration` (30 s) unless renewed. A throttled sweep requeues jobs whose
-  lock expired, and fails one that stalls more than `maxStalledCount` times.
+  lock expired, and fails one that stalls more than `maxStalledCount` times. It cancels one that was to be cancelled.
 - **A process that crashes runs its unconfirmed jobs again**: those in progress, and up to `concurrency` more that had
   completed while the store had yet to confirm it. A worker does not wait for that answer to start its next job.
 - **Ordering.** Lower `priority` first, FIFO within a priority. Released and stalled jobs keep their original place.
@@ -614,6 +642,7 @@ undefined; a page before that can be short or empty.
 | `backoff`                             | exponential from 1 s, capped at 5 min, 25 % jitter |
 | `removeOnComplete`                    | keep the newest 1000                               |
 | `removeOnFail`                        | keep the newest 5000                               |
+| `removeOnCancel`                      | as `removeOnFail`                                  |
 | `concurrency`                         | 1                                                  |
 | `lockDuration` / renew interval       | 30 s / 10 s                                        |
 | `stalledInterval` / `maxStalledCount` | 30 s / 1                                           |
@@ -686,7 +715,7 @@ yield* sql.withTransaction(
 - **Sandboxed handlers do not support groups.** A queue with several job types runs its handlers inline.
 - **Workflow executions are listed, not searched.** There is no index by status, payload or time.
 - **Another store needs a backend of its own.** The `QueueBackend` interface and its conformance suite
-  (`test/backend/backend.conformance.ts`) are the contract it has to meet.
+  (`test/backend/backend.conformance.ts`, and `cancel.spec.ts` next to it) are the contract it has to meet.
 
 ## Development
 

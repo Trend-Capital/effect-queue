@@ -2,166 +2,35 @@ import { describe, expect, it } from '@effect/vitest';
 import { Duration, Effect, Fiber, Option, Stream } from 'effect';
 import type { Layer } from 'effect';
 import { LockLostError, QueueBackend } from '../../src/backend/queue-backend.service.ts';
-import type { ClaimResult, NewJob, QueueBackendError, Waiter } from '../../src/backend/queue-backend.service.ts';
+import type { QueueBackendError } from '../../src/backend/queue-backend.service.ts';
 import { JobState, QueueEventType } from '../../src/job/job.type.ts';
-import type { JobRecord, QueueEvent, Retention, StoredJobOptions } from '../../src/job/job.type.ts';
+import type { Retention } from '../../src/job/job.type.ts';
+import {
+  OPTIONS,
+  LOCK_MS,
+  newJob,
+  expectClaimedMany,
+  expectClaimed,
+  claim,
+  getJobOrFail,
+  MAX_PRIORITY,
+  claimMany,
+  claimIds,
+  complete,
+  fail,
+  release,
+  finish,
+  idsIn,
+  expectLockLost,
+  expectEverySettlementRejected,
+  compareEventIds,
+  collectEvents,
+  summarize,
+  drain,
+  timeWait,
+} from '../support/backend-test.util.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { NO_JOBS } from '../support/job-test.util.ts';
-
-const OPTIONS: StoredJobOptions = {
-  attempts: 3,
-  backoff: { type: 'fixed', delay: 10 },
-  removeOnComplete: false,
-  removeOnFail: false,
-};
-const LOCK_MS = 5_000;
-
-function newJob(id: string, overrides: Partial<NewJob> = {}): NewJob {
-  return { id, data: JSON.stringify({ id }), options: OPTIONS, priority: 0, delayMs: 0, ...overrides };
-}
-
-function expectClaimedMany(result: ClaimResult): ReadonlyArray<JobRecord> {
-  if (result._tag !== 'Claimed') {
-    throw new Error(`Expected claimed jobs, got ${result._tag}`);
-  }
-  return result.jobs;
-}
-
-function expectClaimed(result: ClaimResult): JobRecord {
-  const [job, ...rest] = expectClaimedMany(result);
-  if (job === undefined || rest.length > 0) {
-    throw new Error(`Expected exactly one claimed job, got ${rest.length + (job === undefined ? 0 : 1)}`);
-  }
-  return job;
-}
-
-function claim(queue: string, token: string, lockMs = LOCK_MS) {
-  return Effect.flatMap(Effect.service(QueueBackend), (backend) => backend.claim(queue, { token, lockMs }));
-}
-
-function getJobOrFail(queue: string, id: string) {
-  return Effect.flatMap(Effect.service(QueueBackend), (backend) => backend.getJob(queue, id)).pipe(
-    Effect.map(Option.getOrThrow),
-  );
-}
-
-const MAX_PRIORITY = 2 ** 21 - 1;
-
-function claimMany(queue: string, token: string, count: number, lockMs = LOCK_MS) {
-  return Effect.flatMap(Effect.service(QueueBackend), (backend) => backend.claim(queue, { token, lockMs, count }));
-}
-
-/** Claims `count` jobs one at a time, each under its own token `<prefix><n>`, and returns their ids in claim order. */
-function claimIds(queue: string, count: number, prefix = 'order-') {
-  return Effect.forEach(
-    Array.from({ length: count }, (_, i) => `${prefix}${i}`),
-    (token) => Effect.map(claim(queue, token), (result) => expectClaimed(result).id),
-  );
-}
-
-function complete(queue: string, id: string, token: string, retention: Retention = false) {
-  return Effect.flatMap(Effect.service(QueueBackend), (backend) =>
-    backend.complete(queue, { id, token, result: 'null', retention }),
-  );
-}
-
-function fail(queue: string, id: string, token: string, retention: Retention = false) {
-  return Effect.flatMap(Effect.service(QueueBackend), (backend) =>
-    backend.fail(queue, { id, token, reason: 'boom', retention }),
-  );
-}
-
-function release(queue: string, id: string, token: string) {
-  return Effect.flatMap(Effect.service(QueueBackend), (backend) =>
-    backend.retry(queue, { id, token, delayMs: 0, reason: undefined, isAttempt: false }),
-  );
-}
-
-/** Claims the next job, checks it is `id`, and settles it: completed, or failed when `isFailure`. */
-function finish(queue: string, id: string, options: { readonly isFailure?: boolean; readonly retention?: Retention }) {
-  return Effect.gen(function* () {
-    const token = `finish-${id}`;
-    expect(expectClaimed(yield* claim(queue, token)).id).toBe(id);
-    yield* options.isFailure === true
-      ? fail(queue, id, token, options.retention)
-      : complete(queue, id, token, options.retention);
-  });
-}
-
-function idsIn(queue: string, state: JobState, page = { offset: 0, limit: 100 }) {
-  return Effect.flatMap(Effect.service(QueueBackend), (backend) => backend.getJobs(queue, state, page)).pipe(
-    Effect.map((jobs) => jobs.map((job) => job.id)),
-  );
-}
-
-function expectLockLost<A>(effect: Effect.Effect<A, QueueBackendError | LockLostError, QueueBackend>) {
-  return Effect.map(Effect.flip(effect), (error) => {
-    expect(error).toBeInstanceOf(LockLostError);
-  });
-}
-
-/** Every settlement a lock holder can make, to show none of them goes through without the lock. */
-function expectEverySettlementRejected(queue: string, id: string, token: string) {
-  return Effect.gen(function* () {
-    const backend = yield* QueueBackend;
-    yield* expectLockLost(backend.complete(queue, { id, token, result: '"late"', retention: false }));
-    yield* expectLockLost(backend.fail(queue, { id, token, reason: 'late', retention: false }));
-    yield* expectLockLost(backend.retry(queue, { id, token, delayMs: 0, reason: 'late', isAttempt: true }));
-    yield* expectLockLost(backend.updateProgress(queue, { id, token, progress: '"late"' }));
-    expect(yield* backend.extendLocks(queue, [{ id, token }], LOCK_MS)).toEqual([id]);
-  });
-}
-
-/**
- * Event ids are backend-specific (`7`, `1731-0`, `812-44`) but always dash-separated numbers that grow, so they
- * compare part by part.
- */
-function compareEventIds(left: string, right: string): number {
-  const a = left.split('-').map(BigInt);
-  const b = right.split('-').map(BigInt);
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    const difference = (a[i] ?? 0n) - (b[i] ?? 0n);
-    if (difference !== 0n) {
-      return difference < 0n ? -1 : 1;
-    }
-  }
-  return 0;
-}
-
-/**
- * Subscribes to the queue's events and returns an Effect that yields the next `count` of them. With no `after`, the
- * stream starts "from now", so this waits for it to find its starting point before the caller emits anything.
- */
-function collectEvents(queue: string, count: number, options?: { readonly after?: string | undefined }) {
-  return Effect.gen(function* () {
-    const backend = yield* QueueBackend;
-    const fiber = yield* backend.events(queue, options).pipe(Stream.take(count), Stream.runCollect, Effect.forkChild);
-    yield* Effect.sleep('100 millis');
-    // oxlint-disable-next-line effecttsgo/return-effect-in-gen -- the caller emits first, then waits with this
-    return Fiber.join(fiber).pipe(Effect.timeout(Duration.seconds(5)));
-  });
-}
-
-function summarize(events: ReadonlyArray<QueueEvent>) {
-  return events.map((event) => [event.type, event.jobId, event.detail]);
-}
-
-/** Uses up wake-up tokens left by earlier adds, so the next wait only returns for something new. */
-function drain(waiter: Waiter) {
-  return Effect.andThen(waiter.await(20), waiter.await(20));
-}
-
-/** Waits on `waiter` in the background while `trigger` runs, and returns how long the wait took. */
-function timeWait<E>(waiter: Waiter, timeoutMs: number, trigger: Effect.Effect<unknown, E, QueueBackend>) {
-  return Effect.gen(function* () {
-    const started = Date.now();
-    const fiber = yield* Effect.forkChild(waiter.await(timeoutMs));
-    yield* Effect.sleep('50 millis');
-    yield* trigger;
-    yield* Fiber.join(fiber);
-    return Date.now() - started;
-  });
-}
 
 /**
  * The behaviour every `QueueBackend` must have. Run it from a spec file with a layer that builds the backend.
@@ -563,7 +432,7 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expectClaimed(yield* claim(queue, 't1', 100));
           yield* Effect.sleep('150 millis');
           const result = yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 });
-          expect(result).toEqual({ requeued: ['a'], failed: [] });
+          expect(result).toEqual({ requeued: ['a'], failed: [], cancelled: [] });
           const job = yield* getJobOrFail(queue, 'a');
           expect(job.state).toBe(JobState.WAITING);
           expect(job.stalledCount).toBe(1);
@@ -598,7 +467,7 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expectClaimed(yield* claim(queue, 't1', 50));
           yield* Effect.sleep('80 millis');
           const result = yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 10_000 });
-          expect(result).toEqual({ requeued: [], failed: [] });
+          expect(result).toEqual({ requeued: [], failed: [], cancelled: [] });
         }));
     });
 
@@ -1081,6 +950,7 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expect(yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 })).toEqual({
             requeued: [],
             failed: [],
+            cancelled: [],
           });
         }));
 
@@ -1100,7 +970,9 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
             newJob('failed'),
             newJob('active'),
             newJob('delayed', { delayMs: 60_000 }),
+            newJob('cancelled'),
           ]);
+          yield* backend.cancel(queue, 'cancelled', {});
           yield* backend.addFlow({
             queue,
             job: newJob('waiting-children'),
@@ -1117,6 +989,7 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
             completed: 1,
             failed: 1,
             'waiting-children': 1,
+            cancelled: 1,
           });
           for (const state of Object.values(JobState)) {
             const jobs = yield* backend.getJobs(queue, state, { offset: 0, limit: 10 });
@@ -1431,6 +1304,7 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expect(yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 })).toEqual({
             requeued: ['a'],
             failed: [],
+            cancelled: [],
           });
         }));
 
@@ -1464,6 +1338,7 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expect(yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 })).toEqual({
             requeued: ['c'],
             failed: [],
+            cancelled: [],
           });
           expect((yield* getJobOrFail(queue, 'b')).state).toBe(JobState.ACTIVE);
           yield* complete(queue, 'b', 't1');
@@ -1661,6 +1536,7 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expect(yield* backend.recoverStalled(queue, { maxStalledCount: 0, intervalMs: 1 })).toEqual({
             requeued: [],
             failed: ['a'],
+            cancelled: [],
           });
           const job = yield* getJobOrFail(queue, 'a');
           expect(job.state).toBe(JobState.FAILED);
@@ -1683,9 +1559,9 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
             sweeps.push(yield* backend.recoverStalled(queue, { maxStalledCount: 2, intervalMs: 1 }));
           }
           expect(sweeps).toEqual([
-            { requeued: ['a'], failed: [] },
-            { requeued: ['a'], failed: [] },
-            { requeued: [], failed: ['a'] },
+            { requeued: ['a'], failed: [], cancelled: [] },
+            { requeued: ['a'], failed: [], cancelled: [] },
+            { requeued: [], failed: ['a'], cancelled: [] },
           ]);
           const job = yield* getJobOrFail(queue, 'a');
           expect(job.state).toBe(JobState.FAILED);
@@ -1725,6 +1601,7 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expect(yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 10_000 })).toEqual({
             requeued: ['a'],
             failed: [],
+            cancelled: [],
           });
         }));
 
@@ -2045,6 +1922,7 @@ export function backendConformance(name: string, layer: Layer.Layer<QueueBackend
           expect(yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 10_000 })).toEqual({
             requeued: ['a'],
             failed: [],
+            cancelled: [],
           });
         }));
     });

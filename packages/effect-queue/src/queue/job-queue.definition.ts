@@ -28,6 +28,8 @@ import type {
   StoredJobOptions,
 } from '../job/job.type.ts';
 import { currentTraceContext } from '../job/trace-context.util.ts';
+import { cancelMethods } from './cancel.queue.ts';
+import type { CancelMethods } from './cancel.queue.ts';
 import { invalidQueueName } from './queue-name.util.ts';
 
 export { MAX_PRIORITY } from '../job/job-priority.util.ts';
@@ -54,7 +56,7 @@ export type PreparedJob = {
  * A typed queue. It holds no state: every method reads or writes through the `QueueBackend` in context, so the same
  * definition serves producers, workers and dashboards in any process.
  */
-export type JobQueue<P extends Schema.Constraint, R extends Schema.Constraint> = {
+export type JobQueue<P extends Schema.Constraint, R extends Schema.Constraint> = CancelMethods & {
   readonly name: string;
   readonly payload: P;
   readonly result: R;
@@ -291,6 +293,7 @@ function make<P extends Schema.Constraint, R extends Schema.Constraint = typeof 
     events: (options) =>
       Stream.unwrap(Effect.map(Effect.service(QueueBackend), (backend) => backend.events(name, options))),
     obliterate: () => withBackend((backend) => backend.obliterate(name)),
+    ...cancelMethods(name),
     encodePayload,
     decodePayload,
     encodeResult,
@@ -350,51 +353,52 @@ export type JobQueueGroup<T extends AnyJobType> = Pick<
   | 'releaseDeduplication'
   | 'events'
   | 'obliterate'
-> & {
-  readonly jobs: ReadonlyArray<T>;
-  /** The queue underneath, whose payloads and results carry the job type's name. `JobWorker.runGroup` processes it. */
-  readonly queue: GroupQueue<T>;
+> &
+  CancelMethods & {
+    readonly jobs: ReadonlyArray<T>;
+    /** The queue underneath, whose payloads and results carry the job type's name. `JobWorker.runGroup` processes it. */
+    readonly queue: GroupQueue<T>;
 
-  /** Adds a job of `type`. Its options come from `options`, then the type's defaults, then the group's. */
-  readonly dispatch: <U extends T>(
-    type: U,
-    payload: U['payload']['Type'],
-    options?: DispatchOptions,
-  ) => Effect.Effect<
-    AddResult,
-    QueueBackendError | Schema.SchemaError | InvalidJobOptionsError,
-    QueueBackend | U['payload']['EncodingServices']
-  >;
+    /** Adds a job of `type`. Its options come from `options`, then the type's defaults, then the group's. */
+    readonly dispatch: <U extends T>(
+      type: U,
+      payload: U['payload']['Type'],
+      options?: DispatchOptions,
+    ) => Effect.Effect<
+      AddResult,
+      QueueBackendError | Schema.SchemaError | InvalidJobOptionsError,
+      QueueBackend | U['payload']['EncodingServices']
+    >;
 
-  /** Adds many jobs, of any of the types, in one atomic call. */
-  readonly dispatchMany: (
-    items: ReadonlyArray<GroupDispatchItem<T>>,
-  ) => Effect.Effect<
-    ReadonlyArray<AddResult>,
-    QueueBackendError | Schema.SchemaError | InvalidJobOptionsError,
-    QueueBackend | T['payload']['EncodingServices']
-  >;
+    /** Adds many jobs, of any of the types, in one atomic call. */
+    readonly dispatchMany: (
+      items: ReadonlyArray<GroupDispatchItem<T>>,
+    ) => Effect.Effect<
+      ReadonlyArray<AddResult>,
+      QueueBackendError | Schema.SchemaError | InvalidJobOptionsError,
+      QueueBackend | T['payload']['EncodingServices']
+    >;
 
-  /** `dispatch` and `dispatchMany` for one job type, for `JobScheduler` or anything else that needs only that type. */
-  readonly producer: <U extends T>(type: U) => JobProducer<U['payload'], U['result']>;
+    /** `dispatch` and `dispatchMany` for one job type, for `JobScheduler` or anything else that needs only that type. */
+    readonly producer: <U extends T>(type: U) => JobProducer<U['payload'], U['result']>;
 
-  readonly getJob: (
-    id: string,
-  ) => Effect.Effect<
-    Option.Option<GroupJob<T>>,
-    QueueBackendError | Schema.SchemaError,
-    QueueBackend | T['payload']['DecodingServices'] | T['result']['DecodingServices']
-  >;
+    readonly getJob: (
+      id: string,
+    ) => Effect.Effect<
+      Option.Option<GroupJob<T>>,
+      QueueBackendError | Schema.SchemaError,
+      QueueBackend | T['payload']['DecodingServices'] | T['result']['DecodingServices']
+    >;
 
-  readonly getJobs: (
-    state: JobState,
-    page?: { readonly offset?: number; readonly limit?: number },
-  ) => Effect.Effect<
-    JobPage<GroupJob<T>>,
-    QueueBackendError,
-    QueueBackend | T['payload']['DecodingServices'] | T['result']['DecodingServices']
-  >;
-};
+    readonly getJobs: (
+      state: JobState,
+      page?: { readonly offset?: number; readonly limit?: number },
+    ) => Effect.Effect<
+      JobPage<GroupJob<T>>,
+      QueueBackendError,
+      QueueBackend | T['payload']['DecodingServices'] | T['result']['DecodingServices']
+    >;
+  };
 
 /**
  * Defines a queue that holds several job types. Each job is stored with its type's name, inside its payload, so every
@@ -474,6 +478,7 @@ export function group<const Jobs extends ReadonlyArray<AnyJobType>>(config: {
     releaseDeduplication,
     events,
     obliterate,
+    ...cancelMethods(name),
     jobs: config.jobs,
     queue,
     producer,
@@ -520,6 +525,7 @@ function resolveOptions(
     backoff: options.backoff ?? defaults.backoff,
     removeOnComplete: options.removeOnComplete ?? defaults.removeOnComplete,
     removeOnFail: options.removeOnFail ?? defaults.removeOnFail,
+    removeOnCancel: options.removeOnCancel ?? defaults.removeOnCancel,
   };
   const reason = invalidJobOptions(stored);
   if (reason !== undefined) {

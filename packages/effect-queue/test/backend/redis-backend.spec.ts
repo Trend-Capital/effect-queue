@@ -261,6 +261,7 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         expect(yield* backend.recoverStalled(queue, { maxStalledCount: 0, intervalMs: 1 })).toEqual({
           requeued: [],
           failed: ['stalled'],
+          cancelled: [],
         });
         expect(yield* backend.remove(queue, 'removed')).toBe('removed');
 
@@ -455,6 +456,7 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         expect(yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 })).toEqual({
           requeued: ['a'],
           failed: [],
+          cancelled: [],
         });
         yield* backend.obliterate(queue);
       }).pipe(Effect.provide(TestClock.layer())));

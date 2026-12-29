@@ -1,6 +1,9 @@
 import { Redis } from 'effect/persistence';
 import { REMOVED_REASON } from './backend.util.ts';
 
+/** What a job's `meta` field starts with: priority, sequence, creation time, and the options up to removeOnFail. */
+const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
+
 /**
  * Lua scripts for the Redis backend. Each script is one atomic state transition.
  *
@@ -15,7 +18,7 @@ import { REMOVED_REASON } from './backend.util.ts';
  *                      with what never changes: priority, sequence and creation time, then the options as
  *                      `packJobOptions` writes them, all separated by semicolons. The rest is added when there is
  *                      something to say: no `state` means waiting, and no `made`, `started` (attempts) or `stalls`
- *                      means none.
+ *                      means none. `cancel` is there once a running job is to be cancelled, and holds the reason.
  *   lock:<id>  string  the lock token, with a PX expiry
  *   ready      zset    waiting jobs, scored priority * 2^32 + sequence
  *   delayed    zset    delayed jobs, scored by due time (ms)
@@ -23,8 +26,10 @@ import { REMOVED_REASON } from './backend.util.ts';
  *   active     set     claimed jobs
  *   completed  zset    finished jobs, scored by finish time (ms)
  *   failed     zset    same, for failed jobs
- *   meta       hash    paused flag, sequence counter, score of the last job to finish, and the due time that the last
- *                      worker with nothing to claim was told to wait for
+ *   cancelled  zset    same, for cancelled jobs
+ *   cancels    set     active jobs that are to be cancelled
+ *   meta       hash    paused flag, sequence counter, score of the last job to finish, the due time that the last
+ *                      worker with nothing to claim was told to wait for, and `hasCancels` while `cancels` has any
  *   marker     list    at most one wake-up token for idle workers
  *   limiter    string  claims in the current rate-limit window
  *   stalled-check string  throttles the stalled sweep across workers
@@ -38,7 +43,7 @@ import { REMOVED_REASON } from './backend.util.ts';
  *   dedups     zset    the deduplication keys in use, scored by when they expire (+inf for those that do not)
  *   groups     zset    the state groups, scored by when they were first written (microseconds, each unique)
  */
-const PRELUDE = `
+export const PRELUDE = `
 local prefix = ARGV[1]
 local time = redis.call('TIME')
 local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
@@ -101,8 +106,9 @@ local function deleteJob(id)
   redis.call('DEL', jobKey(id), lockKey(id), childrenKey(id))
 end
 
--- While a batch of jobs is settled: the finish score of each queue, and the lists to trim, both dealt with once at its end.
-local finishScores, trims
+-- While a batch of jobs is settled: the finish score of each queue, and what to trim of each list, both dealt with once
+-- at its end. lastScore is the last one stored for this queue, if the script has read it.
+local finishScores, trims, lastScore
 
 local function dropOldest(listKey, ids)
   local keys = {}
@@ -130,13 +136,43 @@ local function trim(list, count, age)
   end
 end
 
--- mode is 'keep', 'remove' or 'limit'; count and age are -1 when unset.
+-- Trims a list later, to what is left of it when it is trimmed now and then gets the jobs that finish after. So a count
+-- grows by one with each of those.
+local function trimLater(list, count, age)
+  local later = trims[prefix .. list]
+  if not later then
+    later = { prefix = prefix, list = list, count = -1, age = -1 }
+    trims[prefix .. list] = later
+  end
+  if later.count >= 0 then
+    later.count = later.count + 1
+  end
+  if count >= 0 and (later.count < 0 or count < later.count) then
+    later.count = count
+  end
+  if age >= 0 and (later.age < 0 or age < later.age) then
+    later.age = age
+  end
+end
+
+local function trimAll()
+  local own = prefix
+  for _, later in pairs(trims) do
+    prefix = later.prefix
+    trim(later.list, later.count, later.age)
+  end
+  prefix = own
+  trims = {}
+end
+
+-- For a job that was just put in a list of finished ones. mode is 'keep', 'remove' or 'limit'; count and age are -1 when
+-- unset.
 local function applyRetention(list, id, mode, count, age)
   if mode == 'remove' then
     redis.call('ZREM', key(list), id)
     deleteJob(id)
-  elseif mode == 'limit' and trims then
-    trims[prefix .. list .. ' ' .. count .. ' ' .. age] = { prefix, list, count, age }
+  elseif trims then
+    trimLater(list, count, age)
   elseif mode == 'limit' then
     trim(list, count, age)
   end
@@ -146,7 +182,9 @@ end
 -- so jobs finishing in the same millisecond keep their finish order (equal scores would sort by id). 1.8e15 is still
 -- exact in a double.
 local function finishScore()
-  local last = finishScores and finishScores[prefix] or tonumber(redis.call('HGET', key('meta'), 'finishScore') or '0')
+  local last = finishScores and finishScores[prefix]
+    or prefix == ARGV[1] and lastScore
+    or tonumber(redis.call('HGET', key('meta'), 'finishScore') or '0')
   local score = math.max(now * 1000, last + 1)
   if finishScores then
     finishScores[prefix] = score
@@ -227,6 +265,10 @@ local function addNext(dedup, isFreed)
   local next = redis.call('HMGET', dedupKey(dedup),
     'nextId', 'nextData', 'nextOptions', 'nextPriority', 'nextDelay', 'nextTrace')
   freeKey(dedup)
+  if next[1] and trims then
+    -- A job with its id may be one that is only still there because it is trimmed later.
+    trimAll()
+  end
   if next[1] and redis.call('EXISTS', jobKey(next[1])) == 0 then
     storeJob(next[1], next[2], next[3], tonumber(next[4]), tonumber(next[5]), next[6], dedup)
     if not isFreed then
@@ -285,19 +327,27 @@ local function parentOf(id)
   return redis.call('HMGET', jobKey(id), 'parentQueue', 'parentId', 'childPosition')
 end
 
--- What to do with a job that fails: the last of its options.
-local function failRetentionOf(id)
-  local retention = string.match(redis.call('HGET', jobKey(id), 'meta'), '([^;]*)$')
+-- One of the options that only some jobs have, as packJobOptions writes them, or nil.
+local function optionIn(meta, name)
+  return string.match(meta, ';' .. name .. '=([^;]*)')
+end
+
+-- What to do with a job that ends as 'failed' or 'cancelled', by its own options.
+local function retentionOf(id, state)
+  local meta = redis.call('HGET', jobKey(id), 'meta')
+  local retention = state == 'cancelled' and optionIn(meta, 'cancel')
+    or string.match(meta, '^${BEFORE_REMOVE_ON_FAIL}([^;]*)')
   if retention == '1' then
     return 'remove', -1, -1
-  elseif retention == '0' then
+  end
+  local count, age = string.match(retention or '', '^(%d*)/(%d*)$')
+  if not count then
     return 'keep', -1, -1
   end
-  local count, age = string.match(retention, '^(.*)/(.*)$')
   return 'limit', tonumber(count) or -1, tonumber(age) or -1
 end
 
-local markFailed
+local endJob
 
 -- Records how a child ended with its parent, and fails the parent or puts it in line if that decides it.
 local function settleParent(id, link, state, value)
@@ -315,8 +365,8 @@ local function settleParent(id, link, state, value)
     end
     if isFailure then
       redis.call('ZREM', key('waiting-children'), parentId)
-      markFailed(parentId, 'child job ' .. id .. ' on ' .. queue .. ' failed: ' .. value,
-        failRetentionOf(parentId))
+      endJob('failed', parentId, 'child job ' .. id .. ' on ' .. queue .. ' failed: ' .. value,
+        retentionOf(parentId, 'failed'))
     elseif pending == 0 then
       redis.call('ZREM', key('waiting-children'), parentId)
       -- Set without a delay as well: it is due from now, not from when it was dispatched.
@@ -330,7 +380,7 @@ end
 -- Takes a job out of the failed ones, as if it had never run.
 local function reopen(id)
   redis.call('ZREM', key('failed'), id)
-  redis.call('HDEL', jobKey(id), 'made', 'stalls', 'finishedAt')
+  redis.call('HDEL', jobKey(id), 'made', 'stalls', 'finishedAt', 'cancel')
 end
 
 -- Makes the parent of a failed job that is retried wait for it again.
@@ -350,21 +400,60 @@ local function reopenWithParent(id)
   end)
 end
 
--- Makes a job that is in no list a failed one.
-markFailed = function(id, reason, mode, count, age)
+-- Ends a job that is in no list as 'failed' or 'cancelled'. Only a cancelled one can have no reason.
+endJob = function(state, id, reason, mode, count, age)
   local link = parentOf(id)
-  redis.call('HSET', jobKey(id), 'state', 'failed', 'failedReason', reason, 'finishedAt', int(now))
-  redis.call('ZADD', key('failed'), finishScore(), id)
-  emit('failed', id, reason)
+  if reason then
+    redis.call('HSET', jobKey(id), 'state', state, 'failedReason', reason, 'finishedAt', int(now))
+  else
+    redis.call('HSET', jobKey(id), 'state', state, 'finishedAt', int(now))
+    redis.call('HDEL', jobKey(id), 'failedReason')
+  end
+  redis.call('ZADD', key(state), finishScore(), id)
+  emit(state, id, reason)
   settleKey(id, redis.call('HGET', jobKey(id), 'dedup'), false)
-  applyRetention('failed', id, mode, count, age)
+  applyRetention(state, id, mode, count, age)
+  if state == 'cancelled' then
+    reason = reason and 'cancelled: ' .. reason or 'cancelled'
+  end
   settleParent(id, link, 'failed', reason)
 end
 
 -- Fails a job that was claimed, and that nobody holds any more.
 local function failJob(id, reason, mode, count, age)
   redis.call('HINCRBY', jobKey(id), 'made', 1)
-  markFailed(id, reason, mode, count, age)
+  endJob('failed', id, reason, mode, count, age)
+end
+
+-- Cancels a job that is in no list. An empty reason is none.
+local function cancelJob(id, reason)
+  endJob('cancelled', id, reason ~= '' and reason or nil, retentionOf(id, 'cancelled'))
+end
+
+-- Notes that an active job is to be cancelled. The flag in meta costs a script that settles jobs no command of its own.
+local function requestCancel(id, reason)
+  redis.call('HSETNX', jobKey(id), 'cancel', reason)
+  redis.call('SADD', key('cancels'), id)
+  redis.call('HSET', key('meta'), 'hasCancels', '1')
+end
+
+local function dropCancel(id)
+  redis.call('SREM', key('cancels'), id)
+  if redis.call('EXISTS', key('cancels')) == 0 then
+    redis.call('HDEL', key('meta'), 'hasCancels')
+  end
+end
+
+-- Cancels a job that was claimed, and that nobody holds any more, if that was asked for. Returns whether it was.
+local function cancelIfAsked(id)
+  local reason = redis.call('HGET', jobKey(id), 'cancel')
+  if not reason then
+    return false
+  end
+  dropCancel(id)
+  redis.call('HDEL', jobKey(id), 'cancel')
+  cancelJob(id, reason)
+  return true
 end
 `;
 
@@ -403,8 +492,8 @@ local function absorb(holder, id, data, options, priority, delay, trace, dedup, 
     end
     return holder, 1
   end
-  local job = redis.call('HMGET', jobKey(holder), 'state', 'started', 'dedup')
-  if job[3] ~= dedup then
+  local job = redis.call('HMGET', jobKey(holder), 'finishedAt', 'started', 'dedup')
+  if job[3] ~= dedup or job[1] then
     -- A throttle key outlives its job, whose id may belong to another job by now.
     return nil
   end
@@ -415,7 +504,7 @@ local function absorb(holder, id, data, options, priority, delay, trace, dedup, 
   end
   -- A dispatch kept for later has not started either, so debounce replaces it like keep-last does.
   local nextId = redis.call('HGET', dedupKey(dedup), 'nextId')
-  if (mode == 'debounce' and not nextId) or job[1] == 'completed' or job[1] == 'failed' then
+  if mode == 'debounce' and not nextId then
     return nil
   end
   redis.call('HSET', dedupKey(dedup), 'mode', 'keep-last', 'nextId', nextId or id, 'nextData', data, 'nextOptions', options,
@@ -672,8 +761,12 @@ export type ClaimArgs = readonly [
 /**
  * Settles jobs in turn, then claims others if asked to: what a worker with a free slot has to say, in one round trip.
  *
+ * A batch comes to the same as settling its jobs one by one. An error partway would keep what was written before it, so
+ * nothing here may fail on its input: the backend makes every number a whole one.
+ *
  * ARGV: prefix, the number of settlements, the settlements as `SettlementArgs`, then `ClaimArgs` or nothing. Returns 1
- * per settlement, or 0 when its lock is not held, then what `claimJobs` returns.
+ * per settlement, 0 when its lock is not held, or the state the job ended in when that is not what was asked for. Then
+ * what `claimJobs` returns.
  */
 export const settleAndClaim = Redis.script(
   (prefix: string, settlements: ReadonlyArray<SettlementArgs>, claim: ClaimArgs | undefined) => [
@@ -724,19 +817,27 @@ end
 
 local result = {}
 local last = 2 + tonumber(ARGV[2]) * 7
+local canBeCancelled = false
+if last > 2 then
+  local meta = redis.call('HMGET', key('meta'), 'finishScore', 'hasCancels')
+  lastScore, canBeCancelled = tonumber(meta[1] or '0'), meta[2] == '1'
+end
 for i = 3, last, 7 do
   local kind, id = ARGV[i], ARGV[i + 1]
   if holds(id, ARGV[i + 2]) then
     redis.call('DEL', lockKey(id))
     redis.call('SREM', key('active'), id)
-    if kind == 'complete' then
+    local outcome = 1
+    if canBeCancelled and cancelIfAsked(id) then
+      outcome = 'cancelled'
+    elseif kind == 'complete' then
       completeJob(id, ARGV[i + 3], ARGV[i + 4], tonumber(ARGV[i + 5]), tonumber(ARGV[i + 6]))
     elseif kind == 'fail' then
       failJob(id, ARGV[i + 3], ARGV[i + 4], tonumber(ARGV[i + 5]), tonumber(ARGV[i + 6]))
     else
       retryJob(id, ARGV[i + 3], tonumber(ARGV[i + 4]), ARGV[i + 5] == '1')
     end
-    result[#result + 1] = 1
+    result[#result + 1] = outcome
   else
     result[#result + 1] = 0
   end
@@ -744,12 +845,7 @@ end
 for queue, score in pairs(finishScores) do
   redis.call('HSET', queue .. 'meta', 'finishScore', int(score))
 end
-local own = prefix
-for _, list in pairs(trims) do
-  prefix = list[1]
-  trim(list[2], list[3], list[4])
-end
-prefix = own
+trimAll()
 if #ARGV > last then
   result[#result + 1] = claimJobs(
     ARGV[last + 1], ARGV[last + 2], tonumber(ARGV[last + 3]), ARGV[last + 4], tonumber(ARGV[last + 5]))
@@ -797,8 +893,8 @@ return 1
 ).withReturnType<number>();
 
 /**
- * ARGV: prefix, maxStalledCount, intervalMs, failure reason. Returns {requeued ids, failed ids}. Skips the sweep
- * when another worker ran one within the interval.
+ * ARGV: prefix, maxStalledCount, intervalMs, failure reason. Returns {requeued ids, failed ids, cancelled ids}. Skips
+ * the sweep when another worker ran one within the interval.
  */
 export const recoverStalled = Redis.script(
   (prefix: string, maxStalledCount: number, intervalMs: number, reason: string) => [
@@ -811,19 +907,23 @@ export const recoverStalled = Redis.script(
     numberOfKeys: 0,
     lua: `${PRELUDE}
 if not redis.call('SET', key('stalled-check'), '1', 'NX', 'PX', ARGV[3]) then
-  return { {}, {} }
+  return { {}, {}, {} }
 end
 local requeued = {}
 local failed = {}
+local cancelled = {}
+local canBeCancelled = redis.call('HGET', key('meta'), 'hasCancels') == '1'
 local maxStalledCount = tonumber(ARGV[2])
 for _, id in ipairs(redis.call('SMEMBERS', key('active'))) do
   if redis.call('EXISTS', lockKey(id)) == 0 then
     redis.call('SREM', key('active'), id)
     local count = redis.call('HINCRBY', jobKey(id), 'stalls', 1)
     emit('stalled', id, nil)
-    if count > maxStalledCount then
+    if canBeCancelled and cancelIfAsked(id) then
+      table.insert(cancelled, id)
+    elseif count > maxStalledCount then
       -- Its lock is gone already. The stalled run counts as an attempt.
-      failJob(id, ARGV[4], failRetentionOf(id))
+      failJob(id, ARGV[4], retentionOf(id, 'failed'))
       table.insert(failed, id)
     else
       toReady(id)
@@ -831,13 +931,22 @@ for _, id in ipairs(redis.call('SMEMBERS', key('active'))) do
     end
   end
 end
+if canBeCancelled then
+  -- A worker of an older version does not look at the requests, so it may have ended a job and left its request behind.
+  for _, id in ipairs(redis.call('SMEMBERS', key('cancels'))) do
+    local job = redis.call('HMGET', jobKey(id), 'cancel', 'finishedAt')
+    if not job[1] or job[2] then
+      dropCancel(id)
+    end
+  end
+end
 if #requeued > 0 then
   wake()
 end
-return { requeued, failed }
+return { requeued, failed, cancelled }
 `,
   },
-).withReturnType<readonly [ReadonlyArray<string>, ReadonlyArray<string>]>();
+).withReturnType<readonly [ReadonlyArray<string>, ReadonlyArray<string>, ReadonlyArray<string>]>();
 
 /** `readJob` returns the fields and values of a job with its id, or nothing when there is no such job. */
 const READ_JOB = `
@@ -912,7 +1021,7 @@ elseif state == 'delayed' then
     local group = redis.call('ZRANGEBYSCORE', key('delayed'), low, high, 'WITHSCORES')
     ids = slice(group, start - before + 1, stop - before + 1)
   end
-elseif state == 'completed' or state == 'failed' then
+elseif state == 'completed' or state == 'failed' or state == 'cancelled' then
   ids = redis.call('ZREVRANGE', key(state), start, stop)
 else
   local claimed = {}
@@ -931,7 +1040,7 @@ return jobs
   },
 ).withReturnType<ReadonlyArray<ReadonlyArray<string | number>>>();
 
-/** ARGV: prefix. Returns waiting, delayed, active, completed, failed and waiting-children counts. */
+/** ARGV: prefix. Returns waiting, delayed, active, completed, failed, waiting-children and cancelled counts. */
 export const getCounts = Redis.script((prefix: string) => [prefix], {
   numberOfKeys: 0,
   lua: `${PRELUDE}
@@ -942,6 +1051,7 @@ return {
   redis.call('ZCARD', key('completed')),
   redis.call('ZCARD', key('failed')),
   redis.call('ZCARD', key('waiting-children')),
+  redis.call('ZCARD', key('cancelled')),
 }
 `,
 }).withReturnType<ReadonlyArray<number>>();
@@ -978,6 +1088,7 @@ redis.call('ZREM', key('delayed'), id)
 redis.call('ZREM', key('completed'), id)
 redis.call('ZREM', key('failed'), id)
 redis.call('ZREM', key('waiting-children'), id)
+redis.call('ZREM', key('cancelled'), id)
 settleKey(id, redis.call('HGET', jobKey(id), 'dedup'), true)
 local link = parentOf(id)
 deleteJob(id)
@@ -1128,7 +1239,7 @@ local function drop(ids, step)
   end
 end
 drop(redis.call('SPOP', key('active'), left), 1)
-local lists = { 'ready', 'delayed', 'waiting-children', 'completed', 'failed' }
+local lists = { 'ready', 'delayed', 'waiting-children', 'completed', 'failed', 'cancelled' }
 for _, list in ipairs(lists) do
   if left > 0 then
     -- ZPOPMIN replies with each member followed by its score.
@@ -1153,7 +1264,7 @@ for _, list in ipairs(lists) do
     return 0
   end
 end
-redis.call('UNLINK', key('meta'), key('marker'), key('limiter'), key('stalled-check'), key('events'))
+redis.call('UNLINK', key('cancels'), key('meta'), key('marker'), key('limiter'), key('stalled-check'), key('events'))
 return 1
 `,
 }).withReturnType<number>();

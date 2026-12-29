@@ -501,7 +501,7 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
         const queue = makeQueue();
         const unanswered = new Set<string>();
         /** Applies the first settlement of each kind and loses its answer. */
-        const loseAnswer = <E>(kind: string, settlement: Effect.Effect<void, E>) =>
+        const loseAnswer = <E>(kind: string, settlement: Effect.Effect<JobState, E>) =>
           Effect.suspend(() => {
             if (unanswered.has(kind)) {
               return settlement;
@@ -563,7 +563,7 @@ for (const [backendName, backendLayer] of Object.entries(BACKENDS)) {
           extendLocks: () => Effect.succeed([]),
           claim: (name, options) =>
             tries > 0 ? Effect.succeed({ _tag: 'Paused' as const }) : backend.claim(name, options),
-          recoverStalled: () => Effect.succeed({ requeued: [], failed: [] }),
+          recoverStalled: () => Effect.succeed({ requeued: [], failed: [], cancelled: [] }),
           complete: (name, options) =>
             Effect.suspend(() => {
               tries++;

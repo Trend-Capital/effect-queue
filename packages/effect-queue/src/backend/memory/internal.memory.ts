@@ -1,7 +1,7 @@
 import { Clock, Effect, Queue } from 'effect';
 import type { DeduplicationMode, JobRecord, QueueEvent, Retention } from '../../job/job.type.ts';
 import { JobState, QueueEventType } from '../../job/job.type.ts';
-import { childFailedReason, REMOVED_REASON } from '../backend.util.ts';
+import { cancelledReason, childFailedReason, REMOVED_REASON } from '../backend.util.ts';
 import type { FlowEntry } from '../backend.util.ts';
 import { LockLostError } from '../queue-backend.service.ts';
 import type {
@@ -25,6 +25,8 @@ export type StoredJob = Mutable<JobRecord> & {
   score: number;
   lockToken: string | undefined;
   lockExpiresAt: number;
+  /** Set once an active job is to be cancelled: the reason, or an empty string. */
+  cancelReason: string | undefined;
   /** For a job in a flow: its place among its siblings. */
   childPosition: number;
   /** For a parent: the delay that starts once its children have finished. */
@@ -65,6 +67,7 @@ export type MemoryQueue = {
   /** Finished job ids, oldest first. */
   completed: Array<string>;
   failed: Array<string>;
+  cancelled: Array<string>;
   isPaused: boolean;
   sequence: number;
   /** The due time that the last worker with nothing to claim was told to wait for. */
@@ -107,6 +110,7 @@ export function makeMemoryInternals() {
         active: new Set(),
         completed: [],
         failed: [],
+        cancelled: [],
         isPaused: false,
         sequence: 0,
         awaitedDue: undefined,
@@ -150,7 +154,22 @@ export function makeMemoryInternals() {
     );
   }
 
-  return { queueState, withQueue, withLock, queues };
+  /**
+   * Ends a job's claim: `f` moves the job on and returns the state it is in then, unless it is to be cancelled. The job
+   * is no longer active or locked when `f` runs.
+   */
+  function settle(
+    name: string,
+    lock: Lock,
+    f: (state: MemoryQueue, job: StoredJob, now: number) => JobState,
+  ): Effect.Effect<JobState, LockLostError> {
+    return withLock(name, lock, (state, job, now) => {
+      release(state, job);
+      return cancelIfAsked(state, job, now) ? JobState.CANCELLED : f(state, job, now);
+    });
+  }
+
+  return { queueState, withQueue, withLock, settle, queues };
 }
 
 export function addJobs(state: MemoryQueue, newJobs: ReadonlyArray<NewJob>, now: number): ReadonlyArray<AddResult> {
@@ -272,10 +291,10 @@ export function settleParent(state: MemoryQueue, job: StoredJob, outcome: ChildO
   }
   if (isFailure(child)) {
     detach(parentState, parent);
-    parent.finishedAt = now;
-    markFailed(
+    endJob(
       parentState,
       parent,
+      JobState.FAILED,
       childFailedReason(child.queue, child.id, child.failedReason ?? ''),
       parent.options.removeOnFail,
       now,
@@ -295,6 +314,7 @@ export function reopen(state: MemoryQueue, job: StoredJob): void {
   job.attemptsMade = 0;
   job.stalledCount = 0;
   job.finishedAt = undefined;
+  job.cancelReason = undefined;
 }
 
 /** Makes the parent of a failed job that is retried wait for it again. */
@@ -380,15 +400,14 @@ export function absorb(
   }
   // A throttle key outlives its job, whose id may belong to another job by now.
   const named = state.jobs.get(key.jobId);
-  const holder = named?.deduplicationId === id ? named : undefined;
+  const holder = named?.deduplicationId === id && named.finishedAt === undefined ? named : undefined;
   if (holder?.attemptsStarted === 0) {
     replaceJob(state, holder, newJob, now);
     return duplicateOf(holder.id);
   }
-  const isUnfinished = holder !== undefined && holder.finishedAt === undefined;
   const kept = key.next;
   // A dispatch kept for later has not started either, so `debounce` replaces it like `keep-last` does.
-  if ((mode === 'debounce' && kept === undefined) || !isUnfinished) {
+  if ((mode === 'debounce' && kept === undefined) || holder === undefined) {
     return undefined;
   }
   key.mode = 'keep-last';
@@ -459,6 +478,7 @@ export function createJob(state: MemoryQueue, newJob: NewJob, now: number): Stor
     score: newJob.priority * PRIORITY_SHIFT + sequence,
     lockToken: undefined,
     lockExpiresAt: 0,
+    cancelReason: undefined,
     childPosition: 0,
     releaseDelayMs: 0,
     children: [],
@@ -467,6 +487,7 @@ export function createJob(state: MemoryQueue, newJob: NewJob, now: number): Stor
 
 export function toRecord(job: StoredJob): JobRecord {
   const {
+    cancelReason: _cancelReason,
     childPosition: _childPosition,
     children: _children,
     lockExpiresAt: _lockExpiresAt,
@@ -482,39 +503,55 @@ export function isLockHeld(job: StoredJob, token: string, now: number): boolean 
   return job.state === JobState.ACTIVE && job.lockToken === token && job.lockExpiresAt > now;
 }
 
-export function clearLock(job: StoredJob): void {
+/** Takes a job from whoever claimed it. It is in no list then. */
+export function release(state: MemoryQueue, job: StoredJob): void {
+  state.active.delete(job.id);
   job.lockToken = undefined;
   job.lockExpiresAt = 0;
 }
 
-export function finish(state: MemoryQueue, job: StoredJob, now: number): void {
-  state.active.delete(job.id);
-  clearLock(job);
-  job.attemptsMade += 1;
-  job.finishedAt = now;
-}
-
+/** Fails a job that was claimed, and that nobody holds any more. */
 export function failJob(state: MemoryQueue, job: StoredJob, reason: string, retention: Retention, now: number): void {
-  finish(state, job, now);
-  markFailed(state, job, reason, retention, now);
+  job.attemptsMade += 1;
+  endJob(state, job, JobState.FAILED, reason, retention, now);
 }
 
-/** Makes a job that is in no list a failed one. */
-export function markFailed(
+/** Cancels a job that is in no list. An empty reason is none. */
+export function cancelJob(state: MemoryQueue, job: StoredJob, reason: string, now: number): void {
+  const { removeOnCancel, removeOnFail } = job.options;
+  endJob(state, job, JobState.CANCELLED, reason === '' ? undefined : reason, removeOnCancel ?? removeOnFail, now);
+}
+
+/** Cancels a job that was claimed, and that nobody holds any more, if that was asked for. Returns whether it was. */
+export function cancelIfAsked(state: MemoryQueue, job: StoredJob, now: number): boolean {
+  const reason = job.cancelReason;
+  if (reason === undefined) {
+    return false;
+  }
+  job.cancelReason = undefined;
+  cancelJob(state, job, reason, now);
+  return true;
+}
+
+/** Ends a job that is in no list as failed or cancelled. Only a cancelled one can have no reason. */
+function endJob(
   state: MemoryQueue,
   job: StoredJob,
-  reason: string,
+  end: JobState.FAILED | JobState.CANCELLED,
+  reason: string | undefined,
   retention: Retention,
   now: number,
 ): void {
-  job.state = JobState.FAILED;
+  job.state = end;
   job.failedReason = reason;
-  state.failed.push(job.id);
-  emit(state, QueueEventType.FAILED, job.id, reason, now);
+  job.finishedAt = now;
+  state[end].push(job.id);
+  emit(state, end === JobState.FAILED ? QueueEventType.FAILED : QueueEventType.CANCELLED, job.id, reason, now);
   settleKey(state, job, now);
   // Before the parent: `removeOnFail: true` removes the newest failed job, which the parent may be next.
-  applyRetention(state, 'failed', retention, now);
-  settleParent(state, job, { state: 'failed', result: undefined, failedReason: reason }, now);
+  applyRetention(state, end, retention, now);
+  const failedReason = end === JobState.FAILED ? (reason ?? '') : cancelledReason(reason);
+  settleParent(state, job, { state: 'failed', result: undefined, failedReason }, now);
 }
 
 /** Inserts `job` after every job that does not sort after it. */
@@ -587,11 +624,12 @@ export function detach(state: MemoryQueue, job: StoredJob): void {
   state.active.delete(job.id);
   state.completed = state.completed.filter((id) => id !== job.id);
   state.failed = state.failed.filter((id) => id !== job.id);
+  state.cancelled = state.cancelled.filter((id) => id !== job.id);
 }
 
 export function applyRetention(
   state: MemoryQueue,
-  list: 'completed' | 'failed',
+  list: 'completed' | 'failed' | 'cancelled',
   retention: Retention,
   now: number,
 ): void {

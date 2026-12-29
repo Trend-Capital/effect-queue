@@ -24,6 +24,11 @@ import type {
   JobQueueGroup,
   JobSearchPage,
   JobState,
+  LaneLimits,
+  LaneOverview,
+  LanePage,
+  LanePageOptions,
+  LaneScope,
   LiveWorker,
   MinuteCounts,
   PriorityCount,
@@ -105,8 +110,9 @@ export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>,
    * `await using`, so that the job is put back if the block ends without settling it.
    */
   readonly take: (options?: Omit<TakeOptions, 'backoff'>) => Promise<PromiseLease<T> | undefined>;
-  readonly pause: () => Promise<void>;
-  readonly resume: () => Promise<void>;
+  /** Lets no worker start a job of the queue until `resume`, or none of one lane: `pause({ lane })`. */
+  readonly pause: (scope?: LaneScope) => Promise<void>;
+  readonly resume: (scope?: LaneScope) => Promise<void>;
   readonly isPaused: () => Promise<boolean>;
   /** Removes a job that is not active, and with `children` the jobs below it in its flow, if none of them is active. */
   readonly remove: (id: string, options?: { readonly children?: boolean }) => Promise<RemoveResult>;
@@ -159,17 +165,25 @@ export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>,
   ) => Promise<JobLogPage>;
   readonly clearLogs: (id: string) => Promise<void>;
   /**
-   * Sets how much of the queue may run, on all workers together, from now on. It replaces both limits: `{}` lifts them.
+   * Sets how much of the queue may run, on all workers together, from now on. It replaces all the limits: `{}` lifts them.
+   * With a `lane` it gives that lane limits of its own, in place of `perLane`, until undefined takes them away.
    */
-  readonly setLimits: (limits: QueueLimits) => Promise<void>;
+  readonly setLimits: {
+    (limits: QueueLimits): Promise<void>;
+    (limits: LaneLimits | undefined, scope: LaneScope): Promise<void>;
+  };
   /** The limits as `setLimits` stored them, with `duration` in milliseconds. */
   readonly getLimits: () => Promise<StoredQueueLimits>;
-  /** Lets no worker start a job of this queue for `duration`. Jobs that run already go on. */
-  readonly rateLimit: (duration: Duration.Input) => Promise<void>;
+  /** Lets no worker start a job of this queue, or of one `lane`, for `duration`. Jobs that run already go on. */
+  readonly rateLimit: (duration: Duration.Input, scope?: LaneScope) => Promise<void>;
   /** Milliseconds until `rateLimit` and the queue's `rate` let a job start: 0 if they do now. */
   readonly getRateLimitDelay: () => Promise<number>;
-  /** Ends what `rateLimit` or a `RateLimitedError` began, and starts the window of the queue's `rate` afresh. */
-  readonly clearRateLimit: () => Promise<void>;
+  /** Ends what `rateLimit` or a `RateLimitedError` began, and starts the window of the `rate` afresh, of the queue or a lane. */
+  readonly clearRateLimit: (scope?: LaneScope) => Promise<void>;
+  /** Reads one lane: its jobs, its limits, and whether it is paused or stopped. */
+  readonly getLane: (lane: string) => Promise<LaneOverview>;
+  /** Lists the lanes that have waiting jobs, by name, a page at a time. */
+  readonly listLanes: (page?: LanePageOptions) => Promise<LanePage>;
   /**
    * Has the store count the jobs that end from now on, by the minute, and keep each minute for `keepFor`, up to 366 days.
    * `false` stops it and deletes the counts.
@@ -237,8 +251,8 @@ export function makePromiseQueue<T extends AnyJobType, Field extends string, Nam
     getCountsByPriority: async () => await run(group.getCountsByPriority()),
     getCounts: async () => await run(group.getCounts()),
     take: async (options) => await takeJob(group, options, runtime),
-    pause: async () => await run(group.pause()),
-    resume: async () => await run(group.resume()),
+    pause: async (scope) => await run(scope === undefined ? group.pause() : group.pause(scope)),
+    resume: async (scope) => await run(scope === undefined ? group.resume() : group.resume(scope)),
     isPaused: async () => await run(group.isPaused()),
     remove: async (id, options) => await run(group.remove(id, options)),
     removeMany: async (ids) => await run(group.removeMany(ids)),
@@ -259,11 +273,15 @@ export function makePromiseQueue<T extends AnyJobType, Field extends string, Nam
     getAttempts: async (id) => await run(group.getAttempts(id)),
     getLogs: async (id, page) => await run(group.getLogs(id, page)),
     clearLogs: async (id) => await run(group.clearLogs(id)),
-    setLimits: async (limits) => await run(group.setLimits(limits)),
+    setLimits: async (limits: QueueLimits | undefined, scope?: LaneScope) =>
+      await run(scope === undefined ? group.setLimits(limits ?? {}) : group.setLimits(limits, scope)),
     getLimits: async () => await run(group.getLimits()),
-    rateLimit: async (duration) => await run(group.rateLimit(duration)),
+    rateLimit: async (duration, scope) => await run(group.rateLimit(duration, scope)),
     getRateLimitDelay: async () => await run(group.getRateLimitDelay()),
-    clearRateLimit: async () => await run(group.clearRateLimit()),
+    clearRateLimit: async (scope) =>
+      await run(scope === undefined ? group.clearRateLimit() : group.clearRateLimit(scope)),
+    getLane: async (lane) => await run(group.getLane(lane)),
+    listLanes: async (page) => await run(group.listLanes(page)),
     upsertSchedule: async (type, schedule) => await run(JobScheduler.upsert(group.producer(type), schedule)),
     syncSchedules: async (name, schedules, options) => await run(JobScheduler.sync(group, name, schedules, options)),
     getSchedule: async (id) => await run(Effect.map(JobScheduler.get(group, id), Option.getOrUndefined)),

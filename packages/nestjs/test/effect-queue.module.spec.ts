@@ -331,6 +331,35 @@ for (const [backendName, backend] of Object.entries(BACKENDS)) {
       expect((await settled(queue, id))?.state).toBe(JobState.COMPLETED);
     });
 
+    it('limits, stops and pauses the lanes of a queue one by one', async () => {
+      const { queue } = await start();
+      await queue.setLimits({ perLane: { concurrency: 3 } });
+      await queue.setLimits({ concurrency: 1 }, { lane: 'acme' });
+      expect(await queue.getLimits()).toEqual({ perLane: { concurrency: 3 } });
+      expect((await queue.getLane('acme')).limits).toEqual({ concurrency: 1 });
+      await expect(queue.pause({ lane: '' })).rejects.toBeInstanceOf(JobQueue.InvalidLimitsError);
+
+      await queue.pause({ lane: 'acme' });
+      await queue.rateLimit('1 minute', { lane: 'globex' });
+      const [acme, globex, other] = await Promise.all(
+        ['acme', 'globex', 'initech'].map(
+          async (lane, leadId) => await queue.dispatch(LeadProcess, { leadId }, { lane }),
+        ),
+      );
+      expect((await settled(queue, other?.id ?? ''))?.state).toBe(JobState.COMPLETED);
+      expect(await queue.listLanes({ limit: 1 })).toMatchObject({
+        lanes: [{ lane: 'acme', waiting: 1, isPaused: true }],
+        next: 'acme',
+      });
+      expect((await queue.getLane('globex')).rateLimitDelay).toBeGreaterThan(50_000);
+      await queue.resume({ lane: 'acme' });
+      await queue.clearRateLimit({ lane: 'globex' });
+      await queue.setLimits(undefined, { lane: 'acme' });
+      expect((await settled(queue, acme?.id ?? ''))?.state).toBe(JobState.COMPLETED);
+      expect((await settled(queue, globex?.id ?? ''))?.state).toBe(JobState.COMPLETED);
+      expect((await queue.getLane('acme')).limits).toBeUndefined();
+    });
+
     it('tells what a queue has and did, and who works on it', async () => {
       const { app, queue, work } = await start({ name: 'leads', concurrency: 2 });
       const monitor = app.get(MonitorService, { strict: false });

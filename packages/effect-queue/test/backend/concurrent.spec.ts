@@ -99,7 +99,9 @@ function findContradictions(backend: QueueBackendShape, queues: ReadonlyArray<st
 function runSeed(seed: number) {
   return Effect.gen(function* () {
     const { backend, failures } = noteFailures(yield* QueueBackend);
-    const queues = [uniqueQueueName('concurrent-a'), uniqueQueueName('concurrent-b')];
+    // Named alike, so that they share a slot on a cluster: there are flows between them.
+    const queue = uniqueQueueName('concurrent');
+    const queues = [queue, `${queue}-b`];
     yield* Effect.forEach(
       Array.from({ length: CALLERS }, (_, caller) => makeDice(seed * 1_000 + caller)),
       (dice) =>

@@ -10,6 +10,7 @@ import type {
   FlowResponse,
   JobResponse,
   JobsResponse,
+  LanesResponse,
   LogsView,
   OverviewResponse,
   QueueResponse,
@@ -335,6 +336,54 @@ for (const [backendName, layer] of Object.entries(BACKENDS)) {
         expect(executions).toMatchObject([
           { workflowName: 'Order', status: 'succeeded' },
           { workflowName: 'Order', status: 'succeeded' },
+        ]);
+      }));
+
+    test('shows the lanes of a queue, and pauses and limits them', (name) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const inLane = (lane: string, count: number): ReadonlyArray<NewJob> =>
+          jobs(count, `${lane}-`).map((each) => ({ ...each, options: { ...each.options, lane } }));
+        const { act, read } = yield* open();
+        yield* backend.add(name, jobs(1, 'w'));
+        expect((yield* read<QueueResponse>('queue', { queue: name })).hasLanes).toBe(false);
+        yield* backend.add(name, [...inLane('acme', 3), ...inLane('globex', 1)]);
+        yield* act({ action: 'pause-lane', queue: name, lane: 'acme' });
+        const limits = { concurrency: 2, rate: null };
+        yield* act({ action: 'set-lane-limits', queue: name, lane: 'globex', limits });
+        yield* act({ action: 'set-limits', queue: name, concurrency: 9, rate: null, perLane: limits });
+
+        const list = (parameters = {}) => read<LanesResponse>('lanes', { queue: name, ...parameters });
+        expect(yield* list()).toEqual({
+          lanes: [
+            { lane: 'acme', waiting: 3, active: 0, isPaused: true, rateLimitDelay: 0 },
+            { lane: 'globex', waiting: 1, active: 0, isPaused: false, limits: { concurrency: 2 }, rateLimitDelay: 0 },
+          ],
+        });
+        expect(yield* list({ lane: 'nobody' })).toMatchObject({ lanes: [{ lane: 'nobody', waiting: 0 }] });
+        const { job: shown } = yield* read<JobResponse>('job', { queue: name, id: 'acme-0' });
+        expect(shown.lane).toBe('acme');
+
+        yield* act({ action: 'resume-lane', queue: name, lane: 'acme' });
+        yield* act({ action: 'set-lane-limits', queue: name, lane: 'globex', limits: null });
+        const { lanes } = yield* list();
+        expect(lanes.map((lane) => [lane.isPaused, lane.limits])).toEqual([
+          [false, undefined],
+          [false, undefined],
+        ]);
+      }));
+
+    test('keeps the limits of each lane when those of the queue change', (name) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        yield* backend.add(name, jobs(1, 'w'));
+        yield* backend.setLimits(name, { concurrency: 5, perLane: { concurrency: 1 } });
+        const { act, read } = yield* open();
+        yield* act({ action: 'set-limits', queue: name, concurrency: null, rate: { max: 3, durationMs: 1_000 } });
+        const { hasLanes, queue } = yield* read<QueueResponse>('queue', { queue: name });
+        expect([hasLanes, queue.limits]).toEqual([
+          true,
+          { rate: { max: 3, duration: 1_000 }, perLane: { concurrency: 1 } },
         ]);
       }));
 

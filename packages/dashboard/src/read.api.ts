@@ -1,5 +1,5 @@
-import { Effect, Option, Stream } from 'effect';
-import { JobFlow, JobState, QueueBackend, QueueMonitor } from 'effect-queue';
+import { Effect, Option, Schema, Stream } from 'effect';
+import { JobFlow, JobQueue, JobState, QueueBackend, QueueMonitor } from 'effect-queue';
 import type { FlowTree, JobRecord, QueueOverview, RecordSearch } from 'effect-queue';
 import { DASHBOARD_ACTIONS } from './action.definition.ts';
 import { condense, RANGES, sumSeries, toSeries } from './activity.util.ts';
@@ -10,6 +10,7 @@ import type {
   FlowResponse,
   JobResponse,
   JobsResponse,
+  LanesResponse,
   OverviewResponse,
   QueueResponse,
   QueueRow,
@@ -87,6 +88,7 @@ export const READS: Readonly<Record<string, Read>> = {
   job: (context) => shared(context, 'job', readJob, hideParent),
   logs: (context) => shared(context, 'logs', readLogs),
   flow: (context) => Effect.map(readFlow(context), (flow) => jsonResponse(flow)),
+  lanes: (context) => shared(context, 'lanes', readLanes),
   schedules: (context) => shared(context, 'schedules', readSchedules),
   workflows: (context) => shared(context, 'workflows', readWorkflows),
   value: downloadValue,
@@ -225,12 +227,13 @@ function readQueue(context: ReadContext, queue: string): Effect.Effect<QueueResp
       return yield* new RefusedError({ status: 404, message: 'there is no such queue' });
     }
     const range = query.integer('minutes', 60, 10_080);
-    const { activity, now, overviews, rateLimitDelayMs, workers, workflows } = yield* Effect.all(
+    const { activity, lanes, now, overviews, rateLimitDelayMs, workers, workflows } = yield* Effect.all(
       {
         now: backend.time(queue),
         overviews: withBackend(context, QueueMonitor.overviews({ queues: [queue] })),
         workers: backend.getWorkers([queue]),
         rateLimitDelayMs: backend.getRateLimitDelay(queue),
+        lanes: backend.listLanes(queue, { limit: 1 }),
         // The engine's name for the record of an execution.
         workflows: backend.listState(queue, { key: 'execution', limit: 1 }),
         activity: seriesOf(context, queue, RANGES.has(range) ? range : 60),
@@ -247,10 +250,22 @@ function readQueue(context: ReadContext, queue: string): Effect.Effect<QueueResp
       workers: workers.slice(0, MAX_WORKERS),
       rateLimitDelayMs,
       hasWorkflows: workflows.groups.length > 0,
+      hasLanes: lanes.length > 0 || overview.limits.perLane !== undefined,
       activity,
       ended: overview.ended,
     };
   });
+}
+
+function readLanes(context: ReadContext, name: string): Effect.Effect<LanesResponse, unknown> {
+  const queue = JobQueue.define({ name, payload: Schema.Unknown });
+  const lane = context.query.text('lane');
+  return withBackend<LanesResponse, unknown>(
+    context,
+    lane === undefined
+      ? queue.listLanes({ after: context.query.text('cursor'), limit: PAGE_SIZE })
+      : Effect.map(queue.getLane(lane), (found) => ({ lanes: [found], next: undefined })),
+  );
 }
 
 /** What a request searches jobs by. */

@@ -1,7 +1,9 @@
 import { Effect, Fiber, Semaphore, Schema } from 'effect';
 import type { Scope } from 'effect';
 import { JobQueue, JobScheduler, QueueBackend } from 'effect-queue';
+import type { LaneLimits } from 'effect-queue';
 import { ActionRequest } from './action.definition.ts';
+import type { OwnLimits } from './action.definition.ts';
 import type { ActionResponse } from './api.type.ts';
 import { canSee } from './dashboard-options.type.ts';
 import type { DashboardAccess } from './dashboard-options.type.ts';
@@ -94,10 +96,19 @@ function perform(request: ActionRequest, bulk: Bulk): Answer {
       return done(queue.resume());
     case 'set-limits':
       return done(
-        queue.setLimits({
-          concurrency: request.concurrency ?? undefined,
-          rate: request.rate === null ? undefined : { max: request.rate.max, duration: request.rate.durationMs },
+        Effect.gen(function* () {
+          const perLane =
+            request.perLane === undefined ? (yield* queue.getLimits()).perLane : toLimits(request.perLane);
+          yield* queue.setLimits({ ...toLimits(request), perLane });
         }),
+      );
+    case 'pause-lane':
+      return done(queue.pause({ lane: request.lane }));
+    case 'resume-lane':
+      return done(queue.resume({ lane: request.lane }));
+    case 'set-lane-limits':
+      return done(
+        queue.setLimits(request.limits === null ? undefined : toLimits(request.limits), { lane: request.lane }),
       );
     case 'keep-counts':
       return done(queue.keepMinuteCounts(request.keepForMs ?? false));
@@ -137,6 +148,13 @@ function perform(request: ActionRequest, bulk: Bulk): Answer {
     case 'remove-schedule':
       return found(JobScheduler.remove(queue, request.id));
   }
+}
+
+function toLimits({ concurrency, rate }: OwnLimits): LaneLimits {
+  return {
+    concurrency: concurrency ?? undefined,
+    rate: rate === null ? undefined : { max: rate.max, duration: rate.durationMs },
+  };
 }
 
 function copy(queue: string, id: string): Answer {

@@ -123,6 +123,7 @@ function commonOf(record: JobRecord, name: string | undefined, redactor: Redacto
     id: record.id,
     name,
     state: record.state,
+    lane: record.options.lane,
     priority: record.priority,
     attemptsMade: record.attemptsMade,
     maxAttempts: record.options.attempts,

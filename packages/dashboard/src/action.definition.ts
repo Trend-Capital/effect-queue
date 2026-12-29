@@ -5,7 +5,13 @@ const MAX_TEXT = 1_000;
 
 const queue = Schema.String;
 const id = Schema.String;
+const lane = Schema.String;
 const count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+const OwnLimits = {
+  concurrency: Schema.NullOr(count),
+  rate: Schema.NullOr(Schema.Struct({ max: count, durationMs: count })),
+};
+export type OwnLimits = Schema.Struct<typeof OwnLimits>['Type'];
 const FinishedState = Schema.Literals([JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED]);
 const CleanableState = Schema.Literals([
   JobState.COMPLETED,
@@ -20,10 +26,12 @@ const CleanableState = Schema.Literals([
 const FIELDS = {
   pause: {},
   resume: {},
-  'set-limits': {
-    concurrency: Schema.NullOr(count),
-    rate: Schema.NullOr(Schema.Struct({ max: count, durationMs: count })),
-  },
+  /** `perLane` is what holds for each lane without limits of its own. Left out, it stays as it is. */
+  'set-limits': { ...OwnLimits, perLane: Schema.optionalKey(Schema.Struct(OwnLimits)) },
+  'pause-lane': { lane },
+  'resume-lane': { lane },
+  /** With null, the limits of all lanes hold for it again. */
+  'set-lane-limits': { lane, limits: Schema.NullOr(Schema.Struct(OwnLimits)) },
   /** For how long the counts per minute are kept, or null to delete them and stop counting. */
   'keep-counts': { keepForMs: Schema.NullOr(count) },
   retry: { id },

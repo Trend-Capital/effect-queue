@@ -44,7 +44,7 @@ describe('who gets in', () => {
       const requests = [
         new Request(BASE),
         ...['config', 'overview', 'activity', 'nothing'].map((name) => readRequest(name)),
-        ...['queue', 'jobs', 'job', 'logs', 'flow', 'schedules', 'workflows', 'value'].map((name) =>
+        ...['queue', 'jobs', 'job', 'logs', 'flow', 'lanes', 'schedules', 'workflows', 'value'].map((name) =>
           readRequest(name, { queue: 'mail', id: 'a' }),
         ),
         actionRequest({ action: 'pause', queue: 'mail' }),
@@ -145,6 +145,9 @@ describe('what one may do', () => {
         pause: {},
         resume: {},
         'set-limits': { concurrency: 1, rate: null },
+        'pause-lane': { lane: 'acme' },
+        'resume-lane': { lane: 'acme' },
+        'set-lane-limits': { lane: 'acme', limits: null },
         'keep-counts': { keepForMs: 60_000 },
         retry: { id: 'a' },
         promote: { id: 'a' },
@@ -197,7 +200,7 @@ describe('what one may do', () => {
         queue: '',
         id: '',
       });
-      for (const name of ['queue', 'jobs', 'job', 'logs', 'flow', 'schedules', 'workflows', 'value']) {
+      for (const name of ['queue', 'jobs', 'job', 'logs', 'flow', 'lanes', 'schedules', 'workflows', 'value']) {
         expect(yield* refusal(readRequest(name, { queue: 'secret-mail', id: 'c' }))).toBe(
           '404: there is no such queue',
         );

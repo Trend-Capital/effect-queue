@@ -1,7 +1,10 @@
 import { JobState } from 'effect-queue';
+import type { LaneOverview, StoredLaneLimits } from 'effect-queue';
+import type { OwnLimits } from '../src/action.definition.ts';
 import type {
   JobRow,
   JobsResponse,
+  LanesResponse,
   QueueResponse,
   ScheduleRow,
   SchedulesResponse,
@@ -76,11 +79,12 @@ export function queueView(queue: string, tab: string = JobState.WAITING): View {
   const search = currentSearch();
   const list = {
     schedules: url('schedules', { queue, cursor }),
+    lanes: url('lanes', { queue, cursor, lane: query.get('lane') ?? undefined }),
     workflows: url('workflows', { queue, cursor }),
     workers: undefined,
   }[tab];
   const jobs =
-    tab in { schedules: 1, workflows: 1, workers: 1 }
+    tab in { lanes: 1, schedules: 1, workflows: 1, workers: 1 }
       ? undefined
       : url('jobs', { queue, state: tab === 'any' ? undefined : tab, ...search, cursor });
   return {
@@ -97,6 +101,7 @@ export function queueView(queue: string, tab: string = JobState.WAITING): View {
             'section',
             { 'data-key': `tab-${tab}`, 'aria-label': tab === 'any' ? 'Jobs in any state' : stateName(tab) },
             jobs !== undefined && jobList(found, tab, search, data<JobsResponse>(jobs)),
+            tab === 'lanes' && list !== undefined && lanes(found, data<LanesResponse>(list)),
             tab === 'schedules' && list !== undefined && schedules(queue, data<SchedulesResponse>(list)),
             tab === 'workflows' && list !== undefined && workflows(data<WorkflowsResponse>(list)),
             tab === 'workers' && workers(found),
@@ -110,10 +115,8 @@ export function queueView(queue: string, tab: string = JobState.WAITING): View {
 function header({ queue, rateLimitDelayMs }: QueueResponse): Child {
   const { counts, isPaused, limits, name, workers: alive } = queue;
   const limitTexts = [
-    ...(limits.concurrency === undefined ? [] : [`at most ${number(limits.concurrency)} at once`]),
-    ...(limits.rate === undefined
-      ? []
-      : [`at most ${number(limits.rate.max)} started in ${duration(limits.rate.duration)}`]),
+    ...textsOf(limits),
+    ...(limits.perLane === undefined ? [] : textsOf(limits.perLane).map((text) => `${text} in each lane`)),
   ];
   return [
     h('nav', { class: 'crumbs', 'aria-label': 'Where you are' }, h('a', { href: link([]) }, 'All queues')),
@@ -139,6 +142,13 @@ function header({ queue, rateLimitDelayMs }: QueueResponse): Child {
       alive === 0 &&
       counts.waiting > 0 &&
       notice('warning', `${many(counts.waiting, 'job waits', 'jobs wait')}, and no worker of this queue is alive.`),
+  ];
+}
+
+function textsOf({ concurrency, rate }: StoredLaneLimits): ReadonlyArray<string> {
+  return [
+    ...(concurrency === undefined ? [] : [`at most ${number(concurrency)} at once`]),
+    ...(rate === undefined ? [] : [`at most ${number(rate.max)} started in ${duration(rate.duration)}`]),
   ];
 }
 
@@ -180,11 +190,12 @@ function activity({ activity: series, ended, queue }: QueueResponse): Child {
   );
 }
 
-function tabs({ hasWorkflows, queue }: QueueResponse, tab: string, search: Search): Child {
+function tabs({ hasLanes, hasWorkflows, queue }: QueueResponse, tab: string, search: Search): Child {
   const hasIndexed = search.name !== '' || search.metadata.length > 0;
   const { query } = currentRoute();
   const keep = new URLSearchParams(query);
   keep.delete('cursor');
+  keep.delete('lane');
   const item = (name: string, text: string, count?: number) =>
     h(
       'a',
@@ -201,6 +212,7 @@ function tabs({ hasWorkflows, queue }: QueueResponse, tab: string, search: Searc
     { class: 'tabs', 'aria-label': 'Jobs by state, and more' },
     (hasIndexed || tab === 'any') && item('any', 'Any state'),
     TABS.map((state) => item(state, stateName(state), queue.counts[state])),
+    (hasLanes || tab === 'lanes') && item('lanes', 'Lanes'),
     item('schedules', 'Schedules'),
     item('workers', 'Workers', queue.workers),
     (hasWorkflows || tab === 'workflows') && item('workflows', 'Workflows'),
@@ -282,6 +294,7 @@ function jobRow(queue: string, tab: string, job: JobRow, now: number) {
     failedReason,
     finishedAt,
     id,
+    lane,
     maxAttempts,
     metadata,
     name,
@@ -308,6 +321,7 @@ function jobRow(queue: string, tab: string, job: JobRow, now: number) {
           name !== undefined && h('strong', null, name, ' '),
           h('a', { href: jobLink(queue, id), class: 'id', title: id }, id),
           priority > 0 && h('small', null, ` priority ${number(priority)}`),
+          lane !== undefined && h('small', null, ` lane ${lane}`),
         ),
         (state === JobState.FAILED || state === JobState.CANCELLED || attemptsMade > 0) &&
           failedReason !== undefined &&
@@ -511,31 +525,157 @@ function askDrain({ counts, name }: QueueResponse['queue']): void {
   });
 }
 
+function limitFields({ concurrency, rate }: StoredLaneLimits): ReadonlyArray<Child> {
+  const [every, unit] = splitDuration(rate?.duration ?? 1_000);
+  return [
+    field(
+      'Jobs that run at once',
+      h('input', { name: 'concurrency', type: 'number', min: 1, value: concurrency ?? '' }),
+    ),
+    field('Jobs that start', h('input', { name: 'max', type: 'number', min: 1, value: rate?.max ?? '' })),
+    field('in each', durationField('every', every, unit, false)),
+  ];
+}
+
+function limitsIn(values: FormData): OwnLimits {
+  const integer = (name: string) => (values.get(name) === '' ? null : Number(values.get(name)));
+  const max = integer('max');
+  return {
+    concurrency: integer('concurrency'),
+    rate: max === null ? null : { max, durationMs: durationIn(values, 'every') },
+  };
+}
+
 function askLimits({ limits, name }: QueueResponse['queue']): void {
-  const [every, unit] = splitDuration(limits.rate?.duration ?? 1_000);
   confirmAction({
     title: `Limits of ${name}`,
     body: [
       h('p', null, 'They hold for all workers of the queue together, from now on. Leave a field empty for no limit.'),
-      field(
-        'Jobs that run at once',
-        h('input', { name: 'concurrency', type: 'number', min: 1, value: limits.concurrency ?? '' }),
-      ),
-      field('Jobs that start', h('input', { name: 'max', type: 'number', min: 1, value: limits.rate?.max ?? '' })),
-      field('in each', durationField('every', every, unit, false)),
+      ...limitFields(limits),
     ],
     confirm: 'Set the limits',
-    request: (values) => {
-      const integer = (field: string) => (values.get(field) === '' ? null : Number(values.get(field)));
-      const max = integer('max');
-      return {
-        action: 'set-limits',
-        queue: name,
-        concurrency: integer('concurrency'),
-        rate: max === null ? null : { max, durationMs: durationIn(values, 'every') },
-      };
-    },
+    request: (values) => ({ action: 'set-limits', queue: name, ...limitsIn(values) }),
   });
+}
+
+function askLimitsPerLane({ limits, name }: QueueResponse['queue']): void {
+  confirmAction({
+    title: `Limits of each lane of ${name}`,
+    body: [
+      h('p', null, 'They hold for every lane that has no limits of its own. Leave a field empty for no limit.'),
+      ...limitFields(limits.perLane ?? {}),
+    ],
+    confirm: 'Set the limits',
+    request: (values) => ({
+      action: 'set-limits',
+      queue: name,
+      concurrency: limits.concurrency ?? null,
+      rate: limits.rate === undefined ? null : { max: limits.rate.max, durationMs: limits.rate.duration },
+      perLane: limitsIn(values),
+    }),
+  });
+}
+
+function askLaneLimits({ limits: ofQueue, name }: QueueResponse['queue'], { lane, limits }: LaneOverview): void {
+  confirmAction({
+    title: 'Limits of this lane',
+    body: [
+      h('p', null, named(lane), ' in ', named(name), '. Leave a field empty for no limit.'),
+      ...limitFields(limits ?? ofQueue.perLane ?? {}),
+      limits !== undefined &&
+        h(
+          'label',
+          { class: 'check' },
+          h('input', { name: 'reset', type: 'checkbox' }),
+          'Go back to the limits of all lanes instead',
+        ),
+    ],
+    confirm: 'Set the limits',
+    request: (values) => ({
+      action: 'set-lane-limits',
+      queue: name,
+      lane,
+      limits: values.has('reset') ? null : limitsIn(values),
+    }),
+  });
+}
+
+function lanes({ queue }: QueueResponse, response: LanesResponse | undefined): Child {
+  const wanted = currentRoute().query.get('lane') ?? '';
+  const onsubmit = (event: SubmitEvent) => {
+    event.preventDefault();
+    const lane = new FormData(event.target as HTMLFormElement).get('lane') as string;
+    location.hash = linkWith({ lane, cursor: undefined });
+  };
+  return [
+    h(
+      'div',
+      { class: 'heading' },
+      h(
+        'div',
+        { class: 'search' },
+        h(
+          'form',
+          { onsubmit },
+          field('Lane', h('input', { name: 'lane', value: wanted, autocomplete: 'off' })),
+          h('button', { type: 'submit' }, 'Find'),
+          wanted !== '' && h('a', { href: linkWith({ lane: undefined }) }, 'All lanes'),
+        ),
+      ),
+      h(
+        'div',
+        { class: 'buttons' },
+        actionButton('set-limits', 'Limits of each lane…', () => askLimitsPerLane(queue)),
+      ),
+    ),
+    response !== undefined &&
+      (response.lanes.length === 0
+        ? h('p', { class: 'quiet' }, 'No lane has waiting jobs. One without them can be found by its name.')
+        : table(
+            'Lanes',
+            [
+              { name: 'Lane', class: 'main' },
+              { name: 'Waiting', class: 'number' },
+              { name: 'Active', class: 'number' },
+              { name: 'Limits' },
+              { name: '', class: 'actions' },
+            ],
+            response.lanes.map((lane) => laneRow(queue, lane)),
+          )),
+    pager(response?.next),
+  ];
+}
+
+function laneRow(queue: QueueResponse['queue'], overview: LaneOverview) {
+  const { active, isPaused, lane, limits, rateLimitDelay, waiting } = overview;
+  const texts = textsOf(limits ?? queue.limits.perLane ?? {});
+  const text = texts.length === 0 ? 'none' : texts.join(', ');
+  return {
+    key: lane,
+    cells: [
+      h(
+        'div',
+        { class: 'job' },
+        h('div', null, h('span', { class: 'id' }, lane), ' ', isPaused && badge('paused', 'Paused')),
+      ),
+      number(waiting),
+      number(active),
+      h(
+        'span',
+        null,
+        limits === undefined ? text : `${text} (its own)`,
+        rateLimitDelay > 0 && h('small', null, ` held up for another ${duration(rateLimitDelay)}`),
+      ),
+      h(
+        'div',
+        { class: 'buttons' },
+        isPaused
+          ? actionButton('resume-lane', 'Resume', () => run({ action: 'resume-lane', queue: queue.name, lane }))
+          : actionButton('pause-lane', 'Pause', () => run({ action: 'pause-lane', queue: queue.name, lane })),
+        actionButton('set-lane-limits', 'Limits…', () => askLaneLimits(queue, overview)),
+      ),
+    ],
+  };
 }
 
 function workers({ now, workers: alive }: QueueResponse): Child {

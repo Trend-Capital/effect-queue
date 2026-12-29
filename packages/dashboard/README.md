@@ -124,6 +124,8 @@ authorize: async (request) => {
   sort by any column.
 - **One queue**: completed and failed over 1 hour, 6 hours, 24 hours or 7 days, its live workers, its schedules, and its jobs by
   state, 50 at a time. Search them by type, indexed metadata and time.
+- **Its lanes**, if it has any: what waits and runs in each, its limits and whether it is paused. The list has the lanes with
+  waiting jobs; any other is found by its name.
 - **One job**: payload, result, error with stack and causes, its attempts, log, progress, a timeline, and the flow that it is
   part of. Long values are cut, with a download of the whole.
 - **Workflow executions**, on the queue of a workflow engine, with their status.
@@ -136,6 +138,7 @@ And what it can do, if `authorize` permits it. The names are those of `actions`:
 | On         | Actions                                                                           |
 | ---------- | --------------------------------------------------------------------------------- |
 | a queue    | `pause`, `resume`, `set-limits`, `keep-counts`                                    |
+| a lane     | `pause-lane`, `resume-lane`, `set-lane-limits`                                    |
 | a job      | `retry`, `promote`, `cancel`, `remove`, `change-priority`, `change-delay`, `copy` |
 | many jobs  | `retry-all`, `promote-all`, `clean`, `drain`                                      |
 | a schedule | `trigger-schedule`, `pause-schedule`, `resume-schedule`, `remove-schedule`        |

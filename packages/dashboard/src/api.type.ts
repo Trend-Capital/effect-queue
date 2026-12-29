@@ -12,6 +12,7 @@ import type {
   JobReference,
   JobScheduleReference,
   JobState,
+  LaneOverview,
   LiveWorker,
   Retention,
   StoredQueueLimits,
@@ -76,9 +77,17 @@ export type QueueResponse = {
   /** How long a rate limit holds the queue up. */
   readonly rateLimitDelayMs: number;
   readonly hasWorkflows: boolean;
+  /** Whether jobs wait in lanes, or there are limits for each lane. */
+  readonly hasLanes: boolean;
   /** Undefined if the queue does not count its jobs. */
   readonly activity: ActivitySeries | undefined;
   readonly ended: { readonly since: number; readonly total: EndedCounts; readonly keepFor: number } | undefined;
+};
+
+/** `GET queue-api/lanes?queue=&cursor=`: the lanes that have waiting jobs, or with `&lane=` that one, whatever it has. */
+export type LanesResponse = {
+  readonly lanes: ReadonlyArray<LaneOverview>;
+  readonly next: string | undefined;
 };
 
 export type JobRow = {
@@ -86,6 +95,7 @@ export type JobRow = {
   /** The job's type, on a queue that holds several. */
   readonly name: string | undefined;
   readonly state: JobState;
+  readonly lane: string | undefined;
   readonly priority: number;
   readonly attemptsMade: number;
   readonly maxAttempts: number;

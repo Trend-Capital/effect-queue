@@ -202,6 +202,7 @@ function facts({ job, now }: JobResponse): Child {
     backoff,
     deduplicationId,
     finishedAt,
+    lane,
     maxAttempts,
     metadata,
     parent,
@@ -233,6 +234,8 @@ function facts({ job, now }: JobResponse): Child {
         `${duration(backoff.delay)}${backoff.type === 'exponential' ? ', then longer each time' : ''}`,
       ),
       fact('Priority', number(priority)),
+      lane !== undefined &&
+        fact('Lane', h('a', { href: link(['queue', job.queue, 'lanes'], { lane }), class: 'id' }, lane)),
       stalledCount > 0 && fact('Stalled', many(stalledCount, 'time')),
       timeoutMs !== undefined && fact('Timeout', duration(timeoutMs)),
       deduplicationId !== undefined && fact('Deduplication key', h('span', { class: 'id' }, deduplicationId)),

@@ -29,6 +29,8 @@ const seedHostile = Effect.gen(function* () {
   yield* backend.updateProgress(HOSTILE, { ...lock, progress: JSON.stringify(HOSTILE) });
   const error = { tag: HOSTILE, message: HOSTILE, stack: `at ${HOSTILE}`, cause: { message: HOSTILE } };
   yield* backend.fail(HOSTILE, { ...lock, reason: HOSTILE, retention: false, note: { worker: HOSTILE, error } });
+  const { options } = job('x', {});
+  yield* backend.add(HOSTILE, [job('in a lane', {}, { options: { ...options, lane: HOSTILE } })]);
   yield* backend.addFlow({
     queue: HOSTILE,
     job: job('parent', {}),
@@ -42,7 +44,7 @@ const seedHostile = Effect.gen(function* () {
       dueAt: Date.now() + 3_600_000,
       timing: { everyMs: 60_000 },
       data: JSON.stringify(HOSTILE),
-      options: job('x', {}).options,
+      options,
       priority: 0,
     },
   ]);
@@ -115,6 +117,7 @@ describe.skipIf(CHROME === undefined)('the page in a browser', () => {
   const HOSTILE_PLACES: ReadonlyArray<readonly [name: string, hash: string, shows: string]> = [
     ['the overview', '', HOSTILE],
     ['failed jobs', place('queue', HOSTILE, 'failed'), HOSTILE],
+    ['lanes', place('queue', HOSTILE, 'lanes'), HOSTILE],
     ['schedules', place('queue', HOSTILE, 'schedules'), HOSTILE],
     ['workers', place('queue', HOSTILE, 'workers'), HOSTILE],
     ['a job by its id', place('job', HOSTILE, HOSTILE), HOSTILE],
@@ -173,6 +176,11 @@ describe.skipIf(CHROME === undefined)('the page in a browser', () => {
       await tab.click('Cancel', 'dialog');
       await tab.until('!document.querySelector("dialog")');
     }
+    await tab.goTo(place('queue', 'mail', 'lanes'));
+    await tab.click('Limits of each lane…');
+    await tab.until('document.querySelector("dialog[open]")');
+    expect(await tab.unnamed()).toEqual([]);
+    await tab.click('Cancel', 'dialog');
     await tab.goTo(place('job', 'mail', 'f0'));
     await tab.until('document.body.innerText.includes("Why it failed")');
     expect(await tab.unnamed()).toEqual([]);

@@ -276,6 +276,14 @@ do cannot wait for each other.
 
 ### Decisions (and why)
 
+- **A full Redis is a store to be emptied.** Redis refuses a script only at its first write, and only if that write could take memory.
+  So every script that settles, claims or recovers starts with a write that frees some or takes none (`insist`), and then runs
+  to its end. What adds starts with one that may be refused, so it is refused as a whole.
+- **What is gathered is bounded by its size too**, not only by its count (`MAX_BATCH_SIZE`): 200 results of 1 MB in one command block a Redis
+  for as long as it takes to read them, and are over what some proxies let through.
+- **Postgres must be `READ COMMITTED` by default.** Every statement here takes a lock and then goes by what is true after the
+  wait, which a snapshot from before the wait cannot tell. Setting the level for each transaction instead would cost a round trip,
+  and statements of their own have no place to say it. So the layer fails to build where the default is another one.
 - **A cancellation is a request that stays with the job**, and not a message to a worker. A running job cannot be ended
   from outside: its handler may be anywhere, and only its worker can stop it. So `cancel` stores a request on the job,
   and from then on whatever would end its run ends it as cancelled: its completion, failure or retry, its worker's

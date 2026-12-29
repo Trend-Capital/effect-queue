@@ -3,6 +3,7 @@ import type { Fiber, Schema } from 'effect';
 import { WorkerRunner } from 'effect/workers';
 import type { WorkerError } from 'effect/workers';
 import { LockLostError, QueueBackendError } from '../backend/queue-backend.service.ts';
+import type { QueueBackend } from '../backend/queue-backend.service.ts';
 import { describeFailure } from '../job/job-error.util.ts';
 import { DEFAULT_KEEP_LOGS } from '../job/job-history.type.ts';
 import type { Any as AnyJobType } from '../job/job-type.definition.ts';
@@ -25,10 +26,10 @@ import type { FromThread, ProgressFailure, SandboxJob, ToThread } from './sandbo
 const ORPHAN_GRACE_MS = 2_000;
 
 /** A handler for every job type of a group, by name. The `backoff` of a type is the worker's: see `Sandbox.layerGroup`. */
-export type SandboxGroupHandlers<T extends AnyJobType> = {
+export type SandboxGroupHandlers<T extends AnyJobType, Store = QueueBackend> = {
   readonly [Name in T['name']]: {
     readonly handler: (
-      job: GroupJobContext<Extract<T, { readonly name: Name }>>,
+      job: GroupJobContext<Extract<T, { readonly name: Name }>, Store>,
     ) => Effect.Effect<Extract<T, { readonly name: Name }>['result']['Type'], unknown, unknown>;
     readonly backoff?: never;
   };
@@ -45,9 +46,16 @@ export type SandboxGroupHandlers<T extends AnyJobType> = {
  * A process leaves SIGINT and SIGTERM to the one that started it, which ends it once its job is done: a terminal and
  * some service managers send them to both. It ends within seconds if that one is gone, whatever its handler does.
  */
-export function serve<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R>(
-  queue: JobQueue<P, Res, Err>,
-  handler: JobHandler<P['Type'], Res['Type'], E, R>,
+export function serve<
+  P extends Schema.Constraint,
+  Res extends Schema.Constraint,
+  Err extends Schema.Constraint,
+  E,
+  R,
+  Store = QueueBackend,
+>(
+  queue: JobQueue<P, Res, Err, never, never, Store>,
+  handler: JobHandler<P['Type'], Res['Type'], E, R, Store>,
 ): Layer.Layer<
   never,
   WorkerError.WorkerError,
@@ -56,9 +64,16 @@ export function serve<P extends Schema.Constraint, Res extends Schema.Constraint
   return serveAs(queue, handler, (_payload, error) => error);
 }
 
-function serveAs<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R>(
-  queue: JobQueue<P, Res, Err>,
-  handler: JobHandler<P['Type'], Res['Type'], E, R>,
+function serveAs<
+  P extends Schema.Constraint,
+  Res extends Schema.Constraint,
+  Err extends Schema.Constraint,
+  E,
+  R,
+  Store,
+>(
+  queue: JobQueue<P, Res, Err, never, never, Store>,
+  handler: JobHandler<P['Type'], Res['Type'], E, R, Store>,
   /** A failure as the queue's `error` schema takes it. */
   toError: (payload: P['Type'], failure: unknown) => unknown,
 ): Layer.Layer<
@@ -130,8 +145,8 @@ function serveAs<P extends Schema.Constraint, Res extends Schema.Constraint, Err
 }
 
 /** `serve` for a group: each job goes to the handler for its type. Throws a RangeError unless there is one for each. */
-export function serveGroup<T extends AnyJobType, Handlers extends SandboxGroupHandlers<T>>(
-  group: JobQueueGroup<T>,
+export function serveGroup<T extends AnyJobType, Handlers extends SandboxGroupHandlers<T, Store>, Store = QueueBackend>(
+  group: JobQueueGroup<T, never, never, Store>,
   handlers: Handlers & NoOtherHandlers<T, Handlers>,
 ): Layer.Layer<
   never,
@@ -145,7 +160,10 @@ export function serveGroup<T extends AnyJobType, Handlers extends SandboxGroupHa
   const queue: JobQueue<
     (typeof group.queue)['payload'],
     (typeof group.queue)['result'],
-    (typeof group.queue)['error']
+    (typeof group.queue)['error'],
+    never,
+    never,
+    Store
   > = group.queue;
   const { nameOf, toError } = namingOf(group);
   return serveAs(queue, dispatchByName(group, handlers).handler, (payload, error) => toError(nameOf(payload), error));
@@ -160,9 +178,9 @@ type ThreadJob = {
   readonly end: Effect.Effect<void>;
 };
 
-function runJob<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R>(
-  queue: JobQueue<P, Res, Err>,
-  handler: JobHandler<P['Type'], Res['Type'], E, R>,
+function runJob<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint, E, R, Store>(
+  queue: JobQueue<P, Res, Err, never, never, Store>,
+  handler: JobHandler<P['Type'], Res['Type'], E, R, Store>,
   toError: (payload: P['Type'], failure: unknown) => unknown,
   context: Context.Context<R | P['DecodingServices'] | Res['EncodingServices'] | Err['EncodingServices']>,
   { annotations, isCapturing, isMeasuring, queue: queueName, record, trace }: SandboxJob,
@@ -218,6 +236,7 @@ function runJob<P extends Schema.Constraint, Res extends Schema.Constraint, Err 
         handler({
           id: record.id,
           queue: queueName,
+          store: queue.store,
           payload,
           attempt: record.attemptsMade + 1,
           maxAttempts: options.attempts,
@@ -225,7 +244,7 @@ function runJob<P extends Schema.Constraint, Res extends Schema.Constraint, Err 
           schedule: options.schedule,
           updateProgress,
           log: (line) => Effect.sync(() => log(line)),
-        } satisfies JobContext<P['Type']>),
+        } satisfies JobContext<P['Type'], Store>),
       ).pipe(
         isCapturing === true ? capturingLogs(log) : identity,
         Effect.matchCauseEffect({
@@ -245,7 +264,11 @@ function runJob<P extends Schema.Constraint, Res extends Schema.Constraint, Err 
     Effect.withSpan(`sandbox ${queueName}`, {
       parent: Option.getOrUndefined(fromTraceContext(trace)),
       captureStackTrace: false,
-      attributes: { queue: queueName, jobId: record.id, attempt: record.attemptsMade + 1 },
+      attributes: {
+        'messaging.destination.name': queueName,
+        'messaging.message.id': record.id,
+        'effect_queue.job.attempt': record.attemptsMade + 1,
+      },
     }),
   );
 

@@ -58,10 +58,10 @@ export type SandboxOptions = {
 type SandboxedError = SandboxError | UnrecoverableError | RetryLaterError | RateLimitedError | WaitForChildrenError;
 
 /** The handlers of a group that run in a sandbox. */
-export type SandboxedGroupHandlers<T extends AnyJobType> = {
+export type SandboxedGroupHandlers<T extends AnyJobType, Store = QueueBackend> = {
   readonly [Name in T['name']]: {
     readonly handler: (
-      job: GroupJobContext<Extract<T, { readonly name: Name }>>,
+      job: GroupJobContext<Extract<T, { readonly name: Name }>, Store>,
     ) => Effect.Effect<
       Extract<T, { readonly name: Name }>['result']['Type'],
       Extract<T, { readonly name: Name }>['error']['Type'] | SandboxedError,
@@ -75,7 +75,7 @@ export type SandboxGroupOptions<T extends AnyJobType> = Omit<JobWorkerOptions, '
   readonly backoff?:
     | {
         readonly [Name in T['name']]?: (
-          job: GroupJobContext<Extract<T, { readonly name: Name }>>,
+          job: Omit<GroupJobContext<Extract<T, { readonly name: Name }>>, 'store'>,
           error: unknown,
         ) => Duration.Input | undefined;
       }
@@ -101,16 +101,28 @@ export function layerPool(options: SandboxOptions): Layer.Layer<SandboxPool, San
  * It behaves like the handler in the thread. If its thread ends under it, it fails with a `SandboxError` whose `reason`
  * is `crashed`, which is retried like any other failure. If no thread can be started it fails with a `RetryLaterError`.
  */
-export function handler<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint>(
-  queue: JobQueue<P, Res, Err>,
+export function handler<
+  P extends Schema.Constraint,
+  Res extends Schema.Constraint,
+  Err extends Schema.Constraint,
+  Store = QueueBackend,
+>(
+  queue: JobQueue<P, Res, Err, never, never, Store>,
 ): Effect.Effect<
-  JobHandler<P['Type'], Res['Type'], Err['Type'] | SandboxedError, Res['DecodingServices'] | Err['DecodingServices']>,
+  JobHandler<
+    P['Type'],
+    Res['Type'],
+    Err['Type'] | SandboxedError,
+    Res['DecodingServices'] | Err['DecodingServices'],
+    Store
+  >,
   never,
   SandboxPool
 > {
   return Effect.map(
     SandboxPool,
-    (pool) => (context: JobContext<P['Type']>) => Effect.flatMap(runJob(pool, queue, context), readResult(queue)),
+    (pool) => (context: JobContext<P['Type'], Store>) =>
+      Effect.flatMap(runJob(pool, queue, context), readResult(queue)),
   );
 }
 
@@ -118,19 +130,19 @@ export function handler<P extends Schema.Constraint, Res extends Schema.Constrai
  * `handler` for a group, whose threads run `serveGroup`: one handler for each type. Mix them with others to run only
  * some types in the sandbox: `JobWorker.layerGroup(group, { ...sandboxed, ping: { handler: ping } })`.
  */
-export function handlerGroup<T extends AnyJobType>(
-  group: JobQueueGroup<T>,
-): Effect.Effect<SandboxedGroupHandlers<T>, never, SandboxPool> {
+export function handlerGroup<T extends AnyJobType, Store = QueueBackend>(
+  group: JobQueueGroup<T, never, never, Store>,
+): Effect.Effect<SandboxedGroupHandlers<T, Store>, never, SandboxPool> {
   const queue = groupQueue(group);
   return Effect.map(SandboxPool, (pool) => {
     // It is the job's record that goes to the thread, and the payload in it still has its envelope.
-    const runTyped = (job: JobContext<unknown>) =>
+    const runTyped = (job: JobContext<unknown, Store>) =>
       runJob(pool, errorsOf(queue), job).pipe(
         Effect.flatMap(readResult(queue)),
         Effect.map(({ result }) => result),
       );
     const handlers: unknown = Object.fromEntries(group.jobs.map(({ name }) => [name, { handler: runTyped }]));
-    return handlers as SandboxedGroupHandlers<T>;
+    return handlers as SandboxedGroupHandlers<T, Store>;
   });
 }
 
@@ -138,10 +150,15 @@ export function handlerGroup<T extends AnyJobType>(
  * `JobWorker.make` with the queue's handler in a sandbox: a handle on a worker that stops when the scope closes. Its
  * concurrency is the size of the pool, unless `options` has another. Jobs over that size wait for a thread.
  */
-export function make<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint>(
-  queue: JobQueue<P, Res, Err>,
+export function make<
+  P extends Schema.Constraint,
+  Res extends Schema.Constraint,
+  Err extends Schema.Constraint,
+  Store = QueueBackend,
+>(
+  queue: JobQueue<P, Res, Err, never, never, Store>,
   options: JobWorkerOptions<P['Type']> = {},
-): Effect.Effect<JobWorker.JobWorker, never, Scope.Scope | SandboxPool | WorkerServices<P, Err>> {
+): Effect.Effect<JobWorker.JobWorker, never, Scope.Scope | SandboxPool | WorkerServices<P, Err, Store>> {
   return Effect.flatMap(SandboxPool, (pool) =>
     JobWorker.make(
       // Only `backoff` looks at a payload here.
@@ -153,10 +170,10 @@ export function make<P extends Schema.Constraint, Res extends Schema.Constraint,
 }
 
 /** `make` for a group, whose threads run `serveGroup`. */
-export function makeGroup<T extends AnyJobType>(
-  group: JobQueueGroup<T>,
+export function makeGroup<T extends AnyJobType, Store = QueueBackend>(
+  group: JobQueueGroup<T, never, never, Store>,
   options: SandboxGroupOptions<T> = {},
-): Effect.Effect<JobWorker.JobWorker, never, Scope.Scope | SandboxPool | GroupWorkerServices<T>> {
+): Effect.Effect<JobWorker.JobWorker, never, Scope.Scope | SandboxPool | GroupWorkerServices<T, Store>> {
   const { backoff, ...workerOptions } = options;
   const backoffs = new Map(Object.entries(backoff ?? {}));
   const names = new Set<string>(group.jobs.map((type) => type.name));
@@ -169,55 +186,69 @@ export function makeGroup<T extends AnyJobType>(
   };
   const sandboxed = { ...group, queue: { ...group.queue, ...passingThrough(queue, decodePayload) } };
   return Effect.flatMap(SandboxPool, (pool) => {
-    const runTyped = (job: JobContext<unknown>) => Effect.map(runJob(pool, errorsOf(queue), job), asResult);
+    const runTyped = (job: JobContext<unknown, Store>) => Effect.map(runJob(pool, errorsOf(queue), job), asResult);
     const handlers: unknown = Object.fromEntries(
       group.jobs.map(({ name }) => [name, { handler: runTyped, backoff: backoffs.get(name) }]),
     );
     return JobWorker.makeGroup(
       sandboxed,
-      handlers as SandboxedGroupHandlers<T> & NoOtherHandlers<T, SandboxedGroupHandlers<T>>,
+      handlers as SandboxedGroupHandlers<T, Store> & NoOtherHandlers<T, SandboxedGroupHandlers<T, Store>>,
       { ...workerOptions, concurrency: options.concurrency ?? pool.size },
     );
   });
 }
 
 /** Runs `queue`'s jobs in a pool of up to `size` sandbox threads: `layerPool` and `make` in one. */
-export function layer<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint>(
-  queue: JobQueue<P, Res, Err>,
+export function layer<
+  P extends Schema.Constraint,
+  Res extends Schema.Constraint,
+  Err extends Schema.Constraint,
+  Store = QueueBackend,
+>(
+  queue: JobQueue<P, Res, Err, never, never, Store>,
   options: SandboxOptions & JobWorkerOptions<P['Type']>,
-): Layer.Layer<never, SandboxError, Worker.Spawner | WorkerServices<P, Err>> {
+): Layer.Layer<never, SandboxError, Worker.Spawner | WorkerServices<P, Err, Store>> {
   return Layer.effectDiscard(make(queue, options)).pipe(Layer.provide(layerPool(options)));
 }
 
 /** `layer` for a group, whose threads run `serveGroup`. */
-export function layerGroup<T extends AnyJobType>(
-  group: JobQueueGroup<T>,
+export function layerGroup<T extends AnyJobType, Store = QueueBackend>(
+  group: JobQueueGroup<T, never, never, Store>,
   options: SandboxOptions & SandboxGroupOptions<T>,
-): Layer.Layer<never, SandboxError, Worker.Spawner | GroupWorkerServices<T>> {
+): Layer.Layer<never, SandboxError, Worker.Spawner | GroupWorkerServices<T, Store>> {
   return Layer.effectDiscard(makeGroup(group, options)).pipe(Layer.provide(layerPool(options)));
 }
 
-type WorkerServices<P extends Schema.Constraint, Err extends Schema.Constraint> =
-  | QueueBackend
+type WorkerServices<P extends Schema.Constraint, Err extends Schema.Constraint, Store> =
+  | Store
   | P['DecodingServices']
   | Err['EncodingServices']
   | Err['DecodingServices'];
 
-type GroupWorkerServices<T extends AnyJobType> =
-  | QueueBackend
+type GroupWorkerServices<T extends AnyJobType, Store> =
+  | Store
   | T['payload']['DecodingServices']
   | T['error']['EncodingServices']
   | T['error']['DecodingServices'];
 
 /** The queue under a group, as one whose jobs all have the same type: that of the envelope around them. */
-function groupQueue<T extends AnyJobType>(
-  group: JobQueueGroup<T>,
-): JobQueue<(typeof group.queue)['payload'], (typeof group.queue)['result'], (typeof group.queue)['error']> {
+function groupQueue<T extends AnyJobType, Store>(
+  group: JobQueueGroup<T, never, never, Store>,
+): JobQueue<
+  (typeof group.queue)['payload'],
+  (typeof group.queue)['result'],
+  (typeof group.queue)['error'],
+  never,
+  never,
+  Store
+> {
   return group.queue;
 }
 
 /** Reads the errors of a group's handlers out of the envelope that its queue puts around them. */
-function errorsOf<T extends AnyJobType>({ decodeError }: ReturnType<typeof groupQueue<T>>): ErrorReader<T['error']> {
+function errorsOf<T extends AnyJobType>({
+  decodeError,
+}: ReturnType<typeof groupQueue<T, unknown>>): ErrorReader<T['error']> {
   return {
     decodeError: (data) =>
       Effect.map(
@@ -258,10 +289,15 @@ function asResult<Result>(json: string): Result {
  * The queue for a worker that hands its jobs on: payloads are read by `decodePayload`, and an `EncodedResult` is stored as
  * it is. Reading and writing them is the thread's work, which this one is to be spared.
  */
-function passingThrough<P extends Schema.Constraint, Res extends Schema.Constraint, Err extends Schema.Constraint>(
-  queue: JobQueue<P, Res, Err>,
+function passingThrough<
+  P extends Schema.Constraint,
+  Res extends Schema.Constraint,
+  Err extends Schema.Constraint,
+  Store = QueueBackend,
+>(
+  queue: JobQueue<P, Res, Err, never, never, Store>,
   decodePayload: (data: string) => Effect.Effect<unknown, Schema.SchemaError, P['DecodingServices']>,
-): JobQueue<P, Res, Err> {
+): JobQueue<P, Res, Err, never, never, Store> {
   return {
     ...queue,
     decodePayload,
@@ -274,10 +310,10 @@ function passingThrough<P extends Schema.Constraint, Res extends Schema.Constrai
 }
 
 /** Runs a job in the pool. Its result is as it was encoded in the thread. */
-function runJob<Err extends Schema.Constraint>(
+function runJob<Err extends Schema.Constraint, Store>(
   pool: SandboxPool['Service'],
   queue: ErrorReader<Err>,
-  context: JobContext<unknown>,
+  context: JobContext<unknown, Store>,
 ): Effect.Effect<string, Err['Type'] | SandboxedError, Err['DecodingServices']> {
   return Effect.flatMap(
     runInPool(pool, context),
@@ -294,7 +330,10 @@ function runJob<Err extends Schema.Constraint>(
   );
 }
 
-function runInPool(pool: SandboxPool['Service'], context: JobContext<unknown>): Effect.Effect<JobOutcome> {
+function runInPool<Store>(
+  pool: SandboxPool['Service'],
+  context: JobContext<unknown, Store>,
+): Effect.Effect<JobOutcome> {
   return Effect.withFiber((fiber) =>
     Effect.callback<JobOutcome>((resume) => {
       const run = Effect.runForkWith(fiber.context);

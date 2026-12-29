@@ -99,6 +99,7 @@ type Thread = {
   port: ThreadPort | undefined;
   /** `ending` when it was asked to, or killed. It takes no more jobs. */
   status: 'starting' | 'idle' | 'busy' | 'ending';
+  hasStarted: boolean;
   ticket: Ticket | undefined;
   /** The value of `failures` when it was started. */
   readonly failuresBefore: number;
@@ -185,6 +186,7 @@ export function makePool(
         id: nextId++,
         port: undefined,
         status: 'starting',
+        hasStarted: false,
         ticket: undefined,
         failuresBefore: failures,
         jobs: 0,
@@ -228,6 +230,7 @@ export function makePool(
       if (thread.status === 'starting') {
         thread.cancelTimer?.();
         thread.cancelTimer = undefined;
+        thread.hasStarted = true;
         next(thread);
         onFirst?.(Exit.void);
       }
@@ -324,8 +327,8 @@ export function makePool(
         return;
       }
       thread.cancelTimer?.();
-      const isAsked = thread.status === 'ending' && thread.crash === undefined;
-      const { status, ticket } = thread;
+      const { hasStarted, ticket } = thread;
+      const isAsked = thread.status === 'ending' && hasStarted;
       thread.status = 'ending';
       removeFrom(idle, thread);
       const cause = end.cause ?? thread.crash;
@@ -338,9 +341,9 @@ export function makePool(
         failures = Math.max(failures, thread.failuresBefore + 1);
         const delay = Math.min(MAX_RESTART_DELAY_MS, MIN_RESTART_DELAY_MS * 2 ** (failures - 1));
         restartAt = now() + delay;
-        const hasStarted = status === 'idle';
         const message = hasStarted ? `an idle sandbox thread ended: ${why}` : `the sandbox did not start: ${why}`;
-        if (onFirst === undefined) {
+        // Otherwise the layer fails with it.
+        if (onFirst === undefined || countLive() > 0) {
           run(hasStarted ? Effect.logWarning(message) : Effect.logError(message));
         }
         if (countLive() === 0) {

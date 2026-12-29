@@ -3,6 +3,7 @@ import { Effect, Layer, Option, Schema } from 'effect';
 import type { Scope } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
 import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import * as QueueStore from '../../src/backend/queue-store.definition.ts';
 import * as JobType from '../../src/job/job-type.definition.ts';
 import { JobState } from '../../src/job/job.type.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
@@ -11,7 +12,7 @@ import * as JobWorker from '../../src/worker/job.worker.ts';
 import { defineGroup, ImageResize, ResizeRefusedError, TextCount } from '../fixture/group-sandbox.fixture.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { eventually } from '../support/job-test.util.ts';
-import { PLATFORMS } from './sandbox-platform.util.ts';
+import { makeQueue, PLATFORMS } from './sandbox-platform.util.ts';
 
 const DUE = new Date('2026-12-28T10:00:00.000Z');
 const FAST = { blockTimeout: '200 millis', stalledInterval: '100 millis' } as const;
@@ -174,4 +175,42 @@ describe('the types of a sandboxed group', () => {
     // @ts-expect-error -- the worker decides on the backoff, not the thread
     Sandbox.serveGroup(group, { 'image-resize': resize, 'text-count': { ...count, backoff: () => 5 } });
   });
+});
+
+describe('Sandbox for queues in another store', () => {
+  const platform = Object.values(PLATFORMS)[0];
+  if (platform === undefined) {
+    throw new Error('There is no platform');
+  }
+
+  it.live(
+    'takes the jobs of a group and of a queue from the store that they are bound to',
+    () => {
+      const Images = QueueStore.named('sandbox-images');
+      const group = JobQueue.group({
+        name: uniqueQueueName('sandbox-stored'),
+        jobs: [ImageResize, TextCount],
+        store: Images,
+      });
+      const queue = JobQueue.define({ ...makeQueue(), store: Images });
+      const workers = Layer.mergeAll(
+        Sandbox.layerGroup(group, { size: 1, ...FAST }).pipe(Layer.provide(platform.layer(platform.groupEntry))),
+        Sandbox.layer(queue, { size: 1, ...FAST }).pipe(Layer.provide(platform.layer())),
+      );
+      // Without a default store, whose need would be a type error.
+      return runTest(
+        workers.pipe(Layer.provideMerge(QueueStore.layer(Images, MemoryBackend.layer))),
+        Effect.gen(function* () {
+          const text = yield* group.dispatch(TextCount, { text: 'hello' });
+          const task = yield* queue.dispatch({ kind: 'ok' });
+          const isDone = ({ completed }: { readonly completed: number }) => completed === 1;
+          yield* eventually(group.getCounts(), isDone, '10 seconds');
+          yield* eventually(queue.getCounts(), isDone, '10 seconds');
+          expect(Option.getOrThrow(yield* group.getJob(text.id)).result).toBe(5);
+          expect(Option.getOrThrow(yield* queue.getJob(task.id)).attemptsStarted).toBe(1);
+        }),
+      );
+    },
+    20_000,
+  );
 });

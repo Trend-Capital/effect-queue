@@ -22,6 +22,7 @@ import {
   isRunning,
   PENDING,
   placeDue,
+  release,
   REMOVED,
   setPriority,
   settleKey,
@@ -380,9 +381,10 @@ function reopenParent(state: MemoryQueue, job: StoredJob, now: number): void {
   parent.childCounts.fatal -= isCause ? 1 : 0;
   Object.assign(child, PENDING);
   const isReopened = isReporterQueue(parentState.name)
-    ? parent.finishedAt !== undefined
+    ? parent.state !== JobState.WAITING_CHILDREN
     : isCause && parent.state === JobState.FAILED && parent.childCounts.fatal === 0;
   if (isReopened) {
+    release(parentState, parent);
     detach(parentState, parent);
     reset(parent);
     waitForChildren(parentState, parent, now);

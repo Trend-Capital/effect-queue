@@ -232,6 +232,44 @@ export function linkConformance({ describe, it, name }: Suite): void {
           }));
       }
 
+      for (const place of [JobState.ACTIVE, JobState.WAITING, JobState.DELAYED]) {
+        test(`that is ${place} waits again when its failed child is retried, and is taken from its holder`, (queue) =>
+          Effect.gen(function* () {
+            const backend = yield* backendOf;
+            const reporters = reporterQueue(queue);
+            yield* backend.addFlow({
+              queue: reporters,
+              job: newJob('r'),
+              children: [child(queue, 'c', { onFailure: 'ignore' })],
+            });
+            expectClaimed(yield* claim(queue, 't'));
+            yield* fail(queue, 'c', 't');
+            if (place !== JobState.WAITING) {
+              expectClaimed(yield* claim(reporters, 'r1'));
+            }
+            if (place === JobState.DELAYED) {
+              yield* backend.retry(reporters, {
+                id: 'r',
+                token: 'r1',
+                delayMs: 60_000,
+                reason: undefined,
+                isAttempt: false,
+              });
+            }
+            expect(yield* stateOf(reporters, 'r')).toBe(place);
+            expect(yield* backend.retryJob(queue, 'c')).toBe('retried');
+            expect(yield* backend.getCounts(reporters)).toEqual({ ...NO_JOBS, 'waiting-children': 1 });
+            yield* expectLockLost(fail(reporters, 'r', 'r1'));
+            expect(yield* claim(reporters, 'r2')).toEqual({ _tag: 'Empty', nextDelayedInMs: undefined });
+            expectClaimed(yield* claim(queue, 'u'));
+            yield* complete(queue, 'c', 'u');
+            yield* expectLockLost(fail(reporters, 'r', 'r1'));
+            expect(expectClaimed(yield* claim(reporters, 'r2')).id).toBe('r');
+            expect(yield* backend.getChildren(reporters, 'r')).toMatchObject([{ state: 'completed' }]);
+            expect(yield* complete(reporters, 'r', 'r2')).toBe(JobState.COMPLETED);
+          }));
+      }
+
       test('is told of a child that is gone, whichever way', (queue) =>
         Effect.gen(function* () {
           const backend = yield* backendOf;

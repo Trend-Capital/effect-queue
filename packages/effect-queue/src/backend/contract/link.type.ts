@@ -16,7 +16,8 @@ import type { QueueBackendError } from '../queue-backend.service.ts';
  *   reason as its progress, puts it in line at once and answers `requested`. Whoever claims it cancels the child. One that was
  *   never claimed is cancelled like any job.
  * - **`retryJob` of a child whose reporter has finished** makes the reporter wait for it again, so that it reports the new
- *   outcome as well.
+ *   outcome as well. If the child had failed, that holds for a reporter in any state, and one that is active is taken from
+ *   its holder. So no holder ends a reporter with an outcome that is no longer that of the child.
  */
 export type LinkOperations = {
   /**

@@ -17,7 +17,7 @@ type Outcome =
   | { readonly _tag: 'failed'; readonly reason: string; readonly error: string | undefined }
   | { readonly _tag: 'gone' };
 
-/** What a reporter found. `pending`: its child was retried. */
+/** What a reporter found. `pending`: its child was retried, which has taken the reporter from us. */
 type Report = { readonly reporter: JobRecord; readonly to: string; readonly outcome: Outcome | { _tag: 'pending' } };
 
 type Ended = Report & { readonly outcome: Outcome };
@@ -93,25 +93,16 @@ export function reportChildren(link: Link): Effect.Effect<void, never, Scope.Sco
       }
     });
 
-  /** Ends the claim of a reporter whose outcome has arrived. */
+  /**
+   * Ends a reporter whose outcome has arrived. It is refused if the child was retried since it was read, because that takes
+   * the reporter from its holder: then the reporter comes again with the next outcome.
+   */
   const finish = ({ outcome, reporter: { id } }: Ended) =>
-    Effect.gen(function* () {
-      if (outcome._tag !== 'failed') {
-        yield* ask(timing, children, (backend) =>
-          backend.complete(reporters, { id, token, result: 'null', retention: REPORTER_OPTIONS.removeOnComplete }),
-        );
-        return;
-      }
-      yield* ask(timing, children, (backend) =>
-        backend.fail(reporters, { id, token, reason: outcome.reason, retention: REPORTER_OPTIONS.removeOnFail }),
-      );
-      // The child may have been retried since it was read, and have completed. From now on a retry of it has the reporter
-      // wait by itself.
-      const [child] = yield* ask(timing, children, (backend) => backend.getChildren(reporters, id));
-      if (child !== undefined && child.state !== 'failed') {
-        yield* ask(timing, children, (backend) => backend.retryJob(reporters, id));
-      }
-    });
+    ask(timing, children, (backend) =>
+      outcome._tag === 'failed'
+        ? backend.fail(reporters, { id, token, reason: outcome.reason, retention: REPORTER_OPTIONS.removeOnFail })
+        : backend.complete(reporters, { id, token, result: 'null', retention: REPORTER_OPTIONS.removeOnComplete }),
+    );
 
   const tryLater = ({ attemptsStarted, id }: JobRecord, pauseMs: number) =>
     ask(timing, children, (backend) =>
@@ -164,10 +155,6 @@ export function reportChildren(link: Link): Effect.Effect<void, never, Scope.Sco
           const found = yield* read(reporter);
           if (isEnded(found)) {
             ended.push(found);
-          } else {
-            yield* ask(timing, children, (backend) =>
-              backend.suspend(reporters, { id: reporter.id, token, key: 'retried', children: [] }),
-            );
           }
         }),
       ),

@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Deferred, Effect, Fiber, Option } from 'effect';
+import { Deferred, Effect, Fiber, identity, Option } from 'effect';
 import type { Scope } from 'effect';
 import { reporterQueue, standInQueue } from '../../src/backend/link.util.ts';
 import { QueueBackendError } from '../../src/backend/queue-backend.service.ts';
@@ -110,14 +110,14 @@ for (const pair of PAIRS) {
         yield* awaitJob(world.orders, 'o', JobState.COMPLETED);
       }));
 
-    for (const title of ['is retried', 'is retried and completes']) {
+    for (const title of ['is retried', 'is retried and completes', 'is retried and completes, with the answer lost,']) {
       test(`hears of a child that ${title} while its failure is being reported`, ({ children, link, world }) =>
         Effect.gen(function* () {
           const { fail, getJob, retryJob } = children.original;
           const secondRun = yield* Deferred.make<void>();
           const retryChild = Effect.gen(function* () {
             yield* retryJob(world.parts.name, 'a');
-            if (title === 'is retried and completes') {
+            if (title !== 'is retried') {
               yield* Deferred.succeed(secondRun, undefined);
               const child = getJob(world.parts.name, 'a');
               yield* eventually(
@@ -131,7 +131,11 @@ for (const pair of PAIRS) {
               queue.startsWith(reporterQueue(''))
                 ? retryChild.pipe(
                     Effect.andThen(fail(queue, options)),
-                    Effect.tap(() => Deferred.succeed(secondRun, undefined)),
+                    Effect.ensuring(Deferred.succeed(secondRun, undefined)),
+                    title.endsWith('lost,')
+                      ? (ended) =>
+                          Effect.andThen(Effect.ignore(ended), Effect.fail(new QueueBackendError({ message: 'cut' })))
+                      : identity,
                   )
                 : fail(queue, options),
           });

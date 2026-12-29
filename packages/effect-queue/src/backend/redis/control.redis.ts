@@ -60,9 +60,14 @@ end
 `;
 
 const RETRY_JOB = `
--- Takes a finished job out of its list, and makes it as if it had never run.
+-- Takes a job out of its list, and from its holder if it has one, and makes it as if it had never run.
 local function reset(id, state)
-  redis.call('ZREM', key(state), id)
+  if state == 'active' then
+    redis.call('SREM', key('active'), id)
+    redis.call('DEL', lockKey(id))
+  else
+    redis.call('ZREM', key(listOf(state)), id)
+  end
   redis.call('HDEL', jobKey(id), 'made', 'stalls', 'finishedAt', 'cancel', 'result', 'error')
   if state == 'cancelled' then
     redis.call('HDEL', jobKey(id), 'failedReason')
@@ -92,7 +97,7 @@ local function reopenParent(id)
     end
     local isReopened = isCause and redis.call('HINCRBY', children, 'failed', -1) == 0 and parentState == 'failed'
     if string.find(prefix, '{~for/', 1, true) then
-      isReopened = parentState == 'completed' or parentState == 'failed' or parentState == 'cancelled'
+      isReopened = parentState ~= 'waiting-children'
     end
     if isReopened then
       reset(parentId, parentState)

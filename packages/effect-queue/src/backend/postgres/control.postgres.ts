@@ -120,10 +120,10 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
     return Effect.as(sql`UPDATE ${jobTable} SET ${values} WHERE queue = ${queue} AND id = ${id}`, 'changed');
   }
 
-  /** What to set on a finished job to make it as if it had never run. */
+  /** What to set on a job to make it as if it had never run, and to take it from its holder if it has one. */
   const reset = sql`state = CASE WHEN pending_children > 0 THEN 'waiting-children' ELSE 'waiting' END, attempts_made = 0,
     stalled_count = 0, finished_at = NULL, finish_sequence = NULL, cancel_reason = NULL, result = NULL, error = NULL,
-    is_awaited = NULL,
+    is_awaited = NULL, lock_token = NULL, lock_expires_at = NULL,
     failed_reason = CASE WHEN state = 'cancelled' THEN NULL ELSE failed_reason END`;
 
   const reopened = (id: string, pending: Int) => ({
@@ -131,7 +131,7 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
     jobId: id,
   });
 
-  /** Puts a finished job that is locked back in line, or to wait for its children again, and makes its parent wait for it. */
+  /** Puts a job that is locked back in line, or to wait for its children again, and makes its parent wait for it. */
   function reopen(queue: string, job: ParentRow, at: number): Effect.Effect<void, SqlError.SqlError> {
     return Effect.gen(function* () {
       yield* sql`UPDATE ${jobTable} SET ${reset} WHERE queue = ${queue} AND id = ${job.id}`;
@@ -154,9 +154,7 @@ export function controlOperations(internals: PostgresInternals): ControlOperatio
         ],
       });
       const isReopened = isReporterQueue(parent?.queue ?? '')
-        ? parent?.state === JobState.COMPLETED ||
-          parent?.state === JobState.FAILED ||
-          parent?.state === JobState.CANCELLED
+        ? parent?.state !== JobState.WAITING_CHILDREN
         : parent?.child_state === 'failed' &&
           parent.on_failure === 'fail' &&
           parent.state === JobState.FAILED &&

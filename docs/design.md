@@ -166,7 +166,7 @@ token first, and is refused with `LockLostError` if the lock has lapsed or belon
 | `completed`, `failed`, `cancelled`       | retention                                                                                      | (none)                                                 |
 | `active`                                 | any of these operations                                                                        | unchanged, and the answer says so                      |
 | stand-in, claimed before, not ended      | `cancel`                                                                                       | `waiting`, with the reason noted                       |
-| reporter, ended                          | its child is retried                                                                           | `waiting-children`                                     |
+| reporter, ended, or its child has failed | its child is retried                                                                           | `waiting-children`                                     |
 
 The last two rows are for the jobs of a [link between stores](#flows-across-stores).
 
@@ -1111,8 +1111,8 @@ What follows from it:
   `obliterate` of its queue are ends like any other. (effect-mq adds a child again that it does not find, so one that was
   removed before it was reported runs twice.)
 - **The dispatch cannot tell of an id that is taken**, as it would have to ask the other store. The failure comes later.
-- Left open: if a failed X is retried by hand in the few milliseconds between two calls of the one that reports the failure, and that
-  program dies just then, P stays failed until X is retried once more.
+- **`retryJob` of a failed X takes the reporter from its holder**, in the same step. So no reporter ends with an outcome that X no
+  longer has, and P hears of the next one. Reading X again after the report left a gap for a crash.
 
 `delivery-faults.spec.ts` has each call that a link makes go wrong in turn, in five ways: refused, answered and the answer
 lost, a store that goes down, a program that stops and goes on, and one that goes on after everything about it is forgotten.

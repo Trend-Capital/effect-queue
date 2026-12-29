@@ -87,6 +87,10 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - **NestJS**, more of it: several stores in one app (`forRoot({ store })`), `useClass` and `useExisting` for `forRootAsync`, `workerAsync`,
   `defaultWorkerOptions`, processors that the worker finds by itself, one per job if they are request-scoped, `@OnWorkerEvent` and
   `@OnQueueEvent`, `QueueHealthService` for `@nestjs/terminus`, and errors that say what to import.
+- **NestJS without Effect**: `redis(...)` and `postgres(...)` connect, also to a cluster or through sentinels, and `json<T>()` and
+  `fromStandardSchema(...)`, for zod and the like, say what is in a payload. `RelayModule` with `RelayService` and `@OnTopic`, `DashboardModule`
+  on Express and Fastify, processors in threads or processes (`sandbox`, `serveProcessors`), and `useTestStore`, `getTestQueues` and
+  `makeTestJob` for tests. Each has its own import, so an app loads what it uses. The README has a guide from `@nestjs/bullmq`.
 - **`onSettled`**, an option of workers: called after each run with the state that the job was left in.
 - **Tests of your own code**, `effect-queue/testing`: `TestQueue` is a store with a clock that the test moves. It lists what was
   dispatched, runs the jobs through the real handler until none is left, with every delay and retry passing at once, and makes

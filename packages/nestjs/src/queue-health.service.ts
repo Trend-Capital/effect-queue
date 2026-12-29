@@ -1,6 +1,6 @@
 import { Duration, Effect } from 'effect';
 import { QueueBackend, QueueBackendError, QueueStore } from 'effect-queue';
-import type { QueueLifecycle, WorkerReport } from './queue-lifecycle.service.ts';
+import type { QueueLifecycle, WorkerHealth } from './queue-lifecycle.service.ts';
 import type { QueueRuntime } from './queue-runtime.service.ts';
 
 const DEFAULT_TIMEOUT: Duration.Input = '3 seconds';
@@ -19,7 +19,7 @@ export type QueueHealth = {
   /** Whether every store answers and every worker of this app runs. A paused worker does. */
   readonly isHealthy: boolean;
   readonly stores: ReadonlyArray<StoreHealth>;
-  readonly workers: ReadonlyArray<WorkerReport>;
+  readonly workers: ReadonlyArray<WorkerHealth>;
 };
 
 /**
@@ -38,7 +38,7 @@ export class QueueHealthService {
       Promise.all(this.runtime.stores.map(async (name) => await this.ping(name, timeout))),
       this.lifecycle.reportWorkers(),
     ]);
-    const isRunning = ({ status }: WorkerReport) => status === 'running' || status === 'paused';
+    const isRunning = ({ status }: WorkerHealth) => status === 'running' || status === 'paused';
     return {
       isHealthy: stores.length > 0 && stores.every(({ isReachable }) => isReachable) && workers.every(isRunning),
       stores,

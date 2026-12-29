@@ -21,6 +21,14 @@ export type Supplier<T> = {
 /** A method of a provider with one of the marks that it has. */
 export type MarkedMethod<Mark> = { readonly mark: Mark; readonly name: string; readonly method: Method };
 
+/** A marked method of an instance in the app. */
+export type BoundMethod<Mark> = {
+  readonly mark: Mark;
+  /** `Audit.onCompleted`, for the log. */
+  readonly name: string;
+  readonly call: (event: unknown) => unknown;
+};
+
 /** Finds providers by what their classes are decorated with, and gets instances of them. */
 export class ProviderLookup {
   constructor(
@@ -70,10 +78,11 @@ export class ProviderLookup {
     });
   }
 
-  /** Every instance in the app that there is only one of, with the methods that are marked under `key`. */
-  public markedInstances<Mark>(
-    key: string,
-  ): ReadonlyArray<{ readonly instance: object; readonly methods: ReadonlyArray<MarkedMethod<Mark>> }> {
+  /**
+   * The methods that are marked under `key`, of every instance in the app that there is only one of. Throws for one that is
+   * request-scoped: nothing makes an instance of it for an event.
+   */
+  public markedMethods<Mark>(key: string): ReadonlyArray<BoundMethod<Mark>> {
     const instances = new Set<object>();
     for (const wrapper of [...this.discovery.getProviders(), ...this.discovery.getControllers()]) {
       const instance: unknown = wrapper.isAlias ? undefined : wrapper.instance;
@@ -83,13 +92,19 @@ export class ProviderLookup {
       if (this.methodsOf(key, instance).length > 0) {
         if (!isSingle(wrapper)) {
           throw new Error(
-            `${describeClass(instance.constructor)} listens to the events of a queue, so it must be a singleton: it is request-scoped or transient, or depends on what is`,
+            `${describeClass(instance.constructor)} listens to events, so it must be a singleton: it is request-scoped or transient, or depends on what is`,
           );
         }
         instances.add(instance);
       }
     }
-    return [...instances].map((instance) => ({ instance, methods: this.methodsOf<Mark>(key, instance) }));
+    return [...instances].flatMap((instance) =>
+      this.methodsOf<Mark>(key, instance).map(({ mark, method, name }) => ({
+        mark,
+        name: `${describeClass(instance.constructor)}.${name}`,
+        call: (event) => Reflect.apply(method, instance, [event]) as unknown,
+      })),
+    );
   }
 
   private supplierOf<T>(target: Type, wrapper: Wrapper): Supplier<T> {

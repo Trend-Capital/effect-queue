@@ -1,5 +1,6 @@
-import type { QueueEventType } from 'effect-queue';
+import type { QueueEvent, QueueEventType } from 'effect-queue';
 import { markMethod } from './method-mark.util.ts';
+import type { MethodMarker } from './method-mark.util.ts';
 import type { QueueReference } from './token.util.ts';
 
 const QUEUE_EVENT_KEY = 'effect-queue:queue-event';
@@ -19,7 +20,7 @@ export type QueueEventMark = { readonly group: QueueReference; readonly type: `$
  * next one waits until all methods are done with this one. What a method throws is logged. An event that comes while no
  * instance runs is missed, so what must happen belongs in a job.
  */
-export function OnQueueEvent(group: QueueReference, type: `${QueueEventType}`) {
+export function OnQueueEvent(group: QueueReference, type: `${QueueEventType}`): MethodMarker<[event: QueueEvent]> {
   const mark: QueueEventMark = { group, type };
   return markMethod(QUEUE_EVENT_KEY, mark);
 }

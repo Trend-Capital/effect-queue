@@ -15,6 +15,7 @@ export type {
   WorkerOptions,
 } from './job-processor.type.ts';
 export { MonitorService } from './monitor.service.ts';
+export { fromStandardSchema, json } from './plain-schema.util.ts';
 export { Processor } from './processor.decorator.ts';
 export type { PromiseLease } from './promise-lease.service.ts';
 export { InjectQueue } from './promise-queue.service.ts';
@@ -24,7 +25,7 @@ export type { PromiseWorker } from './promise-worker.service.ts';
 export { OnQueueEvent } from './queue-event.decorator.ts';
 export { QueueHealthService } from './queue-health.service.ts';
 export type { QueueHealth, StoreHealth } from './queue-health.service.ts';
-export type { WorkerReport } from './queue-lifecycle.service.ts';
+export type { WorkerHealth } from './queue-lifecycle.service.ts';
 export { QueueRuntime } from './queue-runtime.service.ts';
 export type { QueueWorkerConfig, SharedWorkerOptions } from './queue-worker.service.ts';
 export { getOptionsToken, getQueueToken, getWorkerToken } from './token.util.ts';

@@ -1,14 +1,13 @@
 import { Logger } from '@nestjs/common';
 import type { OnApplicationBootstrap, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { Effect, Stream } from 'effect';
+import { Cause, Effect, Stream } from 'effect';
 import type { Scope } from 'effect';
-import { QueueStore } from 'effect-queue';
-import type { JobWorker, JobWorkerState, QueueBackendError, QueueEvent } from 'effect-queue';
-import type { ProviderLookup } from './provider-lookup.service.ts';
-import { QUEUE_EVENT_KEY } from './queue-event.decorator.ts';
-import type { QueueEventMark } from './queue-event.decorator.ts';
+import type { JobWorker, JobWorkerState } from 'effect-queue';
+import type { EventSource } from './event-source.type.ts';
 import type { QueueRuntime } from './queue-runtime.service.ts';
-import { getQueueToken, storeNameOf } from './token.util.ts';
+
+/** Provided as true in the app of a sandbox thread. */
+export const SERVES_SANDBOX = Symbol('effect-queue:serves-sandbox');
 
 /** How long a shutdown waits for the methods that were called for an event. */
 const LISTENER_TIMEOUT_MS = 10_000;
@@ -19,27 +18,32 @@ export type ManagedWorker = {
   readonly name: string | undefined;
   /** Throws if it is misconfigured. */
   readonly prepare: () => void;
-  readonly start: () => Effect.Effect<JobWorker.JobWorker, never, Scope.Scope>;
+  readonly start: () => Effect.Effect<JobWorker.JobWorker, unknown, Scope.Scope>;
   readonly onStarted: (worker: JobWorker.JobWorker) => void;
 };
 
 /** What a worker of the app is doing. `starting` until the app has started. */
-export type WorkerReport = Omit<JobWorkerState, 'status'> & {
+export type WorkerHealth = Omit<JobWorkerState, 'status'> & {
   readonly queue: string;
   readonly name: string | undefined;
   readonly status: `${JobWorkerState['status']}` | 'starting';
 };
 
+/** Subscribes, and calls methods of the app until its scope closes. */
+type Listening = Effect.Effect<unknown, unknown, unknown>;
+
 type RunningWorker = { readonly worker: JobWorker.JobWorker; readonly close: () => Promise<void> };
 
 /**
  * Starts what the app does with its queues after everything else, and stops it first. Its module is given distance 0 for that,
- * see `EffectQueueLifecycleModule`.
+ * see `QueueLifecycleModule`.
  */
 export class QueueLifecycle implements OnModuleInit, OnApplicationBootstrap, OnModuleDestroy {
   private readonly logger = new Logger('EffectQueue');
   private readonly workers: Array<ManagedWorker> = [];
   private readonly running = new Map<ManagedWorker, RunningWorker>();
+  private readonly sources: Array<() => ReadonlyArray<Listening>> = [];
+  /** Stops what `sources` tell of. */
   private readonly listeners: Array<() => Promise<void>> = [];
   /** The methods that were called for an event and are not done yet. */
   private readonly errands = new Set<Promise<void>>();
@@ -47,11 +51,17 @@ export class QueueLifecycle implements OnModuleInit, OnApplicationBootstrap, OnM
 
   constructor(
     private readonly runtime: QueueRuntime,
-    private readonly providers: ProviderLookup,
+    /** Whether this app only lends its processors to a sandbox. */
+    private readonly servesSandbox = false,
   ) {}
 
   public addWorker(worker: ManagedWorker): void {
     this.workers.push(worker);
+  }
+
+  /** `sources` is asked once every module is initialised. */
+  public addSources<Event>(sources: () => ReadonlyArray<EventSource<Event>>): void {
+    this.sources.push(() => sources().map((source) => this.listen(source)));
   }
 
   /**
@@ -59,6 +69,9 @@ export class QueueLifecycle implements OnModuleInit, OnApplicationBootstrap, OnM
    * disconnects from the stores: `NestFactory.createApplicationContext` leaves its caller no app to close.
    */
   public async onModuleInit(): Promise<void> {
+    if (this.servesSandbox) {
+      return;
+    }
     try {
       for (const worker of this.workers) {
         worker.prepare();
@@ -69,23 +82,19 @@ export class QueueLifecycle implements OnModuleInit, OnApplicationBootstrap, OnM
     }
   }
 
+  /** Rejects, with nothing left running, if a sandbox does not start. */
   public async onApplicationBootstrap(): Promise<void> {
+    if (this.servesSandbox) {
+      return;
+    }
     try {
       // First, so that they hear of the jobs that the workers find.
       await this.startListeners();
+      await this.startWorkers();
     } catch (error) {
+      await this.onModuleDestroy();
       await this.runtime.close();
       throw error;
-    }
-    for (const managed of this.workers) {
-      const { close, value: worker } = await this.runtime.open(managed.start());
-      if (this.stopping !== undefined) {
-        // The app was closed meanwhile.
-        await close();
-        return;
-      }
-      this.running.set(managed, { worker, close });
-      managed.onStarted(worker);
     }
   }
 
@@ -104,11 +113,11 @@ export class QueueLifecycle implements OnModuleInit, OnApplicationBootstrap, OnM
   }
 
   /** What each worker of the app is doing. */
-  public async reportWorkers(): Promise<ReadonlyArray<WorkerReport>> {
+  public async reportWorkers(): Promise<ReadonlyArray<WorkerHealth>> {
     return await Promise.all(
       this.workers.map(async (managed) => {
         const running = this.running.get(managed);
-        const state: Omit<WorkerReport, 'queue' | 'name'> =
+        const state: Omit<WorkerHealth, 'queue' | 'name'> =
           running === undefined
             ? { status: 'starting', active: 0, concurrency: 0 }
             : await Effect.runPromise(running.worker.state);
@@ -154,54 +163,51 @@ export class QueueLifecycle implements OnModuleInit, OnApplicationBootstrap, OnM
     clearTimeout(timer);
   }
 
-  private async startListeners(): Promise<void> {
-    const queues = new Map<string, { readonly mark: QueueEventMark; readonly listeners: Array<Listener> }>();
-    for (const { instance, methods } of this.providers.markedInstances<QueueEventMark>(QUEUE_EVENT_KEY)) {
-      for (const { mark, method, name } of methods) {
-        const key = getQueueToken(mark.group);
-        const queue = queues.get(key) ?? { mark, listeners: [] };
-        queues.set(key, queue);
-        queue.listeners.push({
-          type: mark.type,
-          description: `@OnQueueEvent ${instance.constructor.name}.${name}`,
-          call: (event) => Reflect.apply(method, instance, [event]) as unknown,
-        });
+  private async startWorkers(): Promise<void> {
+    for (const managed of this.workers) {
+      const { close, value: worker } = await this.runtime.open(managed.start());
+      if (this.stopping !== undefined) {
+        // The app was closed meanwhile.
+        await close();
+        return;
       }
+      this.running.set(managed, { worker, close });
+      managed.onStarted(worker);
     }
-    for (const { listeners, mark } of queues.values()) {
-      this.runtime.requireStore(storeNameOf(mark.group));
-      const { close } = await this.runtime.open(Effect.forkScoped(this.listen(mark.group, listeners)));
+  }
+
+  private async startListeners(): Promise<void> {
+    for (const listening of this.sources.flatMap((sources) => sources())) {
+      const { close } = await this.runtime.open(listening);
       this.listeners.push(close);
     }
   }
 
-  private listen(
-    { name, store }: QueueEventMark['group'],
-    listeners: ReadonlyArray<Listener>,
-  ): Effect.Effect<void, QueueBackendError, unknown> {
-    const tell = async (event: QueueEvent) => {
+  private listen<Event>(source: EventSource<Event>): Listening {
+    const { listeners, name, onEvent = () => Effect.void } = source;
+    const tell = async (event: Event) => {
       await Promise.all(
         listeners
-          .filter(({ type }) => type === event.type)
+          .filter(({ accepts }) => accepts(event))
           .map(async ({ call, description }) => await this.attempt(description, () => call(event))),
       );
     };
-    const backend = Effect.service(QueueStore.storeOf<unknown>({ store }));
-    const events = Stream.unwrap(Effect.map(backend, ({ events }) => events(name)));
     // The stream waits for the methods, and stopping it does not end them, so the shutdown waits for them too.
-    return Stream.runForEach(events, (event) =>
-      Effect.promise(async () => {
-        const told = tell(event);
-        this.track(told);
-        await told;
-      }),
-    );
+    const listen = (events: Stream.Stream<Event, unknown, unknown>) =>
+      Stream.runForEach(events, (event) =>
+        Effect.andThen(
+          onEvent(event),
+          Effect.promise(async () => {
+            const told = tell(event);
+            this.track(told);
+            await told;
+          }),
+        ),
+      ).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause) ? Effect.void : Effect.logError(`Nothing listens to ${name} any more`, cause),
+        ),
+      );
+    return Effect.flatMap(source.open, (events) => Effect.forkScoped(listen(events)));
   }
 }
-
-type Listener = {
-  readonly type: QueueEventMark['type'];
-  /** For the log. */
-  readonly description: string;
-  readonly call: (event: QueueEvent) => unknown;
-};

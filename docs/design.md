@@ -530,6 +530,19 @@ do cannot wait for each other.
   workers depend: that gives the order in which they start, and the error for a store that nobody connected.
 - **`@OnWorkerEvent` is told by `onSettled` of the worker, not by the wrapper around the processor.** Around the processor, `completed`
   would come before the store has it, and nothing there knows whether a failure is retried.
+- **What an app does not use of the NestJS adapter it does not load.** Redis, Postgres, the relay, the dashboard, sandboxes and helpers for tests
+  are subpaths, and their packages optional peers. The root takes any layer as a `backend`, and `redis()` and `postgres()` only make the
+  usual ones. They allow 100 connections to Redis, where the client has 10: each idle worker holds one, and an app with 11 workers would
+  wait for ever without a word.
+- **Payloads without Effect are `json<T>()` or a Standard Schema.** Both store what `JSON.stringify` makes of the value. `json` checks nothing at
+  runtime, so its type refuses what JSON would change, such as a `Date`. A Standard Schema only goes one way, from input to output. So it
+  is asked about the JSON of the value, at the dispatch and at the run, and what it returns at the dispatch is thrown away.
+- **The dashboard in a Nest app is a controller, not middleware**, so that the app's guards decide who sees it. A module without guards and
+  without `authorize` is a type of mistake that nobody notices, so it throws. Express and Fastify write the rest of a path differently, and
+  Nest reads it when it starts: the controller gets its routes from the factory of a provider, which knows the adapter.
+- **A sandbox thread of a Nest app is a Nest app**, made of the module that `serveProcessors` is given. Processors keep their constructors and hooks, also
+  those that are request-scoped. A module that also has workers or listeners starts none there: they would take jobs of the queue in each thread, which would
+  start threads of their own.
 - **A worker puts back a job type it does not know**, instead of failing it like any payload it cannot decode. In a
   rolling deploy, new producers and old workers run side by side.
 - **Single ready set ordered by `priority * 2^32 + sequence`.** Lower priority values run first; equal priorities are
@@ -923,7 +936,7 @@ do cannot wait for each other.
 - **The dashboard is a web handler over `QueueBackend`**, `(request) => Promise<Response>`, because that is the one shape that Bun,
   Hono, Elysia, Effect and, with a small translation, Node's servers all take. It knows queues by name only, so it sees every
   queue of the store, and shows stored values and not decoded ones.
-- **It finds its path by itself.** The API is what follows the last `/api/` of the path, and names of queues and jobs are only in the
+- **It finds its path by itself.** The API is what follows the last `/queue-api/` of the path (a dashboard at `/api/queues` took itself for a part of its `/api/`), and names of queues and jobs are only in the
   query, so it does not matter where it is mounted or whether the framework takes the prefix off. The page's own places are after
   the `#`, which a server never sees.
 - **No dashboard is open by mistake.** `authorize` is required and has to say `true` or give a `DashboardAccess`; an object with any

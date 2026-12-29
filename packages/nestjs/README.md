@@ -1,49 +1,73 @@
 # @effect-queue/nestjs
 
 [effect-queue](../effect-queue/README.md) in a NestJS app: injectable queues with promises, a class per job type, and
-workers that start and stop with the app. For Nest 11 and 12, with Effect 4.
+workers that start and stop with the app. Also a relay for messages between processes, a dashboard, processors in threads and
+helpers for tests. For Nest 11 and 12.
+
+You don't need to know [Effect](https://effect.website), which it is made with: everything here takes and returns plain values and
+promises, and an error is an exception. Coming from `@nestjs/bullmq`? There is [a guide](#from-nestjsbullmq).
 
 ```sh
-npm install @effect-queue/nestjs effect-queue effect @effect/platform-node redis
+npm install @effect-queue/nestjs effect-queue effect
+npm install @effect/platform-node redis # for queues in Redis or Valkey
+npm install @effect/sql-pg              # for queues in Postgres
 ```
 
 It is an ES module with type declarations, for Node 22.19 and later and for Bun. A CommonJS app can `require` it on these versions
-of Node.
+of Node. TypeScript has to read `exports`: set `moduleResolution` to `nodenext`, `node20` or `bundler`.
+
+| Import                           | What it has                                                              | Needs                            |
+| -------------------------------- | ------------------------------------------------------------------------ | -------------------------------- |
+| `@effect-queue/nestjs`           | `EffectQueueModule`, the decorators, `FlowService`, `MonitorService`     |                                  |
+| `@effect-queue/nestjs/redis`     | `redis(...)` and `redisRelay(...)`, to connect                           | `@effect/platform-node`, `redis` |
+| `@effect-queue/nestjs/postgres`  | `postgres(...)` and `postgresRelay(...)`, to connect                     | `@effect/sql-pg`                 |
+| `@effect-queue/nestjs/relay`     | [`RelayModule`](#messages-between-processes), `RelayService`, `@OnTopic` |                                  |
+| `@effect-queue/nestjs/sandbox`   | [`sandbox(...)` and `serveProcessors(...)`](#threads-and-processes)      | `@effect/platform-node`          |
+| `@effect-queue/nestjs/dashboard` | [`DashboardModule`](#dashboard)                                          | `@effect-queue/dashboard`        |
+| `@effect-queue/nestjs/testing`   | [`useTestStore`, `getTestQueues`, `makeTestJob`](#test)                  |                                  |
 
 ## Define the jobs
 
 ```ts
 // work.queue.ts
-import { Schema } from 'effect';
+import { json } from '@effect-queue/nestjs';
 import { JobQueue, JobType } from 'effect-queue';
 
 export const LeadProcess = JobType.define({
   name: 'lead-process',
-  payload: Schema.Struct({ leadId: Schema.Number }),
+  payload: json<{ readonly leadId: number }>(),
   defaults: { attempts: 4, priority: 100 },
 });
 
 export const Work = JobQueue.group({ name: 'work', jobs: [LeadProcess] });
 ```
 
-The adapter works with groups. For a single kind of job, make a group of one.
+A queue holds one or more types of jobs. The definition is what a dispatch, a processor and the dashboard have in common, and gives
+all of them the types of the payload and the result. These are the ways to say what is in a `payload` or a `result`:
+
+- `json<Lead>()` is a type and no more: nothing is checked at runtime. A type that JSON would change, such as one with a `Date`, does not
+  compile.
+- `fromStandardSchema(schema)` takes a schema of zod, valibot, arktype or whatever has a [Standard Schema](https://standardschema.dev).
+  It checks a payload when it is dispatched, and again before a processor gets it. What is checked is JSON, so a date is
+  `z.coerce.date()`.
+- `Schema` of `effect` can also store what JSON cannot: `Schema.Struct({ leadId: Schema.Number, dueAt: Schema.Date })`.
+
+A constant with the name of its queue (`Work`) and a parameter with another (`queue`) keep TypeScript from mistaking one for the other in
+`constructor(@InjectQueue(Work) private readonly queue: PromiseQueue<typeof Work>)`.
 
 ## Connect and dispatch
 
 ```ts
 import { EffectQueueModule, InjectQueue } from '@effect-queue/nestjs';
 import type { PromiseQueue } from '@effect-queue/nestjs';
-import { NodeRedis } from '@effect/platform-node';
-import { RedisBackend } from 'effect-queue/redis';
+import { redis } from '@effect-queue/nestjs/redis';
 
 @Module({
   imports: [
     EffectQueueModule.forRootAsync({
       imports: [ConfigModule],
       inject: [ConfigService],
-      useFactory: (config: ConfigService) => ({
-        backend: RedisBackend.layer().pipe(Layer.provide(NodeRedis.layer({ url: config.redisUrl }))),
-      }),
+      useFactory: (config: ConfigService) => ({ backend: redis({ url: config.getOrThrow('REDIS_URL') }) }),
     }),
     EffectQueueModule.forFeature([Work]),
   ],
@@ -65,21 +89,17 @@ export class LeadService {
 `useExisting`: one with a method `createEffectQueueOptions`. The app connects as it starts, and fails to start if it cannot.
 Both are global: import one of them once, in the root module.
 
-### Several stores
-
-Import `forRoot` once for each store, and name the ones besides the default:
+`redis` takes what `createClient` of [`redis`](https://github.com/redis/node-redis) does, and a `prefix` for the keys. More than one server:
 
 ```ts
-// The definition of the queue says where it is kept.
-export const Emails = QueueStore.named('emails');
-export const EmailQueue = JobQueue.group({ name: 'email', jobs: [EmailSend], store: Emails });
-
-EffectQueueModule.forRoot({ backend: jobs }),
-EffectQueueModule.forRoot({ store: Emails, backend: emails }), // forRootAsync takes `store` too
+redis({ cluster: ['10.0.0.1:6379', '10.0.0.2:6379'], password }); // the other servers are found through these
+redis({ sentinel: { nodes: ['10.0.0.1:26379', '10.0.0.2:26379'], name: 'main' }, password });
+redis({ url, hasFailover: true }); // a managed service, whose address leads to another server after a failover
 ```
 
-Everything else stays the same, as `forFeature`, `worker` and the decorators go by the store of their queue. `MonitorService` is
-about the default store, and `monitor.in(Emails)` about another.
+The library's README says [what a cluster asks of flows, and what a failover can lose](../effect-queue/README.md#clusters-failover-and-other-systems).
+`postgres({ url })` is for Postgres: it takes what a pool of `pg` does, and creates its tables when the app starts. With `migrate: false` it leaves that to
+your migrations. `backend` can also be any backend of the library, such as `MemoryBackend.layer` for an app that runs alone.
 
 To get a job's result where it was dispatched, wait for it:
 
@@ -100,6 +120,22 @@ public async process(@Param('id') id: string, @Req() request: Request): Promise<
 error of the processor if it fits the `error` schema of the type, and else with an error whose `_tag` says what happened:
 `JobFailedError`, `JobCancelledError`, `JobRemovedError`, `JobNotFoundError` or `AwaitTimeoutError`. The library's README
 has the details.
+
+### Several stores
+
+Import `forRoot` once for each store, and name the ones besides the default:
+
+```ts
+// The definition of the queue says where it is kept.
+export const Emails = QueueStore.named('emails');
+export const EmailQueue = JobQueue.group({ name: 'email', jobs: [EmailSend], store: Emails });
+
+EffectQueueModule.forRoot({ backend: jobs }),
+EffectQueueModule.forRoot({ store: Emails, backend: emails }), // forRootAsync takes `store` too
+```
+
+Everything else stays the same, as `forFeature`, `worker` and the decorators go by the store of their queue. `MonitorService` is
+about the default store, and `monitor.in(Emails)` about another.
 
 ## Process
 
@@ -186,6 +222,34 @@ export class Audit {
 the store has the outcome. `@OnQueueEvent` knows every event of a queue; each instance of the app gets each of them, one after another.
 Both are for logs, metrics and notices: an event is lost if no process is there to hear it. What must happen belongs in the
 processor or in a job of its own. What a method throws is logged.
+
+### Threads and processes
+
+Work that keeps the CPU busy blocks the app, and with it the worker's own timers. Have it done in threads:
+
+```ts
+// image.entry.ts: the file that each thread runs
+import 'reflect-metadata';
+import { serveProcessors } from '@effect-queue/nestjs/sandbox';
+
+await serveProcessors(ImageModule, Images);
+
+// worker.module.ts
+EffectQueueModule.worker(Images, {
+  // In CommonJS: path.join(__dirname, 'image.entry.js')
+  sandbox: sandbox({ entry: new URL('./image.entry.js', import.meta.url), size: 4 }),
+});
+```
+
+- Each thread starts a Nest app of `ImageModule`, without a server, and runs its `@Processor` classes with all they inject. Keep that module
+  small: it needs what the processors need, and its connections are opened once for each thread. If it imports workers of the queue, they do not start there.
+- `useProcesses: true` makes them processes. They take longer to start, and survive what would end the app, such as a crash in native code.
+- `types: [ImageResize]`, on both sides, has only these types done there. The others keep their processors in the app.
+- `concurrency` is the `size` unless you set it. `maxJobsPerThread`, `minSize` and the other options are in the library's README, under
+  [Sandboxed handlers](../effect-queue/README.md#sandboxed-handlers).
+- `job.log`, `updateProgress`, `signal` and the errors work as they do in the app. `around` and `@OnWorkerEvent` belong to the side that
+  has the class: give `serveProcessors(module, group, { around })` for the threads.
+- A job whose thread dies is retried like one that threw. If no thread can start, the app does not either.
 
 ### Control a running worker
 
@@ -281,6 +345,66 @@ export class Schedules implements OnApplicationBootstrap {
 `removeSchedule` are for schedules that come from users or an admin page. A processor finds the time that its run was
 due in `job.schedule`. The library's README has the options and what happens to missed runs.
 
+## Messages between processes
+
+A queue has one worker do each job. To tell every process something, such as that a cache is out of date or how far a job is, publish it to
+a topic:
+
+```ts
+import { redisRelay } from '@effect-queue/nestjs/redis';
+import { OnTopic, OnTopicGap, RelayModule, RelayService } from '@effect-queue/nestjs/relay';
+import { Topic } from 'effect-queue/relay';
+
+export const PriceChanged = Topic.make('price.{sku}.changed', { payload: json<number>() });
+
+RelayModule.forRoot({ store: redisRelay({ url }) }), // or postgresRelay, or forRootAsync
+
+@Injectable()
+export class Prices {
+  constructor(private readonly relay: RelayService) {}
+
+  public async change(sku: string, price: number): Promise<void> {
+    await this.relay.publish(PriceChanged.with({ sku }), price);
+  }
+
+  @OnTopic(PriceChanged)
+  public onChanged({ params, payload }: RelayMessage<{ readonly sku: string }, number>): void {
+    this.cache.set(params.sku, payload);
+  }
+
+  @OnTopicGap(PriceChanged) // messages may have been lost, as after a while without the store
+  public onGap(): void {
+    this.cache.clear();
+  }
+
+  // The browser gets them too: `observe` is an Observable, and `subscribe` something to loop over with `for await`.
+  @Sse('prices/:sku')
+  public watch(@Param('sku') sku: string): Observable<MessageEvent> {
+    return this.relay.observe(PriceChanged.with({ sku })).pipe(map((event) => ({ data: event })));
+  }
+}
+```
+
+`relay.withLease('report', { wait: '10 seconds' }, async ({ signal }) => ...)` runs something in one process at a time. The library's
+README has [the rest](../effect-queue/README.md#relay): retained messages, what is lost when, and what a lease promises. It works without `EffectQueueModule` too.
+
+## Dashboard
+
+```ts
+import { DashboardModule } from '@effect-queue/nestjs/dashboard';
+
+DashboardModule.forRoot({
+  path: 'admin/queues',
+  guards: [AdminGuard], // and `imports` for the modules with what they inject
+  // Optional: what whoever got past the guards may do. The request is that of Express or Fastify.
+  authorize: ({ user }: AdminRequest) => ({ user: user.email, actions: user.isAdmin ? 'all' : [] }),
+}),
+```
+
+This is [the dashboard](../dashboard/README.md) as a controller of the app, on Express or Fastify: the global prefix, middleware, guards and
+filters apply to it. Without `guards` or `authorize` the app does not start, so that it is never open by mistake. `forRootAsync` takes
+the options from a factory, and `store` is for one that is not the default.
+
 ## Observe
 
 `queue.getOverview()`, `getWorkers()`, `keepMinuteCounts()` and `getMinuteCounts()` are about one queue. `MonitorService` is
@@ -343,21 +467,30 @@ later calls to a queue are rejected.
 
 ## Test
 
-`TestQueue` is a store for tests whose clock moves only when the test says so. The library's README has all it does. Give the
-app the store of a test, and run its functions on the same:
+`useTestStore` has an app use a store in memory instead of its own. Its clock moves only when the test says so:
 
 ```ts
-import { TestQueue } from 'effect-queue/testing';
+import { getTestQueues, makeTestJob, useTestStore } from '@effect-queue/nestjs/testing';
 
-const context = await Effect.runPromise(Effect.scoped(Layer.build(TestQueue.layer)));
-const run = Effect.runPromiseWith(context);
-// in the module under test: EffectQueueModule.forRoot({ backend: Layer.succeedContext(context) })
+const module = await useTestStore(Test.createTestingModule({ imports: [AppModule] })).compile();
+const app = await module.init();
+const queues = getTestQueues(app);
 
-await service.signUp('ada');
-expect(await run(TestQueue.dispatched(Work, Remind))).toMatchObject([{ payload: { user: 'ada' }, delayMs: 604_800_000 }]);
-await run(TestQueue.awaitIdle); // a week passes at once, and the app's own processors run
-expect(await run(TestQueue.ended(Work))).toMatchObject([{ state: 'completed' }]);
+await app.get(SignUpService).signUp('ada');
+expect(await queues.dispatched(Work, Remind)).toMatchObject([{ payload: { user: 'ada' }, delayMs: 604_800_000 }]);
+await queues.awaitIdle(); // a week passes at once, and the app's own processors run
+expect(await queues.ended(Work)).toMatchObject([{ state: 'completed' }]);
+await app.close();
 ```
+
+- `awaitIdle` runs all there is to run, `advance('1 hour')` moves the clock on, and `fastForward(() => service.report())` does so until a call
+  that waits for a job is done.
+- `failNext('add')` and `whileDown(call)` show what the app does without its store.
+- Name the stores that the app has besides the default: `useTestStore(builder, Emails)`.
+- A processor alone is a class: `await processor.process(makeTestJob(LeadProcess, { leadId: 1 }, { attempt: 2 }))`. The job that
+  `makeTestJob` returns has what it was told in `logs` and `progress`.
+- Jest loads ES modules, which this package and Nest 12 are, with `NODE_OPTIONS=--experimental-vm-modules`. Vitest, `node --test` and
+  `bun test` do so as they are.
 
 To replace a queue alone: `overrideProvider(getQueueToken(Work)).useValue(stub)`.
 
@@ -373,9 +506,79 @@ To replace a queue alone: `overrideProvider(getQueueToken(Work)).useValue(stub)`
 - The library's own logs go to Nest's `Logger`, under the context `EffectQueue`.
 - For what has no promise here, `QueueRuntime` is injectable: `runtime.run(effect)` runs any Effect of the library with the stores
   of the app.
-- Dispatches are not linked to spans made with OpenTelemetry outside Effect.
+- Dispatches are not linked to spans made with OpenTelemetry outside Effect. A tracer or a logger that is merged into the layer that `backend`
+  takes is there for all of the library's effects.
 - To keep jobs with the same subject from piling up, dispatch with `deduplication: { id, mode }`. The library's README
   describes the modes.
 - `queue.obliterate()` deletes the schedules too.
+
+## From @nestjs/bullmq
+
+The modules, decorators and hooks are much alike. What is different is that a queue is a constant with typed jobs, and not a string.
+Jobs in BullMQ's Redis keys are not read: let the old workers finish them while the app adds new ones here.
+
+### Line by line
+
+| `@nestjs/bullmq`                                                    | Here                                                                                                                                  |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `BullModule.forRoot({ connection: { host, port }, prefix })`        | `EffectQueueModule.forRoot({ backend: redis({ url, prefix }) })`                                                                      |
+| `forRootAsync` with `useFactory`, `useClass`, `useExisting`         | The same. The method of the class is `createEffectQueueOptions`                                                                       |
+| `defaultJobOptions` of `forRoot` or `registerQueue`                 | `defaults` of `JobType.define`, for each type                                                                                         |
+| `defaultWorkerOptions`                                              | The same, in `forRoot`. A worker's own options are merged with them, rather than replace them                                         |
+| `registerQueue({ name: 'audio' })`                                  | `const Audio = JobQueue.group({ name: 'audio', jobs: [Transcode] })`, and `forFeature([Audio])`                                       |
+| `registerQueueAsync`                                                | Not there: a queue is a constant. What depends on the environment is `redis({ prefix })`, `workerAsync`, or `queue.setLimits`         |
+| `registerFlowProducer`, `@InjectFlowProducer('albums')`             | `FlowService`, injectable everywhere                                                                                                  |
+| `forRoot('other', ...)` with `configKey: 'other'`                   | `forRoot({ store, backend })`, and `store` in the definition of the queue                                                             |
+| `@InjectQueue('audio') audio: Queue`                                | `@InjectQueue(Audio) queue: PromiseQueue<typeof Audio>`                                                                               |
+| `getQueueToken('audio')`                                            | `getQueueToken(Audio)`                                                                                                                |
+| `queue.add('transcode', data, { jobId, delay, priority })`          | `queue.dispatch(Transcode, data, { jobId, delay, priority })`                                                                         |
+| `queue.addBulk([{ name, data, opts }])`                             | `queue.dispatchMany([{ type, payload, options }])`                                                                                    |
+| `queue.upsertJobScheduler(id, { pattern, tz }, { name, data })`     | `queue.upsertSchedule(Transcode, { id, cron, timeZone, payload })`, or `syncSchedules` for all that the code declares                 |
+| `job.waitUntilFinished(queueEvents)`                                | `queue.awaitResult(Transcode, id)`, or `queue.execute(...)` to dispatch and wait. No `QueueEvents` is needed                          |
+| `queue.getJobCounts()`, `getJob`, `pause`, `drain`, `clean`         | `getCounts()`, and the others by the same names                                                                                       |
+| `@Processor('audio', { concurrency: 3 })` with `extends WorkerHost` | `@Processor(Transcode)` with `implements JobProcessor<typeof Transcode>`, and `EffectQueueModule.worker(Audio, { concurrency: 3 })`   |
+| `switch (job.name)` in `process`                                    | A class for each type. The app does not start if one is missing                                                                       |
+| `job.data`, `job.returnvalue`                                       | `job.payload`, `job.result`                                                                                                           |
+| `job.attemptsMade` in `process`, from 0                             | `job.attempt`, from 1                                                                                                                 |
+| `job.updateProgress(50)`, `await job.log('...')`                    | `await job.updateProgress(50)`, `job.log('...')`                                                                                      |
+| `throw new UnrecoverableError('...')`                               | `throw new UnrecoverableError({ message: '...' })`                                                                                    |
+| `moveToDelayed` and `DelayedError`                                  | `throw new RetryLaterError({ delay })`                                                                                                |
+| `worker.rateLimit(ms)` and `Worker.RateLimitError()`                | `throw new RateLimitedError({ delay })`                                                                                               |
+| `job.getChildrenValues()`                                           | `flows.getChildren(Audio, job.id, Audio)`, which also has the ones that failed                                                        |
+| `moveToWaitingChildren`                                             | `flows.runChildren(job, key, children)`                                                                                               |
+| `limiter: { max, duration }` of the worker                          | The same, over all workers too. `queue.setLimits({ rate, concurrency })` can be changed while they run                                |
+| `settings.backoffStrategy`                                          | The method `backoff` of the processor                                                                                                 |
+| `@OnWorkerEvent('completed')`                                       | The same, on the processor for its type, or on the class of `around` for all                                                          |
+| `@QueueEventsListener('audio')` with `@OnQueueEvent('completed')`   | `@OnQueueEvent(Audio, 'completed')` on a method of any provider                                                                       |
+| `processors: [join(__dirname, 'audio.js')]`, `useWorkerThreads`     | [`sandbox({ entry })`](#threads-and-processes), with a Nest app in the thread. `useProcesses` is what BullMQ does by default          |
+| `processors: [callback]`                                            | `{ provide: X, useValue }` has no decorator to be found by: use a class                                                               |
+| `scope: Scope.REQUEST` in `@Processor`                              | `@Injectable({ scope: Scope.REQUEST })`, as for any provider. `REQUEST` is the job                                                    |
+| `extraOptions: { manualRegistration: true }`, `BullRegistrar`       | `startPaused: true` for the worker, and `worker.resume()` with `@InjectWorker`                                                        |
+| `autorun: false`                                                    | `startPaused: true`                                                                                                                   |
+| `worker.pause()`, `worker.concurrency = 5`                          | `@InjectWorker(Audio) worker: PromiseWorker`, with `pause()` and `setConcurrency(5)`                                                  |
+| `forceDisconnectOnShutdown`                                         | Not there: `shutdownTimeout` is how long a worker waits for its jobs, and connections always close                                    |
+| `sharedConnection`                                                  | Always so: an app has one pool for each store                                                                                         |
+| `extraProviders` of `forRootAsync`                                  | `imports` with a module that exports them                                                                                             |
+| `queueClass`, `workerClass`, `flowProducerClass`                    | Not there, as there are no classes to extend. `around` wraps every job, and `overrideProvider(getQueueToken(Audio))` replaces a queue |
+| `telemetry`                                                         | A tracer in the layer of `backend`. The library's README has the spans and the metrics                                                |
+| `@bull-board/nestjs`                                                | [`DashboardModule`](#dashboard)                                                                                                       |
+
+### What behaves differently
+
+- **Keeping jobs.** BullMQ keeps finished jobs until you say otherwise. Here a queue keeps its newest 1000 completed and 5000 failed ones. As
+  in BullMQ, `removeOnComplete` and `removeOnFail` change that, and a `jobId` is only refused while its job is there.
+- **`failed` means for good.** BullMQ's worker emits `failed` for every attempt that throws. Here that is `retrying`, and `failed` comes once, after
+  the last one. An alert that checked `job.attemptsMade >= job.opts.attempts` needs no check any more.
+- **Reasons have a name.** `failedReason` is `Error: codec crashed`, not `codec crashed`.
+- **Unknown jobs.** A queue takes only jobs of its types. Two apps that share a queue share its definition, or each has a queue of its own.
+- **Invalid payloads.** With a schema, a dispatch rejects with a `SchemaError`, and a stored job that no longer fits fails with one.
+- **Nothing is there until it is imported.** `forFeature` makes a queue injectable, and `worker` runs its jobs. A module that has a processor but
+  not the worker runs nothing, so an API and its workers can have one module of processors.
+- **Shutdown.** Workers stop before the first `onModuleDestroy`, and the store closes after the last hook. A job that takes longer than
+  `shutdownTimeout` is put back at once, and does not wait to be found stalled.
+- **The start.** The app connects when it starts, and does not start without its store. With BullMQ it starts, and the first `add` waits. After
+  that both go on by themselves once a lost store is back. A dispatch rejects in the meantime, at once or after
+  the next try to connect.
+- **Redis** has to be 6.2 or later, and 7 for `redisRelay`. On a cluster the braces are there already: `prefix: '{bull}'` is not needed.
 
 [Changelog](../../CHANGELOG.md) · [Versions and releases](../../docs/release.md)

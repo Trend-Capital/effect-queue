@@ -1,4 +1,5 @@
 import { markMethod } from './method-mark.util.ts';
+import type { MethodMarker } from './method-mark.util.ts';
 
 const WORKER_EVENT_KEY = 'effect-queue:worker-event';
 
@@ -26,7 +27,7 @@ export type WorkerEvent = 'active' | 'completed' | 'retrying' | 'failed' | 'canc
  * It is for logs, metrics and alerts. Nothing waits for it but the shutdown, and what it throws is logged. If the process dies it
  * is not called, so what must happen belongs in the processor, or in a job of its own.
  */
-export function OnWorkerEvent(event: WorkerEvent) {
+export function OnWorkerEvent(event: WorkerEvent): MethodMarker<[job: never, detail: never]> {
   return markMethod(WORKER_EVENT_KEY, event);
 }
 

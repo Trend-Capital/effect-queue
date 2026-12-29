@@ -8,7 +8,7 @@ import { JobQueue, JobState, JobType } from 'effect-queue';
 import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { env } from './env.ts';
-import { Store } from './store.ts';
+import { Store } from './nest-store.ts';
 
 const Greet = JobType.define({
   name: 'greet',

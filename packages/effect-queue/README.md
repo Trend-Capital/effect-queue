@@ -1458,6 +1458,8 @@ dispatched twice.
 **Workflows** run on it as on any store: provide `QueueWorkflowEngine.layer()` with `TestQueue.layer`. `awaitIdle` lets the
 days of a `DurableClock.sleep` pass, up to where the execution waits for something from outside.
 
+**NestJS** apps have [helpers for it](../nestjs/README.md#test) that need no Effect.
+
 **Several stores.** `TestQueue.layerFor(ReportStore, …)` has a store for each of these besides the default one.
 
 Two things differ from a worker in production. Unless its options say otherwise, a worker renews locks, sweeps and polls once

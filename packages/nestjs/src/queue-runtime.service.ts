@@ -1,8 +1,7 @@
 import { Logger as NestLogger } from '@nestjs/common';
 import type { OnApplicationShutdown } from '@nestjs/common';
 import { Cause, Context, Effect, Exit, Fiber, Layer, Logger, References, Scope, Stream } from 'effect';
-import { QueueBackendError, QueueStore } from 'effect-queue';
-import type { QueueBackend } from 'effect-queue';
+import { QueueBackend, QueueBackendError, QueueStore } from 'effect-queue';
 import { describeStore } from './token.util.ts';
 
 /** The library's logs through Nest's logger, so they end up wherever the app's own do. */
@@ -56,7 +55,11 @@ function closedError(): QueueBackendError {
 export class QueueRuntime implements OnApplicationShutdown {
   /** The backends of the stores that are connected, and whatever else their layers provide. */
   private context: Context.Context<never> = Context.empty();
-  private readonly connections = new Map<string, Scope.Closeable>();
+  /** So that a client that two layers are given is one client. */
+  private readonly memoMap = Layer.makeMemoMapUnsafe();
+  /** What was built, by name. */
+  private readonly layers = new Map<string, Scope.Closeable>();
+  private readonly connected = new Set<string>();
   /** What is in progress, for closing to end it. */
   private readonly fibers = new Set<Fiber.Fiber<unknown, unknown>>();
   /** What `open` left open. */
@@ -70,10 +73,44 @@ export class QueueRuntime implements OnApplicationShutdown {
     store: QueueStore.QueueStore<Id>,
     backend: Layer.Layer<QueueBackend, unknown>,
   ): Promise<void> {
+    const name = QueueStore.nameOf(store);
+    // What the layer provides besides the backend, such as a tracer, is there for every effect too. Fresh, as in `QueueStore.layer`.
+    const named: Layer.Layer<never, unknown> =
+      name === 'default'
+        ? backend
+        : Layer.effectContext(
+            Effect.map(Layer.build(Layer.fresh(backend)), (services) =>
+              services.pipe(Context.omit(QueueBackend), Context.add(store, Context.get(services, QueueBackend))),
+            ),
+          );
+    await this.provide(describeStore(name), named, 'Give the second one a `store` of its own');
+    this.connected.add(name);
+  }
+
+  /**
+   * Builds a layer that every effect gets the services of, until the app closes. Rejects if it cannot, or if there is one of this
+   * name already.
+   */
+  public async provide(name: string, layer: Layer.Layer<never, unknown>, hint = 'Once is enough'): Promise<void> {
     try {
-      await this.connectOnce(store, backend);
+      if (this.isClosed) {
+        throw closedError();
+      }
+      if (this.layers.has(name)) {
+        throw new Error(`${name} is imported twice. ${hint}`);
+      }
+      const scope = Scope.makeUnsafe();
+      this.layers.set(name, scope);
+      const exit = await this.exitOf(
+        Layer.buildWithMemoMap(Layer.provideMerge(layer, Logger.layer([nestLogger])), this.memoMap, scope),
+      );
+      if (Exit.isFailure(exit)) {
+        const cause = Cause.squash(exit.cause);
+        throw new QueueBackendError({ message: `${name} cannot connect: ${reasonOf(cause)}`, cause });
+      }
+      this.context = Context.merge(this.context, exit.value);
     } catch (error) {
-      // Nobody gets an app that they could close, so the stores that did connect are let go here.
+      // Nobody gets an app that they could close, so what did connect is let go here.
       await this.close();
       throw error;
     }
@@ -81,12 +118,12 @@ export class QueueRuntime implements OnApplicationShutdown {
 
   /** The names of the stores that are connected. */
   public get stores(): ReadonlyArray<string> {
-    return [...this.connections.keys()];
+    return [...this.connected];
   }
 
   /** Throws if the app has no store of this name. Where a queue is injected Nest says so, and elsewhere this does. */
   public requireStore(name: string): void {
-    if (!this.isClosed && !this.connections.has(name)) {
+    if (!this.isClosed && !this.connected.has(name)) {
       throw new Error(`This app has no ${describeStore(name)}, and what is asked for is in that store`);
     }
   }
@@ -131,24 +168,29 @@ export class QueueRuntime implements OnApplicationShutdown {
     };
   }
 
-  /** Runs `effect` in a scope that stays open until `close` of the result, or of the app. */
+  /** Runs `effect` in a scope that stays open until `close` of the result, or of the app. `signal` only stops it from opening. */
   public async open<A, E, R>(
     effect: Effect.Effect<A, E, R>,
+    signal?: AbortSignal,
   ): Promise<{ readonly value: A; readonly close: () => Promise<void> }> {
     if (this.isClosed) {
       throw closedError();
     }
+    signal?.throwIfAborted();
     const scope = Scope.makeUnsafe();
     const close = async () => {
       this.scopes.delete(scope);
       await closeScope(scope);
     };
-    const exit = await this.exitOf(Effect.provideService(effect, Scope.Scope, scope));
+    const exit = await this.exitOf(Effect.provideService(effect, Scope.Scope, scope), signal);
     if (Exit.isSuccess(exit)) {
       this.scopes.add(scope);
       return { value: exit.value, close };
     }
     await close();
+    if (signal?.aborted === true && Cause.hasInterruptsOnly(exit.cause)) {
+      throw signal.reason;
+    }
     throw Cause.hasInterruptsOnly(exit.cause) ? closedError() : Cause.squash(exit.cause);
   }
 
@@ -160,7 +202,7 @@ export class QueueRuntime implements OnApplicationShutdown {
       await Effect.runPromise(Fiber.interruptAll(this.fibers));
       // Jobs that were taken by hand and not settled go back.
       await Promise.all([...this.scopes].map(closeScope));
-      await Promise.all([...this.connections.values()].map(closeScope));
+      await Promise.all([...this.layers.values()].map(closeScope));
     })();
     await this.closing;
   }
@@ -168,30 +210,6 @@ export class QueueRuntime implements OnApplicationShutdown {
   /** The last of Nest's shutdown hooks: until then, services that are being destroyed can still dispatch. */
   public async onApplicationShutdown(): Promise<void> {
     await this.close();
-  }
-
-  private async connectOnce<Id>(
-    store: QueueStore.QueueStore<Id>,
-    backend: Layer.Layer<QueueBackend, unknown>,
-  ): Promise<void> {
-    if (this.isClosed) {
-      throw closedError();
-    }
-    const name = QueueStore.nameOf(store);
-    if (this.connections.has(name)) {
-      throw new Error(`${describeStore(name)} is imported twice. Give the second one a \`store\` of its own`);
-    }
-    const scope = Scope.makeUnsafe();
-    this.connections.set(name, scope);
-    // The default one as it is, so that what its layer provides besides the backend is there too.
-    const named: Layer.Layer<never, unknown> = name === 'default' ? backend : QueueStore.layer(store, backend);
-    const layer = Layer.provideMerge(named, Logger.layer([nestLogger]));
-    const exit = await this.exitOf(Layer.buildWithScope(layer, scope));
-    if (Exit.isFailure(exit)) {
-      const cause = Cause.squash(exit.cause);
-      throw new QueueBackendError({ message: `${describeStore(name)} cannot connect: ${reasonOf(cause)}`, cause });
-    }
-    this.context = Context.merge(this.context, exit.value);
   }
 
   private async exitOf<A, E, R>(effect: Effect.Effect<A, E, R>, signal?: AbortSignal): Promise<Exit.Exit<A, E>> {

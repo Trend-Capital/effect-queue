@@ -25,6 +25,9 @@ const work = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'effect-q
 const packages = await readPackages();
 const say = (line: string) => process.stdout.write(`${line}\n`);
 
+/** What was started, to end it with this script: what one program throws does not wait for the others. */
+const children = new Set<Bun.Subprocess>();
+
 /** Runs a command and returns its output. Throws with that output if it fails or takes over a minute. */
 async function run(cwd: string, command: ReadonlyArray<string>, extra: Record<string, string> = {}): Promise<string> {
   const child = Bun.spawn([...command], {
@@ -34,6 +37,7 @@ async function run(cwd: string, command: ReadonlyArray<string>, extra: Record<st
     stderr: 'pipe',
     timeout: 60_000,
   });
+  children.add(child);
   const [out, error, code] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
@@ -70,9 +74,17 @@ async function consumerManifest() {
     if (packages.some(({ manifest }) => manifest.name === name)) {
       return [name, `file:${tarballOf(name)}`];
     }
-    // Effect's platform packages are released with `effect` and ask for its version or a later one.
-    const range = peers[name] ?? (name.startsWith('@effect/') ? peers['effect'] : undefined);
-    return [name, range === undefined ? version : isLowest ? lowestOf(range) : range];
+    const range = peers[name];
+    if (range !== undefined) {
+      return [name, isLowest ? lowestOf(range) : range];
+    }
+    // Effect's platform packages are released with `effect` and ask for its version or a later one, and so are Nest's with it.
+    const parent = peers[{ '@effect': 'effect', '@nestjs': '@nestjs/core' }[name.split('/')[0] ?? ''] ?? ''];
+    if (parent === undefined || !isLowest) {
+      return [name, parent ?? version];
+    }
+    // The very first of Nest's platforms for 11 asks for Nest 10.
+    return [name, name.startsWith('@nestjs/') ? `^${lowestOf(parent)}` : lowestOf(parent)];
   });
   return {
     name: 'consumer',
@@ -101,7 +113,10 @@ const STRICT = {
 
 /** `effect-queue`, `effect-queue/redis` and so on: everything that can be imported. */
 const entryPoints = packages.flatMap(({ manifest }) =>
-  Object.keys(manifest.exports).map((subpath) => path.posix.join(manifest.name, subpath)),
+  Object.keys(manifest.exports)
+    .map((subpath) => path.posix.join(manifest.name, subpath))
+    // The adapter for NestJS makes the client itself, while `effect-queue/postgres` leaves that to the app.
+    .filter((name) => hasPostgres || name !== '@effect-queue/nestjs/postgres'),
 );
 
 /** Type checks the consumer and compiles it to `build/`, for each way of resolving modules. */
@@ -135,6 +150,21 @@ async function typeCheck(project: string) {
   say('  type checks with moduleResolution bundler and nodenext, and without the types of Bun');
 }
 
+/** Runs a program that sends itself a signal, and checks what it says until that has ended it. */
+async function runSignalled(command: ReadonlyArray<string>, extra: Record<string, string>, expected: string) {
+  const child = Bun.spawn([...command], {
+    env: { ...env, ...extra },
+    stdout: 'pipe',
+    stderr: 'inherit',
+    timeout: 60_000,
+  });
+  children.add(child);
+  const [output] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+  if (output !== expected || child.signalCode !== 'SIGTERM') {
+    throw new Error(`${command.join(' ')} did not stop as it should, but with ${child.signalCode}:\n${output}`);
+  }
+}
+
 /** Runs every program of the consumer on one runtime and one store. */
 async function runPrograms(project: string, runtime: 'node' | 'bun', store: string) {
   const program = (name: string) => [runtime, path.join(project, `build/${name}.js`)];
@@ -147,6 +177,7 @@ async function runPrograms(project: string, runtime: 'node' | 'bun', store: stri
       stdout: 'pipe',
       stderr: 'inherit',
     });
+    children.add(worker);
     try {
       await run(project, program('producer'), extra);
     } finally {
@@ -159,9 +190,12 @@ async function runPrograms(project: string, runtime: 'node' | 'bun', store: stri
   };
   await Promise.all([
     queue(),
-    ...['sandbox', 'workflow', 'nest', 'dashboard'].map(async (name) => await run(project, program(name), on(name))),
+    runSignalled(program('nest-signal'), on('nest-signal'), 'job done\nmodule destroyed\nSIGTERM, 1 job completed\n'),
+    ...['sandbox', 'workflow', 'nest', 'nest-server', 'dashboard'].map(
+      async (name) => await run(project, program(name), on(name)),
+    ),
   ]);
-  say(`  ${runtime} on ${store}: producer and worker, sandbox, workflow, NestJS, dashboard`);
+  say(`  ${runtime} on ${store}: producer and worker, sandbox, workflow, dashboard, NestJS with Express and Fastify`);
 }
 
 /** Runs the conformance suite that the package has for the authors of backends, on the test runner of the runtime. */
@@ -178,9 +212,9 @@ async function runConformance(project: string, runtime: 'node' | 'bun') {
 
 /** Runs a test of an application, on the store and the clock that the package has for it. */
 async function runTests(project: string, runtime: 'node' | 'bun') {
-  const file = 'build/testing.test.js';
-  await run(project, runtime === 'node' ? ['node', '--test', file] : ['bun', 'test', file]);
-  say(`  ${runtime}: a test of an application`);
+  const files = ['build/testing.test.js', 'build/nest.test.js'];
+  await run(project, runtime === 'node' ? ['node', '--test', ...files] : ['bun', 'test', ...files]);
+  say(`  ${runtime}: the tests of an application, and of one with NestJS`);
 }
 
 /** Checks what an app gets that uses only a part of the library, unbundled and bundled. */
@@ -193,7 +227,7 @@ async function checkParts(project: string) {
     const extra = [...files].filter(
       (file) =>
         !effect.has(file) &&
-        /\/effect\/dist\/(persistence|sql|rpc|workers|workflow)\/|\/effect-queue\/dist\/(redis|postgres|sandbox|testing|workflow)\b|\/dist\/backend\/(redis|postgres)\b/.test(
+        /\/effect\/dist\/(persistence|sql|rpc|workers|workflow)\/|\/(effect-queue|nestjs)\/dist\/(redis|postgres|relay|sandbox|testing|workflow)\b|\/dist\/backend\/(redis|postgres)\b/.test(
           file,
         ),
     );
@@ -276,6 +310,10 @@ async function check(project: string, runtime: 'node' | 'bun') {
   if (!hasPostgres) {
     const stub = "import 'effect-queue/postgres';\nexport { Store } from './store-redis.ts';\n";
     await Bun.write(path.join(project, 'src/store-postgres.ts'), stub);
+    await Bun.write(
+      path.join(project, 'src/nest-store-postgres.ts'),
+      "export { Store } from './nest-store-redis.ts';\n",
+    );
   }
   await Bun.write(path.join(project, 'package.json'), JSON.stringify(manifest, null, 2));
   await run(
@@ -318,6 +356,9 @@ try {
     await check(project, runtime);
   }
 } finally {
+  for (const child of children) {
+    child.kill();
+  }
   if (args.keep) {
     say(`kept ${work}`);
   } else {

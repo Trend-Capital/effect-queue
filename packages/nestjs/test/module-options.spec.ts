@@ -164,6 +164,35 @@ describe('EffectQueueModule with several stores', () => {
     expect(health.stores.map(({ name }) => name).toSorted()).toEqual(['default', 'emails']);
   });
 
+  it('has flows in a store that is not the default one', async () => {
+    const Letter = JobType.define({ name: 'letter', payload: Schema.String, result: Schema.Array(Schema.String) });
+    const emails = JobQueue.group({ name: uniqueName(), jobs: [EmailSend, Letter], store: Emails });
+    const send = (to: string) => JobFlow.job(emails.producer(EmailSend), to);
+    @Injectable()
+    @Processor(Letter)
+    class LetterProcessor implements JobProcessor<typeof Letter> {
+      constructor(@Inject(FlowService) private readonly flows: FlowService) {}
+      public async process(job: ProcessorJob<typeof Letter>): Promise<ReadonlyArray<string>> {
+        const added = await this.flows.runChildren(job, 'more', [send('later')]);
+        const children = await this.flows.getChildren(emails, job.id, emails);
+        return [...added, `${children.length} in all`];
+      }
+    }
+    const app = await startApp({
+      imports: [
+        EffectQueueModule.forRoot({ store: Emails, backend: MemoryBackend.layer }),
+        EffectQueueModule.forFeature([emails]),
+        EffectQueueModule.worker(emails, FAST),
+      ],
+      providers: [EmailProcessor, LetterProcessor],
+    });
+    const flows = app.get(FlowService);
+    const { id } = await flows.dispatch(JobFlow.job(emails.producer(Letter), 'x', { children: [send('first')] }));
+    expect(await queueOf(app, emails).awaitResult(Letter, id)).toEqual(['sent later', '2 in all']);
+    expect((await flows.getFlow(emails, id))?.children).toHaveLength(2);
+    expect((await flows.getChildrenPage(emails, id, emails)).counts).toMatchObject({ completed: 2 });
+  });
+
   it('says which store is missing, and which one is there twice', async () => {
     const emails = makeEmails();
     const orders = makeOrders();

@@ -5,7 +5,8 @@ import { FlowService } from './flow.service.ts';
 import { MonitorService } from './monitor.service.ts';
 import { ProviderLookup } from './provider-lookup.service.ts';
 import { QueueHealthService } from './queue-health.service.ts';
-import { QueueLifecycle } from './queue-lifecycle.service.ts';
+import { QueueLifecycle, SERVES_SANDBOX } from './queue-lifecycle.service.ts';
+import { queueSources } from './queue-listener.util.ts';
 import { QueueRuntime } from './queue-runtime.service.ts';
 
 /** Makes a class injectable without the metadata that a decorator and a compiler would have to give it. */
@@ -38,14 +39,21 @@ Module({
     provide(ProviderLookup, [DiscoveryService, ModuleRef, MetadataScanner]),
     {
       provide: QueueLifecycle,
-      inject: [QueueRuntime, ProviderLookup, ModulesContainer],
-      useFactory: (runtime: QueueRuntime, providers: ProviderLookup, modules: ModulesContainer) => {
+      inject: [QueueRuntime, ProviderLookup, ModulesContainer, { token: SERVES_SANDBOX, optional: true }],
+      useFactory: (
+        runtime: QueueRuntime,
+        providers: ProviderLookup,
+        modules: ModulesContainer,
+        servesSandbox?: boolean,
+      ) => {
         for (const module of modules.values()) {
           if (module.metatype === QueueLifecycleModule) {
             module.distance = 0;
           }
         }
-        return new QueueLifecycle(runtime, providers);
+        const lifecycle = new QueueLifecycle(runtime, servesSandbox);
+        lifecycle.addSources(() => queueSources(providers, runtime));
+        return lifecycle;
       },
     },
   ],

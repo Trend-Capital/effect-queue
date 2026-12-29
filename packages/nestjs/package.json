@@ -27,7 +27,13 @@
   },
   "sideEffects": false,
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./dashboard": "./src/dashboard.ts",
+    "./postgres": "./src/postgres.ts",
+    "./redis": "./src/redis.ts",
+    "./relay": "./src/relay.ts",
+    "./sandbox": "./src/sandbox.ts",
+    "./testing": "./src/testing.ts"
   },
   "files": [
     "dist",
@@ -41,21 +47,45 @@
     "typecheck": "effect-tsgo tsc --noEmit"
   },
   "peerDependencies": {
+    "@effect-queue/dashboard": "workspace:^",
+    "@effect/platform-node": "^4.2.0",
+    "@effect/sql-pg": "^4.2.2",
     "@nestjs/common": "^11.0.0 || ^12.0.0",
     "@nestjs/core": "^11.0.0 || ^12.0.0",
     "effect": "^4.2.0",
-    "effect-queue": "workspace:^"
+    "effect-queue": "workspace:^",
+    "rxjs": "^7.5.5"
+  },
+  "peerDependenciesMeta": {
+    "@effect-queue/dashboard": {
+      "optional": true
+    },
+    "@effect/platform-node": {
+      "optional": true
+    },
+    "@effect/sql-pg": {
+      "optional": true
+    },
+    "rxjs": {
+      "optional": true
+    }
   },
   "devDependencies": {
+    "@effect-queue/dashboard": "workspace:*",
     "@effect/platform-node": "4.2.2",
+    "@effect/sql-pg": "4.2.2",
     "@nestjs/common": "^12.7.6",
     "@nestjs/config": "^12.1.2",
     "@nestjs/core": "^12.7.6",
+    "@nestjs/platform-express": "^12.7.6",
+    "@nestjs/platform-fastify": "^12.7.6",
     "@nestjs/testing": "^12.7.6",
     "effect": "^4.2.2",
     "effect-queue": "workspace:*",
     "redis": "^6.3.1",
     "reflect-metadata": "^0.2.2",
-    "rxjs": "^7.8.2"
+    "rxjs": "^7.8.2",
+    "valibot": "^1.6.0",
+    "zod": "^4.6.7"
   }
 }

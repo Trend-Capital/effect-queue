@@ -1,9 +1,10 @@
-import type { DynamicModule, FactoryProvider, InjectionToken, ModuleMetadata, Provider, Type } from '@nestjs/common';
+import type { DynamicModule, InjectionToken, ModuleMetadata, Provider, Type } from '@nestjs/common';
 import { Module } from '@nestjs/common';
 import type { Layer } from 'effect';
 import { QueueStore } from 'effect-queue';
 import type { JobQueueGroup, QueueBackend } from 'effect-queue';
 import type { AnyJobType } from './job-processor.type.ts';
+import type { Factory } from './module-options.type.ts';
 import { makePromiseQueue } from './promise-queue.service.ts';
 import { ProviderLookup } from './provider-lookup.service.ts';
 import { EffectQueueCoreModule } from './queue-core.module.ts';
@@ -27,13 +28,6 @@ export type EffectQueueOptions = {
 type StoreOption = {
   /** For an app that keeps queues in several stores: the one that this is, made with `QueueStore.named`. */
   readonly store?: QueueStore.QueueStore<unknown> | undefined;
-};
-
-type Factory<Value> = Pick<ModuleMetadata, 'imports'> & {
-  readonly inject?: FactoryProvider['inject'];
-  // The arguments are whatever `inject` lists, which Nest's own types do not relate either.
-  // oxlint-disable-next-line typescript/no-explicit-any
-  readonly useFactory: (...args: Array<any>) => Value | Promise<Value>;
 };
 
 /** An injectable class that makes the options of `forRootAsync`. */

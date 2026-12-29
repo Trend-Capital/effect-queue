@@ -10,6 +10,7 @@ import { EffectQueueModule, getQueueToken } from '../../src/index.ts';
 import type { PromiseQueue, QueueReference } from '../../src/index.ts';
 
 export const REDIS_URL = process.env['REDIS_URL'] ?? 'redis://localhost:56390';
+export const POSTGRES_URL = process.env['POSTGRES_URL'] ?? 'postgres://postgres:postgres@localhost:56391/postgres';
 
 export const RedisStore: Layer.Layer<QueueBackend, unknown> = RedisBackend.layer().pipe(
   Layer.provide(NodeRedis.layer({ url: REDIS_URL })),

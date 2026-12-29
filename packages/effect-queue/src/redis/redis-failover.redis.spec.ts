@@ -90,6 +90,31 @@ describe('RedisEndpoint', () => {
     }).pipe(Effect.provide(layer));
   });
 
+  it.effect('connects anew when its connection has gone silent, but not when the server only takes long', () => {
+    const state = { connections: 0, silentFrom: Infinity };
+    const fake = fakeRedis({ 'a:1': () => (state.connections >= state.silentFrom ? 'never' : 'OK') });
+    const connect = Layer.unwrap(
+      Effect.sync(() => {
+        state.connections++;
+        return fake.connect({ host: 'a', port: 1 });
+      }),
+    );
+    return Effect.gen(function* () {
+      const redis = yield* Redis.Redis;
+      yield* TestClock.adjust('10 minutes');
+      expect(state.connections).toBe(1);
+      state.silentFrom = 1;
+      const waiting = yield* Effect.forkChild(Effect.flip(redis.send('INCR', 'x')));
+      yield* TestClock.adjust('38 seconds');
+      expect(state.connections).toBe(1);
+      state.silentFrom = Infinity;
+      yield* TestClock.adjust('5 seconds');
+      expect(String((yield* Fiber.join(waiting)).cause)).toContain('was given up before it answered');
+      expect(yield* redis.send('INCR', 'x')).toBe('OK');
+      expect(state.connections).toBe(2);
+    }).pipe(Effect.provide(RedisEndpoint.layer({ connect })));
+  });
+
   it.effect('fails when a server takes the connection and says nothing, and tries again for the next command', () => {
     let connections = 0;
     const fake = fakeRedis({ 'a:1': () => 'OK' });

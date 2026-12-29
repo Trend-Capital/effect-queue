@@ -33,6 +33,7 @@ export function makeFailover({ connect, intervalMs, locate }: FailoverOptions) {
       const checked = [...suspects];
       suspects.clear();
       yield* nodes.check(checked);
+      yield* nodes.dropSilent;
       const found = yield* locate;
       primary = found;
       yield* Effect.forEach(

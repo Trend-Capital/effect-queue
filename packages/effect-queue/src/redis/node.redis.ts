@@ -23,6 +23,8 @@ const CLOSE_DELAY = '1 second';
 const CONNECT_TIMEOUT = '10 seconds';
 /** How long a server may take to answer a question about itself. */
 export const ANSWER_TIMEOUT = '2 seconds';
+/** After how long without an answer a connection counts as dead. Long enough for a server that is held up by a slow script. */
+const SILENCE_TIMEOUT = '10 seconds';
 /** For how long a command is sent again when a server refuses it for now. */
 const PATIENCE_MS = 10_000;
 const LONGEST_DELAY_MS = 250;
@@ -53,6 +55,7 @@ export type RedisNodes = ReturnType<typeof makeNodes>;
 export function makeNodes(connect: ConnectRedis, scope: Scope.Scope) {
   type Entry = { node?: RedisNode; readonly opening: Deferred.Deferred<RedisNode, Redis.RedisError> };
   const entries = new Map<string, Entry>();
+  const listenedTo = new Set<RedisNode>();
 
   const open = (address: RedisAddress) =>
     Effect.gen(function* () {
@@ -106,10 +109,34 @@ export function makeNodes(connect: ConnectRedis, scope: Scope.Scope) {
       return Effect.sleep(CLOSE_DELAY).pipe(Effect.andThen(node.close), Effect.forkIn(scope), Effect.asVoid);
     });
 
+  const all = () => [...entries.values()].flatMap(({ node }) => (node === undefined ? [] : [node]));
+
+  /** Gives a node up if it stays silent, and waits for that without holding up the caller. */
+  const listenTo = (node: RedisNode) =>
+    Effect.suspend(() => {
+      if (listenedTo.has(node)) {
+        return Effect.void;
+      }
+      listenedTo.add(node);
+      return node.redis.send('PING').pipe(
+        // An error is an answer, such as that a script keeps the server busy.
+        Effect.ignore,
+        Effect.timeoutOrElse({ duration: SILENCE_TIMEOUT, orElse: () => drop(node) }),
+        Effect.ensuring(Effect.sync(() => listenedTo.delete(node))),
+        Effect.forkIn(scope),
+      );
+    });
+
   return {
     get,
     drop,
-    all: () => [...entries.values()].flatMap(({ node }) => (node === undefined ? [] : [node])),
+    all,
+
+    /**
+     * Gives up nodes that have gone silent. A network can lose a connection without a word to either side, and a client then
+     * waits on it for as long as the operating system does, which can be a quarter of an hour.
+     */
+    dropSilent: Effect.suspend(() => Effect.forEach(all(), listenTo, { discard: true })),
 
     /** Gives up nodes whose connection has failed for good. One that only takes long is left alone. */
     check: (nodes: Iterable<RedisNode>) =>

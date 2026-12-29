@@ -73,6 +73,7 @@ function make({ connect, nodes: given }: RedisClusterOptions) {
       const checked = [...suspects];
       suspects.clear();
       yield* nodes.check(checked);
+      yield* nodes.dropSilent;
       let last: Redis.RedisError | undefined;
       const asked = new Set<string>();
       for (const address of [...primaries, ...seeds, ...replicas]) {

@@ -35,8 +35,8 @@ function makeCluster() {
     };
   const servers = { 'a:1': server(1), 'a:2': server(2), 'a:3': server(3) };
   const fake = fakeRedis(servers);
-  /** What was sent, apart from questions about the cluster. */
-  const sent = () => fake.log.filter((line) => !/^\d CLUSTER /.test(line));
+  /** What was sent, apart from questions about the cluster and its servers. */
+  const sent = () => fake.log.filter((line) => !/^\d (CLUSTER |PING$)/.test(line));
   return { state, fake, sent, layer: RedisCluster.layer({ nodes: ['a:9', 'a:1'], connect: fake.connect }) };
 }
 

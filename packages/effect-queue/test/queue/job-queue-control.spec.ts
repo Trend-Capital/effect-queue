@@ -10,7 +10,7 @@ import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
 import { ALL_BACKENDS, NO_JOBS } from '../support/job-test.util.ts';
 
 const Payload = Schema.Struct({ n: Schema.Number });
-const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const GENERATED_ID = /^[0-9A-Za-z]{22}$/;
 
 function makeQueue(name = uniqueQueueName('number-double')) {
   return JobQueue.define({
@@ -149,7 +149,7 @@ for (const [backendName, backendLayer] of Object.entries(ALL_BACKENDS)) {
         const queue = makeQueue();
         const results = yield* queue.dispatchMany(Array.from({ length: 300 }, (_, n) => ({ payload: { n } })));
         expect(results).toHaveLength(300);
-        expect(results.every((result) => UUID_V7.test(result.id) && !result.isDuplicate)).toBe(true);
+        expect(results.every((result) => GENERATED_ID.test(result.id) && !result.isDuplicate)).toBe(true);
         expect(new Set(results.map((result) => result.id)).size).toBe(300);
         expect(yield* queue.getCounts()).toEqual({ ...NO_JOBS, waiting: 300 });
 

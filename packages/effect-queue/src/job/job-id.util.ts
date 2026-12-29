@@ -17,17 +17,29 @@ export function invalidJobId(id: string): string | undefined {
   return undefined;
 }
 
-/** A UUIDv7: time-ordered, so generated ids sort by creation time. */
+const ID_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+const TIME_LENGTH = 8;
+const RANDOM_LENGTH = 14;
+const randomBytes = new Uint8Array(1024);
+let nextByte = randomBytes.length;
+
+/**
+ * A 22-character id that starts with its creation time, so generated ids sort by it. The rest is 83 random bits, more
+ * than a UUIDv7 has, in 14 characters fewer: a store keeps an id several times over.
+ */
 export function generateJobId(now: number = Date.now()): string {
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  let timestamp = now;
-  for (let i = 5; i >= 0; i--) {
-    bytes[i] = timestamp % 256;
-    timestamp = Math.floor(timestamp / 256);
+  let time = '';
+  for (let left = now; time.length < TIME_LENGTH; left = Math.floor(left / ID_ALPHABET.length)) {
+    time = ID_ALPHABET.charAt(left % ID_ALPHABET.length) + time;
   }
-  bytes[6] = 0x70 | ((bytes[6] ?? 0) & 0x0f);
-  bytes[8] = 0x80 | ((bytes[8] ?? 0) & 0x3f);
-  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  let random = '';
+  while (random.length < RANDOM_LENGTH) {
+    if (nextByte === randomBytes.length) {
+      crypto.getRandomValues(randomBytes);
+      nextByte = 0;
+    }
+    // The 6-bit numbers 62 and 63 have no character, which charAt turns into nothing.
+    random += ID_ALPHABET.charAt((randomBytes[nextByte++] ?? 0) & 63);
+  }
+  return time + random;
 }

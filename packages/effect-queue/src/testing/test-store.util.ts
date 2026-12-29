@@ -3,12 +3,15 @@ import type { Latch, Scope } from 'effect';
 import { flattenChildren, flattenFlow } from '../backend/backend.util.ts';
 import type { FlowEntry } from '../backend/backend.util.ts';
 import { isEnd } from '../backend/counts.util.ts';
+import { DEFAULT_STORE, isReporterQueue, isStandInQueue } from '../backend/link.util.ts';
 import * as MemoryBackend from '../backend/memory.backend.ts';
 import { MemoryQueueObserver, toRecord } from '../backend/memory/internal.memory.ts';
 import type { MemoryQueue, StoredJob } from '../backend/memory/internal.memory.ts';
 import { QueueBackend, QueueBackendError } from '../backend/queue-backend.service.ts';
 import type { ClaimResult, NewFlow, NewJob, QueueBackendShape } from '../backend/queue-backend.service.ts';
+import type { PreparedFlow } from '../flow/prepared-flow.util.ts';
 import type { JobRecord, JobReference } from '../job/job.type.ts';
+import { readStandIn } from '../link/stand-in.util.ts';
 
 /** How long after a failed claim its worker may still be waiting to try again. */
 const CLAIM_RETRY_MS = 60_000;
@@ -92,20 +95,39 @@ export function makeTestStore(store: string, { cancelSignal, dispatches, ends, f
       QueueBackend,
     );
 
-    const noteDispatch = (queue: string, job: NewJob, id: string, isDuplicate: boolean, parent?: JobReference) =>
+    const note = (dispatch: Omit<RecordedDispatch, 'dispatchedAt'>, ofStore = store) =>
       Effect.map(Clock.currentTimeMillis, (dispatchedAt) => {
-        dispatches.push({ store, queue, job, id, isDuplicate, dispatchedAt, parent });
+        dispatches.push({ ...dispatch, store: ofStore, dispatchedAt });
       });
-    const noteEntries = (entries: ReadonlyArray<FlowEntry>, isDuplicate = false) =>
+    const noteDispatch = (queue: string, job: NewJob, id: string, isDuplicate: boolean) =>
+      note({ queue, job, id, isDuplicate, parent: undefined });
+    /** A child for another store, with those below it: what the program dispatched, and not how `StoreLink` takes it there. */
+    const noteRemote = (
+      { children, job, queue, store: childStore = DEFAULT_STORE }: PreparedFlow,
+      parent: JobReference | undefined,
+    ): Effect.Effect<void> =>
+      Effect.andThen(
+        note({ queue, job, id: job.id, isDuplicate: false, parent }, childStore),
+        Effect.forEach(children, (child) => noteRemote(child, { queue, id: job.id }), { discard: true }),
+      );
+    const noteEntries = (entries: ReadonlyArray<FlowEntry>) =>
       Effect.forEach(
         entries,
-        ({ job, parent, queue }) =>
-          noteDispatch(queue, job, job.id, isDuplicate, parent && { queue: parent.queue, id: parent.id }),
+        ({ job, parent: above, queue }) => {
+          const parent = above && { queue: above.queue, id: above.id };
+          return isStandInQueue(queue)
+            ? noteRemote(readStandIn(job.data), parent)
+            : note({ queue, job, id: job.id, isDuplicate: false, parent });
+        },
         { discard: true },
       );
     /** Nothing of a flow whose root is there already is added. */
     const noteFlow = (flow: NewFlow, isDuplicate: boolean) =>
-      isDuplicate ? noteDispatch(flow.queue, flow.job, flow.job.id, true) : noteEntries(flattenFlow(flow));
+      isReporterQueue(flow.queue)
+        ? Effect.void // a child that was noted when its flow was dispatched
+        : isDuplicate
+          ? noteDispatch(flow.queue, flow.job, flow.job.id, true)
+          : noteEntries(flattenFlow(flow));
 
     const noteClaim = (queue: string, result: ClaimResult) =>
       Effect.map(Clock.currentTimeMillis, (now) => {

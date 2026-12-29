@@ -13,6 +13,7 @@ import {
   QueueStore,
   RateLimitedError,
   RetryLaterError,
+  StoreLink,
 } from '../../src/index.ts';
 import type { JobContext } from '../../src/index.ts';
 import { TestQueue } from '../../src/testing.ts';
@@ -134,6 +135,30 @@ describe('TestQueue', () => {
         expect(yield* Mails.getCounts()).toMatchObject({ waiting: 1 });
       }).pipe(Effect.provide(TestQueue.layerFor(Reports))),
     );
+
+    it.effect('has the jobs of a flow over two stores once each, whether they have got there or not', () => {
+      const Orders = JobQueue.define({ name: 'order-ship', payload: Mail });
+      const Linked = Layer.mergeAll(
+        JobWorker.layer(Orders, () => Effect.void),
+        JobWorker.layer(ReportQueue, () => Effect.void),
+      ).pipe(
+        Layer.provideMerge(StoreLink.layer([QueueBackend, Reports])),
+        Layer.provideMerge(TestQueue.layerFor(Reports)),
+      );
+      return Effect.gen(function* () {
+        const report = JobFlow.job(ReportQueue, { to: 'report' }, { options: { jobId: 'r', delay: '1 hour' } });
+        yield* JobFlow.dispatch(JobFlow.job(Orders, { to: 'order' }, { options: { jobId: 'o' }, children: [report] }));
+        const expected = [
+          { queue: 'order-ship', id: 'o', parent: undefined },
+          { queue: 'mail-send', id: 'r', delayMs: 3_600_000, parent: { queue: 'order-ship', id: 'o' } },
+        ];
+        expect(yield* TestQueue.dispatched()).toMatchObject(expected);
+        yield* TestQueue.awaitIdle;
+        expect(yield* TestQueue.ended(Orders)).toMatchObject([{ state: 'completed' }]);
+        expect(yield* TestQueue.dispatched()).toMatchObject(expected);
+        expect(yield* TestQueue.dispatched(ReportQueue)).toMatchObject([{ payload: { to: 'report' } }]);
+      }).pipe(Effect.provide(Linked));
+    });
   });
 
   describe('run', () => {

@@ -387,7 +387,11 @@ const schedule = JobScheduler.run(queues.tick, {
 
 const activity = Effect.all(
   [
-    Effect.timeoutOption(schedule, Math.max(0, config.until - realNow())),
+    // Not even one run from a process that only comes up when the others are done: it could come after the last worker.
+    Effect.suspend(() => {
+      const leftMs = config.until - realNow();
+      return leftMs > 0 ? Effect.timeoutOption(schedule, leftMs) : Effect.void;
+    }),
     ...Array.from({ length: 3 }, () => repeatedly(produce, 300)),
     ...Array.from({ length: 2 }, () => repeatedly(control, 200)),
     ...Array.from({ length: 4 }, () => repeatedly(call, 400)),

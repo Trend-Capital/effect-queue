@@ -1,6 +1,6 @@
 # The Redis specs on clusters, with failovers, and on other systems. They take long and depend on images that move, so they
 # run every week and by hand, and do not hold up a pull request.
-name: Redis systems
+name: Redis clusters and other systems
 
 on:
   schedule:

@@ -356,7 +356,7 @@ export function runChaos(options: ChaosOptions): Effect.Effect<ChaosReport, unkn
     say('stopped');
     // What the last events are read in.
     yield* Effect.sleep(1_000);
-    return yield* checkRun({
+    const report = yield* checkRun({
       ...options,
       run,
       queues,
@@ -367,7 +367,26 @@ export function runChaos(options: ChaosOptions): Effect.Effect<ChaosReport, unkn
       until,
       hasLostEvents: options.store === 'postgres' && isCrashing && options.container !== undefined,
     });
+    if (report.violations.length > 0) {
+      for (const line of readPhases(journals, began)) {
+        log(line);
+      }
+    }
+    return report;
   });
+}
+
+/** When each process came up, was asked to stop and had stopped, by the seconds of the run. */
+function readPhases(journals: string, began: number): ReadonlyArray<string> {
+  return fs
+    .readdirSync(journals)
+    .filter((name) => name.endsWith('.journal'))
+    .flatMap((name) => fs.readFileSync(path.join(journals, name), 'utf8').split('\n'))
+    .filter((line) => line.includes('"type":"phase"'))
+    .map((line) => {
+      const { at, by, name } = JSON.parse(line) as { readonly at: number; readonly by: number; readonly name: string };
+      return `${((at - began) / 1_000).toFixed(1).padStart(5)} process ${by} is ${name}`;
+    });
 }
 
 /** Stops the store, or kills it without a chance to write anything down, and starts it again. */

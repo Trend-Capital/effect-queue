@@ -150,6 +150,8 @@ export type Names = {
   readonly key: string;
   readonly child: string;
   readonly index: string;
+  readonly schedule: string;
+  readonly scheduleGroup: string;
   readonly indexes: {
     readonly jobWaiting: string;
     readonly jobDelayed: string;
@@ -162,6 +164,8 @@ export type Names = {
     readonly keyExpiry: string;
     readonly jobWaitingChildren: string;
     readonly stateList: string;
+    readonly scheduleDue: string;
+    readonly scheduleList: string;
   };
 };
 
@@ -176,6 +180,8 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
   const keyTable = sql(names.key);
   const childTable = sql(names.child);
   const indexTable = sql(names.index);
+  const scheduleTable = sql(names.schedule);
+  const scheduleGroupTable = sql(names.scheduleGroup);
   const sequence = quoteIdentifier(names.sequence);
   const now = sql.literal(NOW_MS);
   const columns = (alias: string) => sql.literal(JOB_COLUMNS.map((column) => `${alias}.${column}`).join(', '));
@@ -264,6 +270,11 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
       ) AS notified
     `);
   }
+
+  /** When the first schedule of a queue is due, or null. */
+  const scheduleDue = (queue: string) => sql`(
+    SELECT due_at FROM ${scheduleTable} WHERE queue = ${queue} AND due_at IS NOT NULL ORDER BY due_at LIMIT 1
+  )`;
 
   const hasReadyOrDelayed = (queue: string) =>
     sql`EXISTS (SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND state IN ('waiting', 'delayed'))`;
@@ -835,6 +846,8 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     keyTable,
     childTable,
     indexTable,
+    scheduleTable,
+    scheduleGroupTable,
     sequence,
     now,
     columns,
@@ -849,6 +862,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     hasFreedWork,
     wakeFreed,
     stopClaims,
+    scheduleDue,
     hasReadyOrDelayed,
     applyRetention,
     deleteJobs,

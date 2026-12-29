@@ -1,4 +1,4 @@
-import type { Retention, StoredJobOptions } from './job.type.ts';
+import type { JobScheduleReference, Retention, StoredJobOptions } from './job.type.ts';
 
 type OptionalKey = {
   [K in keyof StoredJobOptions]-?: undefined extends StoredJobOptions[K] ? K : never;
@@ -17,6 +17,7 @@ type Part<Value> = {
 const OPTIONAL_PARTS: { readonly [K in OptionalKey]: Part<NonNullable<StoredJobOptions[K]>> } = {
   removeOnCancel: { name: 'cancel', pack: packRetention, unpack: unpackRetention },
   timeoutMs: { name: 'timeout', pack: String, unpack: Number },
+  schedule: { name: 'schedule', pack: packSchedule, unpack: unpackSchedule },
 };
 
 const OPTIONAL_ENTRIES = Object.entries(OPTIONAL_PARTS) as ReadonlyArray<readonly [OptionalKey, Part<unknown>]>;
@@ -80,4 +81,18 @@ function unpackRetention(packed: string): Retention {
     return packed === '1';
   }
   return { ...(count === '' ? {} : { count: Number(count) }), ...(age === '' ? {} : { age: Number(age) }) };
+}
+
+function packSchedule({ dueAt, id }: JobScheduleReference): string {
+  return `${dueAt}/${packScheduleId(id)}`;
+}
+
+/** The Redis scripts write `;schedule=<due time>/<this>` after the options of a schedule's job. */
+export function packScheduleId(id: string): string {
+  return encodeURIComponent(id);
+}
+
+function unpackSchedule(packed: string): JobScheduleReference {
+  const slash = packed.indexOf('/');
+  return { id: decodeURIComponent(packed.slice(slash + 1)), dueAt: Number(packed.slice(0, slash)) };
 }

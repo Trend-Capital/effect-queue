@@ -34,6 +34,7 @@ import {
 } from './memory/internal.memory.ts';
 import type { EventListener } from './memory/internal.memory.ts';
 import { limitOperations } from './memory/limits.memory.ts';
+import { nextScheduleInMs, scheduleOperations } from './memory/schedule.memory.ts';
 import { searchOperations } from './memory/search.memory.ts';
 import { wakeOperations } from './memory/wake.memory.ts';
 import { QueueBackend, QueueBackendError } from './queue-backend.service.ts';
@@ -68,8 +69,9 @@ function makeMemoryBackend(): QueueBackendShape {
 
     claim: (name, { count = 1, limiter, lockMs, token }) =>
       withQueue(name, (state, now): ClaimResult => {
+        const schedule = { nextScheduleInMs: nextScheduleInMs(state, now) };
         if (state.isPaused) {
-          return { _tag: 'Paused' };
+          return { _tag: 'Paused', ...schedule };
         }
         promoteDue(state, now);
         if (state.ready.length === 0) {
@@ -77,17 +79,18 @@ function makeMemoryBackend(): QueueBackendShape {
           return {
             _tag: 'Empty',
             nextDelayedInMs: state.awaitedDue === undefined ? undefined : state.awaitedDue - now,
+            ...schedule,
           };
         }
         const ownRoom = limiter === undefined || limiter.max <= 0 ? Infinity : limiterRoom(state, limiter, now);
         if (ownRoom <= 0) {
           // A worker without this limiter may take what this one was woken for.
           wake(state);
-          return { _tag: 'RateLimited', retryInMs: state.limiterWindowEndsAt - now };
+          return { _tag: 'RateLimited', retryInMs: state.limiterWindowEndsAt - now, ...schedule };
         }
         const retryInMs = rateLimitDelay(state.limits, state.rate, now);
         if (retryInMs > 0) {
-          return { _tag: 'RateLimited', retryInMs, isQueueWide: true };
+          return { _tag: 'RateLimited', retryInMs, isQueueWide: true, ...schedule };
         }
         const room = roomFor(state.limits, state.rate, state.active.size, now);
         if (room <= 0) {
@@ -95,6 +98,7 @@ function makeMemoryBackend(): QueueBackendShape {
           return {
             _tag: 'AtCapacity',
             nextDelayedInMs: state.awaitedDue === undefined ? undefined : state.awaitedDue - now,
+            ...schedule,
           };
         }
         const granted = Math.min(Math.max(1, Math.floor(count)), state.ready.length, ownRoom, room);
@@ -126,8 +130,8 @@ function makeMemoryBackend(): QueueBackendShape {
         }
         const [first, ...rest] = claimed;
         return first === undefined
-          ? { _tag: 'Empty', nextDelayedInMs: undefined }
-          : { _tag: 'Claimed', jobs: [first, ...rest] };
+          ? { _tag: 'Empty', nextDelayedInMs: undefined, ...schedule }
+          : { _tag: 'Claimed', jobs: [first, ...rest], ...schedule };
       }),
 
     waiter: (name) =>
@@ -359,6 +363,7 @@ function makeMemoryBackend(): QueueBackendShape {
     ...limitOperations(internals),
     ...controlOperations(internals),
     ...wakeOperations(internals),
+    ...scheduleOperations(internals),
 
     obliterate: (name) =>
       withQueue(name, (state, now) => {
@@ -368,6 +373,9 @@ function makeMemoryBackend(): QueueBackendShape {
         state.jobs.clear();
         state.state.clear();
         state.keys.clear();
+        state.schedules.clear();
+        state.scheduleGroups.clear();
+        state.scheduleDue = undefined;
         state.ready = [];
         state.delayed = [];
         state.waitingChildren = [];

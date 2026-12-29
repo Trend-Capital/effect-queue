@@ -37,8 +37,8 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *                      is the job's sequence plus 2^32 in ten digits, then its id. An empty field holds the job's name
  *   meta       hash    paused flag, sequence counter, `lifo`, which counts down for last-in, first-out jobs, score of the
  *                      last job to finish, the due time that the last worker with nothing to claim was told to wait for,
- *                      `hasCancels` while `cancels` has any, `hasIndex` once a job was indexed, and the queue's own
- *                      limits as in `LIMITS`
+ *                      `hasCancels` while `cancels` has any, `hasIndex` once a job was indexed, the queue's own limits
+ *                      as in `LIMITS`, `scheduleDue`, when the first schedule is due, and the last revision of a schedule
  *   marker     list    at most one wake-up token for idle workers
  *   limiter    string  claims in the current window of the workers' `limiter`
  *   stalled-check string  throttles the stalled sweep across workers
@@ -50,6 +50,12 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *   dedup:<id> hash    a deduplication key: `job`, `mode`, `expiresAt` (throttle), and for keep-last the kept dispatch
  *                      in `nextId`, `nextData`, `nextOptions`, `nextPriority`, `nextDelay` and `nextTrace`
  *   dedups     zset    the deduplication keys in use, scored by when they expire (+inf for those that do not)
+ *   schedules  zset    the ids of the schedules, all scored 0, so sorted by id
+ *   schedule:<id> hash a schedule: revision, timing, data, options, priority, createdAt, runs, and if there is one:
+ *                      jobName, group, dueAt, lastDueAt, paused, dedupId, dedupMode, dedupTtl and dedupExtend
+ *   due-schedules zset the schedules that have a due time, scored by it
+ *   schedule-groups hash the declared groups of schedules, with the version that wrote them last, or nothing
+ *   schedule-group:<name> zset the ids of a group's schedules, like schedules
  *   groups     zset    the state groups, scored by when they were first written (microseconds, each unique)
  */
 export const PRELUDE = `
@@ -592,7 +598,7 @@ end
  * two values per job: the id of the job that stands for it, and 1 if that is no job of its own, or 0. It wakes idle
  * workers for a new or changed job: a delayed one too, because they may be blocked past its due time.
  */
-const ADD_JOBS = `${PLACE_DUE}
+export const ADD_JOBS = `${PLACE_DUE}
 -- Puts a dispatch in the place of a job that has not started, but for when it is due. Its id, age and place in line stay.
 local function replaceJob(id, data, options, priority, trace)
   if priority < 0 then
@@ -649,37 +655,42 @@ local function absorb(holder, id, data, options, priority, delay, trace, dedup, 
   return nextId or id, nextId and 1 or 0
 end
 
+-- Adds a job, or lets the one that holds its key stand for it. Returns the id of the job that stands for it, 1 if that
+-- is no job of its own or 0, and whether a job was stored, for which the caller wakes the workers.
+local function addJob(id, data, options, priority, due, trace, dedup, mode, ttl, isExtended)
+  if redis.call('EXISTS', jobKey(id)) == 1 then
+    return id, 1, false
+  end
+  if dedup ~= '' then
+    local expired = redis.call('ZRANGEBYSCORE', key('dedups'), '-inf', int(now), 'LIMIT', 0, 100)
+    for _, old in ipairs(expired) do
+      freeKey(old)
+    end
+    local holder = holderOf(dedup)
+    if holder then
+      local standsFor, isDuplicate = absorb(holder, id, data, options, priority, due, trace, dedup, mode, ttl, isExtended)
+      if isDuplicate == 1 then
+        emit('deduplicated', standsFor, dedup)
+      end
+      if standsFor then
+        return standsFor, isDuplicate, false
+      end
+    end
+  end
+  storeJob(id, data, options, priority, due, trace, dedup)
+  if dedup ~= '' then
+    takeKey(dedup, id, mode, ttl)
+  end
+  return id, 0, true
+end
+
 local function addJobs(first, last)
   local results = {}
   local hasNew = false
   for i = first, last, 10 do
-    local id, dedup, mode = ARGV[i], ARGV[i + 6], ARGV[i + 7]
-    local priority, delay, ttl = tonumber(ARGV[i + 3]), tonumber(ARGV[i + 4]), tonumber(ARGV[i + 8])
-    local standsFor, isDuplicate
-    if redis.call('EXISTS', jobKey(id)) == 1 then
-      standsFor, isDuplicate = id, 1
-    elseif dedup ~= '' then
-      local expired = redis.call('ZRANGEBYSCORE', key('dedups'), '-inf', int(now), 'LIMIT', 0, 100)
-      for _, old in ipairs(expired) do
-        freeKey(old)
-      end
-      local holder = holderOf(dedup)
-      if holder then
-        standsFor, isDuplicate = absorb(
-          holder, id, ARGV[i + 1], ARGV[i + 2], priority, delay, ARGV[i + 5], dedup, mode, ttl, ARGV[i + 9] == '1')
-        if isDuplicate == 1 then
-          emit('deduplicated', standsFor, dedup)
-        end
-      end
-    end
-    if not standsFor then
-      storeJob(id, ARGV[i + 1], ARGV[i + 2], priority, delay, ARGV[i + 5], dedup)
-      if dedup ~= '' then
-        takeKey(dedup, id, mode, ttl)
-      end
-      hasNew = true
-      standsFor, isDuplicate = id, 0
-    end
+    local standsFor, isDuplicate, isNew = addJob(ARGV[i], ARGV[i + 1], ARGV[i + 2], tonumber(ARGV[i + 3]),
+      tonumber(ARGV[i + 4]), ARGV[i + 5], ARGV[i + 6], ARGV[i + 7], tonumber(ARGV[i + 8]), ARGV[i + 9] == '1')
+    hasNew = hasNew or isNew
     table.insert(results, standsFor)
     table.insert(results, isDuplicate)
   end
@@ -801,10 +812,10 @@ return 1
  * `claimJobs` returns {'paused'}, {'empty', msUntilNextDelayed or -1}, {'full', msUntilNextDelayed or -1},
  * {'limited', retryInMs, 1 if by the queue's own rate or 0 if by the limiter} or {'claimed', job, ...}: the fields and
  * values of each claimed job, at most `count` of them, in claim order. A field can be there twice: the last one counts.
+ * If the queue has schedules, `claimJobs` puts `{'schedule', ms until one is due}` after that.
  */
 const CLAIM_JOBS = `${LIMITS}
-local function claimJobs(token, lockMs, limiterMax, limiterMs, count)
-  local meta = redis.call('HMGET', key('meta'), 'paused', 'awaitedDue', 'limits')
+local function claimReady(meta, token, lockMs, limiterMax, limiterMs, count)
   if meta[1] == '1' then
     return { 'paused' }
   end
@@ -894,6 +905,15 @@ local function claimJobs(token, lockMs, limiterMax, limiterMs, count)
   if (ready > granted or (nextDue and nextDue ~= meta[2])) and (not room or room > granted)
     and redis.call('LLEN', key('marker')) == 0 then
     redis.call('RPUSH', key('marker'), '1')
+  end
+  return result
+end
+
+local function claimJobs(token, lockMs, limiterMax, limiterMs, count)
+  local meta = redis.call('HMGET', key('meta'), 'paused', 'awaitedDue', 'limits', 'scheduleDue')
+  local result = claimReady(meta, token, lockMs, limiterMax, limiterMs, count)
+  if meta[4] then
+    result[#result + 1] = { 'schedule', int(math.max(0, tonumber(meta[4]) - now)) }
   end
   return result
 end
@@ -1347,7 +1367,7 @@ redis.call('ZREM', key('groups'), ARGV[2])
 });
 
 /**
- * ARGV: prefix, limit. Deletes up to `limit` jobs, state groups and deduplication keys, each of them whole. Returns 1 once none are left
+ * ARGV: prefix, limit. Deletes up to `limit` jobs, schedules, state groups and deduplication keys, each of them whole. Returns 1 once none are left
  * and the queue's own keys are deleted too, or 0 when it has to be called again.
  */
 export const obliterate = Redis.script((prefix: string, limit: number) => [prefix, limit], {
@@ -1379,7 +1399,8 @@ for _, list in ipairs(lists) do
     drop(redis.call('ZPOPMIN', key(list), left), 2)
   end
 end
-for list, name in pairs({ groups = 'state:', dedups = 'dedup:' }) do
+local records = { groups = 'state:', dedups = 'dedup:', schedules = 'schedule:' }
+for list, name in pairs(records) do
   if left > 0 then
     local popped = redis.call('ZPOPMIN', key(list), left)
     for i = 1, #popped, 2 do
@@ -1397,7 +1418,11 @@ for _, list in ipairs(lists) do
     return 0
   end
 end
-redis.call('UNLINK', key('cancels'), key('meta'), key('marker'), key('limiter'), key('stalled-check'), key('events'))
+for _, group in ipairs(redis.call('HKEYS', key('schedule-groups'))) do
+  redis.call('UNLINK', key('schedule-group:' .. group))
+end
+redis.call('UNLINK', key('cancels'), key('meta'), key('marker'), key('limiter'), key('stalled-check'), key('events'),
+  key('due-schedules'), key('schedule-groups'))
 return 1
 `,
 }).withReturnType<number>();

@@ -28,6 +28,7 @@ import {
   whole,
 } from './redis/internal.redis.ts';
 import { limitOperations } from './redis/limits.redis.ts';
+import { scheduleOperations } from './redis/schedule.redis.ts';
 import { searchOperations } from './redis/search.redis.ts';
 import { wakeOperations } from './redis/wake.redis.ts';
 import { defaultOrder } from './search.util.ts';
@@ -495,6 +496,7 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
     ...searchOperations(internals),
     ...controlOperations(internals),
     ...wakeOperations(internals),
+    ...scheduleOperations(internals),
 
     // In batches, so that a big queue never holds up the server's other clients for long.
     obliterate: (queue) =>
@@ -609,22 +611,33 @@ function parseStatePage([next, ...fields]: ReadonlyArray<string>): StateGroupPag
 
 function parseClaim(reply: unknown): ClaimResult {
   const [tag, ...rest] = (Array.isArray(reply) ? reply : []) as ReadonlyArray<unknown>;
+  const last = rest.at(-1);
+  const hasSchedule = Array.isArray(last) && last[0] === 'schedule';
+  const nextScheduleInMs = hasSchedule ? Number(last[1]) : undefined;
   switch (tag) {
     case 'paused':
-      return { _tag: 'Paused' };
+      return { _tag: 'Paused', nextScheduleInMs };
     case 'limited':
-      return Number(rest[1]) === 1
-        ? { _tag: 'RateLimited', retryInMs: Number(rest[0]), isQueueWide: true }
-        : { _tag: 'RateLimited', retryInMs: Number(rest[0]) };
+      return {
+        _tag: 'RateLimited',
+        retryInMs: Number(rest[0]),
+        ...(Number(rest[1]) === 1 ? { isQueueWide: true } : {}),
+        nextScheduleInMs,
+      };
     case 'claimed': {
-      const [first, ...others] = rest.filter((fields) => Array.isArray(fields)).map(parseJob);
+      const jobs = hasSchedule ? rest.slice(0, -1) : rest;
+      const [first, ...others] = jobs.filter((fields) => Array.isArray(fields)).map(parseJob);
       return first === undefined
-        ? { _tag: 'Empty', nextDelayedInMs: undefined }
-        : { _tag: 'Claimed', jobs: [first, ...others] };
+        ? { _tag: 'Empty', nextDelayedInMs: undefined, nextScheduleInMs }
+        : { _tag: 'Claimed', jobs: [first, ...others], nextScheduleInMs };
     }
     default: {
       const next = Number(rest[0] ?? -1);
-      return { _tag: tag === 'full' ? 'AtCapacity' : 'Empty', nextDelayedInMs: next < 0 ? undefined : next };
+      return {
+        _tag: tag === 'full' ? 'AtCapacity' : 'Empty',
+        nextDelayedInMs: next < 0 ? undefined : next,
+        nextScheduleInMs,
+      };
     }
   }
 }

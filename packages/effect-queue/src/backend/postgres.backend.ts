@@ -35,6 +35,7 @@ import type {
 } from './postgres/internal.postgres.ts';
 import { limitOperations, makeAdmission } from './postgres/limits.postgres.ts';
 import type { Admission, LimitRow } from './postgres/limits.postgres.ts';
+import { scheduleOperations } from './postgres/schedule.postgres.ts';
 import { placeColumns, searchOperations } from './postgres/search.postgres.ts';
 import { wakeOperations } from './postgres/wake.postgres.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
@@ -167,6 +168,9 @@ function makePostgresBackend(
     keyTable,
     childTable,
     indexTable,
+    scheduleTable,
+    scheduleGroupTable,
+    scheduleDue,
     sequence,
     now,
     columns,
@@ -705,19 +709,21 @@ function makePostgresBackend(
           Effect.gen(function* (): Effect.fn.Return<ClaimResult, SqlError.SqlError> {
             // Once the lock it would take has run out, a claim is of no use.
             const idleLimit = yield* limitIdle(sql, lockMs);
-            const [meta] = yield* sql<LimitRow & { readonly now: Int }>`
-              SELECT clock.now, ${limitColumns}, ${idleLimit} AS idle_limit
+            const [meta] = yield* sql<LimitRow & { readonly now: Int; readonly schedule_due: Int | null }>`
+              SELECT clock.now, ${limitColumns}, ${scheduleDue(queue)} AS schedule_due, ${idleLimit} AS idle_limit
               FROM (SELECT ${now} AS now) AS clock LEFT JOIN ${queueTable} AS q ON q.name = ${queue}
             `;
             let at = Number(meta?.now ?? 0);
+            const nextScheduleInMs =
+              meta?.schedule_due == null ? undefined : Math.max(0, Number(meta.schedule_due) - at);
             if (meta?.is_paused === true) {
-              return { _tag: 'Paused' };
+              return { _tag: 'Paused', nextScheduleInMs };
             }
             let admission: Admission | undefined;
             if (meta !== undefined && isLimited(meta, at)) {
               const admitted = yield* admit(queue, meta, limiter);
               if ('_tag' in admitted) {
-                return admitted;
+                return { ...admitted, nextScheduleInMs };
               }
               admission = admitted;
               at = admitted.at;
@@ -748,6 +754,7 @@ function makePostgresBackend(
               return {
                 _tag: 'Empty',
                 nextDelayedInMs: delayed?.due == null ? undefined : Math.max(0, Number(delayed.due) - at),
+                nextScheduleInMs,
               };
             }
             let granted = ready.length;
@@ -766,7 +773,11 @@ function makePostgresBackend(
               `;
               granted = Math.min(granted, max - Number(window?.count ?? 0));
               if (granted <= 0) {
-                return { _tag: 'RateLimited', retryInMs: Math.max(1, Number(window?.ends_at ?? at) - at) };
+                return {
+                  _tag: 'RateLimited',
+                  retryInMs: Math.max(1, Number(window?.ends_at ?? at) - at),
+                  nextScheduleInMs,
+                };
               }
               yield* sql`UPDATE ${queueTable} SET limiter_count = limiter_count + ${granted} WHERE name = ${queue}`;
             }
@@ -789,7 +800,7 @@ function makePostgresBackend(
               return job === undefined ? [] : [job];
             });
             if (first === undefined) {
-              return { _tag: 'Empty', nextDelayedInMs: 0 };
+              return { _tag: 'Empty', nextDelayedInMs: 0, nextScheduleInMs };
             }
             const deduplicated = rows.flatMap((row) => row.deduplication_id ?? []);
             if (deduplicated.length > 0) {
@@ -811,7 +822,7 @@ function makePostgresBackend(
             );
             if ((admission?.capacity ?? Infinity) <= granted) {
               // The queue is full. Whatever ends a job wakes the workers.
-              return { _tag: 'Claimed', jobs: [first, ...rest] };
+              return { _tag: 'Claimed', jobs: [first, ...rest], nextScheduleInMs };
             }
             // In the order of the index of waiting jobs. Without it the planner may expect to find one soon by reading the
             // table from its start, and when none waits read all of it.
@@ -821,7 +832,7 @@ function makePostgresBackend(
                 SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND state = 'waiting' ORDER BY priority, sequence LIMIT 1
               ) IS NOT NULL`,
             );
-            return { _tag: 'Claimed', jobs: [first, ...rest] };
+            return { _tag: 'Claimed', jobs: [first, ...rest], nextScheduleInMs };
           }),
         ),
         'claim jobs',
@@ -1309,6 +1320,7 @@ function makePostgresBackend(
     ...limitOperations(internals),
     ...controlOperations(internals),
     ...wakeOperations(),
+    ...scheduleOperations(internals, addJobs),
 
     obliterate: (queue) =>
       run(
@@ -1323,6 +1335,9 @@ function makePostgresBackend(
           yield* sql.withTransaction(
             Effect.gen(function* () {
               yield* begin;
+              // First, as firing a schedule locks it before it adds the job.
+              yield* sql`DELETE FROM ${scheduleGroupTable} WHERE queue = ${queue}`;
+              yield* sql`DELETE FROM ${scheduleTable} WHERE queue = ${queue}`;
               // In the order in which a worker that is still settling a job locks them: a child, its parent, and then
               // what belongs to them. A flow's jobs are numbered from the root down.
               yield* sql`
@@ -1362,6 +1377,8 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
     names.key,
     names.child,
     names.index,
+    names.schedule,
+    names.scheduleGroup,
     ...Object.values(names.indexes),
   ];
   const job = sql(names.job);
@@ -1551,6 +1568,43 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
           CREATE INDEX IF NOT EXISTS ${sql(index.jobFinished)} ON ${job} (queue, state, finish_sequence)
           WHERE state IN ('completed', 'failed')
         `.unprepared;
+        // Ids are compared by code point, as on the other backends, so that pages of schedules are the same on all.
+        yield* sql`
+          CREATE TABLE IF NOT EXISTS ${sql(names.schedule)} (
+            queue text NOT NULL,
+            id text COLLATE "C" NOT NULL,
+            revision bigint NOT NULL,
+            timing text NOT NULL,
+            data text NOT NULL,
+            options text NOT NULL,
+            priority integer NOT NULL,
+            deduplication text,
+            job_name text,
+            grp text,
+            is_paused boolean NOT NULL,
+            due_at bigint,
+            runs bigint NOT NULL DEFAULT 0,
+            last_due_at bigint,
+            created_at bigint NOT NULL,
+            PRIMARY KEY (queue, id)
+          )
+        `.unprepared;
+        yield* sql`
+          CREATE INDEX IF NOT EXISTS ${sql(index.scheduleDue)} ON ${sql(names.schedule)} (queue, due_at)
+          WHERE due_at IS NOT NULL
+        `.unprepared;
+        yield* sql`
+          CREATE INDEX IF NOT EXISTS ${sql(index.scheduleList)} ON ${sql(names.schedule)} (queue, grp, id)
+          WHERE grp IS NOT NULL
+        `.unprepared;
+        yield* sql`
+          CREATE TABLE IF NOT EXISTS ${sql(names.scheduleGroup)} (
+            queue text NOT NULL,
+            name text NOT NULL,
+            version bigint,
+            PRIMARY KEY (queue, name)
+          )
+        `.unprepared;
         // An index of its own, because the one of the other finished jobs exists in databases from before.
         yield* sql`
           CREATE INDEX IF NOT EXISTS ${sql(index.jobCancelled)} ON ${job} (queue, finish_sequence)
@@ -1577,6 +1631,8 @@ function tableNames(prefix: string): Names {
     key: `${prefix}deduplication`,
     child: `${prefix}child`,
     index: `${prefix}index`,
+    schedule: `${prefix}schedule`,
+    scheduleGroup: `${prefix}schedule_group`,
     indexes: {
       jobWaiting: `${prefix}job_waiting`,
       jobDelayed: `${prefix}job_delayed`,
@@ -1589,6 +1645,8 @@ function tableNames(prefix: string): Names {
       keyExpiry: `${prefix}deduplication_expiry`,
       jobWaitingChildren: `${prefix}job_waiting_children`,
       stateList: `${prefix}state_list`,
+      scheduleDue: `${prefix}schedule_due`,
+      scheduleList: `${prefix}schedule_list`,
     },
   };
 }

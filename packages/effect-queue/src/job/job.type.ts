@@ -40,6 +40,14 @@ export type StoredJobOptions = {
   readonly removeOnCancel?: Retention | undefined;
   /** Longest a single attempt may run. The worker's own `timeout` applies as well: the shorter one wins. */
   readonly timeoutMs?: number | undefined;
+  /** On the job of a stored schedule: which one, and when this run was due. Set by the store, not by a dispatch. */
+  readonly schedule?: JobScheduleReference | undefined;
+};
+
+export type JobScheduleReference = {
+  readonly id: string;
+  /** Epoch milliseconds of the store's clock. For a run that was triggered, when that was. */
+  readonly dueAt: number;
 };
 
 export const DEFAULT_JOB_OPTIONS: StoredJobOptions = {
@@ -53,7 +61,7 @@ export const DEFAULT_JOB_OPTIONS: StoredJobOptions = {
 export type JobMetadata = Readonly<Record<string, string>>;
 
 export type JobDefaults = {
-  readonly [K in Exclude<keyof StoredJobOptions, 'timeoutMs'>]?: StoredJobOptions[K] | undefined;
+  readonly [K in Exclude<keyof StoredJobOptions, 'timeoutMs' | 'schedule'>]?: StoredJobOptions[K] | undefined;
 } & {
   /**
    * Longest a single attempt may run. One that overruns is interrupted and fails with `JobTimeoutError`, which is retried

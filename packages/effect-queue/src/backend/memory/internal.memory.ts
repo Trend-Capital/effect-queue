@@ -5,6 +5,7 @@ import { JobState, QueueEventType } from '../../job/job.type.ts';
 import { cancelledReason, childFailedReason, delayFrom, dueCode, REMOVED_REASON } from '../backend.util.ts';
 import type { FlowEntry } from '../backend.util.ts';
 import type { StoredLimits } from '../contract/limits.type.ts';
+import type { ScheduleRecord } from '../contract/schedule.type.ts';
 import type { RateState } from '../limits.util.ts';
 import { LockLostError } from '../queue-backend.service.ts';
 import type {
@@ -98,6 +99,12 @@ export type MemoryQueue = {
   keySweepSize: number;
   readonly state: Map<string, StoredGroup>;
   nextGroupSequence: number;
+  readonly schedules: Map<string, ScheduleRecord>;
+  /** The declared groups of schedules, with the version that wrote them last. */
+  readonly scheduleGroups: Map<string, number | undefined>;
+  scheduleRevision: number;
+  /** When the first schedule is due, so that a claim need not look for it. */
+  scheduleDue: number | undefined;
 };
 
 export type MemoryInternals = ReturnType<typeof makeMemoryInternals>;
@@ -141,6 +148,10 @@ export function makeMemoryInternals() {
         keySweepSize: MIN_KEY_SWEEP,
         state: new Map(),
         nextGroupSequence: 1,
+        schedules: new Map(),
+        scheduleGroups: new Map(),
+        scheduleRevision: 0,
+        scheduleDue: undefined,
       };
       queues.set(name, state);
       return state;
@@ -703,6 +714,11 @@ export function wake(state: MemoryQueue): void {
   if (!state.isPaused && state.active.size < (state.limits.concurrency ?? Infinity)) {
     Queue.offerUnsafe(state.marker, undefined);
   }
+}
+
+/** Wakes a worker to hear of a schedule. Also while the queue is paused, which stops claims and not schedules. */
+export function wakeForSchedule(state: MemoryQueue): void {
+  Queue.offerUnsafe(state.marker, undefined);
 }
 
 /** Removes a job from whichever collection holds it. */

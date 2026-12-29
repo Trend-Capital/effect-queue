@@ -15,6 +15,7 @@ import type {
 import type { CancelOperations } from './contract/cancel.type.ts';
 import type { ControlOperations } from './contract/control.type.ts';
 import type { LimitOperations } from './contract/limits.type.ts';
+import type { ScheduleOperations } from './contract/schedule.type.ts';
 import type { SearchOperations } from './contract/search.type.ts';
 import type { WakeOperations } from './contract/wake.type.ts';
 
@@ -107,25 +108,33 @@ export type Limiter = {
   readonly durationMs: number;
 };
 
-export type ClaimResult =
+export type ClaimResult = {
+  /**
+   * How long until a stored schedule of the queue is due: 0 if one is, and undefined if there is none. Whether the queue
+   * has jobs, is paused or limited makes no difference to that.
+   */
+  readonly nextScheduleInMs?: number | undefined;
+} &
   /**
    * One to `count` jobs, in claim order. Each is ACTIVE, locked with the claim's token, and its `attemptsStarted`
    * already counts this claim.
    */
-  | { readonly _tag: 'Claimed'; readonly jobs: readonly [JobRecord, ...Array<JobRecord>] }
-  /** Nothing ready. `nextDelayedInMs` is when the earliest delayed job becomes due, if any. */
-  | { readonly _tag: 'Empty'; readonly nextDelayedInMs: number | undefined }
-  /**
-   * There are jobs, but a rate limit lets none be claimed for `retryInMs`. With `isQueueWide` it is one of the queue's own,
-   * and a waiter is woken if that changes. Without, it is the claim's `limiter`, which only time gives room.
-   */
-  | { readonly _tag: 'RateLimited'; readonly retryInMs: number; readonly isQueueWide?: boolean | undefined }
-  /**
-   * There are jobs, but as many are ACTIVE as the queue's `concurrency` allows. A waiter is woken when one of them ends, or
-   * the limit is raised. `nextDelayedInMs` is as for `Empty`.
-   */
-  | { readonly _tag: 'AtCapacity'; readonly nextDelayedInMs: number | undefined }
-  | { readonly _tag: 'Paused' };
+  (
+    | { readonly _tag: 'Claimed'; readonly jobs: readonly [JobRecord, ...Array<JobRecord>] }
+    /** Nothing ready. `nextDelayedInMs` is when the earliest delayed job becomes due, if any. */
+    | { readonly _tag: 'Empty'; readonly nextDelayedInMs: number | undefined }
+    /**
+     * There are jobs, but a rate limit lets none be claimed for `retryInMs`. With `isQueueWide` it is one of the queue's own,
+     * and a waiter is woken if that changes. Without, it is the claim's `limiter`, which only time gives room.
+     */
+    | { readonly _tag: 'RateLimited'; readonly retryInMs: number; readonly isQueueWide?: boolean | undefined }
+    /**
+     * There are jobs, but as many are ACTIVE as the queue's `concurrency` allows. A waiter is woken when one of them ends, or
+     * the limit is raised. `nextDelayedInMs` is as for `Empty`.
+     */
+    | { readonly _tag: 'AtCapacity'; readonly nextDelayedInMs: number | undefined }
+    | { readonly _tag: 'Paused' }
+  );
 
 export type Lock = {
   readonly id: string;
@@ -190,7 +199,8 @@ export type QueueBackendShape = CoreOperations &
   ControlOperations &
   LimitOperations &
   SearchOperations &
-  WakeOperations;
+  WakeOperations &
+  ScheduleOperations;
 
 type CoreOperations = {
   /** The store's clock, in epoch milliseconds: the clock that delays and due times are measured against. */
@@ -376,7 +386,7 @@ type CoreOperations = {
   readonly removeState: (queue: string, group: string) => Effect.Effect<void, QueueBackendError>;
 
   /**
-   * Deletes every job, lock, event, setting and state group of the queue. Not one atomic step on every backend: a big
+   * Deletes every job, schedule, lock, event, setting and state group of the queue. Not one atomic step on every backend: a big
    * queue may go in batches, each deleting whole jobs. Stop what adds to the queue first.
    */
   readonly obliterate: (queue: string) => Effect.Effect<void, QueueBackendError>;

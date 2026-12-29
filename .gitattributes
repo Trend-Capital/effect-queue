@@ -1,0 +1,2 @@
+# Branches that each add a line are both right.
+CHANGELOG.md merge=union

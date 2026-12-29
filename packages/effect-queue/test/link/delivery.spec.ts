@@ -207,7 +207,7 @@ for (const pair of PAIRS) {
 
     test('adds the children again that had not ended when their store loses its data', (setup) =>
       Effect.gen(function* () {
-        const { children, link, world } = setup;
+        const { children, link, parents, standIns, world } = setup;
         yield* link();
         yield* dispatchOrder(world, [
           JobFlow.job(world.parts, 'a', idOf('a')),
@@ -215,6 +215,9 @@ for (const pair of PAIRS) {
         ]);
         yield* awaitJob(world.parts, 'a', JobState.WAITING);
         yield* awaitJob(world.parts, 'b', JobState.WAITING);
+        // It has seen which store that is, and is done with sending: only then can it tell that the store is another one.
+        yield* eventually(parents.backend.getState(standIns, 'peer', ['identity']), ([peer]) => peer !== undefined);
+        yield* eventually(parents.backend.getCounts(standIns), ({ delayed }) => delayed === 2);
         const [, empty] = yield* buildStores(['memory', 'memory']);
         children.become(empty);
         expect(yield* world.parts.getCounts()).toEqual(NO_JOBS);

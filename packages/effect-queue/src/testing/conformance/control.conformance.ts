@@ -932,7 +932,7 @@ export function controlConformance({ describe, it, name }: Suite): void {
             const token = crypto.randomUUID();
             const result = yield* claimMany(queue, token, 50);
             const jobs = result._tag === 'Claimed' ? result.jobs : [];
-            yield* Effect.forEach(jobs, ({ id }) => fail(queue, id, token), { discard: true });
+            yield* Effect.forEach(jobs, ({ id }) => fail(queue, id, token), { concurrency: 10, discard: true });
             return jobs.map((job) => job.id);
           });
           const first = yield* Effect.repeat(failOnce, { until: (ids) => ids.length === 0 });

@@ -613,7 +613,7 @@ What is different:
   one only in a program of which one copy runs.
 - Upgrade every process first. An older one that cancels a flow does not cancel the children in other stores.
 - `JobFlow.dispatchMany` takes only roots in one store. A `JobStep` of a workflow has to be in the default store.
-- The link keeps two connections open to each store for each other store. With Postgres, count them in the size of the pool.
+- On Redis the link keeps two connections open to each store for each other store.
 
 ## Sandboxed handlers
 

@@ -48,9 +48,9 @@ import type {
 } from './postgres/internal.postgres.ts';
 import { limitOperations, makeAdmission } from './postgres/limits.postgres.ts';
 import type { Admission, LimitRow } from './postgres/limits.postgres.ts';
+import { linkOperations } from './postgres/link.postgres.ts';
 import { makeListen } from './postgres/listen.postgres.ts';
 import type { Listen } from './postgres/listen.postgres.ts';
-import { linkOperations } from './postgres/link.postgres.ts';
 import { findSchemaProblem, migrateSchema, schemaScript } from './postgres/migration.postgres.ts';
 import type { PostgresSchema } from './postgres/migration.postgres.ts';
 import { overviewOperations } from './postgres/overview.postgres.ts';

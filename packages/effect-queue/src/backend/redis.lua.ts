@@ -20,6 +20,7 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *                      something to say: no `state` means waiting, and no `made`, `started` (attempts) or `stalls`
  *                      means none. `cancel` is there once a running job is to be cancelled, and holds the reason.
  *                      `error` is the failure of a failed job as JSON, if it is typed.
+ *                      The options can end in `tags`: the job's metadata and name as `packTags` writes them.
  *   lock:<id>  string  the lock token, with a PX expiry
  *   ready      zset    waiting jobs, scored priority * 2^32 + sequence
  *   delayed    zset    delayed jobs, scored by due time (ms)
@@ -29,7 +30,9 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *   failed     zset    same, for failed jobs
  *   cancelled  zset    same, for cancelled jobs
  *   cancels    set     active jobs that are to be cancelled
- *   meta       hash    paused flag, sequence counter, score of the last job to finish, the due time that the last
+ *   index:<field>:<value> zset  the jobs with that value in a field that is indexed, scored by creation time (ms). A member
+ *                      is the job's sequence in ten digits, then its id. An empty field holds the job's name
+ *   meta       hash    `hasIndex` once a job was indexed, paused flag, sequence counter, score of the last job to finish, the due time that the last
  *                      worker with nothing to claim was told to wait for, and `hasCancels` while `cancels` has any
  *   marker     list    at most one wake-up token for idle workers
  *   limiter    string  claims in the current rate-limit window
@@ -103,7 +106,65 @@ end
 
 local function childrenKey(id) return prefix .. 'children:' .. id end
 
+-- One of the options that only some jobs have, as packJobOptions writes them, or nil.
+local function optionIn(meta, name)
+  return string.match(meta, ';' .. name .. '=([^;]*)')
+end
+
+-- By queue: whether it has jobs in an index, so that a queue without any pays one read per script at most.
+local hasIndex = {}
+local function isIndexed()
+  if hasIndex[prefix] == nil then
+    hasIndex[prefix] = redis.call('HGET', key('meta'), 'hasIndex') == '1'
+  end
+  return hasIndex[prefix]
+end
+
+-- A job in an index. Jobs created in one millisecond are in the order of their members.
+local function indexMember(id, meta)
+  local sequence, createdAt = string.match(meta, '^%d+;(%d+);(%d+);')
+  return string.rep('0', 10 - #sequence) .. sequence .. id, createdAt
+end
+
+-- Calls f with the name of each index a job is in, by what its meta says.
+local function eachIndex(meta, f)
+  if not string.find(meta, ';tags=', 1, true) then
+    return
+  end
+  for tag in string.gmatch(optionIn(meta, 'tags'), '[^,]+') do
+    if string.sub(tag, 1, 1) == '+' then
+      f(key('index:' .. string.sub(tag, 2)))
+    end
+  end
+end
+
+local function indexJob(id, meta)
+  eachIndex(meta, function(index)
+    if not isIndexed() then
+      redis.call('HSET', key('meta'), 'hasIndex', '1')
+      hasIndex[prefix] = true
+    end
+    local member, createdAt = indexMember(id, meta)
+    redis.call('ZADD', index, createdAt, member)
+  end)
+end
+
+local function unindexJob(id, meta)
+  eachIndex(meta, function(index)
+    redis.call('ZREM', index, (indexMember(id, meta)))
+  end)
+end
+
+-- Whatever deletes a job calls this first.
+local function forgetJob(id)
+  local meta = isIndexed() and redis.call('HGET', jobKey(id), 'meta')
+  if meta then
+    unindexJob(id, meta)
+  end
+end
+
 local function deleteJob(id)
+  forgetJob(id)
   redis.call('DEL', jobKey(id), lockKey(id), childrenKey(id))
 end
 
@@ -114,6 +175,7 @@ local finishScores, trims, lastScore
 local function dropOldest(listKey, ids)
   local keys = {}
   for i, id in ipairs(ids) do
+    forgetJob(id)
     keys[i * 2 - 1] = jobKey(id)
     keys[i * 2] = childrenKey(id)
   end
@@ -211,7 +273,8 @@ end
 -- Stores a new job in no list yet, and returns its place in line. The caller has checked that the id is free.
 local function createJob(id, data, options, priority, trace, dedup)
   local sequence = redis.call('HINCRBY', key('meta'), 'sequence', 1)
-  local fields = { 'data', data, 'meta', int(priority) .. ';' .. int(sequence) .. ';' .. int(now) .. ';' .. options }
+  local meta = int(priority) .. ';' .. int(sequence) .. ';' .. int(now) .. ';' .. options
+  local fields = { 'data', data, 'meta', meta }
   if trace ~= '' then
     fields[5], fields[6] = 'trace', trace
   end
@@ -220,6 +283,9 @@ local function createJob(id, data, options, priority, trace, dedup)
     fields[#fields + 1] = dedup
   end
   redis.call('HSET', jobKey(id), unpack(fields))
+  if string.find(options, ';tags=', 1, true) then
+    indexJob(id, meta)
+  end
   return int(priority * 4294967296 + sequence)
 end
 
@@ -326,11 +392,6 @@ end
 
 local function parentOf(id)
   return redis.call('HMGET', jobKey(id), 'parentQueue', 'parentId', 'childPosition')
-end
-
--- One of the options that only some jobs have, as packJobOptions writes them, or nil.
-local function optionIn(meta, name)
-  return string.match(meta, ';' .. name .. '=([^;]*)')
 end
 
 -- What to do with a job that ends as 'failed' or 'cancelled', by its own options.
@@ -474,8 +535,11 @@ end
 const ADD_JOBS = `
 -- Puts a dispatch in the place of a job that has not started. Its id, age and place in line stay.
 local function replaceJob(id, data, options, priority, delay, trace)
-  local place = string.match(redis.call('HGET', jobKey(id), 'meta'), '^%d+(;%d+;%d+;)')
-  redis.call('HSET', jobKey(id), 'data', data, 'meta', int(priority) .. place .. options)
+  local old = redis.call('HGET', jobKey(id), 'meta')
+  local meta = int(priority) .. string.match(old, '^%d+(;%d+;%d+;)') .. options
+  unindexJob(id, old)
+  indexJob(id, meta)
+  redis.call('HSET', jobKey(id), 'data', data, 'meta', meta)
   redis.call('HDEL', jobKey(id), 'trace', 'processAt')
   if trace ~= '' then
     redis.call('HSET', jobKey(id), 'trace', trace)
@@ -827,8 +891,8 @@ local result = {}
 local last = 2 + tonumber(ARGV[2]) * 8
 local canBeCancelled = false
 if last > 2 then
-  local meta = redis.call('HMGET', key('meta'), 'finishScore', 'hasCancels')
-  lastScore, canBeCancelled = tonumber(meta[1] or '0'), meta[2] == '1'
+  local meta = redis.call('HMGET', key('meta'), 'finishScore', 'hasCancels', 'hasIndex')
+  lastScore, canBeCancelled, hasIndex[prefix] = tonumber(meta[1] or '0'), meta[2] == '1', meta[3] == '1'
 end
 for i = 3, last, 8 do
   local kind, id = ARGV[i], ARGV[i + 1]
@@ -958,7 +1022,7 @@ return { requeued, failed, cancelled }
 ).withReturnType<readonly [ReadonlyArray<string>, ReadonlyArray<string>, ReadonlyArray<string>]>();
 
 /** `readJob` returns the fields and values of a job with its id, or nothing when there is no such job. */
-const READ_JOB = `
+export const READ_JOB = `
 local function readJob(id)
   local job = redis.call('HGETALL', jobKey(id))
   if #job > 0 then
@@ -977,15 +1041,30 @@ return readJob(ARGV[2])
 `,
 }).withReturnType<ReadonlyArray<string | number>>();
 
-/** ARGV: prefix, state, offset, limit. Returns what `readJob` returns, per job. */
+/** ARGV: prefix, state, offset, limit, '1' for the reverse of its usual order. Returns what `readJob` returns, per job. */
 export const getJobs = Redis.script(
-  (prefix: string, state: string, offset: number, limit: number) => [prefix, state, offset, limit],
+  (prefix: string, state: string, offset: number, limit: number, isReversed: boolean) => [
+    prefix,
+    state,
+    offset,
+    limit,
+    isReversed ? '1' : '0',
+  ],
   {
     numberOfKeys: 0,
     lua: `${PRELUDE}${READ_JOB}
 local state = ARGV[2]
 local start = tonumber(ARGV[3])
 local stop = start + tonumber(ARGV[4]) - 1
+if ARGV[5] == '1' then
+  -- The same page counted from the other end, turned round when it is returned.
+  local count = state == 'active' and redis.call('SCARD', key('active'))
+    or redis.call('ZCARD', key(state == 'waiting' and 'ready' or state))
+  if start >= count then
+    return {}
+  end
+  start, stop = math.max(0, count - 1 - stop), count - 1 - start
+end
 
 -- Sorts { id, time, ... } pairs by time, then by the job's waiting score, and returns ranks first..last (1-based).
 local function slice(pairs, first, last)
@@ -1041,8 +1120,8 @@ else
   ids = slice(claimed, start + 1, stop + 1)
 end
 local jobs = {}
-for _, id in ipairs(ids) do
-  table.insert(jobs, readJob(id))
+for i, id in ipairs(ids) do
+  jobs[ARGV[5] == '1' and #ids + 1 - i or i] = readJob(id)
 end
 return jobs
 `,

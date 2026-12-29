@@ -9,8 +9,11 @@ import type {
   GroupJob,
   JobCounts,
   JobPage,
+  JobPageOptions,
   JobQueueGroup,
+  JobSearchPage,
   JobState,
+  PriorityCount,
   QueueBackend,
   QueueEvent,
   RemoveResult,
@@ -19,7 +22,10 @@ import type { AnyJobType } from './job-processor.type.ts';
 import type { QueueRuntime } from './queue-runtime.service.ts';
 
 /** The job types of a group. */
-export type JobTypeOf<Group> = Group extends JobQueueGroup<infer T> ? T : never;
+export type JobTypeOf<Group> = Group extends { readonly jobs: ReadonlyArray<infer T> } ? T : never;
+
+/** What `search` of a group takes. */
+type SearchOf<Group> = Group extends { readonly search: (options: infer Options) => unknown } ? Options : never;
 
 /**
  * A queue as Nest code uses it: `JobQueueGroup` with promises. Rejections are the library's own errors
@@ -36,11 +42,15 @@ export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>,
   readonly dispatchMany: (items: ReadonlyArray<GroupDispatchItem<T>>) => Promise<ReadonlyArray<AddResult>>;
   readonly getJob: (id: string) => Promise<GroupJob<T> | undefined>;
   /** Reads a page of jobs. The ones whose payload or result no longer decodes are in `unreadable`. */
-  readonly getJobs: (
-    state: JobState,
-    page?: { readonly offset?: number; readonly limit?: number },
-  ) => Promise<JobPage<GroupJob<T>>>;
+  readonly getJobs: (state: JobState, page?: JobPageOptions) => Promise<JobPage<GroupJob<T>>>;
+  /**
+   * Finds jobs by state, creation time, and what the group indexes: metadata fields and, with `indexName`, the name of the
+   * job type. Pass the `next` of a page as the `cursor` of the following one.
+   */
+  readonly search: (options: SearchOf<Group>) => Promise<JobSearchPage<GroupJob<T>>>;
   readonly getCounts: () => Promise<JobCounts>;
+  /** How many jobs wait with each priority, the first to run first. */
+  readonly getCountsByPriority: () => Promise<ReadonlyArray<PriorityCount>>;
   readonly pause: () => Promise<void>;
   readonly resume: () => Promise<void>;
   readonly isPaused: () => Promise<boolean>;
@@ -66,10 +76,10 @@ export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>,
   readonly obliterate: () => Promise<void>;
 };
 
-export function makePromiseQueue<T extends AnyJobType>(
-  group: JobQueueGroup<T>,
+export function makePromiseQueue<T extends AnyJobType, Field extends string, Name extends string>(
+  group: JobQueueGroup<T, Field, Name>,
   runtime: QueueRuntime,
-): PromiseQueue<JobQueueGroup<T>, T> {
+): PromiseQueue<JobQueueGroup<T, Field, Name>, T> {
   const run = async <A, E>(effect: Effect.Effect<A, E, QueueBackend>) => await runtime.run(effect);
   return {
     name: group.name,
@@ -77,6 +87,8 @@ export function makePromiseQueue<T extends AnyJobType>(
     dispatchMany: async (items) => await run(group.dispatchMany(items)),
     getJob: async (id) => await run(Effect.map(group.getJob(id), Option.getOrUndefined)),
     getJobs: async (state, page) => await run(group.getJobs(state, page)),
+    search: async (options) => await run(group.search(options)),
+    getCountsByPriority: async () => await run(group.getCountsByPriority()),
     getCounts: async () => await run(group.getCounts()),
     pause: async () => await run(group.pause()),
     resume: async () => await run(group.resume()),

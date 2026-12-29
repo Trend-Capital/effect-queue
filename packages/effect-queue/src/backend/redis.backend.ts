@@ -1,7 +1,6 @@
 import { Duration, Effect, Exit, Layer, Option, Scope, Stream } from 'effect';
 import type { Fiber } from 'effect';
 import { Redis } from 'effect/persistence';
-import { packJobOptions } from '../job/job-options-codec.util.ts';
 import type { QueueEvent, QueueEventType } from '../job/job.type.ts';
 import { JobState } from '../job/job.type.ts';
 import { flattenFlow, stalledReason } from './backend.util.ts';
@@ -18,7 +17,17 @@ import type {
 import * as Lua from './redis.lua.ts';
 import type { ClaimArgs, SettlementArgs } from './redis.lua.ts';
 import { cancelOperations } from './redis/cancel.redis.ts';
-import { jobArgs, makeRedisInternals, parseJob, retentionArgs, toFieldMap, whole } from './redis/internal.redis.ts';
+import {
+  jobArgs,
+  makeRedisInternals,
+  packStored,
+  parseJob,
+  retentionArgs,
+  toFieldMap,
+  whole,
+} from './redis/internal.redis.ts';
+import { searchOperations } from './redis/search.redis.ts';
+import { defaultOrder } from './search.util.ts';
 
 const EVENT_BLOCK_MS = 5_000;
 /** Jobs and state groups deleted by one `obliterate` script: about a millisecond of the server's time. */
@@ -313,11 +322,17 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
         Effect.map((fields) => (fields.length === 0 ? Option.none() : Option.some(parseJob(fields)))),
       ),
 
-    getJobs: (queue, state, { limit, offset }) =>
+    getJobs: (queue, state, { limit, offset, order = defaultOrder(state) }) =>
       limit <= 0
         ? Effect.succeed([])
         : run(
-            getJobsScript(prefixOf(queue), state, Math.max(0, Math.floor(offset)), Math.floor(limit)),
+            getJobsScript(
+              prefixOf(queue),
+              state,
+              Math.max(0, Math.floor(offset)),
+              Math.floor(limit),
+              order !== defaultOrder(state),
+            ),
             'list jobs',
           ).pipe(Effect.map((jobs) => jobs.map(parseJob))),
 
@@ -479,6 +494,7 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
     removeState: (queue, group) => run(removeStateScript(prefixOf(queue), group), 'remove state'),
 
     ...cancelOperations(internals),
+    ...searchOperations(internals),
 
     // In batches, so that a big queue never holds up the server's other clients for long.
     obliterate: (queue) =>
@@ -551,7 +567,7 @@ function flowArgs({ childCount, job, parent, queue }: FlowEntry): ReadonlyArray<
     queue,
     job.id,
     job.data,
-    packJobOptions(job.options),
+    packStored(job),
     Math.floor(job.priority),
     whole(job.delayMs),
     job.traceContext ?? '',

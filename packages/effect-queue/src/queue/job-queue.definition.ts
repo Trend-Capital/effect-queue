@@ -7,9 +7,11 @@ import type {
   QueueBackendError,
   RemoveResult,
 } from '../backend/queue-backend.service.ts';
+import type { InvalidSearchError } from '../backend/search.util.ts';
 import { bytesOver, idOfKey, invalidJobTraits, keyOfType } from '../job/job-definition.util.ts';
-import type { JobTraits } from '../job/job-definition.util.ts';
+import type { JobTraits, MetadataOf } from '../job/job-definition.util.ts';
 import { generateJobId, invalidJobId } from '../job/job-id.util.ts';
+import { invalidFields, invalidMetadata, invalidMetadataValue, mergeMetadata } from '../job/job-metadata.util.ts';
 import { count } from '../job/job-metric.util.ts';
 import { invalidDeduplication, invalidJobOptions, toMillis, toStoredOptions } from '../job/job-options.util.ts';
 import { invalidPriority } from '../job/job-priority.util.ts';
@@ -23,6 +25,7 @@ import type {
   Job,
   JobCounts,
   JobDefaults,
+  JobOrder,
   JobPage,
   JobRecord,
   JobState,
@@ -33,7 +36,10 @@ import { currentTraceContext } from '../job/trace-context.util.ts';
 import { cancelMethods } from './cancel.queue.ts';
 import type { CancelMethods } from './cancel.queue.ts';
 import { invalidQueueName } from './queue-name.util.ts';
+import { searchMethods, searchRecords } from './search.queue.ts';
+import type { JobSearch, JobSearchPage, SearchMethods, UncheckedSearch } from './search.queue.ts';
 
+export { InvalidSearchError } from '../backend/search.util.ts';
 export { MAX_PRIORITY } from '../job/job-priority.util.ts';
 export { DEFAULT_JOB_OPTIONS } from '../job/job.type.ts';
 
@@ -54,15 +60,28 @@ export type PreparedJob = {
   readonly job: NewJob;
 };
 
+export type JobPageOptions = {
+  readonly offset?: number | undefined;
+  readonly limit?: number | undefined;
+  readonly order?: JobOrder | undefined;
+};
+
+/** What a queue and a group both get from the slices of the store. */
+type SharedMethods = CancelMethods & SearchMethods;
+
 /**
  * A typed queue. It holds no state: every method reads or writes through the `QueueBackend` in context, so the same
  * definition serves producers, workers and dashboards in any process.
+ *
+ * `Field` and `Name` are the metadata fields and the job type names that `search` can find jobs by.
  */
 export type JobQueue<
   P extends Schema.Constraint,
   R extends Schema.Constraint,
   E extends Schema.Constraint = typeof Schema.Never,
-> = CancelMethods & {
+  Field extends string = never,
+  Name extends string = never,
+> = SharedMethods & {
   readonly name: string;
   readonly payload: P;
   readonly result: R;
@@ -109,14 +128,28 @@ export type JobQueue<
 
   /**
    * Reads a page of the jobs in a state, of up to `limit` jobs (100 by default). Jobs that the schemas cannot decode
-   * are in the page's `unreadable`, and count for `offset` and `limit` like the others.
+   * are in the page's `unreadable`, and count for `offset` and `limit` like the others. Without an `order`, finished jobs
+   * come newest first, `desc`, and the others in the order they are to run, or were claimed in, `asc`.
    */
   readonly getJobs: (
     state: JobState,
-    page?: { readonly offset?: number; readonly limit?: number },
+    page?: JobPageOptions,
   ) => Effect.Effect<
     JobPage<Job<P['Type'], R['Type'], E['Type']>>,
     QueueBackendError,
+    QueueBackend | P['DecodingServices'] | R['DecodingServices'] | E['DecodingServices']
+  >;
+
+  /**
+   * Finds jobs by their state, creation time and the metadata fields in the definition's `index`, a page at a time. A job
+   * that matches from the first page to the last is on exactly one of them, whatever is added, finishes or is removed
+   * meanwhile. Fails with `InvalidSearchError` for a field that is not indexed, or a `cursor` that is not one.
+   */
+  readonly search: (
+    options: JobSearch<Field, Name>,
+  ) => Effect.Effect<
+    JobSearchPage<Job<P['Type'], R['Type'], E['Type']>>,
+    QueueBackendError | InvalidSearchError,
     QueueBackend | P['DecodingServices'] | R['DecodingServices'] | E['DecodingServices']
   >;
 
@@ -163,15 +196,16 @@ export type JobQueue<
  * `error` is the schema of the failures that a handler is expected to have. One that fits is stored with the failed job, for
  * `awaitResult`, `getJob` and `JobFlow.getChildren` to give back typed. Handlers can still fail with anything.
  *
- * Throws a RangeError for invalid defaults, an invalid `maxPayloadBytes`, or a name that is empty, longer than 255
- * characters, or contains a control character, `{` or `}`.
+ * Throws a RangeError for invalid defaults or `index` fields, an invalid `maxPayloadBytes`, or a name that is empty, longer
+ * than 255 characters, or contains a control character, `{` or `}`.
  */
 export function define<
   P extends Schema.Constraint,
   R extends Schema.Constraint = typeof Schema.Void,
   E extends Schema.Constraint = typeof Schema.Never,
->(config: QueueConfig<P, R, E> & JobTraits<P, E>): JobQueue<P, R, E> {
-  const { idempotencyKey, maxPayloadBytes, retryable } = config;
+  const Field extends string = never,
+>(config: QueueConfig<P, R, E, Field> & JobTraits<P, E>): JobQueue<P, R, E, Field> {
+  const { idempotencyKey, maxPayloadBytes, metadata, retryable } = config;
   const invalidTraits = invalidJobTraits(config);
   if (invalidTraits !== undefined) {
     throw new RangeError(`JobQueue.define(${config.name}): ${invalidTraits}`);
@@ -181,15 +215,24 @@ export function define<
     keyOf: (payload) => (idempotencyKey === undefined ? undefined : [idempotencyKey(payload)]),
     maxBytesOf: () => maxPayloadBytes ?? Infinity,
     retryable,
+    metadataOf: metadata,
+    isNamed: false,
   });
 }
 
-type QueueConfig<P extends Schema.Constraint, R extends Schema.Constraint, E extends Schema.Constraint> = {
+type QueueConfig<
+  P extends Schema.Constraint,
+  R extends Schema.Constraint,
+  E extends Schema.Constraint,
+  Field extends string,
+> = {
   readonly name: string;
   readonly payload: P;
   readonly result?: R;
   readonly error?: E;
   readonly defaults?: JobDefaults;
+  /** The metadata fields that `search` can find jobs by. Each one that a job has costs the store an index entry. */
+  readonly index?: ReadonlyArray<Field>;
 };
 
 /** What depends on the type of a job, on a queue that holds several. */
@@ -200,16 +243,30 @@ type PayloadTraits<P extends Schema.Constraint, E extends Schema.Constraint> = {
   readonly keyOf: (payload: P['Type']) => readonly [key: string] | undefined;
   readonly maxBytesOf: (payload: P['Type']) => number;
   readonly retryable: ((error: E['Type']) => boolean) | undefined;
+  readonly metadataOf: MetadataOf<P['Type']> | undefined;
+  /** Whether `search` can find a job by what `jobNameOf` says. */
+  readonly isNamed: boolean;
 };
 
-function make<P extends Schema.Constraint, R extends Schema.Constraint, E extends Schema.Constraint>(
-  config: QueueConfig<P, R, E>,
-  { jobNameOf, keyOf, maxBytesOf, retryable }: PayloadTraits<P, E>,
-): JobQueue<P, R, E> {
+function make<
+  P extends Schema.Constraint,
+  R extends Schema.Constraint,
+  E extends Schema.Constraint,
+  Field extends string,
+  Name extends string,
+>(
+  config: QueueConfig<P, R, E, Field>,
+  { isNamed, jobNameOf, keyOf, maxBytesOf, metadataOf, retryable }: PayloadTraits<P, E>,
+): JobQueue<P, R, E, Field, Name> {
   const name = config.name;
   const invalidName = invalidQueueName(name);
   if (invalidName !== undefined) {
     throw new RangeError(`JobQueue.define: ${invalidName}`);
+  }
+  const index: ReadonlyArray<string> = config.index ?? [];
+  const invalidIndex = invalidFields(index);
+  if (invalidIndex !== undefined) {
+    throw new RangeError(`JobQueue.define(${name}): index: ${invalidIndex}`);
   }
   const resultSchema = (config.result ?? Schema.Void) as R;
   const errorSchema = (config.error ?? Schema.Never) as E;
@@ -273,13 +330,24 @@ function make<P extends Schema.Constraint, R extends Schema.Constraint, E extend
           message: `the payload takes ${bytes} bytes, and maxPayloadBytes is ${maxBytes}`,
         });
       }
-      return {
+      const job = {
         ...resolved,
         id: options.jobId ?? (yield* makeId(item.payload, now)),
         data,
         traceContext,
       } satisfies NewJob;
+      const hasTags = metadataOf !== undefined || options.metadata !== undefined || isNamed;
+      return hasTags ? { ...job, ...(yield* tagsOf(item)) } : job;
     });
+
+  /** What a job is found by and shown with. */
+  const tagsOf = ({ options, payload }: DispatchItem<P['Type']>) => {
+    const metadata = mergeMetadata(metadataOf?.(payload), options?.metadata);
+    const invalid = metadata === undefined ? undefined : invalidMetadata(metadata);
+    return invalid === undefined
+      ? Effect.succeed({ metadata, index, ...(isNamed ? { name: jobNameOf(payload) } : {}) })
+      : Effect.fail(new InvalidJobOptionsError({ message: invalid }));
+  };
 
   const dispatchMany = (items: ReadonlyArray<DispatchItem<P['Type']>>) => {
     const jobNames = items.map((item) => jobNameOf(item.payload));
@@ -317,6 +385,12 @@ function make<P extends Schema.Constraint, R extends Schema.Constraint, E extend
       } satisfies Job<P['Type'], R['Type'], E['Type']>;
     });
 
+  const decodePage = (records: ReadonlyArray<JobRecord>) =>
+    Effect.map(
+      Effect.partition(records, (record) => Effect.mapError(decodeJob(record), (error) => ({ record, error }))),
+      ([jobs, unreadable]) => ({ jobs, unreadable }),
+    );
+
   const withBackend = <A, E>(f: (backend: QueueBackend['Service']) => Effect.Effect<A, E>) =>
     Effect.flatMap(Effect.service(QueueBackend), f);
 
@@ -351,12 +425,12 @@ function make<P extends Schema.Constraint, R extends Schema.Constraint, E extend
           offset: Math.max(0, Math.floor(page?.offset ?? 0)),
           // The stores take a whole number only, so `limit: Infinity`, for every job, becomes the largest one.
           limit: Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.floor(page?.limit ?? 100))),
+          order: page?.order,
         }),
-      ).pipe(
-        Effect.flatMap((records) =>
-          Effect.partition(records, (record) => Effect.mapError(decodeJob(record), (error) => ({ record, error }))),
-        ),
-        Effect.map(([jobs, unreadable]) => ({ jobs, unreadable })),
+      ).pipe(Effect.flatMap(decodePage)),
+    search: (options) =>
+      Effect.flatMap(searchRecords({ queue: name, index, isNamed }, options as UncheckedSearch), ({ jobs, next }) =>
+        Effect.map(decodePage(jobs), (page) => ({ ...page, next })),
       ),
     getCounts: () => withBackend((backend) => backend.getCounts(name)),
     pause: () => withBackend((backend) => backend.pause(name)),
@@ -374,6 +448,7 @@ function make<P extends Schema.Constraint, R extends Schema.Constraint, E extend
       Stream.unwrap(Effect.map(Effect.service(QueueBackend), (backend) => backend.events(name, options))),
     obliterate: () => withBackend((backend) => backend.obliterate(name)),
     ...cancelMethods(name),
+    ...searchMethods(name),
     encodePayload,
     decodePayload,
     encodeResult,
@@ -424,18 +499,20 @@ export type GroupError<T extends AnyJobType> = T extends AnyJobType
   ? { readonly name: T['name']; readonly error: T['error']['Type'] }
   : never;
 
-type GroupQueue<T extends AnyJobType> = JobQueue<
+type GroupQueue<T extends AnyJobType, Field extends string, Name extends string> = JobQueue<
   Schema.Codec<GroupPayload<T>, unknown, T['payload']['DecodingServices'], T['payload']['EncodingServices']>,
   Schema.Codec<GroupResult<T>, unknown, T['result']['DecodingServices'], T['result']['EncodingServices']>,
-  Schema.Codec<GroupError<T>, unknown, T['error']['DecodingServices'], T['error']['EncodingServices']>
+  Schema.Codec<GroupError<T>, unknown, T['error']['DecodingServices'], T['error']['EncodingServices']>,
+  Field,
+  Name
 >;
 
 /**
  * One queue holding several named job types, which share its workers, their concurrency and one priority order. Like
  * `JobQueue`, it holds no state.
  */
-export type JobQueueGroup<T extends AnyJobType> = Pick<
-  GroupQueue<T>,
+export type JobQueueGroup<T extends AnyJobType, Field extends string = never, Name extends string = never> = Pick<
+  GroupQueue<T, Field, Name>,
   | 'name'
   | 'getCounts'
   | 'pause'
@@ -448,10 +525,10 @@ export type JobQueueGroup<T extends AnyJobType> = Pick<
   | 'events'
   | 'obliterate'
 > &
-  CancelMethods & {
+  SharedMethods & {
     readonly jobs: ReadonlyArray<T>;
     /** The queue underneath, whose payloads and results carry the job type's name. `JobWorker.runGroup` processes it. */
-    readonly queue: GroupQueue<T>;
+    readonly queue: GroupQueue<T, Field, Name>;
 
     /** Adds a job of `type`. Its options come from `options`, then the type's defaults, then the group's. */
     readonly dispatch: <U extends T>(
@@ -486,10 +563,19 @@ export type JobQueueGroup<T extends AnyJobType> = Pick<
 
     readonly getJobs: (
       state: JobState,
-      page?: { readonly offset?: number; readonly limit?: number },
+      page?: JobPageOptions,
     ) => Effect.Effect<
       JobPage<GroupJob<T>>,
       QueueBackendError,
+      QueueBackend | T['payload']['DecodingServices'] | T['result']['DecodingServices'] | T['error']['DecodingServices']
+    >;
+
+    /** Like `search` of a queue, and with `indexName` also by the name of a job type. */
+    readonly search: (
+      options: JobSearch<Field, Name>,
+    ) => Effect.Effect<
+      JobSearchPage<GroupJob<T>>,
+      QueueBackendError | InvalidSearchError,
       QueueBackend | T['payload']['DecodingServices'] | T['result']['DecodingServices'] | T['error']['DecodingServices']
     >;
   };
@@ -498,24 +584,39 @@ export type JobQueueGroup<T extends AnyJobType> = Pick<
  * Defines a queue that holds several job types. Each job is stored with its type's name, inside its payload, so every
  * backend stores a group like any other queue. A group and a plain queue cannot share a queue name.
  *
- * Throws a RangeError for an invalid queue name, defaults or `maxPayloadBytes`, for no job types, or for two with the same
- * name.
+ * Throws a RangeError for an invalid queue name, defaults, `index` fields or `maxPayloadBytes`, for no job types, or for two
+ * with the same name.
  */
-export function group<const Jobs extends ReadonlyArray<AnyJobType>>(config: {
+export function group<
+  const Jobs extends ReadonlyArray<AnyJobType>,
+  const Field extends string = never,
+  const IsNamed extends boolean = false,
+>(config: {
   readonly name: string;
   readonly jobs: Jobs;
   /** Defaults of every type in the group, below the type's own. */
   readonly defaults?: JobTypeDefaults;
   /** The most bytes any payload may take as it is stored, with the name of its type. A type can set a lower limit. */
   readonly maxPayloadBytes?: number | undefined;
-}): JobQueueGroup<Jobs[number]> {
+  /**
+   * The metadata fields that `search` can find jobs by, of any type that has them. Each one that a job has costs the store
+   * an index entry.
+   */
+  readonly index?: ReadonlyArray<Field>;
+  /** Whether `search` can find jobs by the name of their type, for one more index entry per job. */
+  readonly indexName?: IsNamed;
+}): JobQueueGroup<Jobs[number], Field, IsNamed extends true ? Jobs[number]['name'] : never> {
   type T = Jobs[number];
+  type Name = IsNamed extends true ? T['name'] : never;
   const groupDefaults = config.defaults ?? {};
   const types = new Map<string, AnyJobType>(config.jobs.map((type) => [type.name, type]));
   const invalid =
     invalidQueueName(config.name) ??
     (config.jobs.length === 0 ? 'jobs must list at least one job type' : undefined) ??
     (types.size < config.jobs.length ? 'jobs must not list two job types with the same name' : undefined) ??
+    (config.indexName === true
+      ? [...types.keys()].map(invalidMetadataValue).find((reason) => reason !== undefined)
+      : undefined) ??
     invalidJobTypeDefaults(groupDefaults) ??
     invalidJobTraits(config);
   if (invalid !== undefined) {
@@ -533,13 +634,14 @@ export function group<const Jobs extends ReadonlyArray<AnyJobType>>(config: {
   const error: Schema.Constraint = Schema.Union(
     withErrors.map((type) => Schema.Struct({ name: Schema.Literal(type.name), error: type.error })),
   );
-  const queue: GroupQueue<T> = make(
+  const queue: GroupQueue<T, Field, Name> = make(
     {
       name: config.name,
-      payload: payload as GroupQueue<T>['payload'],
-      result: result as GroupQueue<T>['result'],
-      ...(withErrors.length === 0 ? {} : { error: error as GroupQueue<T>['error'] }),
+      payload: payload as GroupQueue<T, Field, Name>['payload'],
+      result: result as GroupQueue<T, Field, Name>['result'],
+      ...(withErrors.length === 0 ? {} : { error: error as GroupQueue<T, Field, Name>['error'] }),
       defaults: queueDefaults,
+      index: config.index ?? [],
     },
     {
       jobNameOf: (stored) => stored.name,
@@ -552,6 +654,10 @@ export function group<const Jobs extends ReadonlyArray<AnyJobType>>(config: {
       retryable: config.jobs.some((type) => type.retryable !== undefined)
         ? (stored) => types.get(stored.name)?.retryable?.(stored.error as never) ?? true
         : undefined,
+      metadataOf: config.jobs.some((type) => type.metadata !== undefined)
+        ? (stored) => types.get(stored.name)?.metadata?.(stored.payload as never) ?? {}
+        : undefined,
+      isNamed: config.indexName === true,
     },
   );
 
@@ -605,6 +711,7 @@ export function group<const Jobs extends ReadonlyArray<AnyJobType>>(config: {
     events,
     obliterate,
     ...cancelMethods(name),
+    ...searchMethods(name),
     jobs: config.jobs,
     queue,
     producer,
@@ -613,6 +720,8 @@ export function group<const Jobs extends ReadonlyArray<AnyJobType>>(config: {
     getJob: (id) => Effect.map(queue.getJob(id), Option.map(toGroupJob)),
     getJobs: (state, page) =>
       Effect.map(queue.getJobs(state, page), ({ jobs, unreadable }) => ({ jobs: jobs.map(toGroupJob), unreadable })),
+    search: (options) =>
+      Effect.map(queue.search(options), ({ jobs, ...page }) => ({ jobs: jobs.map(toGroupJob), ...page })),
   };
 }
 

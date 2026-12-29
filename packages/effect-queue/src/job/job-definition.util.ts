@@ -10,7 +10,14 @@ export type JobTraits<P extends Schema.Constraint, E extends Schema.Constraint> 
   readonly idempotencyKey?: ((payload: P['Type']) => string) | undefined;
   /** The most bytes a payload may take as it is stored: JSON, in UTF-8. */
   readonly maxPayloadBytes?: number | undefined;
+  /**
+   * Gives a job its metadata from its payload. Runs when the job is dispatched. A field that is undefined is left out. The
+   * queue's or group's `index` says which fields `search` finds jobs by.
+   */
+  readonly metadata?: MetadataOf<P['Type']> | undefined;
 };
+
+export type MetadataOf<in Payload> = (payload: Payload) => Readonly<Record<string, string | undefined>>;
 
 /** Why `traits` cannot be used, or undefined when they can. */
 export function invalidJobTraits(traits: {

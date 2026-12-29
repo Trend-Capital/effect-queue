@@ -49,6 +49,9 @@ export const DEFAULT_JOB_OPTIONS: StoredJobOptions = {
   removeOnFail: { count: 5_000 },
 };
 
+/** Small strings kept with a job: what a dashboard shows of it and, for the fields that its queue indexes, finds it by. */
+export type JobMetadata = Readonly<Record<string, string>>;
+
 export type JobDefaults = {
   readonly [K in Exclude<keyof StoredJobOptions, 'timeoutMs'>]?: StoredJobOptions[K] | undefined;
 } & {
@@ -95,6 +98,11 @@ export type DispatchOptions = JobDefaults & {
   /** Integer in `[0, 2^21 - 1]`. Lower runs first. Defaults to `0`. */
   readonly priority?: number | undefined;
   readonly deduplication?: Deduplication | undefined;
+  /**
+   * Adds to the metadata that the definition gives the job, or replaces fields of it. Up to 32 fields, named with letters,
+   * digits, underscores, dots and dashes, with values of up to 512 characters. A field that is undefined is left out.
+   */
+  readonly metadata?: Readonly<Record<string, string | undefined>> | undefined;
 };
 
 /**
@@ -133,6 +141,7 @@ export type JobRecord = {
   readonly traceContext: string | undefined;
   /** The deduplication key the job was dispatched with. The job may no longer hold it. */
   readonly deduplicationId: string | undefined;
+  readonly metadata: JobMetadata | undefined;
   /** The job that waits for this one, if it was dispatched as a child in a flow. The parent may be gone. */
   readonly parent: JobReference | undefined;
 };
@@ -158,6 +167,9 @@ export type JobPage<ReadableJob> = {
   readonly jobs: ReadonlyArray<ReadableJob>;
   readonly unreadable: ReadonlyArray<UnreadableJob>;
 };
+
+/** `asc` starts with the first in time, or in line, and `desc` with the last. */
+export type JobOrder = 'asc' | 'desc';
 
 export type JobCounts = Readonly<Record<JobState, number>>;
 

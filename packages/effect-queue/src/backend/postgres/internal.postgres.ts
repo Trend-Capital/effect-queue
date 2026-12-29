@@ -1,6 +1,7 @@
 import { Effect, Option } from 'effect';
 import type { SqlClient, SqlError, Statement } from 'effect/sql';
-import type { JobRecord, Retention, StoredJobOptions } from '../../job/job.type.ts';
+import { indexedValues } from '../../job/job-metadata.util.ts';
+import type { JobMetadata, JobRecord, Retention, StoredJobOptions } from '../../job/job.type.ts';
 import { JobState, QueueEventType } from '../../job/job.type.ts';
 import { cancelledReason, childFailedReason } from '../backend.util.ts';
 import { QueueBackendError } from '../queue-backend.service.ts';
@@ -39,6 +40,7 @@ const JOB_COLUMNS = [
   'progress',
   'trace_context',
   'deduplication_id',
+  'metadata',
   'parent_queue',
   'parent_id',
 ];
@@ -65,8 +67,17 @@ export type JobRow = {
   readonly progress: string | null;
   readonly trace_context: string | null;
   readonly deduplication_id: string | null;
+  readonly metadata: string | null;
   readonly parent_queue: string | null;
   readonly parent_id: string | null;
+};
+
+/** What it takes to find a job's rows in the index: `terms` has a value for each field it is indexed by, as JSON. */
+export type IndexedRow = {
+  readonly id: string;
+  readonly terms: string | null;
+  readonly created_at: Int;
+  readonly sequence: Int;
 };
 
 /** What it takes to find a job's record with its parent. */
@@ -128,6 +139,7 @@ export type Names = {
   readonly state: string;
   readonly key: string;
   readonly child: string;
+  readonly index: string;
   readonly indexes: {
     readonly jobWaiting: string;
     readonly jobDelayed: string;
@@ -153,6 +165,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
   const stateTable = sql(names.state);
   const keyTable = sql(names.key);
   const childTable = sql(names.child);
+  const indexTable = sql(names.index);
   const sequence = quoteIdentifier(names.sequence);
   const now = sql.literal(NOW_MS);
   const columns = (alias: string) => sql.literal(JOB_COLUMNS.map((column) => `${alias}.${column}`).join(', '));
@@ -310,9 +323,10 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
 
   /** Deletes jobs of a queue, with what they recorded of their children. */
   function deleteJobs(queue: string, condition: Statement.Fragment): Effect.Effect<void, SqlError.SqlError> {
-    return sql<{ readonly id: string; readonly child_count: Int }>`
-      DELETE FROM ${jobTable} WHERE ${condition} RETURNING id, child_count
+    return sql<IndexedRow & { readonly child_count: Int }>`
+      DELETE FROM ${jobTable} WHERE ${condition} RETURNING id, child_count, terms, created_at, sequence
     `.pipe(
+      Effect.tap((rows) => unindexJobs(queue, rows)),
       Effect.flatMap((rows) => {
         const parents = rows.filter((row) => Number(row.child_count) > 0).map((row) => row.id);
         return parents.length === 0
@@ -323,6 +337,54 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
             `);
       }),
     );
+  }
+
+  /** Adds the rows of jobs that were just added or replaced to the index. The jobs are locked. */
+  function indexJobs(queue: string, jobs: ReadonlyArray<IndexedRow>): Effect.Effect<void, SqlError.SqlError> {
+    const input = indexInput(jobs);
+    return input === undefined
+      ? Effect.void
+      : Effect.asVoid(sql`
+          INSERT INTO ${indexTable} (queue, field, value, created_at, sequence, id)
+          SELECT ${queue}, i.field, i.value, i.created_at, i.sequence, i.id FROM ${input}
+        `);
+  }
+
+  /** Drops the rows of jobs that were just deleted, or that are to be replaced, from the index. The jobs are locked. */
+  function unindexJobs(queue: string, jobs: ReadonlyArray<IndexedRow>): Effect.Effect<void, SqlError.SqlError> {
+    const input = indexInput(jobs);
+    return input === undefined
+      ? Effect.void
+      : Effect.asVoid(sql`
+          DELETE FROM ${indexTable} WHERE ctid = ANY(ARRAY(
+            SELECT found.row FROM ${input}
+            CROSS JOIN LATERAL (
+              SELECT t.ctid AS row FROM ${indexTable} AS t
+              WHERE t.queue = ${queue} AND t.field = i.field AND t.value = i.value AND t.created_at = i.created_at
+              AND t.sequence = i.sequence
+              OFFSET 0
+            ) AS found
+          ))
+        `);
+  }
+
+  /** The rows that jobs have in the index, as the table expression `i`. Undefined if there are none. */
+  function indexInput(jobs: ReadonlyArray<IndexedRow>): Statement.Fragment | undefined {
+    const rows = jobs.flatMap(({ created_at: createdAt, id, sequence: place, terms }) =>
+      terms === null
+        ? []
+        : Object.entries(JSON.parse(terms) as JobMetadata).map(([field, value]) => ({
+            field,
+            value,
+            created_at: Number(createdAt),
+            sequence: String(place),
+            id,
+          })),
+    );
+    return rows.length === 0
+      ? undefined
+      : sql`json_to_recordset(${JSON.stringify(rows)}::json)
+          AS i(field text, value text, created_at bigint, sequence bigint, id text)`;
   }
 
   /**
@@ -569,8 +631,10 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
         delay_ms: whole(job.delayMs),
         trace_context: job.traceContext ?? null,
         deduplication_id: job.deduplication?.id ?? null,
+        ...tagColumns(job),
       })),
     );
+    const isIndexed = jobs.some((job) => job.name !== undefined || (job.index ?? []).length > 0);
     // One statement, so `add` is atomic on its own and joins the caller's transaction without a savepoint. It never
     // locks the queue row, so a long caller transaction does not hold up claims. pg_notify is delivered on commit.
     // The sequence follows the order of the jobs, but the rows go in by id: an insert waits for another one of the same
@@ -583,21 +647,30 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
           SELECT i.*, clock.now
           FROM json_to_recordset(${input}::json)
             AS i(ord integer, id text, data text, options text, priority integer, delay_ms bigint, trace_context text,
-              deduplication_id text)
+              deduplication_id text, metadata text, terms text)
           CROSS JOIN clock
           ORDER BY i.ord
         ) AS ordered
       ),
       inserted AS (
         INSERT INTO ${jobTable} (queue, id, state, data, options, priority, sequence, created_at, process_at, trace_context,
-          deduplication_id)
+          deduplication_id, metadata, terms)
         SELECT ${queue}, id, CASE WHEN delay_ms > 0 THEN 'delayed' ELSE 'waiting' END, data, options, priority,
-          sequence, now, CASE WHEN delay_ms > 0 THEN now + delay_ms END, trace_context, deduplication_id
+          sequence, now, CASE WHEN delay_ms > 0 THEN now + delay_ms END, trace_context, deduplication_id, metadata, terms
         FROM input
         ORDER BY id, ord
         ON CONFLICT (queue, id) DO NOTHING
-        RETURNING id, state, sequence, created_at, process_at
+        RETURNING id, state, sequence, created_at, process_at, terms
       ),
+      ${
+        isIndexed
+          ? sql`indexed AS (
+              INSERT INTO ${indexTable} (queue, field, value, created_at, sequence, id)
+              SELECT ${queue}, term.key, term.value, created_at, sequence, id
+              FROM inserted CROSS JOIN LATERAL json_each_text(terms::json) AS term
+            ),`
+          : sql``
+      }
       events AS (
         INSERT INTO ${eventTable} (queue, type, job_id, detail, at)
         SELECT ${queue}, CASE WHEN state = 'delayed' THEN 'delayed' ELSE 'added' END, id,
@@ -632,6 +705,7 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     stateTable,
     keyTable,
     childTable,
+    indexTable,
     sequence,
     now,
     columns,
@@ -644,6 +718,8 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     hasReadyOrDelayed,
     applyRetention,
     deleteJobs,
+    indexJobs,
+    unindexJobs,
     changeRecord,
     settleParent,
     settleEnded,
@@ -721,6 +797,15 @@ export function storable(text: string): string {
   return text.includes('\u0000') ? text.replaceAll('\u0000', '\ufffd') : text;
 }
 
+/** What a job is found by and shown with, as its row has it: undefined, which JSON leaves out, for what it does not have. */
+export function tagColumns(job: NewJob): { readonly metadata?: string; readonly terms?: string } {
+  const terms = indexedValues(job);
+  return {
+    ...(job.metadata === undefined ? {} : { metadata: JSON.stringify(job.metadata) }),
+    ...(Object.keys(terms).length === 0 ? {} : { terms: JSON.stringify(terms) }),
+  };
+}
+
 export function parseNext(next: string): NewJob {
   return JSON.parse(next) as NewJob;
 }
@@ -749,6 +834,7 @@ export function toRecord(row: JobRow): JobRecord {
     progress: row.progress ?? undefined,
     traceContext: row.trace_context ?? undefined,
     deduplicationId: row.deduplication_id ?? undefined,
+    metadata: row.metadata === null ? undefined : (JSON.parse(row.metadata) as JobMetadata),
     parent:
       row.parent_queue === null || row.parent_id === null ? undefined : { queue: row.parent_queue, id: row.parent_id },
   };

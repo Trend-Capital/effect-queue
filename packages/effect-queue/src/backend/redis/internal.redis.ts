@@ -1,11 +1,14 @@
 import { Effect } from 'effect';
 import type { Redis } from 'effect/persistence';
+import { packTags, unpackMetadata } from '../../job/job-metadata.util.ts';
 import { packJobOptions, unpackJobOptions } from '../../job/job-options-codec.util.ts';
 import type { JobRecord, Retention, StoredJobOptions } from '../../job/job.type.ts';
 import { JobState } from '../../job/job.type.ts';
 import { QueueBackendError } from '../queue-backend.service.ts';
 import type { NewJob } from '../queue-backend.service.ts';
 import type { RetentionArgs } from '../redis.lua.ts';
+
+const TAGS = ';tags=';
 
 export type RedisInternals = ReturnType<typeof makeRedisInternals>;
 
@@ -35,12 +38,21 @@ export function whole(value: number): number {
   return Number.isFinite(value) ? Math.max(0, Math.ceil(value)) : 0;
 }
 
+/**
+ * What a job's `meta` ends in: its options and then its tags, if it has any. They go together so that whatever stores or
+ * replaces a job, or keeps a dispatch for later, does so with both.
+ */
+export function packStored(job: NewJob): string {
+  const options = packJobOptions(job.options);
+  return job.metadata === undefined && job.name === undefined ? options : `${options}${TAGS}${packTags(job)}`;
+}
+
 /** Ten script arguments per job, in the order the `addJobs` Lua function reads them. */
 export function jobArgs(jobs: ReadonlyArray<NewJob>): ReadonlyArray<string | number> {
   return jobs.flatMap((job) => [
     job.id,
     job.data,
-    packJobOptions(job.options),
+    packStored(job),
     Math.floor(job.priority),
     whole(job.delayMs),
     job.traceContext ?? '',
@@ -86,13 +98,14 @@ export function parseJob(fields: ReadonlyArray<unknown>): JobRecord {
   const text = (field: string) => map.get(field);
   const number = (field: string) => Number(map.get(field) ?? 0);
   const optionalNumber = (field: string) => (map.has(field) ? Number(map.get(field)) : undefined);
-  const [, priority, , createdAt, options = ''] = /^(\d+);(\d+);(\d+);(.*)$/.exec(text('meta') ?? '') ?? [];
+  const [, priority, , createdAt, stored = ''] = /^(\d+);(\d+);(\d+);(.*)$/s.exec(text('meta') ?? '') ?? [];
+  const tagsAt = stored.indexOf(TAGS);
   return {
     id: text('id') ?? '',
     data: text('data') ?? 'null',
     state: (text('state') ?? JobState.WAITING) as JobState,
     priority: Number(priority),
-    options: parseOptions(options),
+    options: parseOptions(tagsAt === -1 ? stored : stored.slice(0, tagsAt)),
     attemptsMade: number('made'),
     attemptsStarted: number('started'),
     stalledCount: number('stalls'),
@@ -106,6 +119,7 @@ export function parseJob(fields: ReadonlyArray<unknown>): JobRecord {
     progress: text('progress'),
     traceContext: text('trace'),
     deduplicationId: text('dedup'),
+    metadata: tagsAt === -1 ? undefined : unpackMetadata(stored.slice(tagsAt + TAGS.length)),
     parent: map.has('parentQueue') ? { queue: text('parentQueue') ?? '', id: text('parentId') ?? '' } : undefined,
   };
 }

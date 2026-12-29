@@ -19,6 +19,7 @@ import {
 import type { Scope } from 'effect';
 import { SqlClient } from 'effect/sql';
 import { TestClock } from 'effect/testing';
+import type { RecordSearch } from '../../src/backend/contract/search.type.ts';
 import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
 import { QueueBackend, QueueBackendError } from '../../src/backend/queue-backend.service.ts';
 import type { NewJob } from '../../src/backend/queue-backend.service.ts';
@@ -340,7 +341,7 @@ function tablesUnder(sql: SqlClient.SqlClient, prefix: string) {
 function dropTablesAfterwards(sql: SqlClient.SqlClient, prefix: string) {
   return Effect.addFinalizer(() =>
     Effect.gen(function* () {
-      for (const table of ['job', 'event', 'queue', 'state', 'deduplication', 'child']) {
+      for (const table of ['job', 'event', 'queue', 'state', 'deduplication', 'child', 'index']) {
         yield* sql`DROP TABLE IF EXISTS ${sql(`${prefix}${table}`)}`.unprepared;
       }
       yield* sql`DROP SEQUENCE IF EXISTS ${sql(`${prefix}sequence`)}`.unprepared;
@@ -1003,6 +1004,29 @@ describe('postgres backend cost', () => {
       expect(flow.count).toBeLessThan(100);
     }));
 
+  test('a search reads the jobs it looks at, and none of the others', (sql, prefix, queue) =>
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      yield* backend.add(
+        queue,
+        Array.from({ length: 3_000 }, (_, i) =>
+          newJob(`job-${i}`, { metadata: { tenant: i % 100 === 0 ? 'rare' : 'usual' }, index: ['tenant'] }),
+        ),
+      );
+      const searches: ReadonlyArray<readonly [number, Partial<RecordSearch>]> = [
+        [30, { metadata: { tenant: 'rare' } }],
+        [30, { metadata: { tenant: 'rare' }, state: JobState.WAITING }],
+        [0, { metadata: { tenant: 'usual' }, state: JobState.DELAYED }],
+        [100, { state: JobState.WAITING }],
+      ];
+      for (const [found, options] of searches) {
+        const page = yield* rowsRead(sql, prefix, backend.search(queue, { order: 'desc', limit: 100, ...options }));
+        expect(page.value.jobs).toHaveLength(found);
+        // Choosing what to go through may count 1,000 jobs of the state.
+        expect(page.count).toBeLessThan(1_500);
+      }
+    }));
+
   test('a retention age does not read the jobs it keeps', (sql, prefix) =>
     Effect.gen(function* () {
       const backend = yield* QueueBackend;
@@ -1191,7 +1215,7 @@ describe('postgres backend on a host that freezes', () => {
 });
 
 describe('postgres backend schema', () => {
-  const TABLES = ['child', 'deduplication', 'event', 'event_id_seq', 'job', 'queue', 'sequence', 'state'];
+  const TABLES = ['child', 'deduplication', 'event', 'event_id_seq', 'index', 'job', 'queue', 'sequence', 'state'];
 
   function test(title: string, body: Effect.Effect<void, unknown, SqlClient.SqlClient | Scope.Scope>) {
     it.live(title, () => runTest(POSTGRES_CLIENT, body), 30_000);

@@ -71,6 +71,7 @@ const { id, isDuplicate } = yield* EmailQueue.dispatch(
     removeOnFail: { age: 7 * 24 * 3_600_000 },
     removeOnCancel: true, // without it, cancelled jobs are kept as removeOnFail says
     timeout: '1 minute', // of one attempt; if the worker has a `timeout` too, the shorter one applies
+    metadata: { campaign: 'spring' }, // optional; stored with the job, see "Metadata and search"
   },
 );
 
@@ -277,6 +278,8 @@ const Worker = JobWorker.layerGroup(
   So during a rolling deploy an old worker does not fail a new type's jobs. A type that no worker handles any more is
   put back until its jobs are removed. `getJob` fails on such a job, and `getJobs` lists it as
   [unreadable](#inspect-and-control).
+- With `indexName: true` a group's jobs can be [searched](#metadata-and-search) by the name of their type. A `JobType` can
+  have a `metadata` function like a queue's, and the group has the `index`.
 - The name is stored inside the job's payload, so a group and a plain queue cannot share a queue name.
 - Sandboxed handlers do not support groups yet.
 
@@ -357,8 +360,10 @@ The sandbox behaves like an inline handler:
 
 ```ts
 yield* EmailQueue.getJob(id); // Option<Job>: decoded payload and result, state, attempts, timestamps, progress
-yield* EmailQueue.getJobs(JobState.FAILED, { offset: 0, limit: 50 }); // { jobs, unreadable }
+yield* EmailQueue.getJobs(JobState.FAILED, { offset: 0, limit: 50, order: 'asc' }); // { jobs, unreadable }
+yield* EmailQueue.search({ state: JobState.FAILED, createdAfter: yesterday }); // see "Metadata and search"
 yield* EmailQueue.getCounts(); // { waiting, delayed, active, completed, failed, cancelled, 'waiting-children' }
+yield* EmailQueue.getCountsByPriority(); // of the waiting jobs, the first to run first: [{ priority, count }]
 yield* EmailQueue.retryJob(id); // failed -> waiting, attempts reset
 yield* EmailQueue.remove(id); // any state but active
 yield* EmailQueue.cancel(id, { reason: 'unsubscribed' }); // any state: see below
@@ -370,7 +375,8 @@ yield* EmailQueue.events().pipe(Stream.runForEach(Effect.log)); // added, active
   returns such jobs in `unreadable`, each with its stored `record` (`data` is the raw payload) and the `error`. They
   count for `offset` and `limit`. `getJob` fails with that `SchemaError`.
 - `getJobs` order: waiting (and waiting-children) in the order jobs will be claimed, delayed by due time, active by
-  claim time (oldest first), completed, failed and cancelled newest first. Every backend returns the same order.
+  claim time (oldest first), completed, failed and cancelled newest first. Every backend returns the same order. With
+  `order: 'asc'` the first to run, to be claimed or to finish is at the top, and `'desc'` is the reverse.
 - `failedReason` is the reason of the job's latest failed or released attempt. It stays on a job that later completes,
   so a completed job with `attemptsMade` above 1 still shows what its retries were for. It is the error's name and
   message, or its name, fields and cause if the message is empty, as in many tagged errors.
@@ -400,6 +406,54 @@ const result = yield* ReportQueue.cancel(id, { reason: 'report was deleted' });
   holds its id: a dispatch with the same `jobId` stays a no-op until it is removed.
 - **Upgrade every worker before you use it.** A worker of a version without `cancel` does not see a request: it completes or
   retries a job that is to be cancelled.
+
+### Metadata and search
+
+```ts
+const ReportQueue = JobQueue.define({
+  name: 'report-render',
+  payload: Schema.Struct({ tenantId: Schema.String, reportId: Schema.String }),
+  metadata: ({ tenantId }) => ({ tenant: tenantId }), // optional: metadata of every job, from its payload
+  index: ['tenant'], // the fields that `search` can find jobs by
+});
+
+yield* ReportQueue.dispatch({ tenantId: 'acme', reportId: 'r1' }, { metadata: { source: 'import' } }); // added to it
+
+const page = yield* ReportQueue.search({ metadata: { tenant: 'acme' }, state: JobState.FAILED, limit: 50 });
+page.jobs; // and page.unreadable, as for getJobs
+if (page.next !== undefined) {
+  yield* ReportQueue.search({ metadata: { tenant: 'acme' }, state: JobState.FAILED, limit: 50, cursor: page.next });
+}
+
+const Work = JobQueue.group({ name: 'work', jobs: [LeadProcess, ClickCheck], index: ['tenant'], indexName: true });
+yield* Work.search({ name: 'lead-process', metadata: { tenant: 'acme' } });
+```
+
+- **Metadata** is up to 32 string values of up to 512 characters. A field name is 1 to 64 letters, digits, `_`, `.` and
+  `-`. It is on every job that is read, and a handler has it as `job.record.metadata`. The dispatch's fields win over the
+  definition's, and a field that is `undefined` is left out. A `debounce` dispatch replaces it with the payload.
+- **A search takes a `state`, a `name` or indexed metadata**, at least one of them, and `createdAfter` (inclusive) and
+  `createdBefore` (exclusive). Everything given has to match, and values match exactly. A field that is not in the `index`
+  is a type error, and an `InvalidSearchError` where TypeScript cannot see it.
+- **Order.** By `name` or `metadata`, jobs come in the order of their creation, newest first unless `order` is `asc`. By
+  `state` alone, they come in the order of `getJobs`.
+- **Pages.** A job that matches the whole time is on exactly one page, whatever is added, finishes or is removed
+  meanwhile. One that changes state between pages while you search by state alone may move past you. One call looks at up
+  to 1,000 jobs, so a page can be short, or even empty, and still have a `next`: go on until it is `undefined`.
+- **What it costs.** Without metadata, nothing. For each indexed field that a job has, measured with 50,000 jobs and
+  values of about 10 characters:
+
+  |          | Memory or disk per job                    | Work per job                                                    |
+  | -------- | ----------------------------------------- | --------------------------------------------------------------- |
+  | Redis    | 120 to 170 bytes, and 40 for the metadata | 1 command to add it, 1 to delete it, and 1 more for all of them |
+  | Postgres | 210 to 250 bytes, and 30 for the metadata | 1 row in `eq_index`, in the statement that adds or deletes it   |
+
+  Claims, retries and completions that keep the job do not touch the index. `indexName` costs as much as one more field.
+
+- **Only jobs that are dispatched with an `index` are in it.** Adding a field does not find older jobs by it, and
+  removing one makes searches by it fail.
+- **Upgrade every worker before you index a queue.** An older worker deletes jobs without their index entries. A search
+  never returns those. Redis drops them when a search comes across them; Postgres keeps their rows until `obliterate`.
 
 ## Schedule recurring jobs
 
@@ -754,7 +808,7 @@ yield* sql.withTransaction(
 - Use the same `SqlClient` the backend was built from.
 - A failing `dispatch` aborts your transaction, as any failing statement does in Postgres. Wrap it in a nested
   `withTransaction` (a savepoint) if you want to recover from that.
-- Tables (`eq_job`, `eq_queue`, `eq_event`, `eq_state`, `eq_deduplication`, `eq_child`, `eq_sequence`; change the prefix with
+- Tables (`eq_job`, `eq_queue`, `eq_event`, `eq_state`, `eq_deduplication`, `eq_child`, `eq_index`, `eq_sequence`; change the prefix with
   `PostgresBackend.layer({ prefix })`) are created at layer build when missing, and so are columns that a
   newer version adds. A database made by an earlier version is upgraded on the next start.
 - `putState` joins your transaction like `dispatch` does. Writers of one state group take turns (an advisory lock
@@ -778,9 +832,11 @@ yield* sql.withTransaction(
 
 - **No Redis Cluster.** Bun's Redis client has no support for it, and a flow's script touches the keys of several queues.
 - **Sandboxed handlers do not support groups.** A queue with several job types runs its handlers inline.
+- **Search is by exact values of fields that were indexed at dispatch.** There is no search by payload, prefix or range
+  of a field, and none over several states at once.
 - **Workflow executions are listed, not searched.** There is no index by status, payload or time.
 - **Another store needs a backend of its own.** The `QueueBackend` interface and its conformance suite
-  (`test/backend/backend.conformance.ts`, and `cancel.spec.ts` next to it) are the contract it has to meet.
+  (`test/backend/backend.conformance.ts`, and `cancel.spec.ts` and `search.spec.ts` next to it) are the contract it has to meet.
 
 ## Development
 

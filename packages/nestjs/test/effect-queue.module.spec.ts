@@ -404,6 +404,38 @@ describe('EffectQueueModule', () => {
     ]);
   });
 
+  it('searches the jobs of an injected queue by type, metadata and state, and counts them by priority', async () => {
+    const work = JobQueue.group({
+      name: `nest-${crypto.randomUUID()}`,
+      jobs: [LeadProcess, ClickCheck],
+      index: ['tenant'],
+      indexName: true,
+    });
+    const { queueOf } = await startApp({ imports: [EffectQueueModule.forFeature([work])] });
+    const queue: PromiseQueue<typeof work> = queueOf(work);
+    const metadata = { tenant: 'acme' };
+    const lead = await queue.dispatch(LeadProcess, { leadId: 1 }, { metadata, priority: 2 });
+    const click = await queue.dispatch(ClickCheck, { clickId: 'c' }, { metadata });
+    await queue.dispatch(ClickCheck, { clickId: 'd' });
+
+    expect(await queue.search({ name: 'click-check', metadata })).toMatchObject({
+      jobs: [{ id: click.id, name: 'click-check', payload: { clickId: 'c' }, metadata }],
+      next: undefined,
+    });
+    const first = await queue.search({ metadata, order: 'asc', limit: 1 });
+    expect(first.jobs.map((job) => job.id)).toEqual([lead.id]);
+    const second = await queue.search({ metadata, order: 'asc', limit: 1, cursor: first.next });
+    expect(second.jobs.map((job) => job.id)).toEqual([click.id]);
+    // @ts-expect-error -- not in the index
+    await expect(queue.search({ metadata: { region: 'eu' } })).rejects.toMatchObject({ _tag: 'InvalidSearchError' });
+    expect(await queue.getCountsByPriority()).toEqual([
+      { priority: 0, count: 2 },
+      { priority: 2, count: 1 },
+    ]);
+    const { jobs } = await queue.getJobs(JobState.WAITING, { order: 'desc', limit: 1 });
+    expect(jobs.map((job) => job.id)).toEqual([lead.id]);
+  });
+
   it('dispatches a flow with the injected FlowService, and reads the results of its children', async () => {
     const work = makeWork();
     const { app, queueOf } = await startApp({ imports: [EffectQueueModule.forFeature([work]), workerOf(work)] });

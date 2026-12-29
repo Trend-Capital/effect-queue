@@ -1,5 +1,6 @@
 import { Clock, Effect, Queue } from 'effect';
-import type { DeduplicationMode, JobRecord, QueueEvent, Retention } from '../../job/job.type.ts';
+import { indexedValues } from '../../job/job-metadata.util.ts';
+import type { DeduplicationMode, JobMetadata, JobRecord, QueueEvent, Retention } from '../../job/job.type.ts';
 import { JobState, QueueEventType } from '../../job/job.type.ts';
 import { cancelledReason, childFailedReason, REMOVED_REASON } from '../backend.util.ts';
 import type { FlowEntry } from '../backend.util.ts';
@@ -31,6 +32,12 @@ export type StoredJob = Mutable<JobRecord> & {
   childPosition: number;
   /** For a parent: the delay that starts once its children have finished. */
   releaseDelayMs: number;
+  /** Its place among the jobs that were added. */
+  readonly sequence: number;
+  /** What `search` finds it by. */
+  indexed: JobMetadata;
+  /** Its place among the jobs that finished. */
+  finishSequence: number;
   readonly children: Array<Mutable<ChildRecord>>;
 };
 
@@ -70,6 +77,7 @@ export type MemoryQueue = {
   cancelled: Array<string>;
   isPaused: boolean;
   sequence: number;
+  finishSequence: number;
   /** The due time that the last worker with nothing to claim was told to wait for. */
   awaitedDue: number | undefined;
   limiterWindowEndsAt: number;
@@ -113,6 +121,7 @@ export function makeMemoryInternals() {
         cancelled: [],
         isPaused: false,
         sequence: 0,
+        finishSequence: 0,
         awaitedDue: undefined,
         limiterWindowEndsAt: 0,
         limiterCount: 0,
@@ -432,6 +441,8 @@ export function replaceJob(state: MemoryQueue, job: StoredJob, newJob: NewJob, n
   job.score = newJob.priority * PRIORITY_SHIFT + (job.score % PRIORITY_SHIFT);
   job.priority = newJob.priority;
   job.traceContext = newJob.traceContext;
+  job.metadata = newJob.metadata;
+  job.indexed = indexedValues(newJob);
   if (newJob.delayMs > 0) {
     job.state = JobState.DELAYED;
     job.processAt = now + newJob.delayMs;
@@ -462,6 +473,24 @@ export function settleKey(state: MemoryQueue, job: StoredJob, now: number, isRem
   }
 }
 
+/** The jobs in a state, in the order that `getJobs` lists them in when none is asked for. */
+export function jobsIn(state: MemoryQueue, jobState: JobState): ReadonlyArray<StoredJob> {
+  const jobs = (ids: Iterable<string>) =>
+    Array.from(ids, (id) => state.jobs.get(id)).filter((job) => job !== undefined);
+  switch (jobState) {
+    case JobState.WAITING:
+      return state.ready;
+    case JobState.DELAYED:
+      return state.delayed;
+    case JobState.WAITING_CHILDREN:
+      return state.waitingChildren;
+    case JobState.ACTIVE:
+      return jobs(state.active).sort((a, b) => (a.processedAt ?? 0) - (b.processedAt ?? 0) || a.score - b.score);
+    default:
+      return jobs(state[jobState].toReversed());
+  }
+}
+
 export function createJob(state: MemoryQueue, newJob: NewJob, now: number): StoredJob {
   const sequence = state.sequence++;
   return {
@@ -483,13 +512,17 @@ export function createJob(state: MemoryQueue, newJob: NewJob, now: number): Stor
     progress: undefined,
     traceContext: newJob.traceContext,
     deduplicationId: newJob.deduplication?.id,
+    metadata: newJob.metadata,
     parent: undefined,
     score: newJob.priority * PRIORITY_SHIFT + sequence,
+    sequence,
     lockToken: undefined,
     lockExpiresAt: 0,
     cancelReason: undefined,
     childPosition: 0,
     releaseDelayMs: 0,
+    indexed: indexedValues(newJob),
+    finishSequence: 0,
     children: [],
   };
 }
@@ -499,10 +532,13 @@ export function toRecord(job: StoredJob): JobRecord {
     cancelReason: _cancelReason,
     childPosition: _childPosition,
     children: _children,
+    finishSequence: _finishSequence,
+    indexed: _indexed,
     lockExpiresAt: _lockExpiresAt,
     lockToken: _lockToken,
     releaseDelayMs: _releaseDelayMs,
     score: _score,
+    sequence: _sequence,
     ...record
   } = job;
   return { ...record };
@@ -562,6 +598,7 @@ function endJob(
   job.state = end;
   job.failedReason = reason;
   job.finishedAt = now;
+  job.finishSequence = state.finishSequence++;
   state[end].push(job.id);
   emit(state, end === JobState.FAILED ? QueueEventType.FAILED : QueueEventType.CANCELLED, job.id, reason, now);
   settleKey(state, job, now);

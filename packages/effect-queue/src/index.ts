@@ -7,12 +7,15 @@ export type {
   DispatchItem,
   GroupDispatchItem,
   GroupJob,
+  JobPageOptions,
   JobProducer,
   JobQueueGroup,
   PreparedJob,
 } from './queue/job-queue.definition.ts';
+export type { JobSearch, JobSearchPage } from './queue/search.queue.ts';
 export * as JobFlow from './flow/job-flow.definition.ts';
 export type { FlowChild, FlowJobOptions } from './flow/job-flow.definition.ts';
+export type { MetadataOf } from './job/job-definition.util.ts';
 export * as JobType from './job/job-type.definition.ts';
 export type { JobTypeDefaults } from './job/job-type.definition.ts';
 export * as JobWorker from './worker/job.worker.ts';
@@ -31,6 +34,7 @@ export type { JobSchedule } from './scheduler/job-schedule.util.ts';
 export * as JobMetric from './job/job.metric.ts';
 export * as MemoryBackend from './backend/memory.backend.ts';
 export type { CancelOptions, CancelResult } from './backend/contract/cancel.type.ts';
+export type { PriorityCount, RecordSearch, RecordSearchPage } from './backend/contract/search.type.ts';
 export { LockLostError, QueueBackend, QueueBackendError } from './backend/queue-backend.service.ts';
 export type {
   AddFlowResult,
@@ -60,6 +64,8 @@ export type {
   Job,
   JobCounts,
   JobDefaults,
+  JobMetadata,
+  JobOrder,
   JobPage,
   JobRecord,
   JobReference,

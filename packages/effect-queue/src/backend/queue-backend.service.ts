@@ -1,9 +1,11 @@
 import { Context, Schema } from 'effect';
 import type { Effect, Option, Scope, Stream } from 'effect';
+import type { JobTags } from '../job/job-metadata.util.ts';
 import type {
   ChildFailurePolicy,
   DeduplicationMode,
   JobCounts,
+  JobOrder,
   JobRecord,
   JobState,
   QueueEvent,
@@ -11,6 +13,7 @@ import type {
   StoredJobOptions,
 } from '../job/job.type.ts';
 import type { CancelOperations } from './contract/cancel.type.ts';
+import type { SearchOperations } from './contract/search.type.ts';
 
 export class QueueBackendError extends Schema.TaggedError<QueueBackendError, { readonly brand: unique symbol }>()(
   'QueueBackendError',
@@ -28,7 +31,8 @@ export class LockLostError extends Schema.TaggedError<LockLostError, { readonly 
   },
 ) {}
 
-export type NewJob = {
+/** What it takes to add a job. Of its `JobTags`, `metadata` is stored and returned, the others only decide its indexes. */
+export type NewJob = JobTags & {
   readonly id: string;
   readonly data: string;
   readonly options: StoredJobOptions;
@@ -165,7 +169,7 @@ export type Waiter = {
  *
  * A group of operations that belong together has a type of its own in `contract/`, and a file per backend.
  */
-export type QueueBackendShape = CoreOperations & CancelOperations;
+export type QueueBackendShape = CoreOperations & CancelOperations & SearchOperations;
 
 type CoreOperations = {
   /** The store's clock, in epoch milliseconds: the clock that delays and due times are measured against. */
@@ -269,12 +273,13 @@ type CoreOperations = {
    * Jobs in one state. Order: waiting, and waiting for children, in claim order; delayed by due time; active by claim
    * time, oldest first; completed, failed and cancelled newest first. Delayed jobs due at the same millisecond, and
    * active jobs claimed in the same millisecond, are in the order they would be claimed from waiting: by priority, then
-   * insertion.
+   * insertion. `order` chooses the direction: `asc` has the next to run, or the first to have been claimed or finished,
+   * first, and `desc` the last.
    */
   readonly getJobs: (
     queue: string,
     state: JobState,
-    page: { readonly offset: number; readonly limit: number },
+    page: { readonly offset: number; readonly limit: number; readonly order?: JobOrder | undefined },
   ) => Effect.Effect<ReadonlyArray<JobRecord>, QueueBackendError>;
 
   readonly getCounts: (queue: string) => Effect.Effect<JobCounts, QueueBackendError>;

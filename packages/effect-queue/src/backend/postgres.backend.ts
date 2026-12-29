@@ -17,12 +17,14 @@ import {
   parseNext,
   run,
   storable,
+  tagColumns,
   toRecord,
   whole,
 } from './postgres/internal.postgres.ts';
 import type {
   ChildRow,
   FailableRow,
+  IndexedRow,
   Int,
   JobRow,
   KeyRow,
@@ -30,6 +32,7 @@ import type {
   Names,
   NewEvent,
 } from './postgres/internal.postgres.ts';
+import { placeColumns, searchOperations } from './postgres/search.postgres.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
 import type {
   AddFlowResult,
@@ -44,6 +47,7 @@ import type {
   StalledResult,
   Waiter,
 } from './queue-backend.service.ts';
+import { defaultOrder } from './search.util.ts';
 
 const EVENT_BATCH = 100;
 const EVENT_RETRY_DELAY = Duration.seconds(1);
@@ -61,6 +65,8 @@ const ADDED_JOB_COLUMNS = {
   release_delay: 'bigint NOT NULL DEFAULT 0',
   cancel_reason: 'text',
   error: 'text',
+  metadata: 'text',
+  terms: 'text',
 } as const;
 
 /** The same for what a parent records of its children. */
@@ -147,6 +153,7 @@ function makePostgresBackend(
     stateTable,
     keyTable,
     childTable,
+    indexTable,
     sequence,
     now,
     columns,
@@ -159,6 +166,8 @@ function makePostgresBackend(
     hasReadyOrDelayed,
     applyRetention,
     deleteJobs,
+    indexJobs,
+    unindexJobs,
     settleParent,
     settleEnded,
     cancelIfAsked,
@@ -194,24 +203,26 @@ function makePostgresBackend(
           child_position: parent?.position ?? null,
           child_count: childCount,
           release_delay: childCount > 0 ? whole(job.delayMs) : 0,
+          ...tagColumns(job),
         })),
       );
-      const inserted = yield* sql<{ readonly queue: string; readonly id: string }>`
+      const inserted = yield* sql<IndexedRow & { readonly queue: string }>`
         INSERT INTO ${jobTable} (queue, id, state, data, options, priority, sequence, created_at, process_at,
-          trace_context, parent_queue, parent_id, child_position, child_count, pending_children, release_delay)
+          trace_context, parent_queue, parent_id, child_position, child_count, pending_children, release_delay, metadata,
+          terms)
         SELECT queue, id, state, data, options, priority, sequence, ${at}, process_at,
-          trace_context, parent_queue, parent_id, child_position, child_count, child_count, release_delay
+          trace_context, parent_queue, parent_id, child_position, child_count, child_count, release_delay, metadata, terms
         FROM (
           SELECT *, nextval(${sequence}::regclass) AS sequence FROM (
             SELECT * FROM json_to_recordset(${jobs}::json) AS j(ord integer, queue text, id text, state text, data text,
               options text, priority integer, process_at bigint, trace_context text, parent_queue text, parent_id text,
-              child_position integer, child_count integer, release_delay bigint)
+              child_position integer, child_count integer, release_delay bigint, metadata text, terms text)
             ORDER BY ord
           ) AS ordered
         ) AS input
         ORDER BY queue, id
         ON CONFLICT (queue, id) DO NOTHING
-        RETURNING queue, id
+        RETURNING queue, id, terms, created_at, sequence
       `;
       const added = new Set(inserted.map((row) => pairKey(row.queue, row.id)));
       const existing = entries.find((entry) => !added.has(pairKey(entry.queue, entry.job.id)));
@@ -246,6 +257,10 @@ function makePostgresBackend(
       `;
       for (const queue of new Set(entries.map((entry) => entry.queue))) {
         const own = entries.filter((entry) => entry.queue === queue);
+        yield* indexJobs(
+          queue,
+          inserted.filter((row) => row.queue === queue),
+        );
         yield* emit(
           queue,
           at,
@@ -597,20 +612,26 @@ function makePostgresBackend(
       }
       const delay = whole(job.delayMs);
       // A throttle key outlives its job, whose id may belong to another job by now: hence `deduplication_id`.
-      const replaced = yield* sql`
-        UPDATE ${jobTable}
+      const { metadata = null, terms = null } = tagColumns(job);
+      const [replaced] = yield* sql<IndexedRow & { readonly old_terms: string | null }>`
+        UPDATE ${jobTable} AS j
         SET data = ${job.data}, options = ${JSON.stringify(job.options)}, priority = ${Math.floor(job.priority)},
           trace_context = ${job.traceContext ?? null}, state = ${delay > 0 ? 'delayed' : 'waiting'},
-          process_at = ${delay > 0 ? at + delay : null}
-        WHERE queue = ${queue} AND id = (
-          SELECT id FROM ${jobTable}
+          process_at = ${delay > 0 ? at + delay : null}, metadata = ${metadata}, terms = ${terms}
+        FROM (
+          SELECT id, terms FROM ${jobTable}
           WHERE queue = ${queue} AND id = ${key.job_id} AND deduplication_id = ${id} AND attempts_started = 0
           AND finished_at IS NULL
           FOR UPDATE SKIP LOCKED
-        )
-        RETURNING id
+        ) AS old
+        WHERE j.queue = ${queue} AND j.id = old.id
+        RETURNING j.id, j.terms, j.created_at, j.sequence, old.terms AS old_terms
       `;
-      if (replaced.length > 0) {
+      if (replaced !== undefined) {
+        if (replaced.terms !== replaced.old_terms) {
+          yield* unindexJobs(queue, [{ ...replaced, terms: replaced.old_terms }]);
+          yield* indexJobs(queue, [replaced]);
+        }
         yield* wake(queue);
         return yield* duplicateOf(key.job_id);
       }
@@ -997,23 +1018,17 @@ function makePostgresBackend(
         'read a job',
       ).pipe(Effect.map(([row]) => Option.map(Option.fromUndefinedOr(row), toRecord))),
 
-    getJobs: (queue, state, { limit, offset }) => {
+    getJobs: (queue, state, { limit, offset, order = defaultOrder(state) }) => {
       if (limit <= 0) {
         return Effect.succeed([]);
       }
-      const order =
-        state === JobState.WAITING || state === JobState.WAITING_CHILDREN
-          ? sql.literal('j.priority, j.sequence')
-          : state === JobState.DELAYED
-            ? sql.literal('j.process_at, j.priority, j.sequence')
-            : state === JobState.ACTIVE
-              ? sql.literal('j.processed_at, j.priority, j.sequence')
-              : sql.literal('j.finish_sequence DESC');
+      const direction = sql.literal(order === 'asc' ? 'ASC' : 'DESC');
+      const places = placeColumns(state).map((column) => sql`${sql.literal(`j.${column}`)} ${direction}`);
       return run(
         sql<JobRow>`
           SELECT ${columns('j')} FROM ${jobTable} AS j
           WHERE j.queue = ${queue} AND j.state = ${state}
-          ORDER BY ${order}
+          ORDER BY ${sql.csv(places)}
           OFFSET ${Math.max(0, Math.floor(offset))}
           LIMIT ${Math.floor(limit)}
         `,
@@ -1267,6 +1282,7 @@ function makePostgresBackend(
       run(sql`DELETE FROM ${stateTable} WHERE queue = ${queue} AND grp = ${group}`, 'remove state').pipe(Effect.asVoid),
 
     ...cancelOperations(internals),
+    ...searchOperations(internals),
 
     obliterate: (queue) =>
       run(
@@ -1291,6 +1307,7 @@ function makePostgresBackend(
                 ) AS flow
               `;
               yield* sql`DELETE FROM ${jobTable} WHERE queue = ${queue}`;
+              yield* sql`DELETE FROM ${indexTable} WHERE queue = ${queue}`;
               yield* sql`DELETE FROM ${childTable} WHERE parent_queue = ${queue}`;
               yield* sql`DELETE FROM ${keyTable} WHERE queue = ${queue}`;
               yield* sql`DELETE FROM ${stateTable} WHERE queue = ${queue}`;
@@ -1318,6 +1335,7 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
     names.state,
     names.key,
     names.child,
+    names.index,
     ...Object.values(names.indexes),
   ];
   const job = sql(names.job);
@@ -1453,6 +1471,17 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
           `.unprepared;
         }
         yield* sql`
+          CREATE TABLE IF NOT EXISTS ${sql(names.index)} (
+            queue text NOT NULL,
+            field text NOT NULL,
+            value text NOT NULL,
+            created_at bigint NOT NULL,
+            sequence bigint NOT NULL,
+            id text NOT NULL,
+            PRIMARY KEY (queue, field, value, created_at, sequence)
+          )
+        `.unprepared;
+        yield* sql`
           CREATE INDEX IF NOT EXISTS ${sql(index.jobWaitingChildren)} ON ${job} (queue, priority, sequence)
           WHERE state = 'waiting-children'
         `.unprepared;
@@ -1510,6 +1539,7 @@ function tableNames(prefix: string): Names {
     state: `${prefix}state`,
     key: `${prefix}deduplication`,
     child: `${prefix}child`,
+    index: `${prefix}index`,
     indexes: {
       jobWaiting: `${prefix}job_waiting`,
       jobDelayed: `${prefix}job_delayed`,

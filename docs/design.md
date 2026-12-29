@@ -47,7 +47,7 @@ Research behind these decisions: [`research/README.md`](../research/README.md).
 
 ```
 JobQueue.define({ name, payload, result, defaults })  -- typed definition, no runtime state
-  ├─ dispatch / dispatchMany / getJob / getCounts / pause / resume / remove / cancel / retryJob / events
+  ├─ dispatch / dispatchMany / getJob / search / getCounts / pause / resume / remove / cancel / retryJob / events
   │    encode or decode with Schema, then call QueueBackend
 JobWorker.run(queue, handler, options)                -- scoped; JobWorker.layer wraps it
   ├─ claim loop (one claim fills every free concurrency slot; blocking wait for work)
@@ -144,6 +144,7 @@ do cannot wait for each other.
    locks several jobs at once and is not a claim (which skips locked rows) says `ORDER BY sequence DESC FOR UPDATE`.
 2. **Deduplication keys**, sorted. A job of a flow has none, so no step has to go from a key to a parent.
 3. **Records of children**, only with the parent locked.
+4. **Index rows**, only with their job locked or added in the same transaction. No two jobs share one.
 
 - A transaction ends jobs on one path to the root only. If a call ends several jobs, as a sweep does, each gets a
   transaction, or all of them are locked first, as `cancel` with `children: true` does.
@@ -222,8 +223,31 @@ do cannot wait for each other.
   Lua (Redis cjson rejects lone surrogates). Custom job ids must be well-formed UTF-16 strings.
 - **A group is a plain queue whose payload carries the job type's name.** `JobQueue.group` stores
   `{"name": ..., "payload": ...}`, so several job types share a queue's workers and priority order with no change to any
-  backend and no Postgres migration. The cost: a store cannot count or filter by type without reading the jobs. Storing
-  the name as a field of its own would allow that, at the price of changing every backend and the Postgres schema.
+  backend and no Postgres migration. The cost: a store cannot count by type without reading the jobs, and finds jobs by
+  type only for a group with `indexName`, which has the name in its index as well.
+- **Search finds jobs by exact values that were declared.** `index` names the metadata fields to index, so a queue without
+  it pays nothing, and a search by another field is a type error and not a slow scan. Metadata that is not indexed is
+  stored and returned, and nothing more.
+- **An index is a list per value, in the order of creation.** Creation time and sequence number never change, so an entry
+  is written once and deleted once, whatever states the job goes through, and claims and settlements that keep the job
+  cost nothing more. A list per value and state would answer "failed jobs of a tenant" faster and move an entry with every
+  transition. Instead, a search reads the shortest list that applies (that of one of the values, or of the state) and
+  checks the rest on the jobs. It looks at 1,000 jobs per call at the most, and returns where it stopped. On 200,000 jobs a
+  page took 0.3 ms on Redis and 0.4 to 2.7 ms on Postgres (medians).
+- **A cursor is the last place looked at, never an offset**: creation time and sequence number, or the sort key of the
+  state's list. A job that stays keeps its place, so pages neither skip nor repeat it. It is checked before use, and names
+  its order, so a cursor of another kind of search is refused.
+- **Redis keeps a job's tags inside its `meta` string**, as the last optional part, with a plus for what is indexed. So
+  they go wherever the options go (flows, `debounce`, what `keep-last` puts aside) with no argument more, and deleting a job
+  needs no list of the fields that the queue indexes now. An index is a sorted set `index:<field>:<value>`; the score is the
+  creation time and the member the sequence number and id. `hasIndex` in the queue's `meta` is set with its first entry;
+  without it, deleting a job looks no further. A search checks each entry against the job itself, so what an older worker
+  left behind is never returned, also if the id is in use again.
+- **Postgres has a table for the index**, `eq_index`, with one row per value and its primary key as the only index. A GIN
+  index on the job row would be written again by each update of a job, since its state changes; expression indexes would
+  need a migration per field. The candidates are read from it first, and their jobs looked up by primary key, with the
+  other conditions outside that lookup: inside it, a table without statistics made Postgres read every job of the state
+  for each candidate (1.3 s instead of 2 ms).
 - **Adapters are packages of their own.** The repository is a workspace, so the library keeps `effect` as its only
   dependency and `@effect-queue/nestjs` brings Nest. In a Nest app the worker's module is given distance 0, so that Nest
   stops it before every other module: by default the root module's services are destroyed while jobs still use them.
@@ -453,6 +477,9 @@ do cannot wait for each other.
 - **One conformance suite defines a backend.** `test/backend/backend.conformance.ts` runs unchanged on memory, Redis over
   BunRedis and NodeRedis, and Postgres with and without `LISTEN`. A new store has to pass it. What only one store has
   (key layout, transactional dispatch, dropped connections, schema upgrades) has a spec of its own next to it.
+- **The index is tested with a model.** `search.spec.ts` runs random operations on every backend, counts the index entries
+  against a scan of all jobs, and compares what searches find with the same scan. An operation that adds, replaces or
+  deletes jobs belongs in its list.
 - **Queue and workflow scenarios run on every backend**, except those that need `TestClock` or an injected store failure,
   which run on memory.
 - **Scenarios come from the tests of mature systems.** The queue's from BullMQ 6.3.15, for every behaviour the two

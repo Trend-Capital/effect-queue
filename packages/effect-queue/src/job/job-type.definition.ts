@@ -1,6 +1,6 @@
 import { Schema } from 'effect';
 import { invalidJobTraits } from './job-definition.util.ts';
-import type { JobTraits } from './job-definition.util.ts';
+import type { JobTraits, MetadataOf } from './job-definition.util.ts';
 import { invalidJobOptions, toStoredOptions } from './job-options.util.ts';
 import { invalidPriority } from './job-priority.util.ts';
 import { DEFAULT_JOB_OPTIONS } from './job.type.ts';
@@ -33,10 +33,11 @@ export type JobType<
 /** Any job type. Its functions take `never`, because which type it is decides what they can be called with. */
 export type Any = Omit<
   JobType<string, Schema.Constraint, Schema.Constraint, Schema.Constraint>,
-  'retryable' | 'idempotencyKey'
+  'retryable' | 'idempotencyKey' | 'metadata'
 > & {
   readonly retryable?: ((error: never) => boolean) | undefined;
   readonly idempotencyKey?: ((payload: never) => string) | undefined;
+  readonly metadata?: MetadataOf<never> | undefined;
 };
 
 /**
@@ -70,7 +71,7 @@ export function define<
   if (invalid !== undefined) {
     throw new RangeError(`JobType.define(${config.name}): ${invalid}`);
   }
-  const { idempotencyKey, maxPayloadBytes, name, payload, retryable } = config;
+  const { idempotencyKey, maxPayloadBytes, metadata, name, payload, retryable } = config;
   return {
     name,
     payload,
@@ -80,6 +81,7 @@ export function define<
     retryable,
     idempotencyKey,
     maxPayloadBytes,
+    metadata,
   };
 }
 

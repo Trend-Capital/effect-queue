@@ -4,6 +4,7 @@ import type { Scope } from 'effect';
 import { Redis } from 'effect/persistence';
 import { SqlClient } from 'effect/sql';
 import { readFileSync } from 'node:fs';
+import type { RecordSearch } from '../../src/backend/contract/search.type.ts';
 import * as PostgresBackend from '../../src/backend/postgres.backend.ts';
 import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
 import * as RedisBackend from '../../src/backend/redis.backend.ts';
@@ -15,6 +16,7 @@ import {
   expectClaimedMany,
   getJobOrFail,
   idsIn,
+  newJob,
   OPTIONS,
 } from '../support/backend-test.util.ts';
 import { runTest, uniqueQueueName } from '../support/effect-test.util.ts';
@@ -60,7 +62,7 @@ function restorePostgres(prefix: string) {
     const sql = yield* SqlClient.SqlClient;
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
-        for (const table of ['job', 'event', 'queue', 'state', 'deduplication', 'child']) {
+        for (const table of ['job', 'event', 'queue', 'state', 'deduplication', 'child', 'index']) {
           yield* sql`DROP TABLE IF EXISTS ${sql(`${prefix}${table}`)}`.unprepared;
         }
         yield* sql`DROP SEQUENCE IF EXISTS ${sql(`${prefix}sequence`)}`.unprepared;
@@ -128,6 +130,16 @@ function checkJobs(queue: string) {
     ]);
     expect((yield* getJobOrFail(queue, 'parent')).failedReason).toBe(`child job child on ${queue} failed: boom`);
     expect(yield* backend.retryJob(queue, 'failed')).toBe(true);
+
+    // Its jobs have no metadata, and are searched by their state. New ones can be indexed.
+    const search = (options: Partial<RecordSearch>) =>
+      Effect.map(backend.search(queue, { order: 'asc', limit: 10, ...options }), ({ jobs }) =>
+        jobs.map(({ id }) => id),
+      );
+    expect((yield* getJobOrFail(queue, 'failed')).metadata).toBeUndefined();
+    expect(yield* search({ state: JobState.WAITING })).toEqual(['failed']);
+    yield* backend.add(queue, [newJob('new', { metadata: { tenant: 'acme' }, index: ['tenant'] })]);
+    expect(yield* search({ metadata: { tenant: 'acme' } })).toEqual(['new']);
   });
 }
 

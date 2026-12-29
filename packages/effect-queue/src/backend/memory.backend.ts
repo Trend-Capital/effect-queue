@@ -18,6 +18,7 @@ import {
   isFailure,
   isLockHeld,
   isPending,
+  jobsIn,
   liveKey,
   makeMemoryInternals,
   promoteDue,
@@ -33,7 +34,8 @@ import {
   wake,
   wakeIfReady,
 } from './memory/internal.memory.ts';
-import type { EventListener, StoredJob } from './memory/internal.memory.ts';
+import type { EventListener } from './memory/internal.memory.ts';
+import { searchOperations } from './memory/search.memory.ts';
 import { QueueBackend, QueueBackendError } from './queue-backend.service.ts';
 import type {
   ClaimResult,
@@ -42,6 +44,7 @@ import type {
   StalledResult,
   StateEntry,
 } from './queue-backend.service.ts';
+import { defaultOrder } from './search.util.ts';
 
 /**
  * Process-local `QueueBackend`. State lives in the layer, and timestamps come from `Clock`. Use it for tests and
@@ -127,6 +130,7 @@ function makeMemoryBackend(): QueueBackendShape {
         job.attemptsMade += 1;
         job.finishedAt = now;
         job.result = lock.result;
+        job.finishSequence = state.finishSequence++;
         state.completed.push(job.id);
         emit(state, QueueEventType.COMPLETED, job.id, undefined, now);
         settleKey(state, job, now);
@@ -217,22 +221,10 @@ function makeMemoryBackend(): QueueBackendShape {
 
     getJob: (name, id) => withQueue(name, (state) => Option.map(Option.fromUndefinedOr(state.jobs.get(id)), toRecord)),
 
-    getJobs: (name, jobState, { limit, offset }) =>
+    getJobs: (name, jobState, { limit, offset, order = defaultOrder(jobState) }) =>
       withQueue(name, (state) => {
-        const jobs = (ids: ReadonlyArray<string>) =>
-          ids.flatMap((id) => Option.toArray(Option.fromUndefinedOr(state.jobs.get(id))));
-        const ordered: ReadonlyArray<StoredJob> =
-          jobState === JobState.WAITING
-            ? state.ready
-            : jobState === JobState.DELAYED
-              ? state.delayed
-              : jobState === JobState.WAITING_CHILDREN
-                ? state.waitingChildren
-                : jobState === JobState.ACTIVE
-                  ? jobs([...state.active]).sort(
-                      (a, b) => (a.processedAt ?? 0) - (b.processedAt ?? 0) || a.score - b.score,
-                    )
-                  : jobs(state[jobState].toReversed());
+        const jobs = jobsIn(state, jobState);
+        const ordered = order === defaultOrder(jobState) ? jobs : jobs.toReversed();
         const start = Math.max(0, Math.floor(offset));
         return ordered.slice(start, start + Math.max(0, Math.floor(limit))).map(toRecord);
       }),
@@ -385,6 +377,7 @@ function makeMemoryBackend(): QueueBackendShape {
       }),
 
     ...cancelOperations(internals),
+    ...searchOperations(internals),
 
     obliterate: (name) =>
       withQueue(name, (state, now) => {

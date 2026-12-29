@@ -70,6 +70,45 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
       );
     }
 
+    test('has keys for an index only once a job is indexed, and none after the last such job', (queue, prefix) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        yield* backend.add(queue, [newJob('a'), newJob('b', { metadata: { note: 'n' }, index: ['tenant'] })]);
+        const plain = yield* keysUnder(prefix);
+        expect(plain.filter((key) => key.startsWith('index:'))).toEqual([]);
+        expect(yield* send('HGET', `${prefix}meta`, 'hasIndex')).toBeNull();
+        const indexed = newJob('c', { metadata: { tenant: 'a:b,c' }, index: ['tenant'], name: 'mail' });
+        yield* backend.add(queue, [indexed]);
+        expect(yield* keysUnder(prefix)).toEqual([...plain, 'index::mail', 'index:tenant:a:b%2Cc', 'job:c'].toSorted());
+        yield* backend.remove(queue, 'c');
+        expect(yield* keysUnder(prefix)).toEqual(plain);
+        yield* backend.add(queue, [indexed]);
+        yield* backend.obliterate(queue);
+        expect(yield* keysUnder(prefix)).toEqual([]);
+      }));
+
+    test('drops the index entries of jobs that a worker without indexes deleted', (queue, prefix) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const index = `${prefix}index:tenant:acme`;
+        const by = { metadata: { tenant: 'acme' }, order: 'asc', limit: 10 } as const;
+        const search = Effect.map(backend.search(queue, by), ({ jobs }) => jobs.map((job) => job.id));
+        const jobs = ['a', 'b', 'c', 'd'].map((id) => newJob(id, { metadata: by.metadata, index: ['tenant'] }));
+        yield* backend.add(queue, jobs);
+        for (const id of ['b', 'c', 'd']) {
+          yield* send('DEL', `${prefix}job:${id}`);
+          yield* send('ZREM', `${prefix}ready`, id);
+        }
+        // Two of the ids are in use again: once for a job of another tenant, and once for the same.
+        yield* backend.add(queue, [
+          newJob('c', { metadata: { tenant: 'other' }, index: ['tenant'] }),
+          newJob('d', { metadata: by.metadata, index: ['tenant'] }),
+        ]);
+        expect(yield* send('ZCARD', index)).toBe(5);
+        expect(yield* search).toEqual(['a', 'd']);
+        expect(yield* send('ZCARD', index)).toBe(2);
+      }));
+
     test('keeps every key of a queue under its prefix, and leaves none after obliterate', (queue, prefix) =>
       Effect.gen(function* () {
         const backend = yield* QueueBackend;

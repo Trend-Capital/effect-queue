@@ -1,5 +1,5 @@
 import { Effect, Schema } from 'effect';
-import { RetryLaterError, UnrecoverableError } from '../../src/job/job.error.ts';
+import { RateLimitedError, RetryLaterError, UnrecoverableError } from '../../src/job/job.error.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import type { JobContext } from '../../src/worker/job.worker.ts';
 
@@ -74,6 +74,11 @@ export function handleTask({ payload, record, updateProgress }: JobContext<typeo
       case 'later-long':
         if (record.attemptsStarted === 1) {
           return yield* new RetryLaterError({ delay: '400 millis', reason: 'rate limited by the provider' });
+        }
+        break;
+      case 'rate-limited':
+        if (record.attemptsStarted === 1) {
+          return yield* new RateLimitedError({ delay: '300 millis', reason: 'status 429' });
         }
         break;
       case 'fail-then-later':

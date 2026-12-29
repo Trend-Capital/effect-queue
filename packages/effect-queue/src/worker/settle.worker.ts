@@ -4,11 +4,12 @@ import { LockLostError, QueueBackendError } from '../backend/queue-backend.servi
 import { backoffDelay } from '../job/backoff.util.ts';
 import { describeCause } from '../job/job-failure.util.ts';
 import { toMillis } from '../job/job-options.util.ts';
-import { RetryLaterError, UnrecoverableError } from '../job/job.error.ts';
+import { RateLimitedError, RetryLaterError, UnrecoverableError } from '../job/job.error.ts';
 import { JobOutcome } from '../job/job.metric.ts';
 import { DEFAULT_JOB_OPTIONS, JobState } from '../job/job.type.ts';
 import type { JobRecord, Retention } from '../job/job.type.ts';
 import type { JobQueue } from '../queue/job-queue.definition.ts';
+import { MAX_RATE_LIMIT_MS } from '../queue/limits.queue.ts';
 import type { InFlight, WorkerInternals } from './internal.worker.ts';
 import type { JobContext, JobNaming, JobWorkerOptions } from './job-worker.type.ts';
 
@@ -48,8 +49,8 @@ export type Settlement<Payload, Services> = {
   readonly complete: (job: InFlight, result: string, onSent?: () => void) => Settled;
   /** Fails a job for good. */
   readonly fail: (job: InFlight, reason: string, cause: Cause.Cause<unknown>) => Settled;
-  /** Puts a job back without counting the attempt. */
-  readonly release: (job: InFlight, delayMs: number, reason: string | undefined) => Settled;
+  /** Puts a job back without counting the attempt, and stops the queue's claims for `rateLimitMs` (none by default). */
+  readonly release: (job: InFlight, delayMs: number, reason: string | undefined, rateLimitMs?: number) => Settled;
   /** Puts back a job of a type that is not in the group, for a worker that has its handler. */
   readonly releaseUnknown: (job: InFlight, jobName: string) => Settled;
 };
@@ -88,6 +89,10 @@ export function makeSettlement<
     if (error instanceof RetryLaterError) {
       // An invalid delay must not leave the job unsettled; release it at once instead.
       return release(job, toMillis(error.delay) ?? 0, error.reason);
+    }
+    if (error instanceof RateLimitedError) {
+      // The same: with an invalid delay the queue is not stopped.
+      return release(job, 0, error.reason, Math.min(toMillis(error.delay) ?? 0, MAX_RATE_LIMIT_MS));
     }
     const attempt = job.record.attemptsMade + 1;
     const isLast = error instanceof UnrecoverableError || attempt >= job.record.options.attempts;
@@ -147,9 +152,9 @@ export function makeSettlement<
       (state) => (state === JobState.FAILED ? ErrorReporter.report(cause) : Effect.void),
     );
 
-  const release = (job: InFlight, delayMs: number, reason: string | undefined) =>
+  const release = (job: InFlight, delayMs: number, reason: string | undefined, rateLimitMs: number = 0) =>
     send(JobOutcome.RELEASED, job, () =>
-      backend.retry(queue.name, { id: job.id, token: job.token, delayMs, reason, isAttempt: false }),
+      backend.retry(queue.name, { id: job.id, token: job.token, delayMs, reason, isAttempt: false, rateLimitMs }),
     );
 
   const releaseUnknown = (job: InFlight, jobName: string) =>

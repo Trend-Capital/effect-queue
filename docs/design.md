@@ -29,7 +29,7 @@ Research behind these decisions: [`research/README.md`](../research/README.md).
   - retries with backoff;
   - delayed jobs;
   - priorities;
-  - a rate limiter;
+  - a rate limiter, and limits on concurrency and rate that are stored with the queue;
   - pause and resume;
   - retention;
   - progress;
@@ -47,7 +47,7 @@ Research behind these decisions: [`research/README.md`](../research/README.md).
 
 ```
 JobQueue.define({ name, payload, result, defaults })  -- typed definition, no runtime state
-  ├─ dispatch / dispatchMany / getJob / search / getCounts / pause / resume / remove / cancel / retryJob / events
+  ├─ dispatch / dispatchMany / getJob / search / getCounts / pause / resume / setLimits / remove / cancel / retryJob / events
   │    encode or decode with Schema, then call QueueBackend
 JobWorker.make(queue, handler, options)               -- scoped; returns a handle; run and layer are made of it
   ├─ claim loop (one claim fills every free concurrency slot; blocking wait for work)
@@ -89,8 +89,9 @@ example to copy:
 | `worker/cancel.worker.ts`             | what a worker does for it, if anything                   |
 | `test/backend/cancel.spec.ts`         | the behaviour of the operations, once for every backend  |
 
-What the transitions of a backend share is in `backend/<store>/internal.<store>.ts`, and for Redis in the `PRELUDE` of
-`redis.lua.ts`. The `*.backend.ts` files have the core operations and spread the slices in.
+`limits` is laid out in the same way. What the transitions of a backend share is in
+`backend/<store>/internal.<store>.ts`, and for Redis in the `PRELUDE` of `redis.lua.ts`. The
+`*.backend.ts` files have the core operations and spread the slices in.
 
 The worker is split by what it does. `worker/job.worker.ts` puts the parts together and shuts them down,
 `claim.worker.ts` claims and starts jobs, and is paused and resumed; `slot.worker.ts` counts those that run, for one worker
@@ -121,6 +122,9 @@ token first, and is refused with `LockLostError` if the lock has lapsed or belon
 | `failed`                                 | `retryJob`                             | `waiting`; a parent it had failed: `waiting-children` |
 | any but `active`                         | remove, retention                      | (none)                                                |
 
+A release can also stop the queue's claims for a time (`RateLimitedError`). That is part of the same step, also when the job
+is to be cancelled.
+
 What follows from it:
 
 - **The first step to end a job wins**, because each step looks at the state that the last one left. A completion before
@@ -131,6 +135,8 @@ What follows from it:
 - **A batch behaves like its settlements one by one, in order.** Each has its own answer, and retention keeps the same
   jobs. Redis trims once at the end of the script, so a limit there grows by one with each job that finishes after the
   one that set it.
+- **Whatever takes a job out of `active` calls `wakeFreed`**, unless it claims next in the same step. Workers that found
+  the queue at its `concurrency` wait for that. It does nothing on a queue without one.
 - **Every way to end a job for good does the same four things** in the same step: it emits the event, applies the
   retention, settles the deduplication key (adding what `keep-last` put aside), and tells the parent. They are in one
   function per backend: `endJob` in Lua and in memory, `settleEnded` on Postgres, and completing next to them.
@@ -140,13 +146,16 @@ What follows from it:
 A transaction takes its row locks in this order, and one kind only after the kinds above it. Two transactions that both
 do cannot wait for each other.
 
-1. **Jobs.** Several jobs of one flow by `sequence`, from the highest to the lowest. A child is always added after its
+1. **The queue's row**, for a claim of a queue with limits, and for a release that stops the queue.
+2. **Jobs.** Several jobs of one flow by `sequence`, from the highest to the lowest. A child is always added after its
    parent, so that is from child to parent, which is also the order in which ending a child reaches its parents. What
    locks several jobs at once and is not a claim (which skips locked rows) says `ORDER BY sequence DESC FOR UPDATE`.
-2. **Deduplication keys**, sorted. A job of a flow has none, so no step has to go from a key to a parent.
-3. **Records of children**, only with the parent locked.
-4. **Index rows**, only with their job locked or added in the same transaction. No two jobs share one.
+3. **Deduplication keys**, sorted. A job of a flow has none, so no step has to go from a key to a parent.
+4. **Records of children**, only with the parent locked.
+5. **Index rows**, only with their job locked or added in the same transaction. No two jobs share one.
 
+- A claim with a worker's `limiter` on a queue without limits goes the other way round: it has locked waiting jobs when it
+  comes to the queue's row. Nobody waits for those jobs while they hold the row, as claims skip locked jobs.
 - A transaction ends jobs on one path to the root only. If a call ends several jobs, as a sweep does, each gets a
   transaction, or all of them are locked first, as `cancel` with `children: true` does.
 - A dispatch has its keys before it knows the job that holds one, so it goes the other way round. It takes that job with
@@ -318,6 +327,30 @@ do cannot wait for each other.
 - **Release without spending an attempt.** A handler can fail with `RetryLaterError({ delay })` (rate limited, circuit
   open), and shutdown interrupts in-flight jobs. Both put the job back without counting an attempt. This is the
   `CircuitBreaker` integration pattern verified in `research/effect-circuit-breaker.md`.
+- **A queue's limits are part of the queue, not of a worker.** They have to hold over processes that know nothing of each
+  other, and change without a deploy. The worker's `limiter` stays, for a limit that belongs to the code. Both apply, so
+  the stricter one wins. In BullMQ a stored rate replaces the workers' own.
+- **Concurrency counts the jobs in `active`**, and nothing else. A counter of its own would drift from the truth with each
+  way to lose a job. So a crashed worker's jobs hold their slots until the stalled sweep, which is right: they may still
+  run. On Redis it is one `SCARD`. On Postgres it is a count over the index of active jobs, so it costs as much as jobs
+  are allowed to run.
+- **A queue without limits pays nothing.** On Redis one more field comes with the `HMGET` of the queue's `meta` that a claim
+  makes anyway, and on Postgres the limits are columns of the queue's row, which it reads anyway. Only if they are set
+  does a claim read more, or lock the row.
+- **On Postgres a claim looks before it locks.** Claims of a limited queue go one at a time, or two of them would both take
+  the last slot. When the queue is full, every claim would line up only to be refused. So it looks without the lock first,
+  and again with it.
+- **A rate is a fixed window, stored by its beginning.** The end follows from the duration that is set when it is asked, so a
+  changed rate applies to the window under way. A sliding window would need the time of each start.
+- **A stop by `RateLimitedError` is in the same step as the release, before the claim that travels with it.** Otherwise that
+  claim starts the next job, which gets the same answer. When a batch on Redis takes several scripts, the stops go in the
+  last one, with the claim.
+- **A worker listens while the queue's limits hold it**, for they can change. For a rate it waits 100 ms before it does,
+  because each new job wakes it and would cost a refused claim. A worker held by its own `limiter` sleeps instead: only
+  time helps it, and a wake-up token it took would be missing for a worker that has room.
+- **Limits per key** (a tenant's share of a queue) would go where a claim now computes how many jobs it may take:
+  `claimJobs` in Lua, `admit` in `limits.postgres.ts`, and `claim` in memory. They also have to choose which jobs, and
+  `wakeFreed` has to wake for a key that gets a slot back while the queue has room.
 - **Schedulers are stateless processes on top of dispatch, not store state.** Rather than keeping schedulers in the
   store and creating the next run inside the claim, a scheduler computes fire times with Effect's `Cron` (or an
   epoch-aligned interval) from the store clock, and dispatches each run as a delayed job with the id

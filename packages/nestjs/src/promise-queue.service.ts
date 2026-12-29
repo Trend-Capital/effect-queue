@@ -1,5 +1,6 @@
 import { Inject } from '@nestjs/common';
 import { Effect, Option } from 'effect';
+import type { Duration } from 'effect';
 import type {
   AddResult,
   CancelOptions,
@@ -16,7 +17,9 @@ import type {
   PriorityCount,
   QueueBackend,
   QueueEvent,
+  QueueLimits,
   RemoveResult,
+  StoredQueueLimits,
 } from 'effect-queue';
 import type { AnyJobType } from './job-processor.type.ts';
 import type { QueueRuntime } from './queue-runtime.service.ts';
@@ -29,7 +32,7 @@ type SearchOf<Group> = Group extends { readonly search: (options: infer Options)
 
 /**
  * A queue as Nest code uses it: `JobQueueGroup` with promises. Rejections are the library's own errors
- * (`InvalidJobOptionsError`, `SchemaError`, `QueueBackendError`). Write it as `PromiseQueue<typeof Work>`.
+ * (`InvalidJobOptionsError`, `InvalidLimitsError`, `SchemaError`, `QueueBackendError`). Write it as `PromiseQueue<typeof Work>`.
  */
 export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>, AnyJobType>> = {
   readonly name: string;
@@ -68,6 +71,18 @@ export type PromiseQueue<Group, T extends AnyJobType = Extract<JobTypeOf<Group>,
   /** `cancel` for the job that holds a deduplication key. */
   readonly cancelByDeduplication: (id: string, options?: Pick<CancelOptions, 'reason'>) => Promise<CancelResult>;
   /**
+   * Sets how much of the queue may run, on all workers together, from now on. It replaces both limits: `{}` lifts them.
+   */
+  readonly setLimits: (limits: QueueLimits) => Promise<void>;
+  /** The limits as `setLimits` stored them, with `duration` in milliseconds. */
+  readonly getLimits: () => Promise<StoredQueueLimits>;
+  /** Lets no worker start a job of this queue for `duration`. Jobs that run already go on. */
+  readonly rateLimit: (duration: Duration.Input) => Promise<void>;
+  /** Milliseconds until `rateLimit` and the queue's `rate` let a job start: 0 if they do now. */
+  readonly getRateLimitDelay: () => Promise<number>;
+  /** Ends what `rateLimit` or a `RateLimitedError` began, and starts the window of the queue's `rate` afresh. */
+  readonly clearRateLimit: () => Promise<void>;
+  /**
    * The queue's events from now on, or from after an event id. Leaving the `for await` loop ends the stream,
    * and closing the app ends the loop.
    */
@@ -99,6 +114,11 @@ export function makePromiseQueue<T extends AnyJobType, Field extends string, Nam
     releaseDeduplication: async (id) => await run(group.releaseDeduplication(id)),
     cancel: async (id, options) => await run(group.cancel(id, options)),
     cancelByDeduplication: async (id, options) => await run(group.cancelByDeduplication(id, options)),
+    setLimits: async (limits) => await run(group.setLimits(limits)),
+    getLimits: async () => await run(group.getLimits()),
+    rateLimit: async (duration) => await run(group.rateLimit(duration)),
+    getRateLimitDelay: async () => await run(group.getRateLimitDelay()),
+    clearRateLimit: async () => await run(group.clearRateLimit()),
     events: (options) => runtime.iterate(group.events(options)),
     obliterate: async () => await run(group.obliterate()),
   };

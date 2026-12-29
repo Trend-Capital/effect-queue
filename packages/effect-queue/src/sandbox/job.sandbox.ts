@@ -7,7 +7,7 @@ import type { WorkerError, WorkerRunner } from 'effect/workers';
 import type { QueueBackend } from '../backend/queue-backend.service.ts';
 import { describeCause } from '../job/job-failure.util.ts';
 import { toMillis } from '../job/job-options.util.ts';
-import { RetryLaterError, UnrecoverableError } from '../job/job.error.ts';
+import { RateLimitedError, RetryLaterError, UnrecoverableError } from '../job/job.error.ts';
 import type { JobRecord } from '../job/job.type.ts';
 import type { JobQueue } from '../queue/job-queue.definition.ts';
 import * as JobWorker from '../worker/job.worker.ts';
@@ -25,12 +25,12 @@ export class SandboxError extends Data.TaggedError('SandboxError')<{
 class SandboxJobError extends Schema.TaggedError<SandboxJobError, { readonly brand: unique symbol }>()(
   'SandboxJobError',
   {
-    kind: Schema.Literals(['retryable', 'unrecoverable', 'retryLater', 'interrupted']),
+    kind: Schema.Literals(['retryable', 'unrecoverable', 'retryLater', 'rateLimited', 'interrupted']),
     /** The failure, or the cause of an `UnrecoverableError`, as JSON, if the queue's `error` schema fits it. */
     error: Schema.optional(Schema.String),
     message: Schema.String,
     delayMs: Schema.optional(Schema.Finite),
-    /** The reason of a `RetryLaterError`, if it has one. */
+    /** The reason of a `RetryLaterError` or `RateLimitedError`, if it has one. */
     reason: Schema.optional(Schema.String),
   },
 ) {}
@@ -243,7 +243,7 @@ export function handler<P extends Schema.Constraint, Res extends Schema.Constrai
   JobHandler<
     P['Type'],
     Res['Type'],
-    Err['Type'] | SandboxError | UnrecoverableError | RetryLaterError,
+    Err['Type'] | SandboxError | UnrecoverableError | RetryLaterError | RateLimitedError,
     Res['DecodingServices'] | Err['DecodingServices']
   >,
   never,
@@ -420,9 +420,9 @@ function toSandboxJobError(cause: Cause.Cause<unknown>, typed: string | undefine
     return new SandboxJobError({ kind: 'interrupted', message: 'interrupted' });
   }
   const error = Option.getOrUndefined(Cause.findErrorOption(cause));
-  if (error instanceof RetryLaterError) {
+  if (error instanceof RetryLaterError || error instanceof RateLimitedError) {
     return new SandboxJobError({
-      kind: 'retryLater',
+      kind: error instanceof RetryLaterError ? 'retryLater' : 'rateLimited',
       message: 'retry later',
       delayMs: toMillis(error.delay) ?? 0,
       reason: error.reason,
@@ -437,12 +437,19 @@ function toSandboxJobError(cause: Cause.Cause<unknown>, typed: string | undefine
 function fromSandboxJobError<Err extends Schema.Constraint>(
   queue: Pick<JobQueue<Schema.Constraint, Schema.Constraint, Err>, 'decodeError'>,
   { delayMs, error, kind, message, reason }: SandboxJobError,
-): Effect.Effect<never, Err['Type'] | SandboxError | UnrecoverableError | RetryLaterError, Err['DecodingServices']> {
+): Effect.Effect<
+  never,
+  Err['Type'] | SandboxError | UnrecoverableError | RetryLaterError | RateLimitedError,
+  Err['DecodingServices']
+> {
   if (kind === 'interrupted') {
     return Effect.interrupt;
   }
   if (kind === 'retryLater') {
     return Effect.fail(new RetryLaterError({ delay: Duration.millis(delayMs ?? 0), reason }));
+  }
+  if (kind === 'rateLimited') {
+    return Effect.fail(new RateLimitedError({ delay: Duration.millis(delayMs ?? 0), reason }));
   }
   return Effect.gen(function* () {
     const typed = error === undefined ? Option.none<Err['Type']>() : yield* queue.decodeError(error);

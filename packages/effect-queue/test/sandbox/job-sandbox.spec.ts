@@ -105,6 +105,20 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
         expect(job.attemptsStarted).toBe(2);
       }));
 
+    test('carries RateLimitedError across the boundary, which stops the queue', (queue) =>
+      Effect.gen(function* () {
+        const { id } = yield* queue.dispatch({ kind: 'rate-limited' });
+        yield* queue
+          .getRateLimitDelay()
+          .pipe(
+            Effect.repeat({ schedule: Schedule.spaced('10 millis'), until: (delay) => delay > 0 }),
+            Effect.timeout('10 seconds'),
+          );
+        const job = yield* awaitState(queue, id, JobState.COMPLETED);
+        expect(job.attemptsMade).toBe(1);
+        expect(job.attemptsStarted).toBe(2);
+      }));
+
     test('forwards progress from the sandbox', (queue) =>
       Effect.gen(function* () {
         const { id } = yield* queue.dispatch({ kind: 'progress' });

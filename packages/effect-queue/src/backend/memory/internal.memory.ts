@@ -4,6 +4,8 @@ import type { DeduplicationMode, JobMetadata, JobRecord, QueueEvent, Retention }
 import { JobState, QueueEventType } from '../../job/job.type.ts';
 import { cancelledReason, childFailedReason, REMOVED_REASON } from '../backend.util.ts';
 import type { FlowEntry } from '../backend.util.ts';
+import type { StoredLimits } from '../contract/limits.type.ts';
+import type { RateState } from '../limits.util.ts';
 import { LockLostError } from '../queue-backend.service.ts';
 import type {
   AddFlowResult,
@@ -19,6 +21,7 @@ import type {
 const PRIORITY_SHIFT = 2 ** 32;
 const MAX_EVENTS = 10_000;
 const MIN_KEY_SWEEP = 1_000;
+export const NO_RATE_STATE: RateState = { stoppedUntil: 0, startedAt: 0, count: 0 };
 
 export type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
@@ -82,6 +85,8 @@ export type MemoryQueue = {
   awaitedDue: number | undefined;
   limiterWindowEndsAt: number;
   limiterCount: number;
+  limits: StoredLimits;
+  rate: RateState;
   nextStalledSweepAt: number;
   /** Holds at most one wake-up token, like the Redis marker list. */
   readonly marker: Queue.Queue<void>;
@@ -125,6 +130,8 @@ export function makeMemoryInternals() {
         awaitedDue: undefined,
         limiterWindowEndsAt: 0,
         limiterCount: 0,
+        limits: {},
+        rate: NO_RATE_STATE,
         nextStalledSweepAt: 0,
         marker,
         events: [],
@@ -165,16 +172,19 @@ export function makeMemoryInternals() {
 
   /**
    * Ends a job's claim: `f` moves the job on and returns the state it is in then, unless it is to be cancelled. The job
-   * is no longer active or locked when `f` runs.
+   * is no longer active or locked when `f` runs. `rateLimitMs` stops the queue's claims, whatever becomes of the job.
    */
   function settle(
     name: string,
-    lock: Lock,
+    lock: Lock & { readonly rateLimitMs?: number | undefined },
     f: (state: MemoryQueue, job: StoredJob, now: number) => JobState,
   ): Effect.Effect<JobState, LockLostError> {
     return withLock(name, lock, (state, job, now) => {
       release(state, job);
-      return cancelIfAsked(state, job, now) ? JobState.CANCELLED : f(state, job, now);
+      stopClaims(state, lock.rateLimitMs ?? 0, now);
+      const settled = cancelIfAsked(state, job, now) ? JobState.CANCELLED : f(state, job, now);
+      wakeFreed(state, now);
+      return settled;
     });
   }
 
@@ -647,15 +657,32 @@ export function promoteDue(state: MemoryQueue, now: number): void {
   }
 }
 
-/** Takes up to `wanted` claims from the limiter's window. Returns how many it got: 0 when the window is used up. */
-export function takeRateLimitSlots(state: MemoryQueue, limiter: Limiter, wanted: number, now: number): number {
+/** How many claims are left in the window of a worker's `limiter`, after opening a new one if the last is over. */
+export function limiterRoom(state: MemoryQueue, limiter: Limiter, now: number): number {
   if (now >= state.limiterWindowEndsAt) {
     state.limiterWindowEndsAt = now + limiter.durationMs;
     state.limiterCount = 0;
   }
-  const granted = Math.max(0, Math.min(wanted, limiter.max - state.limiterCount));
-  state.limiterCount += granted;
-  return granted;
+  return limiter.max - state.limiterCount;
+}
+
+/** Stops all claims for a time, unless they are stopped for longer. */
+export function stopClaims(state: MemoryQueue, durationMs: number, now: number): void {
+  if (durationMs > 0) {
+    state.rate = { ...state.rate, stoppedUntil: Math.max(state.rate.stoppedUntil, now + durationMs) };
+  }
+}
+
+/**
+ * Wakes a worker once a job is no longer active, if the queue has a `concurrency` and work that it may have held back.
+ * Whatever takes jobs out of `active` has to call this, because nothing else wakes a worker for them.
+ */
+export function wakeFreed(state: MemoryQueue, now: number): void {
+  const nextDue = state.delayed[0]?.processAt;
+  const hasWork = state.ready.length > 0 || (nextDue !== undefined && (nextDue <= now || nextDue !== state.awaitedDue));
+  if (state.limits.concurrency !== undefined && hasWork) {
+    wake(state);
+  }
 }
 
 export function wakeIfReady(state: MemoryQueue): void {
@@ -664,8 +691,9 @@ export function wakeIfReady(state: MemoryQueue): void {
   }
 }
 
+/** Wakes an idle worker, unless it could do nothing. When there is room again, `wakeFreed` wakes one. */
 export function wake(state: MemoryQueue): void {
-  if (!state.isPaused) {
+  if (!state.isPaused && state.active.size < (state.limits.concurrency ?? Infinity)) {
     Queue.offerUnsafe(state.marker, undefined);
   }
 }

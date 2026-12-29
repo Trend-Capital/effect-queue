@@ -2,8 +2,10 @@ import { Clock, Effect, Layer, Option, Queue, Stream } from 'effect';
 import type { JobCounts, QueueEvent } from '../job/job.type.ts';
 import { JobState, QueueEventType } from '../job/job.type.ts';
 import { flattenFlow, stalledReason } from './backend.util.ts';
+import { roomFor, rateLimitDelay, windowAt } from './limits.util.ts';
 import { cancelOperations } from './memory/cancel.memory.ts';
 import {
+  NO_RATE_STATE,
   REMOVED,
   addFlow,
   addJobs,
@@ -19,6 +21,7 @@ import {
   isLockHeld,
   isPending,
   jobsIn,
+  limiterRoom,
   liveKey,
   makeMemoryInternals,
   promoteDue,
@@ -28,13 +31,14 @@ import {
   settleKey,
   settleParent,
   storeJob,
-  takeRateLimitSlots,
   toRecord,
   waitForChildren,
   wake,
+  wakeFreed,
   wakeIfReady,
 } from './memory/internal.memory.ts';
 import type { EventListener } from './memory/internal.memory.ts';
+import { limitOperations } from './memory/limits.memory.ts';
 import { searchOperations } from './memory/search.memory.ts';
 import { wakeOperations } from './memory/wake.memory.ts';
 import { QueueBackend, QueueBackendError } from './queue-backend.service.ts';
@@ -86,12 +90,31 @@ function makeMemoryBackend(): QueueBackendShape {
             nextDelayedInMs: state.awaitedDue === undefined ? undefined : state.awaitedDue - now,
           };
         }
-        let granted = Math.min(Math.max(1, Math.floor(count)), state.ready.length);
-        if (limiter !== undefined && limiter.max > 0) {
-          granted = takeRateLimitSlots(state, limiter, granted, now);
-          if (granted === 0) {
-            return { _tag: 'RateLimited', retryInMs: state.limiterWindowEndsAt - now };
-          }
+        const ownRoom = limiter === undefined || limiter.max <= 0 ? Infinity : limiterRoom(state, limiter, now);
+        if (ownRoom <= 0) {
+          // A worker without this limiter may take what this one was woken for.
+          wake(state);
+          return { _tag: 'RateLimited', retryInMs: state.limiterWindowEndsAt - now };
+        }
+        const retryInMs = rateLimitDelay(state.limits, state.rate, now);
+        if (retryInMs > 0) {
+          return { _tag: 'RateLimited', retryInMs, isQueueWide: true };
+        }
+        const room = roomFor(state.limits, state.rate, state.active.size, now);
+        if (room <= 0) {
+          state.awaitedDue = state.delayed[0]?.processAt;
+          return {
+            _tag: 'AtCapacity',
+            nextDelayedInMs: state.awaitedDue === undefined ? undefined : state.awaitedDue - now,
+          };
+        }
+        const granted = Math.min(Math.max(1, Math.floor(count)), state.ready.length, ownRoom, room);
+        if (limiter !== undefined) {
+          state.limiterCount += granted;
+        }
+        if (state.limits.rate !== undefined) {
+          const window = windowAt(state.limits.rate, state.rate, now);
+          state.rate = { ...state.rate, startedAt: window.startedAt, count: window.count + granted };
         }
         const claimed = state.ready.splice(0, granted).map((job) => {
           job.state = JobState.ACTIVE;
@@ -217,6 +240,7 @@ function makeMemoryBackend(): QueueBackendShape {
           }
         }
         wakeIfReady(state);
+        wakeFreed(state, now);
         return { requeued, failed, cancelled };
       }),
 
@@ -379,6 +403,7 @@ function makeMemoryBackend(): QueueBackendShape {
 
     ...cancelOperations(internals),
     ...searchOperations(internals),
+    ...limitOperations(internals),
     ...wakeOperations(internals),
 
     obliterate: (name) =>
@@ -400,6 +425,8 @@ function makeMemoryBackend(): QueueBackendShape {
         state.awaitedDue = undefined;
         state.limiterCount = 0;
         state.limiterWindowEndsAt = 0;
+        state.limits = {};
+        state.rate = NO_RATE_STATE;
         state.nextStalledSweepAt = 0;
         state.events.length = 0;
         for (const job of orphans) {

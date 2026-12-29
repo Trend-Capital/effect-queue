@@ -18,6 +18,7 @@ import {
   QueueBackend,
   QueueBackendError,
   QueueEventType,
+  RateLimitedError,
   RetryLaterError,
   UnrecoverableError,
 } from '../../src/index.ts';
@@ -78,6 +79,7 @@ describe('public API', () => {
       'QueueBackend',
       'QueueBackendError',
       'QueueEventType',
+      'RateLimitedError',
       'RetryLaterError',
       'UnrecoverableError',
     ]);
@@ -134,6 +136,7 @@ describe('public API', () => {
     expect(JobQueue.MAX_PRIORITY).toBe(2 ** 21 - 1);
     expect(JobQueue.DEFAULT_JOB_OPTIONS.attempts).toBe(3);
     expect(typeof JobQueue.InvalidJobOptionsError).toBe('function');
+    expect(typeof JobQueue.InvalidLimitsError).toBe('function');
     expect(Object.keys(JobMetric).sort()).toEqual([
       'JobOutcome',
       'StalledOutcome',
@@ -185,6 +188,11 @@ describe('public API', () => {
       delay: '1 second',
       reason: 'rate limited',
     });
+    expect(new RateLimitedError({ delay: '1 second', reason: 'status 429' })).toMatchObject({
+      _tag: 'RateLimitedError',
+      delay: '1 second',
+      reason: 'status 429',
+    });
     expect(new LockLostError({ jobId: 'a' })).toMatchObject({ _tag: 'LockLostError', jobId: 'a' });
     expect(new QueueBackendError({ message: 'down' })).toMatchObject({ _tag: 'QueueBackendError', message: 'down' });
     expect(new JobTimeoutError({ message: 'slow' })._tag).toBe('JobTimeoutError');
@@ -197,6 +205,7 @@ describe('public API', () => {
     for (const error of [
       new UnrecoverableError({ message: 'x' }),
       new RetryLaterError({ delay: 0 }),
+      new RateLimitedError({ delay: 0 }),
       new LockLostError({ jobId: 'a' }),
       new QueueBackendError({ message: 'x' }),
       new SandboxError({ message: 'x' }),

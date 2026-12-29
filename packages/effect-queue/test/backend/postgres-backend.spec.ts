@@ -3,6 +3,7 @@ import {
   Context,
   Data,
   Deferred,
+  Duration,
   Effect,
   Exit,
   Fiber,
@@ -273,6 +274,31 @@ describe('postgres backend without LISTEN', () => {
         }),
       );
     },
+    15_000,
+  );
+
+  it.live(
+    'does not return again and again for jobs that the limits hold back, and finds them once they may run',
+    () =>
+      runTest(
+        POLLING_BACKEND,
+        Effect.gen(function* () {
+          const backend = yield* QueueBackend;
+          const queue = uniqueQueueName('pg-poll-limits');
+          yield* backend.setLimits(queue, { concurrency: 1 });
+          yield* backend.add(queue, [newJob('a'), newJob('b')]);
+          yield* backend.claim(queue, { token: 't', lockMs: 60_000 });
+          const waiter = yield* backend.waiter(queue);
+          const timeOf = (effect: Effect.Effect<void, unknown>) =>
+            Effect.map(Effect.timed(effect), ([duration]) => Duration.toMillis(duration));
+          expect(yield* timeOf(waiter.await(400))).toBeGreaterThanOrEqual(390);
+          yield* backend.rateLimit(queue, 60_000);
+          yield* backend.setLimits(queue, {});
+          expect(yield* timeOf(waiter.await(400))).toBeGreaterThanOrEqual(390);
+          yield* backend.clearRateLimit(queue);
+          expect(yield* timeOf(waiter.await(10_000))).toBeLessThan(2_000);
+        }),
+      ),
     15_000,
   );
 });
@@ -956,6 +982,63 @@ describe('postgres backend cost', () => {
         Array.from({ length: 5 }, (_, i) => `job-${i}`),
       );
       expect(claim.count).toBeLessThan(100);
+    }));
+
+  test('a claim under limits reads the active jobs, not the waiting and the finished ones', (sql, prefix, queue) =>
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      const claim = backend.claim(queue, { token: 't', lockMs: 60_000, count: 5 });
+      yield* backend.setLimits(queue, { concurrency: 10, rate: { max: 1_000, durationMs: 60_000 } });
+      yield* backend.add(
+        queue,
+        Array.from({ length: 3_000 }, (_, i) => newJob(`job-${i}`)),
+      );
+      yield* sql`
+        UPDATE ${sql(`${prefix}job`)} SET state = 'completed', finished_at = 1
+        WHERE queue = ${queue} AND id IN ${sql.in(Array.from({ length: 1_000 }, (_, i) => `job-${i}`))}
+      `;
+      yield* claim;
+      const second = yield* rowsRead(sql, prefix, claim);
+      expect(second.value._tag === 'Claimed' && second.value.jobs).toHaveLength(5);
+      expect(second.count).toBeLessThan(150);
+      const refused = yield* rowsRead(sql, prefix, claim);
+      expect(refused.value._tag).toBe('AtCapacity');
+      expect(refused.count).toBeLessThan(100);
+    }));
+
+  test('only the claims of a queue with limits wait for its row', (sql, prefix, queue) =>
+    Effect.gen(function* () {
+      const backend = yield* QueueBackend;
+      const claim = backend.claim(queue, { token: 't', lockMs: 60_000 });
+      const whileLocked = <A, E>(effect: Effect.Effect<A, E>) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const isLocked = yield* Deferred.make<void>();
+            yield* Effect.forkScoped(
+              sql.withTransaction(
+                Effect.gen(function* () {
+                  yield* sql`SELECT 1 FROM ${sql(`${prefix}queue`)} WHERE name = ${queue} FOR UPDATE`;
+                  yield* Deferred.succeed(isLocked, undefined);
+                  return yield* Effect.never;
+                }),
+              ),
+            );
+            yield* Deferred.await(isLocked);
+            return yield* effect.pipe(Effect.timeoutOption('1 second'));
+          }),
+        );
+      yield* backend.add(queue, [newJob('a'), newJob('b')]);
+      yield* backend.setLimits(queue, {});
+      const free = yield* whileLocked(
+        Effect.gen(function* () {
+          yield* claim;
+          yield* backend.complete(queue, { id: 'a', token: 't', result: 'null', retention: false });
+        }),
+      );
+      expect(Option.isSome(free)).toBe(true);
+      yield* backend.setLimits(queue, { concurrency: 5 });
+      expect(Option.isNone(yield* whileLocked(claim))).toBe(true);
+      expect((yield* claim)._tag).toBe('Claimed');
     }));
 
   test('a claim that takes the last waiting job does not read the finished ones', (sql, prefix) =>

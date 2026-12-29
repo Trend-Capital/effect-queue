@@ -11,7 +11,7 @@ Conventions that lint and the type checker do not enforce.
   `type`, `error`, `metric`, `util`, and
   `spec` / `conformance` / `fixture` / `entry` in tests.
 - **Types sit beside their module** in `x.type.ts`. An error class is defined in the file that throws it; errors that
-  user code throws (`UnrecoverableError`, `RetryLaterError`) live in `job/job.error.ts`.
+  user code throws (`UnrecoverableError`, `RetryLaterError`, `RateLimitedError`) live in `job/job.error.ts`.
 - **Data shapes are `type`s.** An `interface` is a contract with an `I` prefix and only lives in an `x.interface.ts`
   file. Effect service shapes are `type`s passed to `Context.Service`.
 - **Pure helpers go in a co-located `<name>.util.ts`**, with a co-located `<name>.util.spec.ts`.

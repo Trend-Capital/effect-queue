@@ -62,6 +62,7 @@ type RunningWorker = JobWorker & {
  * - `UnrecoverableError`, a failure that the definition's `retryable` turns down, or a payload or result that its schema
  *   rejects: failed at once;
  * - `RetryLaterError`: released after its delay, without counting the attempt;
+ * - `RateLimitedError`: released likewise, and the queue's claims are stopped for its delay;
  * - interruption: released at once, without counting the attempt;
  * - any other failure or defect: retried with backoff until the job's attempts run out, then failed.
  *

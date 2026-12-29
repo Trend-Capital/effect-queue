@@ -1,5 +1,6 @@
 import { Redis } from 'effect/persistence';
 import { REMOVED_REASON } from './backend.util.ts';
+import { LIMITS } from './redis/limits.lua.ts';
 
 /** What a job's `meta` field starts with: priority, sequence, creation time, and the options up to removeOnFail. */
 const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
@@ -32,10 +33,11 @@ const BEFORE_REMOVE_ON_FAIL = '[^;]*;'.repeat(8);
  *   cancels    set     active jobs that are to be cancelled
  *   index:<field>:<value> zset  the jobs with that value in a field that is indexed, scored by creation time (ms). A member
  *                      is the job's sequence plus 2^32 in ten digits, then its id. An empty field holds the job's name
- *   meta       hash    `hasIndex` once a job was indexed, paused flag, sequence counter, score of the last job to finish, the due time that the last
- *                      worker with nothing to claim was told to wait for, and `hasCancels` while `cancels` has any
+ *   meta       hash    paused flag, sequence counter, score of the last job to finish, the due time that the last
+ *                      worker with nothing to claim was told to wait for, `hasCancels` while `cancels` has any,
+ *                      `hasIndex` once a job was indexed, and the queue's own limits as in `LIMITS`
  *   marker     list    at most one wake-up token for idle workers
- *   limiter    string  claims in the current rate-limit window
+ *   limiter    string  claims in the current window of the workers' `limiter`
  *   stalled-check string  throttles the stalled sweep across workers
  *   events     stream  lifecycle events, capped
  *   children:<id> hash the children of a job. For the one at place <n>: q:<n> its queue, j:<n> its id, p:<n> its
@@ -67,13 +69,20 @@ local function emit(eventType, id, detail)
   end
 end
 
-local function isPaused()
-  return redis.call('HGET', key('meta'), 'paused') == '1'
+-- How many more jobs may be active, by the concurrency that limits (a field of meta) starts with, or nil if it has none.
+local function roomIn(limits)
+  local concurrency = tonumber(string.match(limits, '^%d*'))
+  return concurrency and concurrency - redis.call('SCARD', key('active'))
 end
 
--- Leaves one wake-up token for idle workers, unless one is already there.
+-- Leaves one wake-up token for idle workers, unless one is already there, or a worker could do nothing. When there is room
+-- again, wakeFreed leaves one.
 local function wake()
-  if not isPaused() and redis.call('LLEN', key('marker')) == 0 then
+  local meta = redis.call('HMGET', key('meta'), 'paused', 'limits')
+  if meta[1] == '1' or (meta[2] and (roomIn(meta[2]) or 1) <= 0) then
+    return
+  end
+  if redis.call('LLEN', key('marker')) == 0 then
     redis.call('RPUSH', key('marker'), '1')
   end
 end
@@ -736,13 +745,13 @@ return 1
 ).withReturnType<number>();
 
 /**
- * `claimJobs` returns {'paused'}, {'empty', msUntilNextDelayed or -1}, {'limited', retryInMs} or {'claimed', job, ...}:
- * the fields and values of each claimed job, at most `count` of them, in claim order. A field can be there twice: the
- * last one counts.
+ * `claimJobs` returns {'paused'}, {'empty', msUntilNextDelayed or -1}, {'full', msUntilNextDelayed or -1},
+ * {'limited', retryInMs, 1 if by the queue's own rate or 0 if by the limiter} or {'claimed', job, ...}: the fields and
+ * values of each claimed job, at most `count` of them, in claim order. A field can be there twice: the last one counts.
  */
-const CLAIM_JOBS = `
+const CLAIM_JOBS = `${LIMITS}
 local function claimJobs(token, lockMs, limiterMax, limiterMs, count)
-  local meta = redis.call('HMGET', key('meta'), 'paused', 'awaitedDue')
+  local meta = redis.call('HMGET', key('meta'), 'paused', 'awaitedDue', 'limits')
   if meta[1] == '1' then
     return { 'paused' }
   end
@@ -752,21 +761,46 @@ local function claimJobs(token, lockMs, limiterMax, limiterMs, count)
     toReady(id)
   end
   local nextDue = redis.call('ZRANGE', key('delayed'), 0, 0, 'WITHSCORES')[2]
-  local ready = redis.call('ZCARD', key('ready'))
-  if ready == 0 then
+  local function idle(answer)
     if not nextDue then
-      return { 'empty', -1 }
+      return { answer, -1 }
     end
     redis.call('HSET', key('meta'), 'awaitedDue', nextDue)
-    return { 'empty', int(math.max(0, tonumber(nextDue) - now)) }
+    return { answer, int(math.max(0, tonumber(nextDue) - now)) }
+  end
+  local ready = redis.call('ZCARD', key('ready'))
+  if ready == 0 then
+    return idle('empty')
   end
   local granted = math.min(count, ready)
   if limiterMax > 0 then
     local left = limiterMax - tonumber(redis.call('GET', key('limiter')) or '0')
     if left <= 0 then
-      return { 'limited', int(math.max(1, redis.call('PTTL', key('limiter')))) }
+      -- A worker without this limiter may take what this one was woken for.
+      wake()
+      return { 'limited', int(math.max(1, redis.call('PTTL', key('limiter')))), 0 }
     end
     granted = math.min(granted, left)
+  end
+  local room
+  if meta[3] then
+    local wait, left, startedAt, made = rateIn(meta[3])
+    if wait > 0 then
+      return { 'limited', int(wait), 1 }
+    end
+    room = roomIn(meta[3])
+    if room and room <= 0 then
+      return idle('full')
+    end
+    granted = math.min(granted, room or granted, left or granted)
+    if left then
+      redis.call('HSET', key('meta'), 'rateStartedAt', int(startedAt), 'rateCount', int(made + granted))
+    elseif not room then
+      -- There was only a stop, and it is over.
+      redis.call('HDEL', key('meta'), 'limits', 'stoppedUntil')
+    end
+  end
+  if limiterMax > 0 then
     if redis.call('INCRBY', key('limiter'), granted) == granted then
       redis.call('PEXPIRE', key('limiter'), limiterMs)
     end
@@ -802,8 +836,10 @@ local function claimJobs(token, lockMs, limiterMax, limiterMs, count)
     result[#result + 1] = job
   end
   callMany('SADD', key('active'), ids)
-  -- Work is left that no idle worker knows of: a ready job, or a delayed one that none was told to wait for.
-  if (ready > granted or (nextDue and nextDue ~= meta[2])) and redis.call('LLEN', key('marker')) == 0 then
+  -- Work is left that no idle worker knows of: a ready job, or a delayed one that none was told to wait for. If the queue is
+  -- full now, whatever frees a slot wakes one.
+  if (ready > granted or (nextDue and nextDue ~= meta[2])) and (not room or room > granted)
+    and redis.call('LLEN', key('marker')) == 0 then
     redis.call('RPUSH', key('marker'), '1')
   end
   return result
@@ -817,7 +853,7 @@ export type SettlementArgs = readonly [
   token: string,
   ...(
     | readonly [result: string, ...retention: RetentionArgs, unused: '']
-    | readonly [reason: string, delayMs: number, isAttempt: 0 | 1, unused: 0, unused: '']
+    | readonly [reason: string, delayMs: number, isAttempt: 0 | 1, rateLimitMs: number, unused: '']
     | readonly [reason: string, ...retention: RetentionArgs, error: string]
   ),
 ];
@@ -891,15 +927,20 @@ end
 local result = {}
 local last = 2 + tonumber(ARGV[2]) * 8
 local canBeCancelled = false
+local limits
 if last > 2 then
-  local meta = redis.call('HMGET', key('meta'), 'finishScore', 'hasCancels', 'hasIndex')
+  local meta = redis.call('HMGET', key('meta'), 'finishScore', 'hasCancels', 'hasIndex', 'limits')
   lastScore, canBeCancelled, hasIndex[prefix] = tonumber(meta[1] or '0'), meta[2] == '1', meta[3] == '1'
+  limits = meta[4]
 end
 for i = 3, last, 8 do
   local kind, id = ARGV[i], ARGV[i + 1]
   if holds(id, ARGV[i + 2]) then
     redis.call('DEL', lockKey(id))
     redis.call('SREM', key('active'), id)
+    if kind == 'retry' and ARGV[i + 6] ~= '0' then
+      stopClaims(tonumber(ARGV[i + 6]))
+    end
     local outcome = 1
     if canBeCancelled and cancelIfAsked(id) then
       outcome = 'cancelled'
@@ -923,6 +964,8 @@ trimAll()
 if #ARGV > last then
   result[#result + 1] = claimJobs(
     ARGV[last + 1], ARGV[last + 2], tonumber(ARGV[last + 3]), ARGV[last + 4], tonumber(ARGV[last + 5]))
+elseif limits then
+  wakeFreed()
 end
 return result
 `,
@@ -979,7 +1022,7 @@ export const recoverStalled = Redis.script(
   ],
   {
     numberOfKeys: 0,
-    lua: `${PRELUDE}
+    lua: `${PRELUDE}${LIMITS}
 if not redis.call('SET', key('stalled-check'), '1', 'NX', 'PX', ARGV[3]) then
   return { {}, {}, {} }
 end
@@ -1016,6 +1059,8 @@ if canBeCancelled then
 end
 if #requeued > 0 then
   wake()
+elseif #failed + #cancelled > 0 then
+  wakeFreed()
 end
 return { requeued, failed, cancelled }
 `,

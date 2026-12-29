@@ -12,6 +12,7 @@ import {
   MemoryBackend,
   QueueBackend,
   QueueBackendError,
+  RateLimitedError,
   RetryLaterError,
   UnrecoverableError,
 } from 'effect-queue';
@@ -67,6 +68,11 @@ class LeadProcessor implements JobProcessor<typeof LeadProcess> {
       case 'later':
         if (this.log.filter((line) => line.startsWith('lead')).length === 1) {
           throw new RetryLaterError({ delay: 10 });
+        }
+        break;
+      case 'limited':
+        if (this.log.filter((line) => line.startsWith('lead')).length === 1) {
+          throw new RateLimitedError({ delay: '300 millis' });
         }
         break;
       case 'slow':
@@ -213,6 +219,38 @@ for (const [backendName, backend] of Object.entries(BACKENDS)) {
         attemptsMade: 1,
         attemptsStarted: 2,
       });
+    });
+
+    it('stops the queue on RateLimitedError, without counting the attempt', async () => {
+      const { queue } = await start();
+      const { id } = await queue.dispatch(LeadProcess, { leadId: 1, kind: 'limited' });
+      await vi.waitFor(async () => expect(await queue.getRateLimitDelay()).toBeGreaterThan(0), {
+        timeout: 5_000,
+        interval: 10,
+      });
+      expect(await settled(queue, id)).toMatchObject({
+        state: JobState.COMPLETED,
+        attemptsMade: 1,
+        attemptsStarted: 2,
+      });
+      expect(await queue.getRateLimitDelay()).toBe(0);
+    });
+
+    it('sets, reads and lifts the limits of a queue', async () => {
+      const { queue } = await start();
+      expect(await queue.getLimits()).toEqual({});
+      await queue.setLimits({ concurrency: 2, rate: { max: 5, duration: '1 second' } });
+      expect(await queue.getLimits()).toEqual({ concurrency: 2, rate: { max: 5, duration: 1_000 } });
+      await expect(queue.setLimits({ concurrency: 0 })).rejects.toBeInstanceOf(JobQueue.InvalidLimitsError);
+      await queue.setLimits({});
+      expect(await queue.getLimits()).toEqual({});
+
+      await queue.rateLimit('1 minute');
+      const { id } = await queue.dispatch(LeadProcess, { leadId: 1 });
+      expect(await queue.getRateLimitDelay()).toBeGreaterThan(50_000);
+      expect((await queue.getJob(id))?.state).toBe(JobState.WAITING);
+      await queue.clearRateLimit();
+      expect((await settled(queue, id))?.state).toBe(JobState.COMPLETED);
     });
 
     it('waits for the job in progress when the app closes, before anything it uses is destroyed', async () => {

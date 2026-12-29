@@ -32,6 +32,8 @@ import type {
   Names,
   NewEvent,
 } from './postgres/internal.postgres.ts';
+import { limitOperations, makeAdmission } from './postgres/limits.postgres.ts';
+import type { Admission, LimitRow } from './postgres/limits.postgres.ts';
 import { placeColumns, searchOperations } from './postgres/search.postgres.ts';
 import { wakeOperations } from './postgres/wake.postgres.ts';
 import { LockLostError, QueueBackend, QueueBackendError } from './queue-backend.service.ts';
@@ -72,6 +74,16 @@ const ADDED_JOB_COLUMNS = {
 
 /** The same for what a parent records of its children. */
 const ADDED_CHILD_COLUMNS = { error: 'text' } as const;
+
+/** The same for the queue table. A null limit is none. */
+const ADDED_QUEUE_COLUMNS = {
+  concurrency: 'bigint',
+  rate_max: 'bigint',
+  rate_duration: 'bigint',
+  rate_started_at: 'bigint NOT NULL DEFAULT 0',
+  rate_count: 'bigint NOT NULL DEFAULT 0',
+  stopped_until: 'bigint NOT NULL DEFAULT 0',
+} as const;
 
 /** The same for the state table. Groups written before it was added are listed last. */
 const ADDED_STATE_COLUMNS = { sequence: 'bigint NOT NULL DEFAULT 0' } as const;
@@ -164,6 +176,9 @@ function makePostgresBackend(
     emit,
     trimEventsAfter,
     wake,
+    hasFreedWork,
+    wakeFreed,
+    stopClaims,
     hasReadyOrDelayed,
     applyRetention,
     deleteJobs,
@@ -180,6 +195,7 @@ function makePostgresBackend(
     settleKey,
     insertJobs,
   } = internals;
+  const { admit, isHeldBack, isLimited, limitColumns } = makeAdmission(internals);
 
   /**
    * Adds the jobs of a flow, or fails with what already exists. The rows go in as one statement and by id, as in
@@ -314,6 +330,7 @@ function makePostgresBackend(
       const at = yield* begin;
       const isStalled = sql`state = 'active' AND lock_expires_at <= ${at}`;
       if (yield* cancelIfAsked(queue, id, isStalled, at, true)) {
+        yield* wakeFreed(queue, at);
         return JobState.CANCELLED;
       }
       const [job] = yield* sql<FailableRow>`
@@ -333,6 +350,7 @@ function makePostgresBackend(
         { type: QueueEventType.FAILED, jobId: id, detail: reason },
       ]);
       yield* settleEnded(queue, job, JobState.FAILED, reason, at);
+      yield* wakeFreed(queue, at);
       return JobState.FAILED;
     });
   }
@@ -353,7 +371,11 @@ function makePostgresBackend(
         return state;
       }
       const at = yield* readNow;
-      return (yield* cancelIfAsked(queue, id, held(token, at), at)) ? JobState.CANCELLED : undefined;
+      if (!(yield* cancelIfAsked(queue, id, held(token, at), at))) {
+        return undefined;
+      }
+      yield* wakeFreed(queue, at);
+      return JobState.CANCELLED;
     });
     return run(sql.withTransaction(settled), action).pipe(
       Effect.filterOrFail(
@@ -398,7 +420,11 @@ function makePostgresBackend(
           FROM finished
           RETURNING id
         )
-        SELECT finished.*, (SELECT id FROM recorded) AS event_id FROM finished
+        SELECT finished.*, (SELECT id FROM recorded) AS event_id, (
+          SELECT count(pg_notify(${channelOf(names.prefix, queue)}, '')) FROM ${queueTable} AS q
+          WHERE q.name = ${queue} AND NOT q.is_paused AND ${hasFreedWork(queue, sql`finished.now`)}
+        ) AS woken
+        FROM finished
       `;
       if (job === undefined) {
         return undefined;
@@ -467,7 +493,7 @@ function makePostgresBackend(
           EXISTS (
             SELECT 1 FROM ${jobTable}, clock
             WHERE queue = ${queue} AND (state = 'waiting' OR (state = 'delayed' AND process_at <= clock.now))
-          ) AS has_ready,
+          ) AND NOT ${isHeldBack(queue, sql`(SELECT clock.now FROM clock)`)} AS has_ready,
           (SELECT min(process_at) FROM ${jobTable} WHERE queue = ${queue} AND state = 'delayed') AS next_due
       `,
       ([row]) => ({
@@ -690,14 +716,24 @@ function makePostgresBackend(
           Effect.gen(function* (): Effect.fn.Return<ClaimResult, SqlError.SqlError> {
             // Once the lock it would take has run out, a claim is of no use.
             const idleLimit = yield* limitIdle(sql, lockMs);
-            const [meta] = yield* sql<{ readonly now: Int; readonly is_paused: boolean | null }>`
-              SELECT ${now} AS now, (SELECT is_paused FROM ${queueTable} WHERE name = ${queue}) AS is_paused,
-                ${idleLimit} AS idle_limit
+            const [meta] = yield* sql<LimitRow & { readonly now: Int }>`
+              SELECT clock.now, ${limitColumns}, ${idleLimit} AS idle_limit
+              FROM (SELECT ${now} AS now) AS clock LEFT JOIN ${queueTable} AS q ON q.name = ${queue}
             `;
-            const at = Number(meta?.now ?? 0);
+            let at = Number(meta?.now ?? 0);
             if (meta?.is_paused === true) {
               return { _tag: 'Paused' };
             }
+            let admission: Admission | undefined;
+            if (meta !== undefined && isLimited(meta, at)) {
+              const admitted = yield* admit(queue, meta, limiter);
+              if ('_tag' in admitted) {
+                return admitted;
+              }
+              admission = admitted;
+              at = admitted.at;
+            }
+            const room = admission?.room ?? Infinity;
             yield* sql`
               UPDATE ${jobTable} SET state = 'waiting'
               WHERE ctid = ANY(ARRAY(
@@ -713,7 +749,7 @@ function makePostgresBackend(
               SELECT id, ctid::text AS row FROM ${jobTable}
               WHERE queue = ${queue} AND state = 'waiting'
               ORDER BY priority, sequence
-              LIMIT ${Math.max(1, Math.floor(count))}
+              LIMIT ${Math.min(Math.max(1, Math.floor(count)), room)}
               FOR UPDATE SKIP LOCKED
             `;
             if (ready.length === 0) {
@@ -745,6 +781,7 @@ function makePostgresBackend(
               }
               yield* sql`UPDATE ${queueTable} SET limiter_count = limiter_count + ${granted} WHERE name = ${queue}`;
             }
+            yield* admission?.take(granted) ?? Effect.void;
             const taken = ready.slice(0, granted);
             const ids = taken.map((job) => job.id);
             const rows = yield* sql<JobRow>`
@@ -783,6 +820,10 @@ function makePostgresBackend(
               at,
               ids.map((id) => ({ type: QueueEventType.ACTIVE, jobId: id })),
             );
+            if ((admission?.capacity ?? Infinity) <= granted) {
+              // The queue is full. Whatever ends a job wakes the workers.
+              return { _tag: 'Claimed', jobs: [first, ...rest] };
+            }
             // In the order of the index of waiting jobs. Without it the planner may expect to find one soon by reading the
             // table from its start, and when none waits read all of it.
             yield* wake(
@@ -834,7 +875,7 @@ function makePostgresBackend(
         finishJob(queue, { id, token, state: JobState.COMPLETED, result, reason: null, error: null, retention }),
       ),
 
-    retry: (queue, { delayMs, id, isAttempt, reason: rawReason, token }) =>
+    retry: (queue, { delayMs, id, isAttempt, rateLimitMs = 0, reason: rawReason, token }) =>
       settle(
         queue,
         { id, token },
@@ -842,6 +883,18 @@ function makePostgresBackend(
         Effect.gen(function* (): Effect.fn.Return<JobState | undefined, SqlError.SqlError> {
           const reason = rawReason === undefined ? undefined : storable(rawReason);
           const at = yield* begin;
+          if (rateLimitMs > 0) {
+            // The queue is locked before the job: whoever has its row must not have to wait for one that wants it.
+            yield* sql`SELECT 1 FROM ${queueTable} WHERE name = ${queue} FOR UPDATE`;
+            // Also for a job that is to be cancelled, which the update below passes over.
+            const [job] = yield* sql`
+              SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND id = ${id} AND ${held(token, at)} FOR UPDATE
+            `;
+            if (job === undefined) {
+              return undefined;
+            }
+            yield* stopClaims(queue, rateLimitMs, at);
+          }
           const delay = whole(delayMs);
           const placement = delay > 0 ? sql`state = 'delayed', process_at = ${at + delay}` : sql`state = 'waiting'`;
           const released = yield* sql`
@@ -992,6 +1045,8 @@ function makePostgresBackend(
           });
           if (requeued.length > 0) {
             yield* wake(queue);
+          } else if (failed.length > 0) {
+            yield* wakeFreed(queue, at);
           }
           return { requeued, failed: failed.map((job) => job.id), alone: alone.map((job) => job.id) };
         }),
@@ -1284,6 +1339,7 @@ function makePostgresBackend(
 
     ...cancelOperations(internals),
     ...searchOperations(internals),
+    ...limitOperations(internals),
     ...wakeOperations(),
 
     obliterate: (queue) =>
@@ -1371,6 +1427,12 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
         WHERE attrelid = to_regclass(quote_ident(${names.child})) AND attname = value AND NOT attisdropped
       )
       UNION ALL
+      SELECT value AS name FROM json_array_elements_text(${JSON.stringify(Object.keys(ADDED_QUEUE_COLUMNS))}::json)
+      WHERE NOT EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = to_regclass(quote_ident(${names.queue})) AND attname = value AND NOT attisdropped
+      )
+      UNION ALL
       ${checkConstraints}
     `;
     if (missing.length === 0) {
@@ -1440,6 +1502,11 @@ function createSchema(sql: SqlClient.SqlClient, names: Names): Effect.Effect<voi
             PRIMARY KEY (queue, grp, key)
           )
         `.unprepared;
+        for (const [column, type] of Object.entries(ADDED_QUEUE_COLUMNS)) {
+          yield* sql`
+            ALTER TABLE ${sql(names.queue)} ADD COLUMN IF NOT EXISTS ${sql(column)} ${sql.literal(type)}
+          `.unprepared;
+        }
         for (const [column, type] of Object.entries(ADDED_JOB_COLUMNS)) {
           yield* sql`ALTER TABLE ${job} ADD COLUMN IF NOT EXISTS ${sql(column)} ${sql.literal(type)}`.unprepared;
         }

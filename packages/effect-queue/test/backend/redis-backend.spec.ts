@@ -148,6 +148,7 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
       Effect.gen(function* () {
         const backend = yield* QueueBackend;
         const limiter = { max: 10, durationMs: 60_000 };
+        yield* backend.setLimits(queue, { concurrency: 10, rate: limiter });
         yield* backend.add(queue, [
           newJob('completed'),
           newJob('failed'),

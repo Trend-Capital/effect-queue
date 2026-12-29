@@ -101,6 +101,24 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         expect((yield* backend.getCounts(queue)).completed).toBe(250);
       }));
 
+    test('sends what stops the queue together with the claim, also when a script before it is late', (queue, probe) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const [first = '', ...rest] = yield* claimed(queue, 350);
+        yield* backend.add(queue, [newJob('next')]);
+        probe.scripts = 0;
+        probe.before = Effect.suspend(() => (probe.scripts < 4 ? Effect.sleep('200 millis') : Effect.void));
+        const release = { id: first, token: 'worker', delayMs: 0, reason: undefined, isAttempt: false };
+        const settled = yield* Effect.all(
+          [backend.retry(queue, { ...release, rateLimitMs: 60_000 }), ...rest.map((id) => complete(queue, id))],
+          { concurrency: 'unbounded', discard: true },
+        ).pipe(Effect.forkScoped({ startImmediately: true }));
+        const next = yield* backend.claim(queue, { token: 'next', lockMs: LOCK_MS });
+        yield* Fiber.join(settled);
+        expect(probe.scripts).toBe(4);
+        expect(next).toMatchObject({ _tag: 'RateLimited', isQueueWide: true });
+      }));
+
     test('takes the settlements that wait along with a claim, which sees what they left behind', (queue, probe) =>
       Effect.gen(function* () {
         const backend = yield* QueueBackend;

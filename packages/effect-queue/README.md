@@ -169,6 +169,7 @@ What the handler's outcome does to the job:
 | `UnrecoverableError`                       | failed at once                                                                               |
 | a failure that `retryable` turns down      | failed at once                                                                               |
 | `RetryLaterError({ delay })`               | put back after `delay` **without counting the attempt** (rate limits, open circuit breakers) |
+| `RateLimitedError({ delay })`              | put back like that, and **no worker starts a job of the queue** for `delay`                  |
 | interrupted (shutdown, `Effect.interrupt`) | put back at once without counting the attempt                                                |
 | anything, after `cancel`                   | cancelled                                                                                    |
 | a payload or result its schema rejects     | failed at once                                                                               |
@@ -289,8 +290,8 @@ JobWorker.layer(EmailQueue, handler, {
 
 Return `undefined` to use the job's own `backoff`. That is also what happens, with an error logged, if the function
 throws or returns an invalid delay. It is only asked about attempts that will be retried, so not after the last one, nor
-for `UnrecoverableError` or `RetryLaterError`. With sandboxed handlers `error` is a `SandboxError`, unless it fits the
-queue's `error` schema: other errors stay in their thread.
+for `UnrecoverableError`, `RetryLaterError` or `RateLimitedError`. With sandboxed handlers `error` is a `SandboxError`,
+unless it fits the queue's `error` schema: other errors stay in their thread.
 
 ## Several job types in one queue
 
@@ -404,7 +405,8 @@ const Worker = Sandbox.layer(EmailQueue, { size: 4, timeout: '1 minute' }).pipe(
 
 The sandbox behaves like an inline handler:
 
-- progress, `RetryLaterError`, `UnrecoverableError` and failures that fit the `error` schema cross the boundary;
+- progress, `RetryLaterError`, `RateLimitedError`, `UnrecoverableError` and failures that fit the `error` schema cross
+  the boundary;
 - a handler that dies fails only its own job;
 - a thread that crashes or exits (`process.exit`) fails its job's attempt and is replaced, on Bun and Node alike;
 - an interrupted handler (worker `timeout`, `cancel`, lost lock, shutdown) runs its finalizers and keeps its thread. If it has not
@@ -423,6 +425,7 @@ yield* EmailQueue.retryJob(id); // failed -> waiting, attempts reset
 yield* EmailQueue.remove(id); // any state but active
 yield* EmailQueue.cancel(id, { reason: 'unsubscribed' }); // any state: see below
 yield* EmailQueue.pause(); // and resume(), isPaused()
+yield* EmailQueue.setLimits({ concurrency: 50 }); // on all workers together: see below
 yield* EmailQueue.events().pipe(Stream.runForEach(Effect.log)); // added, active, progress, completed, failed, ...
 ```
 
@@ -461,6 +464,43 @@ const result = yield* ReportQueue.cancel(id, { reason: 'report was deleted' });
   holds its id: a dispatch with the same `jobId` stays a no-op until it is removed.
 - **Upgrade every worker before you use it.** A worker of a version without `cancel` does not see a request: it completes or
   retries a job that is to be cancelled.
+
+### Limits
+
+A worker's `concurrency` is its own, and its `limiter` is fixed in its code. The limits of a queue are stored with it, hold
+on all workers together, and can be changed while they run:
+
+```ts
+yield* EmailQueue.setLimits({ concurrency: 50, rate: { max: 100, duration: '1 second' } });
+yield* EmailQueue.getLimits(); // { concurrency: 50, rate: { max: 100, duration: 1000 } }
+yield* EmailQueue.setLimits({}); // no limits
+
+yield* EmailQueue.rateLimit('30 seconds'); // no worker starts a job for that long
+yield* EmailQueue.getRateLimitDelay(); // milliseconds until one may start: 0 if now
+yield* EmailQueue.clearRateLimit(); // go on now
+```
+
+A handler that is told to slow down stops the queue in the same step that puts its job back:
+
+```ts
+if (response.status === 429) {
+  return yield* new RateLimitedError({ delay: retryAfter, reason: 'status 429' });
+}
+```
+
+- `concurrency` is the most jobs that are `active` at once. The jobs of a worker that crashed count until the stalled
+  sweep recovers them.
+- `rate` lets `max` jobs start in each window of `duration`. A window begins with the first job after the last window. So
+  around the end of one, up to twice `max` can start in a short time.
+- Every limit that applies has to have room: these two, a stop by `rateLimit`, and the worker's `concurrency` and
+  `limiter`. A refused claim uses up none of them.
+- `setLimits` replaces both limits. Jobs that run already go on, and count. Waiting workers notice a change at once, or
+  within about 100 ms if a rate limit held them.
+- A second stop can make the first one longer, not shorter. `clearRateLimit` ends a stop and also starts a new window of
+  the queue's `rate`. It leaves the workers' `limiter` alone.
+- A release by `RateLimitedError` counts for `attemptsStarted` and not for `attempts`, so a job can be released any number
+  of times. Use `RetryLaterError` when only this job has to wait.
+- **Upgrade every worker before you use them.** A worker of an earlier version does not know the limits and claims past them.
 
 ### Metadata and search
 
@@ -876,6 +916,9 @@ yield* sql.withTransaction(
 - Idle workers `LISTEN` for wake-ups when the client supports it (`PgClient` does), each holding one pooled
   connection. Size `PgClient`'s `maxConnections` to cover your workers. Other `SqlClient`s poll every `pollInterval`
   (500 ms).
+- The claims of a queue with limits take turns: each locks the queue's row until it commits, and counts the active jobs. So
+  such a queue starts fewer jobs per second: with a `concurrency` of 10, jobs of 5 ms and four processes, about 800 on one
+  machine, where Redis did 1,400. Other queues are not affected. `setLimits` and `rateLimit` inside your own transaction hold those claims up until it ends.
 - `events()` polls every `pollInterval`. To never skip an event that commits late, a stream only reads events from
   transactions older than every running one. A transaction on the server that has written something and stays
   open delays events for every queue until it ends; one that has only read does not. Job processing is not affected.
@@ -888,7 +931,8 @@ yield* sql.withTransaction(
   of a field, and none over several states at once.
 - **Workflow executions are listed, not searched.** There is no index by status, payload or time.
 - **Another store needs a backend of its own.** The `QueueBackend` interface and its conformance suite
-  (`test/backend/backend.conformance.ts`, and `cancel.spec.ts` and `search.spec.ts` next to it) are the contract it has to meet.
+  (`test/backend/backend.conformance.ts`, and `cancel.spec.ts`, `limits.spec.ts` and `search.spec.ts` next to it) are the
+  contract it has to meet.
 
 ## Development
 

@@ -241,6 +241,38 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
   const hasReadyOrDelayed = (queue: string) =>
     sql`EXISTS (SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND state IN ('waiting', 'delayed'))`;
 
+  /**
+   * Whether a job that is no longer active leaves room for work that waited for it: the queue has a `concurrency`, and a
+   * job to claim. A condition on the queue's row `q`.
+   */
+  function hasFreedWork(queue: string, at: number | Statement.Fragment): Statement.Fragment {
+    return sql`q.concurrency IS NOT NULL AND (
+      (
+        SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND state = 'waiting' ORDER BY priority, sequence LIMIT 1
+      ) IS NOT NULL
+      OR (SELECT min(process_at) FROM ${jobTable} WHERE queue = ${queue} AND state = 'delayed') <= ${at}
+    )`;
+  }
+
+  /**
+   * Wakes the workers once a job is no longer active, if the queue's `concurrency` may have held them back. Whatever takes
+   * a job out of `active` has to do this, because nothing else wakes a worker for it.
+   */
+  function wakeFreed(queue: string, at: number): Effect.Effect<void, SqlError.SqlError> {
+    return wake(
+      queue,
+      sql`EXISTS (SELECT 1 FROM ${queueTable} AS q WHERE q.name = ${queue} AND ${hasFreedWork(queue, at)})`,
+    );
+  }
+
+  /** Stops all claims for a time, unless they are stopped for longer. It locks the queue's row. */
+  function stopClaims(queue: string, durationMs: number, at: number): Effect.Effect<void, SqlError.SqlError> {
+    return Effect.asVoid(sql`
+      INSERT INTO ${queueTable} AS q (name, stopped_until) VALUES (${queue}, ${at + whole(durationMs)})
+      ON CONFLICT (name) DO UPDATE SET stopped_until = GREATEST(q.stopped_until, EXCLUDED.stopped_until)
+    `);
+  }
+
   function applyRetention(
     queue: string,
     state: FinishedState,
@@ -715,6 +747,9 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
     emit,
     trimEventsAfter,
     wake,
+    hasFreedWork,
+    wakeFreed,
+    stopClaims,
     hasReadyOrDelayed,
     applyRetention,
     deleteJobs,

@@ -15,3 +15,13 @@ export class RetryLaterError extends Data.TaggedError('RetryLaterError')<{
   readonly delay: Duration.Input;
   readonly reason?: string | undefined;
 }> {}
+
+/**
+ * Fail a handler with this when the service it calls answers "too many requests, come back in `delay`". It puts the job
+ * back without counting the attempt, and in the same step stops the whole queue for `delay`, on every worker: the other
+ * jobs would get the same answer. `RetryLaterError` is for when only this job has to wait.
+ */
+export class RateLimitedError extends Data.TaggedError('RateLimitedError')<{
+  readonly delay: Duration.Input;
+  readonly reason?: string | undefined;
+}> {}

@@ -84,8 +84,9 @@ export class LeadProcessor implements JobProcessor<typeof LeadProcess> {
 export class WorkerModule {}
 ```
 
-- Resolving completes the job and rejecting retries it. Throw `UnrecoverableError` to fail it at once, or
-  `RetryLaterError` to put it back without counting the attempt.
+- Resolving completes the job and rejecting retries it. Throw `UnrecoverableError` to fail it at once,
+  `RetryLaterError` to put it back without counting the attempt, or `RateLimitedError` to do that and stop the whole
+  queue for a while, as when a provider answers 429.
 - List every processor in `processors` **and** in some module's `providers`. The app does not start if a job type has no
   processor, or if a processor is missing its decorator, not provided, or request-scoped.
 - `around` is an injectable class that wraps every job, for shared logging and the like:
@@ -146,6 +147,8 @@ Use the memory backend, or replace a queue: `overrideProvider(getQueueToken(Work
 
 ## Good to know
 
+- `queue.setLimits({ concurrency, rate })` limits the queue over all workers and can be changed while they run. So can
+  `queue.rateLimit(duration)`, which stops the queue for a while. The library's README has the details.
 - `getJobs` resolves to `{ jobs, unreadable }`: jobs whose payload or result no longer matches its schema are in
   `unreadable`, with their stored record and the error. `getJob` rejects for such a job.
 - What a processor throws is stored as the job's `error` if it fits the `error` schema of its type.

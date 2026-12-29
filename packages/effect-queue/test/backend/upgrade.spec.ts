@@ -143,6 +143,26 @@ function checkJobs(queue: string) {
   });
 }
 
+/** Sets limits on the queue of the fixtures, which had no such thing. Two of its jobs are active, their workers gone. */
+function checkLimits(queue: string) {
+  return Effect.gen(function* () {
+    const backend = yield* QueueBackend;
+    expect(yield* backend.getLimits(queue)).toEqual({});
+    expect(yield* backend.getRateLimitDelay(queue)).toBe(0);
+    yield* backend.setLimits(queue, { concurrency: 2 });
+    expect((yield* claimMany(queue, 't', 10))._tag).toBe('AtCapacity');
+    yield* backend.setLimits(queue, { concurrency: 3 });
+    expect(expectClaimedMany(yield* claimMany(queue, 't', 10))).toHaveLength(1);
+    yield* backend.recoverStalled(queue, { maxStalledCount: 1, intervalMs: 1 });
+    expect(expectClaimedMany(yield* claimMany(queue, 't', 10))).toHaveLength(2);
+    yield* backend.rateLimit(queue, 60_000);
+    yield* backend.setLimits(queue, {});
+    expect((yield* claimMany(queue, 't', 10))._tag).toBe('RateLimited');
+    yield* backend.clearRateLimit(queue);
+    expect((yield* claimMany(queue, 't', 10))._tag).toBe('Claimed');
+  });
+}
+
 for (const [client, makeClient] of Object.entries(REDIS_CLIENTS)) {
   describe(`a Redis store of 7e11945 over ${client}`, () => {
     const layer = RedisBackend.layer().pipe(Layer.provideMerge(makeClient()));
@@ -151,6 +171,8 @@ for (const [client, makeClient] of Object.entries(REDIS_CLIENTS)) {
     }
 
     test('goes on with its jobs', (queue) => Effect.andThen(restoreRedis(queue), checkJobs(queue)));
+
+    test('takes limits', (queue) => Effect.andThen(restoreRedis(queue), checkLimits(queue)));
 
     test('stores a job without optional options in the same bytes as before', (queue) =>
       Effect.gen(function* () {
@@ -178,6 +200,15 @@ describe('a Postgres store of 7e11945', () => {
       const start = Effect.service(QueueBackend).pipe(Effect.provide(PostgresBackend.layer({ prefix })));
       const [backend] = yield* Effect.all([start, start, start], { concurrency: 'unbounded' });
       yield* checkJobs('legacy').pipe(Effect.provideService(QueueBackend, backend));
+    }),
+  );
+
+  test(
+    'takes limits',
+    Effect.gen(function* () {
+      const prefix = `eq_upgrade_${crypto.randomUUID().slice(0, 8)}_`;
+      yield* restorePostgres(prefix);
+      yield* checkLimits('legacy').pipe(Effect.provide(PostgresBackend.layer({ prefix })));
     }),
   );
 });

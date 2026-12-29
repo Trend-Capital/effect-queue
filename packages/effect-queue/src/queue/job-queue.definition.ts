@@ -35,6 +35,8 @@ import type {
 import { currentTraceContext } from '../job/trace-context.util.ts';
 import { cancelMethods } from './cancel.queue.ts';
 import type { CancelMethods } from './cancel.queue.ts';
+import { limitMethods } from './limits.queue.ts';
+import type { LimitMethods } from './limits.queue.ts';
 import { invalidQueueName } from './queue-name.util.ts';
 import { searchMethods, searchRecords } from './search.queue.ts';
 import type { JobSearch, JobSearchPage, SearchMethods, UncheckedSearch } from './search.queue.ts';
@@ -42,6 +44,7 @@ import type { JobSearch, JobSearchPage, SearchMethods, UncheckedSearch } from '.
 export { InvalidSearchError } from '../backend/search.util.ts';
 export { MAX_PRIORITY } from '../job/job-priority.util.ts';
 export { DEFAULT_JOB_OPTIONS } from '../job/job.type.ts';
+export { InvalidLimitsError } from './limits.queue.ts';
 
 export class InvalidJobOptionsError extends Data.TaggedError('InvalidJobOptionsError')<{
   readonly message: string;
@@ -67,7 +70,7 @@ export type JobPageOptions = {
 };
 
 /** What a queue and a group both get from the slices of the store. */
-type SharedMethods = CancelMethods & SearchMethods;
+type SharedMethods = CancelMethods & LimitMethods & SearchMethods;
 
 /**
  * A typed queue. It holds no state: every method reads or writes through the `QueueBackend` in context, so the same
@@ -448,6 +451,7 @@ function make<
       Stream.unwrap(Effect.map(Effect.service(QueueBackend), (backend) => backend.events(name, options))),
     obliterate: () => withBackend((backend) => backend.obliterate(name)),
     ...cancelMethods(name),
+    ...limitMethods(name),
     ...searchMethods(name),
     encodePayload,
     decodePayload,
@@ -711,6 +715,7 @@ export function group<
     events,
     obliterate,
     ...cancelMethods(name),
+    ...limitMethods(name),
     ...searchMethods(name),
     jobs: config.jobs,
     queue,

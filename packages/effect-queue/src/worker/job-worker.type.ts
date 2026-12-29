@@ -9,7 +9,7 @@ import type { SlotPool } from './slot.worker.ts';
 export type JobContext<Payload> = {
   readonly id: string;
   readonly payload: Payload;
-  /** 1 on the first attempt. Releases (`RetryLaterError`, shutdown) do not count. */
+  /** 1 on the first attempt. Releases (`RetryLaterError`, `RateLimitedError`, shutdown) do not count. */
   readonly attempt: number;
   readonly maxAttempts: number;
   readonly record: JobRecord;
@@ -36,11 +36,14 @@ export type JobWorkerOptions<Payload = unknown> = {
   readonly maxStalledCount?: number | undefined;
   /**
    * Times a job may be started before it is failed without running its handler. Unlike the job's `attempts`, this
-   * counts every start: also those that ended in a release (`RetryLaterError`, shutdown) or a stall, and those before
-   * a `retryJob`. No limit by default.
+   * counts every start: also those that ended in a release (`RetryLaterError`, `RateLimitedError`, shutdown) or a
+   * stall, and those before a `retryJob`. No limit by default.
    */
   readonly maxAttemptsStarted?: number | undefined;
-  /** Claims allowed per window, across every worker on the queue. */
+  /**
+   * Claims allowed per window, across every worker on the queue. `queue.setLimits` stores such a limit with the queue,
+   * where it can be changed. Both hold.
+   */
   readonly limiter?: { readonly max: number; readonly duration: Duration.Input } | undefined;
   /** Longest idle wait before polling again. Defaults to 5 seconds. */
   readonly blockTimeout?: Duration.Input | undefined;
@@ -63,7 +66,7 @@ export type JobWorkerOptions<Payload = unknown> = {
    * How long to wait before retrying a failed attempt, for delays the job's own `backoff` cannot express. `job.attempt`
    * is the attempt that failed, and `error` its failure or defect. Return undefined to use the job's `backoff`; that
    * also happens, with an error logged, if this throws or returns an invalid delay. It is not called when there is no
-   * attempt left, or for `UnrecoverableError` and `RetryLaterError`.
+   * attempt left, or for `UnrecoverableError`, `RetryLaterError` and `RateLimitedError`.
    */
   readonly backoff?: ((job: JobContext<Payload>, error: unknown) => Duration.Input | undefined) | undefined;
   /**

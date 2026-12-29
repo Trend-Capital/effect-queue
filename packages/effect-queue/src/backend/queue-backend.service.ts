@@ -13,6 +13,7 @@ import type {
   StoredJobOptions,
 } from '../job/job.type.ts';
 import type { CancelOperations } from './contract/cancel.type.ts';
+import type { LimitOperations } from './contract/limits.type.ts';
 import type { SearchOperations } from './contract/search.type.ts';
 import type { WakeOperations } from './contract/wake.type.ts';
 
@@ -107,7 +108,16 @@ export type ClaimResult =
   | { readonly _tag: 'Claimed'; readonly jobs: readonly [JobRecord, ...Array<JobRecord>] }
   /** Nothing ready. `nextDelayedInMs` is when the earliest delayed job becomes due, if any. */
   | { readonly _tag: 'Empty'; readonly nextDelayedInMs: number | undefined }
-  | { readonly _tag: 'RateLimited'; readonly retryInMs: number }
+  /**
+   * There are jobs, but a rate limit lets none be claimed for `retryInMs`. With `isQueueWide` it is one of the queue's own,
+   * and a waiter is woken if that changes. Without, it is the claim's `limiter`, which only time gives room.
+   */
+  | { readonly _tag: 'RateLimited'; readonly retryInMs: number; readonly isQueueWide?: boolean | undefined }
+  /**
+   * There are jobs, but as many are ACTIVE as the queue's `concurrency` allows. A waiter is woken when one of them ends, or
+   * the limit is raised. `nextDelayedInMs` is as for `Empty`.
+   */
+  | { readonly _tag: 'AtCapacity'; readonly nextDelayedInMs: number | undefined }
   | { readonly _tag: 'Paused' };
 
 export type Lock = {
@@ -170,7 +180,7 @@ export type Waiter = {
  *
  * A group of operations that belong together has a type of its own in `contract/`, and a file per backend.
  */
-export type QueueBackendShape = CoreOperations & CancelOperations & SearchOperations & WakeOperations;
+export type QueueBackendShape = CoreOperations & CancelOperations & LimitOperations & SearchOperations & WakeOperations;
 
 type CoreOperations = {
   /** The store's clock, in epoch milliseconds: the clock that delays and due times are measured against. */
@@ -204,8 +214,9 @@ type CoreOperations = {
 
   /**
    * Promotes due delayed jobs, then claims up to `count` (default 1) ready jobs in claim order and locks each with
-   * `token` for `lockMs`. Under a `limiter`, a batch gets no more than what is left of the window, and is
-   * `RateLimited` only when nothing is left. Settlements check the job id with the token, so a batch can share one.
+   * `token` for `lockMs`. Under a `limiter`, or limits of the queue (`setLimits`), a batch gets no more than what all of
+   * them have room for, and is refused only when one has none. A refused claim uses nothing up. Settlements check the job
+   * id with the token, so a batch can share one.
    */
   readonly claim: (
     queue: string,
@@ -226,7 +237,9 @@ type CoreOperations = {
 
   /**
    * Puts an active job back: waiting when `delayMs` is 0, delayed otherwise. `isAttempt` false releases the job
-   * without counting the attempt, for interrupted handlers and `RetryLaterError`.
+   * without counting the attempt, for interrupted handlers and `RetryLaterError`. `rateLimitMs` also stops the queue's
+   * claims for that long, as `rateLimit` does, in the same step: no claim that follows it gets a job, also not one that is
+   * sent together with it. That holds for a job that is to be cancelled too.
    */
   readonly retry: (
     queue: string,
@@ -234,6 +247,7 @@ type CoreOperations = {
       readonly delayMs: number;
       readonly reason: string | undefined;
       readonly isAttempt: boolean;
+      readonly rateLimitMs?: number | undefined;
     },
   ) => Effect.Effect<JobState, QueueBackendError | LockLostError>;
 

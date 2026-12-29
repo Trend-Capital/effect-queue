@@ -26,6 +26,7 @@ import {
   toFieldMap,
   whole,
 } from './redis/internal.redis.ts';
+import { limitOperations } from './redis/limits.redis.ts';
 import { searchOperations } from './redis/search.redis.ts';
 import { wakeOperations } from './redis/wake.redis.ts';
 import { defaultOrder } from './search.util.ts';
@@ -125,11 +126,13 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
     if (batch.length <= SETTLE_BATCH) {
       return sendScript(queue, batch, claim);
     }
-    // The claim goes with the last ones, so that it finds what all of them left behind.
+    // The claim goes with the last ones, so that it finds what all of them left behind. Scripts can overtake each other on a
+    // pool of connections, so the last ones are those that stop claims: none may get by before the stop.
+    const ordered = batch.toSorted((a, b) => rateLimitOf(a) - rateLimitOf(b));
     const sends = Array.from({ length: Math.ceil(batch.length / SETTLE_BATCH) }, (_, i) =>
       sendScript(
         queue,
-        batch.slice(i * SETTLE_BATCH, (i + 1) * SETTLE_BATCH),
+        ordered.slice(i * SETTLE_BATCH, (i + 1) * SETTLE_BATCH),
         (i + 1) * SETTLE_BATCH >= batch.length ? claim : undefined,
       ),
     );
@@ -269,7 +272,7 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
         '',
       ]),
 
-    retry: (queue, { delayMs, id, isAttempt, reason, token }) =>
+    retry: (queue, { delayMs, id, isAttempt, rateLimitMs = 0, reason, token }) =>
       settle(queue, 'retry a job', whole(delayMs) > 0 ? JobState.DELAYED : JobState.WAITING, [
         'retry',
         id,
@@ -277,7 +280,7 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
         reason ?? '',
         whole(delayMs),
         isAttempt ? 1 : 0,
-        0,
+        whole(rateLimitMs),
         '',
       ]),
 
@@ -495,6 +498,7 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
     removeState: (queue, group) => run(removeStateScript(prefixOf(queue), group), 'remove state'),
 
     ...cancelOperations(internals),
+    ...limitOperations(internals),
     ...searchOperations(internals),
     ...wakeOperations(internals),
 
@@ -558,6 +562,11 @@ type Settlement = {
   readonly resume: (result: Effect.Effect<JobState, QueueBackendError | LockLostError>) => void;
 };
 
+/** How long a settlement stops the queue's claims, in milliseconds. */
+function rateLimitOf({ args }: Settlement): number {
+  return args[0] === 'retry' ? args[6] : 0;
+}
+
 type PendingClaim = {
   readonly args: ClaimArgs;
   readonly resume: (result: Effect.Effect<ClaimResult, QueueBackendError>) => void;
@@ -610,7 +619,9 @@ function parseClaim(reply: unknown): ClaimResult {
     case 'paused':
       return { _tag: 'Paused' };
     case 'limited':
-      return { _tag: 'RateLimited', retryInMs: Number(rest[0]) };
+      return Number(rest[1]) === 1
+        ? { _tag: 'RateLimited', retryInMs: Number(rest[0]), isQueueWide: true }
+        : { _tag: 'RateLimited', retryInMs: Number(rest[0]) };
     case 'claimed': {
       const [first, ...others] = rest.filter((fields) => Array.isArray(fields)).map(parseJob);
       return first === undefined
@@ -619,7 +630,7 @@ function parseClaim(reply: unknown): ClaimResult {
     }
     default: {
       const next = Number(rest[0] ?? -1);
-      return { _tag: 'Empty', nextDelayedInMs: next < 0 ? undefined : next };
+      return { _tag: tag === 'full' ? 'AtCapacity' : 'Empty', nextDelayedInMs: next < 0 ? undefined : next };
     }
   }
 }

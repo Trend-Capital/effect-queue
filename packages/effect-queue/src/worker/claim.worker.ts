@@ -3,6 +3,7 @@ import type { ClaimResult } from '../backend/queue-backend.service.ts';
 import type { JobRecord } from '../job/job.type.ts';
 import { abandonable, BACKEND_RETRY_DELAY, toInFlight } from './internal.worker.ts';
 import type { InFlight, WorkerInternals } from './internal.worker.ts';
+import { awaitRateLimit } from './limits.worker.ts';
 import type { SlotPool } from './slot.worker.ts';
 import { makeResilientWaiter } from './waiter.worker.ts';
 
@@ -224,9 +225,14 @@ export function makeClaimer(
         case 'Claimed':
           return;
         case 'RateLimited':
-          return yield* Effect.sleep(Duration.millis(result.retryInMs));
+          return yield* result.isQueueWide === true
+            ? awaitRateLimit(waiter.await, result.retryInMs, config.blockTimeoutMs)
+            : Effect.sleep(Duration.millis(result.retryInMs));
         case 'Paused':
           return yield* waitForWork(config.blockTimeoutMs);
+        case 'AtCapacity':
+          // Not a wait that `awaitIdle` ends for another claim: there are ready jobs, so that could go on without end.
+          return yield* waiter.await(Math.min(config.blockTimeoutMs, result.nextDelayedInMs ?? Infinity));
         case 'Empty':
           return yield* waitForWork(Math.min(config.blockTimeoutMs, result.nextDelayedInMs ?? Infinity));
       }

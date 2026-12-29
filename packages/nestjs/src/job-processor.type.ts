@@ -26,8 +26,8 @@ export type ProcessorJob<T extends AnyJobType> = Omit<GroupJobContext<T>, 'updat
 
 /**
  * A class that processes one job type, marked with `@Processor(type)`. Resolving completes the job; rejecting retries
- * it with backoff. Throw `UnrecoverableError` to fail it at once, or `RetryLaterError` to put it back without counting
- * the attempt.
+ * it with backoff. Throw `UnrecoverableError` to fail it at once, `RetryLaterError` to put it back without counting the
+ * attempt, or `RateLimitedError` to do that and let no worker start a job of the queue for a while.
  */
 export type JobProcessor<T extends AnyJobType> = {
   readonly process: (job: ProcessorJob<T>) => Promise<T['result']['Type']>;

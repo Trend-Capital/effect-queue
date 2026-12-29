@@ -56,13 +56,17 @@ export function resultOperations(
         ON CONFLICT (id) DO UPDATE SET expires_at = EXCLUDED.expires_at
       `;
       yield* sql`
-        WITH expired AS (
-          DELETE FROM ${mailboxTable} WHERE id = ANY(ARRAY(
-            SELECT id FROM ${mailboxTable} WHERE expires_at < ${now} FOR UPDATE SKIP LOCKED
-          ))
-          RETURNING id
-        )
-        DELETE FROM ${waitTable} WHERE mailbox IN (SELECT id FROM expired)
+        DELETE FROM ${mailboxTable} WHERE id = ANY(ARRAY(
+          SELECT id FROM ${mailboxTable} WHERE expires_at < ${now} FOR UPDATE SKIP LOCKED
+        ))
+      `;
+      // Not by the mailboxes that were just deleted: whoever deletes one skips the waits that are being answered.
+      yield* sql`
+        DELETE FROM ${waitTable} WHERE ctid = ANY(ARRAY(
+          SELECT ctid FROM ${waitTable} AS w
+          WHERE NOT EXISTS (SELECT 1 FROM ${mailboxTable} AS m WHERE m.id = w.mailbox)
+          FOR UPDATE OF w SKIP LOCKED
+        ))
       `;
       renewedAt = at;
     });

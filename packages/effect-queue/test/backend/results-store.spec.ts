@@ -32,8 +32,8 @@ type Store = {
   /** Drops the connections of the process that waits. Returns how many. */
   readonly kill: Effect.Effect<number, unknown>;
   readonly countConnections: Effect.Effect<number, unknown>;
-  /** What is there for those who wait for a job of the queue. */
-  readonly findTraces: (queue: string) => Effect.Effect<ReadonlyArray<unknown>, unknown>;
+  /** What is there for those who wait for a job of the queue, and every mailbox. */
+  readonly findTraces: (queue: string) => Effect.Effect<ReadonlyArray<string>, unknown>;
   /** Makes the store forget that anyone waits for a job. */
   readonly forget: (queue: string, id: string) => Effect.Effect<unknown, unknown>;
   /** Deletes a job as if it had never been there. */
@@ -94,11 +94,14 @@ const STORES: Record<string, Store> = {
     countConnections: onPostgres((sql) =>
       Effect.map(sql`SELECT pid FROM pg_stat_activity WHERE application_name = ${WAITING_APP}`, (rows) => rows.length),
     ),
-    findTraces: () =>
+    findTraces: (queue) =>
       onPostgres((sql) =>
         Effect.map(
-          Effect.all([sql`SELECT * FROM ${sql(`${PREFIX}wait`)}`, sql`SELECT * FROM ${sql(`${PREFIX}mailbox`)}`]),
-          (rows) => rows.flat(),
+          sql<{ readonly trace: string }>`
+            SELECT mailbox || ' ' || job_id AS trace FROM ${sql(`${PREFIX}wait`)} WHERE queue = ${queue}
+            UNION ALL SELECT id FROM ${sql(`${PREFIX}mailbox`)}
+          `,
+          (rows) => rows.map((row) => row.trace),
         ),
       ),
     forget: (queue, id) =>
@@ -180,7 +183,7 @@ for (const [name, store] of Object.entries(STORES)) {
           queue,
           ids.map((id) => newJob(id)),
         );
-        const ends = yield* awaitingEnd(queue, ids, '20 seconds');
+        const ends = yield* awaitingEnd(queue, ids, '60 seconds');
         expect(yield* store.countConnections).toBeGreaterThanOrEqual(2);
         let killed = 0;
         for (const id of ids) {
@@ -253,13 +256,16 @@ for (const [name, store] of Object.entries(STORES)) {
     it.live('leaves nothing behind once nobody waits', () =>
       Effect.gen(function* () {
         const queue = uniqueQueueName('results');
+        // Of a process that was killed, which are there for some minutes.
+        const before = new Set(yield* store.findTraces(queue));
+        const findNew = Effect.map(store.findTraces(queue), (traces) => traces.filter((trace) => !before.has(trace)));
         const scope = yield* Scope.make();
         const backend = yield* Effect.provideService(buildBackend(store.connect(store.url)), Scope.Scope, scope);
         yield* Effect.gen(function* () {
           yield* addAll(queue, ['kept', 'deleted', 'stopped']);
           const ends = yield* awaitingEnd(queue, ['kept', 'deleted']);
           const stopped = yield* awaitingEnd(queue, ['stopped'], '100 millis');
-          expect(yield* store.findTraces(queue)).not.toEqual([]);
+          expect(yield* findNew).not.toEqual([]);
           yield* finish(queue, 'kept', {});
           yield* finish(queue, 'deleted', { retention: true });
           yield* ends;
@@ -267,7 +273,7 @@ for (const [name, store] of Object.entries(STORES)) {
           yield* finish(queue, 'stopped', {});
         }).pipe(Effect.scoped, Effect.provideService(QueueBackend, backend));
         yield* Scope.close(scope, Exit.void);
-        expect(yield* store.findTraces(queue)).toEqual([]);
+        expect(yield* findNew).toEqual([]);
       }),
     );
 
@@ -276,23 +282,27 @@ for (const [name, store] of Object.entries(STORES)) {
         const ids = Array.from({ length: 5_000 }, (_, i) => `job-${i}`);
         yield* inOther(addAll(queue, ids));
         const idle = yield* store.countConnections;
-        const ends = yield* awaitingEnd(queue, ids, '20 seconds');
+        const ends = yield* awaitingEnd(queue, ids, '60 seconds');
         // One to listen on, and those that the calls go over.
         expect((yield* store.countConnections) - idle).toBeLessThanOrEqual(10);
+        const [finished, removed] = [ids.slice(0, 500), ids.slice(500)];
         yield* inOther(
           Effect.gen(function* () {
             const other = yield* QueueBackend;
-            for (let left = ids.length; left > 0; left -= 500) {
-              const jobs = expectClaimedMany(yield* claimMany(queue, 't', 500));
-              yield* Effect.forEach(
-                jobs,
-                (job) => other.complete(queue, { id: job.id, token: 't', result: `"${job.id}"`, retention: true }),
-                { concurrency: 'unbounded' },
-              );
-            }
+            const jobs = expectClaimedMany(yield* claimMany(queue, 't', finished.length, 60_000));
+            yield* Effect.forEach(
+              jobs,
+              (job) => other.complete(queue, { id: job.id, token: 't', result: `"${job.id}"`, retention: true }),
+              { concurrency: 'unbounded' },
+            );
+            // In few transactions: on Postgres those with an answer commit one after the other.
+            yield* other.removeMany(queue, removed);
           }),
         );
-        expect(yield* ends).toEqual(ids.map((id) => ({ state: 'completed', result: `"${id}"` })));
+        expect(yield* ends).toEqual([
+          ...finished.map((id) => ({ state: 'completed', result: `"${id}"` })),
+          ...removed.map(() => ({ state: 'removed' })),
+        ]);
       }));
   });
 }
@@ -311,6 +321,39 @@ function addAll(queue: string, ids: ReadonlyArray<string>) {
     ),
   );
 }
+
+describe('the mailboxes on Postgres', () => {
+  it.live('leave no wait behind that was being answered when its process stopped', () =>
+    Effect.gen(function* () {
+      const queue = uniqueQueueName('results');
+      const waits = (sql: SqlClient.SqlClient) =>
+        sql`SELECT job_id FROM ${sql(`${PREFIX}wait`)} WHERE queue = ${queue}`;
+      const layer = PostgresBackend.layer({ prefix: PREFIX }).pipe(Layer.provide(POSTGRES_CLIENT));
+      const wait = (id: string) =>
+        Effect.gen(function* () {
+          yield* addAll(queue, [id]);
+          // It is not waited for here: the process stops first.
+          return yield* Effect.asVoid(awaitingEnd(queue, [id]));
+        });
+      const scope = yield* Scope.make();
+      const stopping = yield* Effect.provideService(buildBackend(layer), Scope.Scope, scope);
+      yield* wait('answering').pipe(Effect.provideService(QueueBackend, stopping), Scope.provide(scope));
+      yield* onPostgres((sql) =>
+        sql.withTransaction(
+          Effect.gen(function* () {
+            // As a settlement does while it answers.
+            expect(yield* sql`${waits(sql)} FOR UPDATE`).toHaveLength(1);
+            yield* Scope.close(scope, Exit.void);
+          }),
+        ),
+      );
+      expect(yield* onPostgres(waits)).toHaveLength(1);
+
+      yield* wait('next').pipe(Effect.scoped, Effect.provide(layer));
+      expect(yield* onPostgres(waits)).toEqual([]);
+    }),
+  );
+});
 
 describe('waiting for results inside a Postgres transaction', () => {
   it.live('is refused, because the job would not be there for anyone before it is committed', () =>

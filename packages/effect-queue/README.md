@@ -1217,6 +1217,8 @@ yield* sql.withTransaction(
   for example by a shutdown, can leave its pooled connection unusable for good
   ([Effect #12160](https://github.com/Effect-TS/effect/pull/12160)).
 - Use the same `SqlClient` the backend was built from.
+- Jobs that somebody waits for commit one after the other when they end, because Postgres takes a lock for `NOTIFY`. The
+  time of a commit on your disk sets the pace of those: 5,000 took 4 s where as many that nobody waited for took 1.5 s.
 - `awaitResult` and `execute` fail inside a transaction: nobody else sees the job before the commit, so its result could
   not come. Dispatch in the transaction and wait after it.
 - A failing `dispatch` aborts your transaction, as any failing statement does in Postgres. Wrap it in a nested

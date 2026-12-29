@@ -338,6 +338,7 @@ do cannot wait for each other.
 - **All waits of a process share one mailbox and one connection**, on every queue. 5,000 that start together are registered
   in ten calls. The mailbox is there from the first wait until 5 seconds after the last. One whose process is gone is
   deleted after 5 minutes: by its expiry on Redis, by the next process that renews its own on Postgres.
+  That one also deletes waits that have no mailbox any more: closing one skips the waits that are just being answered.
 - **A wait has a number, and an answer is for the waits up to that number.** A job can fail, be retried by hand and be waited
   for again before the first answer has been collected. The number keeps the old outcome from the new wait. It also tells
   a dispatch that comes to another job's id which answers may be for it.

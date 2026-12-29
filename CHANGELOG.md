@@ -41,6 +41,9 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - **A handle on a running worker**: `JobWorker.make` returns one to `pause`, `resume`, `setConcurrency`, `cancel`, `awaitIdle`
   and see its jobs. `JobWorker.sharedConcurrency` is one limit for several workers of a process.
 - **Jobs by hand**: `JobWorker.take` gives one job as a lease, for a loop of your own.
+- **Stored schedules**, which the queue's workers run: `JobScheduler.upsert`, `sync` for those declared in code, `get`, `list`,
+  `trigger`, `pause`, `resume` and `remove`, also from NestJS. A due time gives one job, whatever crashes when.
+  `JobScheduler.run` and `layer`, which store nothing, stay.
 - **Worker options** `name`, `startPaused`, `maxAttemptsStarted`, `removeOnComplete` and `removeOnFail`.
 - **NestJS**: `@InjectWorker` for the worker's handle, and `queue.take` for jobs by hand.
 - **Compiled packages**: ESM JavaScript with declarations and source maps, for Node 22.19 and later and for Bun.

@@ -115,7 +115,10 @@ export function scheduleOperations({ withQueue }: MemoryInternals): ScheduleOper
           .filter((schedule): schedule is ScheduleRecord & DueSchedule => (schedule.dueAt ?? Infinity) <= now)
           .sort((a, b) => a.dueAt - b.dueAt || compareCodePoints(a.id, b.id));
         const start = pageStart(due.length, limit, spread);
-        return { now, schedules: due.slice(start, start + limit), nextInMs: nextScheduleInMs(state, now) };
+        const schedules = due
+          .slice(start, start + limit)
+          .map(({ dueAt, id, jobName, revision, runs, timing }) => ({ id, revision, runs, timing, jobName, dueAt }));
+        return { now, schedules, nextInMs: nextScheduleInMs(state, now) };
       }),
 
     fireSchedules: (name, firings) =>

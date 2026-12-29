@@ -568,7 +568,8 @@ type Settlement = {
 
 /** How long a settlement stops the queue's claims, in milliseconds. */
 function rateLimitOf({ args }: Settlement): number {
-  return args[0] === 'retry' ? args[6] : 0;
+  const start = args[0] === 'note' ? 2 : 0;
+  return args[start] === 'retry' ? Number(args[start + 6]) : 0;
 }
 
 type PendingClaim = {

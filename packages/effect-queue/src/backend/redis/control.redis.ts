@@ -281,7 +281,8 @@ return result
 
 /**
  * ARGV: prefix, state, the score to go on after (or empty), the highest score to look at (or empty for the last there is),
- * how many jobs. Returns how many were retried, 1 if there are no more, the score to go on after, and the highest.
+ * how many jobs. Returns how many were retried, 1 if there are no more, the score to go on after, the highest, and how many a
+ * failed child kept from it.
  *
  * A job that fails again meanwhile gets a higher score than any there was, so it is not retried twice.
  */
@@ -294,26 +295,30 @@ local list, after, last, size = key(ARGV[2]), ARGV[3], ARGV[4], tonumber(ARGV[5]
 if last == '' then
   last = redis.call('ZREVRANGE', list, 0, 0, 'WITHSCORES')[2]
   if not last then
-    return { 0, 1, '', '' }
+    return { 0, 1, '', '', 0 }
   end
 end
 local page = redis.call(
   'ZRANGEBYSCORE', list, after == '' and '-inf' or '(' .. after, last, 'WITHSCORES', 'LIMIT', 0, size)
-local count = 0
+local count, held = 0, 0
 for i = 1, #page, 2 do
   -- Retrying one before it may have moved it on already: a parent goes back to waiting for its child.
-  if stateOf(page[i]) == ARGV[2] and retryJob(page[i]) == 'retried' then
-    count = count + 1
+  if stateOf(page[i]) == ARGV[2] then
+    if retryJob(page[i]) == 'retried' then
+      count = count + 1
+    else
+      held = held + 1
+    end
   end
   after = page[i + 1]
 end
 if count > 0 then
   wake()
 end
-return { count, #page < size * 2 and 1 or 0, after, last }
+return { count, #page < size * 2 and 1 or 0, after, last, held }
 `,
   },
-).withReturnType<readonly [count: number, isLast: number, after: string, last: string]>();
+).withReturnType<readonly [count: number, isLast: number, after: string, last: string, held: number]>();
 
 type WalkAction = 'promote' | 'drain' | 'clean';
 
@@ -580,6 +585,8 @@ export function controlOperations({ prefixOf, redis, run }: RedisInternals): Con
       Effect.suspend(() => {
         let after = '';
         let last = '';
+        let isHeld = false;
+        let hasRetried = false;
         return limit <= 0
           ? Effect.succeed(0)
           : sumBatches((done) =>
@@ -588,9 +595,18 @@ export function controlOperations({ prefixOf, redis, run }: RedisInternals): Con
                 'retry jobs',
               ).pipe(
                 Effect.map((reply) => {
-                  const [count, isLast] = reply;
+                  const [count, isPassOver, , , held] = reply;
                   [, , after, last] = reply;
-                  return { count, isLast: isLast === 1 || done + count >= limit };
+                  hasRetried ||= count > 0;
+                  isHeld ||= held > 0;
+                  // The child that keeps a parent from it may have been retried after the parent's turn.
+                  const isRepeated = isPassOver === 1 && hasRetried && isHeld;
+                  if (isRepeated) {
+                    after = '';
+                    hasRetried = false;
+                    isHeld = false;
+                  }
+                  return { count, isLast: (isPassOver === 1 && !isRepeated) || done + count >= limit };
                 }),
               ),
             );

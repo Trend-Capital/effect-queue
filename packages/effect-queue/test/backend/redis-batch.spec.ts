@@ -54,6 +54,32 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
         backend.complete(queue, { id, token, result: '"ok"', retention: false }),
       );
 
+    test('sends a settlement that stops claims with the claim, also when it says how the run went', (queue, probe) =>
+      Effect.gen(function* () {
+        const backend = yield* QueueBackend;
+        const [first = '', ...rest] = yield* claimed(queue, 250);
+        yield* backend.add(queue, [newJob('next')]);
+        // Holds up the first of the three scripts, as a slow connection of the pool does.
+        const start = probe.scripts;
+        probe.before = Effect.suspend(() => (probe.scripts === start + 1 ? Effect.sleep('100 millis') : Effect.void));
+        const stop = backend.retry(queue, {
+          id: first,
+          token: 'worker',
+          delayMs: 0,
+          reason: 'slow down',
+          isAttempt: false,
+          rateLimitMs: 60_000,
+          note: { worker: 'w', error: { message: 'slow down' } },
+        });
+        const settling = yield* Effect.forkChild(
+          Effect.all([stop, ...rest.map((id) => complete(queue, id))], { concurrency: 'unbounded' }),
+          { startImmediately: true },
+        );
+        const claim = yield* backend.claim(queue, { token: 'next', lockMs: LOCK_MS });
+        yield* Fiber.join(settling);
+        expect(claim._tag).toBe('RateLimited');
+      }));
+
     test('settles jobs that finish together in one script', (queue, probe) =>
       Effect.gen(function* () {
         const backend = yield* QueueBackend;

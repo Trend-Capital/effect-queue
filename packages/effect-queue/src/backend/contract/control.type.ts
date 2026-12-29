@@ -83,7 +83,10 @@ export type ControlOperations = {
   /** `promote` for every delayed job. Returns how many there were. */
   readonly promoteAll: (queue: string) => Effect.Effect<number, QueueBackendError>;
 
-  /** `retryJob` for up to `limit` jobs in a state, those that finished first before the others. Returns how many it retried. */
+  /**
+   * `retryJob` for up to `limit` jobs in a state, those that finished first before the others. A parent that a failed child
+   * keeps from it has its turn once that child is retried. Returns how many it retried.
+   */
   readonly retryJobs: (
     queue: string,
     options: { readonly state: FinishedState; readonly limit?: number | undefined },

@@ -4,7 +4,7 @@ import type { LimitOperations, StoredLimits } from '../contract/limits.type.ts';
 import { rateLimitDelay, roomFor, windowAt } from '../limits.util.ts';
 import type { RateState } from '../limits.util.ts';
 import type { ClaimOutcome, Limiter } from '../queue-backend.service.ts';
-import { optionalNumber, run, whole } from './internal.postgres.ts';
+import { BATCH, optionalNumber, run, whole } from './internal.postgres.ts';
 import type { Int, PostgresInternals } from './internal.postgres.ts';
 
 /** What a queue's row says of its limits. All null when it has no row. */
@@ -24,6 +24,8 @@ type Work = {
   readonly at: number;
   readonly active: number;
   readonly hasReady: boolean;
+  /** Whether there are delayed jobs that came due. */
+  readonly hasDue: boolean;
   /** When the next delayed job comes due. */
   readonly nextDue: number | undefined;
 };
@@ -56,7 +58,8 @@ export function makeAdmission({ jobTable, now, queueTable, sql }: PostgresIntern
       sql<{
         readonly now: Int;
         readonly active: Int;
-        readonly has_ready: boolean | null;
+        readonly has_ready: boolean;
+        readonly has_due: boolean | null;
         readonly next_due: Int | null;
       }>`
         WITH clock AS (SELECT ${now} AS now)
@@ -68,9 +71,10 @@ export function makeAdmission({ jobTable, now, queueTable, sql }: PostgresIntern
           } AS active,
           (
             SELECT 1 FROM ${jobTable} WHERE queue = ${queue} AND state = 'waiting' ORDER BY priority, sequence LIMIT 1
-          ) IS NOT NULL OR (
+          ) IS NOT NULL AS has_ready,
+          (
             SELECT min(process_at) FROM ${jobTable} WHERE queue = ${queue} AND state = 'delayed'
-          ) <= clock.now AS has_ready,
+          ) <= clock.now AS has_due,
           (
             SELECT min(process_at) FROM ${jobTable} WHERE queue = ${queue} AND state = 'delayed' AND process_at > clock.now
           ) AS next_due
@@ -80,6 +84,7 @@ export function makeAdmission({ jobTable, now, queueTable, sql }: PostgresIntern
         at: Number(row?.now ?? 0),
         active: Number(row?.active ?? 0),
         hasReady: row?.has_ready === true,
+        hasDue: row?.has_due === true,
         nextDue: optionalNumber(row?.next_due ?? null),
       }),
     );
@@ -87,10 +92,10 @@ export function makeAdmission({ jobTable, now, queueTable, sql }: PostgresIntern
 
   /** The answer to a claim that gets no job, or undefined if it may get some. */
   function refusal(row: LimitRow, limiter: Limiter | undefined, work: Work): ClaimOutcome | undefined {
-    const { active, at, hasReady, nextDue } = work;
+    const { active, at, hasDue, hasReady, nextDue } = work;
     const limits = limitsOf(row);
     const nextDelayedInMs = nextDue === undefined ? undefined : nextDue - at;
-    if (!hasReady) {
+    if (!hasReady && !hasDue) {
       return { _tag: 'Empty', nextDelayedInMs };
     }
     const limiterEndsAt = Number(row.limiter_window_ends_at);
@@ -104,9 +109,24 @@ export function makeAdmission({ jobTable, now, queueTable, sql }: PostgresIntern
     return roomFor(limits, stateOf(row), active, at) > 0 ? undefined : { _tag: 'AtCapacity', nextDelayedInMs };
   }
 
+  /** Puts delayed jobs that came due by `at` in line. */
+  function promoteDue(queue: string, at: number): Effect.Effect<unknown, SqlError.SqlError> {
+    return sql`
+      UPDATE ${jobTable} SET state = 'waiting'
+      WHERE ctid = ANY(ARRAY(
+        SELECT ctid FROM ${jobTable}
+        WHERE queue = ${queue} AND state = 'delayed' AND process_at <= ${at}
+        ORDER BY process_at
+        LIMIT ${BATCH}
+        FOR UPDATE SKIP LOCKED
+      ))
+    `;
+  }
+
   /**
    * Finds how much a claim may take, or its answer if that is nothing. Claims of a queue with limits go one at a time: this
    * locks the queue's row. That comes after a look without the lock, so that idle workers don't line up for a full queue.
+   * A claim that is refused still puts the jobs that came due in line.
    */
   function admit(
     queue: string,
@@ -114,8 +134,12 @@ export function makeAdmission({ jobTable, now, queueTable, sql }: PostgresIntern
     limiter: Limiter | undefined,
   ): Effect.Effect<Admission | ClaimOutcome, SqlError.SqlError> {
     return Effect.gen(function* () {
-      const early = refusal(row, limiter, yield* readWork(queue, limitsOf(row)));
+      const before = yield* readWork(queue, limitsOf(row));
+      const early = refusal(row, limiter, before);
       if (early !== undefined) {
+        if (before.hasDue) {
+          yield* promoteDue(queue, before.at);
+        }
         return early;
       }
       const [locked] = yield* sql<LimitRow>`
@@ -133,6 +157,9 @@ export function makeAdmission({ jobTable, now, queueTable, sql }: PostgresIntern
       }
       const late = refusal(locked, limiter, work);
       if (late !== undefined) {
+        if (work.hasDue) {
+          yield* promoteDue(queue, work.at);
+        }
         return late;
       }
       const state = stateOf(locked);
@@ -166,7 +193,7 @@ export function makeAdmission({ jobTable, now, queueTable, sql }: PostgresIntern
     )`;
   }
 
-  return { limitColumns, isLimited, admit, isHeldBack };
+  return { limitColumns, isLimited, admit, promoteDue, isHeldBack };
 }
 
 export function limitOperations(internals: PostgresInternals): LimitOperations {
@@ -215,7 +242,7 @@ export function limitOperations(internals: PostgresInternals): LimitOperations {
         sql.withTransaction(
           Effect.gen(function* () {
             yield* begin;
-            yield* sql`UPDATE ${queueTable} SET stopped_until = 0, rate_count = 0 WHERE name = ${queue}`;
+            yield* sql`UPDATE ${queueTable} SET stopped_until = 0, rate_count = 0, rate_started_at = 0 WHERE name = ${queue}`;
             yield* wake(queue, hasReadyOrDelayed(queue));
           }),
         ),

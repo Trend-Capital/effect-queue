@@ -53,7 +53,7 @@ export function searchOperations({ withQueue }: MemoryInternals): SearchOperatio
 function placeOf(job: StoredJob, by: SearchOrder): readonly [number, number] {
   switch (by) {
     case 'created':
-      return [job.createdAt, Math.abs(job.sequence)];
+      return [job.createdAt, job.sequence];
     case JobState.WAITING:
     case JobState.WAITING_CHILDREN:
       return [job.score, 0];

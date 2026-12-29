@@ -220,12 +220,21 @@ export function controlOperations({ queueState, withQueue }: MemoryInternals): C
       }),
 
     retryJobs: (name, { limit, state: from }) =>
-      forEachJob(name, {
-        find: (state) => jobsIn(state, from),
-        matches: (_, job) => job.state === from && job.childCounts.fatal === 0,
-        act: retry,
-        limit,
-      }),
+      Effect.flatMap(
+        withQueue(name, (state) => state.finishSequence),
+        (end) => {
+          // One that fails again meanwhile gets a higher number, so it is not retried twice.
+          const matches = (_: MemoryQueue, job: StoredJob) =>
+            job.state === from && job.finishSequence < end && job.childCounts.fatal === 0;
+          return forEachJob(name, {
+            find: (state) => jobsIn(state, from).filter((job) => matches(state, job)),
+            matches,
+            act: retry,
+            limit,
+            isRepeated: true, // Retrying a child can make its parent one of them.
+          });
+        },
+      ),
 
     removeMany: (name, ids) =>
       withQueue(name, (state, now) => {

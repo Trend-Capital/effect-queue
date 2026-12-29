@@ -396,8 +396,10 @@ export function makePostgresInternals(sql: SqlClient.SqlClient, names: Names) {
         : deleteFinished(
             queue,
             state,
+            // Counted from this job. Its parent may have ended after it, in the same step.
             sql`finish_sequence <= (
               SELECT finish_sequence FROM ${jobTable} WHERE queue = ${queue} AND state = ${sql.literal(`'${state}'`)}
+              AND finish_sequence <= (SELECT finish_sequence FROM ${jobTable} WHERE queue = ${queue} AND id = ${id})
               ORDER BY finish_sequence DESC
               OFFSET ${count}
               LIMIT 1

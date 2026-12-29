@@ -234,7 +234,7 @@ function makePostgresBackend(
     settleKey,
     insertJobs,
   } = internals;
-  const { admit, isHeldBack, isLimited, limitColumns } = makeAdmission(internals);
+  const { admit, isHeldBack, isLimited, limitColumns, promoteDue } = makeAdmission(internals);
 
   /** Cancels an active job whose lock expired if that was asked for, and else fails it. */
   function endStalled(
@@ -729,16 +729,7 @@ function makePostgresBackend(
               at = admitted.at;
             }
             const room = admission?.room ?? Infinity;
-            yield* sql`
-              UPDATE ${jobTable} SET state = 'waiting'
-              WHERE ctid = ANY(ARRAY(
-                SELECT ctid FROM ${jobTable}
-                WHERE queue = ${queue} AND state = 'delayed' AND process_at <= ${at}
-                ORDER BY process_at
-                LIMIT ${BATCH}
-                FOR UPDATE SKIP LOCKED
-              ))
-            `;
+            yield* promoteDue(queue, at);
             // `row` is where the row is stored, which stays the same while it is locked.
             const ready = yield* sql<{ readonly id: string; readonly row: string }>`
               SELECT id, ctid::text AS row FROM ${jobTable}

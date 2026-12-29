@@ -225,7 +225,7 @@ do cannot wait for each other.
   its own claims, its own wait for work and its own lock renewal, so one queue's trouble does not hold up another's. They
   stand in line for a free slot, and one that got it goes to the back.
 - **A worker's `removeOnComplete` is only a default.** The dispatch and the definition know the job better. Stored
-  options do not tell a chosen "keep all" from the library's own default, and to store the difference would cost every
+  options do not tell a retention that was chosen from the library's own default, and to store the difference would cost every
   job bytes; so a job that asks for exactly the default counts as not asking.
 - **Redis settles in batches, together with the next claim.** Settlements that arrive at about the same time go out in
   one script, and a claim sent meanwhile rides along at its end. So a worker with one slot runs one script per job, and

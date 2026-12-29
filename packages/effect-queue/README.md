@@ -218,23 +218,23 @@ yield* JobWorker.make(ReportQueue, makeReport, { concurrency });
 
 ### Worker options
 
-| Option                             | Default  |                                                                                                 |
-| ---------------------------------- | -------- | ----------------------------------------------------------------------------------------------- |
-| `name`                             |          | what to call the worker, as `workerName` in its logs                                            |
-| `concurrency`                      | 1        | jobs at once: a number, or a `sharedConcurrency`                                                |
-| `startPaused`                      | `false`  | claim nothing until `resume`                                                                    |
-| `timeout`                          | none     | longest that an attempt may run                                                                 |
-| `backoff`                          |          | see [Custom retry delays](#custom-retry-delays)                                                 |
-| `limiter`                          | none     | `{ max, duration }`: claims per window, across the queue's workers                              |
-| `maxAttemptsStarted`               | none     | fail a job that was started more often, also if it never failed: releases and stalls count here |
-| `removeOnComplete`, `removeOnFail` | keep all | for jobs whose dispatch and definition do not say (or say what the library does by default)     |
-| `lockDuration`                     | 30 s     | how long a job stays locked if its worker is gone                                               |
-| `lockRenewInterval`                | a third  | how often the locks are renewed                                                                 |
-| `stalledInterval`                  | 30 s     | how often the queue's workers look for jobs whose lock has lapsed                               |
-| `maxStalledCount`                  | 1        | how often a job may stall before it fails                                                       |
-| `shutdownTimeout`                  | 30 s     | how long a shutdown waits for jobs before it interrupts them                                    |
-| `blockTimeout`                     | 5 s      | longest wait before an idle worker asks again                                                   |
-| `trace`                            | `'link'` | see [Observability](#observability)                                                             |
+| Option                             | Default  |                                                                                                             |
+| ---------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------- |
+| `name`                             |          | what to call the worker, as `workerName` in its logs                                                        |
+| `concurrency`                      | 1        | jobs at once: a number, or a `sharedConcurrency`                                                            |
+| `startPaused`                      | `false`  | claim nothing until `resume`                                                                                |
+| `timeout`                          | none     | longest that an attempt may run                                                                             |
+| `backoff`                          |          | see [Custom retry delays](#custom-retry-delays)                                                             |
+| `limiter`                          | none     | `{ max, duration }`: claims per window, across the queue's workers                                          |
+| `maxAttemptsStarted`               | none     | fail a job that was started more often, also if it never failed: releases and stalls count here             |
+| `removeOnComplete`, `removeOnFail` | by job   | what to keep, for jobs whose dispatch and definition do not say (or say the library's [default](#defaults)) |
+| `lockDuration`                     | 30 s     | how long a job stays locked if its worker is gone                                                           |
+| `lockRenewInterval`                | a third  | how often the locks are renewed                                                                             |
+| `stalledInterval`                  | 30 s     | how often the queue's workers look for jobs whose lock has lapsed                                           |
+| `maxStalledCount`                  | 1        | how often a job may stall before it fails                                                                   |
+| `shutdownTimeout`                  | 30 s     | how long a shutdown waits for jobs before it interrupts them                                                |
+| `blockTimeout`                     | 5 s      | longest wait before an idle worker asks again                                                               |
+| `trace`                            | `'link'` | see [Observability](#observability)                                                                         |
 
 ### Typed errors
 
@@ -809,19 +809,16 @@ undefined; a page before that can be short or empty.
 
 ## Defaults
 
-| Option                                | Default                                            |
-| ------------------------------------- | -------------------------------------------------- |
-| `attempts`                            | 3                                                  |
-| `backoff`                             | exponential from 1 s, capped at 5 min, 25 % jitter |
-| `removeOnComplete`                    | keep the newest 1000                               |
-| `removeOnFail`                        | keep the newest 5000                               |
-| `removeOnCancel`                      | as `removeOnFail`                                  |
-| `concurrency`                         | 1                                                  |
-| `lockDuration` / renew interval       | 30 s / 10 s                                        |
-| `stalledInterval` / `maxStalledCount` | 30 s / 1                                           |
-| `blockTimeout`                        | 5 s (longest idle wait before polling again)       |
-| `shutdownTimeout`                     | 30 s                                               |
-| `timeout`, `maxPayloadBytes`          | none                                               |
+| Option                       | Default                                            |
+| ---------------------------- | -------------------------------------------------- |
+| `attempts`                   | 3                                                  |
+| `backoff`                    | exponential from 1 s, capped at 5 min, 25 % jitter |
+| `removeOnComplete`           | keep the newest 1000                               |
+| `removeOnFail`               | keep the newest 5000                               |
+| `removeOnCancel`             | as `removeOnFail`                                  |
+| `timeout`, `maxPayloadBytes` | none                                               |
+
+For those of a worker see [Worker options](#worker-options).
 
 ## Redis notes
 

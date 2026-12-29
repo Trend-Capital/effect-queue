@@ -1,5 +1,7 @@
 import { Duration, Effect, Exit, Layer, Option, Scope, Stream } from 'effect';
+import type { Fiber } from 'effect';
 import { Redis } from 'effect/persistence';
+import { packJobOptions, unpackJobOptions } from '../job/job-options-codec.util.ts';
 import type { JobRecord, QueueEvent, QueueEventType, Retention, StoredJobOptions } from '../job/job.type.ts';
 import { JobState } from '../job/job.type.ts';
 import { flattenFlow, stalledReason } from './backend.util.ts';
@@ -15,11 +17,15 @@ import type {
   StateGroupPage,
 } from './queue-backend.service.ts';
 import * as Lua from './redis.lua.ts';
-import type { RetentionArgs } from './redis.lua.ts';
+import type { ClaimArgs, RetentionArgs, SettlementArgs } from './redis.lua.ts';
 
 const EVENT_BLOCK_MS = 5_000;
 /** Jobs and state groups deleted by one `obliterate` script: about a millisecond of the server's time. */
 const OBLITERATE_BATCH = 500;
+/** Jobs settled by one script: about a millisecond of the server's time. */
+const SETTLE_BATCH = 100;
+/** How often a batch lets other fibers go first, to give a worker the time to ask for its next jobs. */
+const BATCH_YIELDS = 4;
 const EVENT_BATCH = 100;
 /** State groups looked at by one `listState` script. */
 const STATE_SCAN = 1_000;
@@ -62,18 +68,104 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
     );
   }
 
-  function settled(id: string) {
-    return (held: number): Effect.Effect<void, LockLostError> =>
-      held === 1 ? Effect.void : Effect.fail(new LockLostError({ jobId: id }));
+  /** What waits to be sent, by queue. */
+  const batches = new Map<string, Array<Settlement>>();
+
+  /**
+   * Settles a job together with the others that finish at about the same time, and with the claim that a worker sends for
+   * the slots they leave. One script for all of them saves most of the work: for the server, the client and this process.
+   */
+  function settle(
+    queue: string,
+    action: string,
+    args: SettlementArgs,
+  ): Effect.Effect<void, QueueBackendError | LockLostError> {
+    return Effect.withFiber((fiber) =>
+      Effect.callback<void, QueueBackendError | LockLostError>((resume) => {
+        const settlement = { args, action, resume };
+        const waiting = batches.get(queue);
+        if (waiting !== undefined) {
+          waiting.push(settlement);
+          return;
+        }
+        const batch = [settlement];
+        batches.set(queue, batch);
+        sendUnclaimed(queue, batch, fiber, BATCH_YIELDS);
+      }),
+    );
+  }
+
+  /** Sends a batch that no claim has taken along by the time the fibers that are ready have had `yields` turns. */
+  function sendUnclaimed(
+    queue: string,
+    batch: ReadonlyArray<Settlement>,
+    fiber: Fiber.Fiber<unknown, unknown>,
+    yields: number,
+  ): void {
+    fiber.currentDispatcher.scheduleTask(() => {
+      if (batches.get(queue) !== batch) {
+        return;
+      }
+      if (yields > 1) {
+        sendUnclaimed(queue, batch, fiber, yields - 1);
+        return;
+      }
+      batches.delete(queue);
+      Effect.runForkWith(fiber.context)(sendBatch(queue, batch, undefined));
+    }, 0);
+  }
+
+  function sendBatch(
+    queue: string,
+    batch: ReadonlyArray<Settlement>,
+    claim: PendingClaim | undefined,
+  ): Effect.Effect<void> {
+    if (batch.length <= SETTLE_BATCH) {
+      return sendScript(queue, batch, claim);
+    }
+    // The claim goes with the last ones, so that it finds what all of them left behind.
+    const sends = Array.from({ length: Math.ceil(batch.length / SETTLE_BATCH) }, (_, i) =>
+      sendScript(
+        queue,
+        batch.slice(i * SETTLE_BATCH, (i + 1) * SETTLE_BATCH),
+        (i + 1) * SETTLE_BATCH >= batch.length ? claim : undefined,
+      ),
+    );
+    return Effect.all(sends, { concurrency: 'unbounded', discard: true });
+  }
+
+  function sendScript(
+    queue: string,
+    settlements: ReadonlyArray<Settlement>,
+    claim: PendingClaim | undefined,
+  ): Effect.Effect<void> {
+    return settleAndClaimScript(
+      prefixOf(queue),
+      settlements.map(({ args }) => args),
+      claim?.args,
+    ).pipe(
+      // Whatever goes wrong, even a defect: a settlement without an answer would hold its job for ever.
+      Effect.matchCause({
+        onSuccess: (reply) => {
+          settlements.forEach(({ args: [, jobId], resume }, i) =>
+            resume(reply[i] === 1 ? Effect.void : Effect.fail(new LockLostError({ jobId }))),
+          );
+          claim?.resume(Effect.sync(() => parseClaim(reply[settlements.length])));
+        },
+        onFailure: (cause) => {
+          for (const { action, resume } of settlements) {
+            resume(run(Effect.failCause(cause), action));
+          }
+          claim?.resume(run(Effect.failCause(cause), 'claim jobs'));
+        },
+      }),
+    );
   }
 
   const addScript = redis.eval(Lua.add);
   const addFlowScript = redis.eval(Lua.addFlow);
   const getChildrenScript = redis.eval(Lua.getChildren);
-  const claimScript = redis.eval(Lua.claim);
-  const completeScript = redis.eval(Lua.complete);
-  const retryScript = redis.eval(Lua.retry);
-  const failScript = redis.eval(Lua.fail);
+  const settleAndClaimScript = redis.eval(Lua.settleAndClaim);
   const extendLocksScript = redis.eval(Lua.extendLocks);
   const updateProgressScript = redis.eval(Lua.updateProgress);
   const recoverStalledScript = redis.eval(Lua.recoverStalled);
@@ -127,17 +219,29 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
       run(getChildrenScript(prefixOf(queue), id), 'read the children of a job').pipe(Effect.map(parseChildren)),
 
     claim: (queue, { count = 1, limiter, lockMs, token }) =>
-      run(
-        claimScript(
-          prefixOf(queue),
+      Effect.suspend(() => {
+        const args: ClaimArgs = [
           token,
           Math.max(1, whole(lockMs)),
           limiter === undefined ? 0 : Math.max(1, Math.floor(limiter.max)),
           limiter === undefined ? 0 : Math.max(1, whole(limiter.durationMs)),
           Math.max(1, Math.floor(count)),
-        ),
-        'claim jobs',
-      ).pipe(Effect.map(parseClaim)),
+        ];
+        const batch = batches.get(queue) ?? [];
+        batches.delete(queue);
+        let answer: Effect.Effect<ClaimResult, QueueBackendError> = Effect.succeed({
+          _tag: 'Empty',
+          nextDelayedInMs: undefined,
+        });
+        const send = sendBatch(queue, batch, {
+          args,
+          resume: (result) => {
+            answer = result;
+          },
+        }).pipe(Effect.andThen(Effect.suspend(() => answer)));
+        // A claim that is interrupted must not take the settlements with it.
+        return batch.length === 0 ? send : Effect.uninterruptible(send);
+      }),
 
     waiter: (queue) =>
       Effect.map(run(redis.reserve, 'reserve a connection'), (connection) => ({
@@ -149,19 +253,13 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
       })),
 
     complete: (queue, { id, result, retention, token }) =>
-      run(completeScript(prefixOf(queue), id, token, result, retentionArgs(retention)), 'complete a job').pipe(
-        Effect.flatMap(settled(id)),
-      ),
+      settle(queue, 'complete a job', ['complete', id, token, result, ...retentionArgs(retention)]),
 
     retry: (queue, { delayMs, id, isAttempt, reason, token }) =>
-      run(retryScript(prefixOf(queue), id, token, whole(delayMs), reason ?? '', isAttempt), 'retry a job').pipe(
-        Effect.flatMap(settled(id)),
-      ),
+      settle(queue, 'retry a job', ['retry', id, token, reason ?? '', whole(delayMs), isAttempt ? 1 : 0, 0]),
 
     fail: (queue, { id, reason, retention, token }) =>
-      run(failScript(prefixOf(queue), id, token, reason, retentionArgs(retention)), 'fail a job').pipe(
-        Effect.flatMap(settled(id)),
-      ),
+      settle(queue, 'fail a job', ['fail', id, token, reason, ...retentionArgs(retention)]),
 
     extendLocks: (queue, locks, lockMs) =>
       locks.length === 0
@@ -177,7 +275,7 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
 
     updateProgress: (queue, { id, progress, token }) =>
       run(updateProgressScript(prefixOf(queue), id, token, progress), 'update progress').pipe(
-        Effect.flatMap(settled(id)),
+        Effect.flatMap((held) => (held === 1 ? Effect.void : Effect.fail(new LockLostError({ jobId: id })))),
       ),
 
     recoverStalled: (queue, { intervalMs, maxStalledCount }) =>
@@ -411,6 +509,18 @@ function makeRedisBackend(redis: Redis.Redis['Service'], rootPrefix: string): Qu
   }
 }
 
+/** A settlement on its way to the server. */
+type Settlement = {
+  readonly args: SettlementArgs;
+  readonly action: string;
+  readonly resume: (result: Effect.Effect<void, QueueBackendError | LockLostError>) => void;
+};
+
+type PendingClaim = {
+  readonly args: ClaimArgs;
+  readonly resume: (result: Effect.Effect<ClaimResult, QueueBackendError>) => void;
+};
+
 /**
  * Scripts pass these values to Redis commands that only take integers, and a script that errors partway is not
  * rolled back. So every number is made a whole, non-negative value before it reaches Lua.
@@ -424,7 +534,7 @@ function jobArgs(jobs: ReadonlyArray<NewJob>): ReadonlyArray<string | number> {
   return jobs.flatMap((job) => [
     job.id,
     job.data,
-    JSON.stringify(job.options),
+    packJobOptions(job.options),
     Math.floor(job.priority),
     whole(job.delayMs),
     job.traceContext ?? '',
@@ -441,7 +551,7 @@ function flowArgs({ childCount, job, parent, queue }: FlowEntry): ReadonlyArray<
     queue,
     job.id,
     job.data,
-    JSON.stringify(job.options),
+    packJobOptions(job.options),
     Math.floor(job.priority),
     whole(job.delayMs),
     job.traceContext ?? '',
@@ -487,22 +597,22 @@ function retentionArgs(retention: Retention): RetentionArgs {
   return ['limit', count, age];
 }
 
-function parseClaim(reply: ReadonlyArray<string | number | ReadonlyArray<string | number>>): ClaimResult {
-  const [tag, ...rest] = reply;
+function parseClaim(reply: unknown): ClaimResult {
+  const [tag, ...rest] = (Array.isArray(reply) ? reply : []) as ReadonlyArray<unknown>;
   switch (tag) {
     case 'paused':
       return { _tag: 'Paused' };
-    case 'empty': {
-      const next = Number(rest[0]);
-      return { _tag: 'Empty', nextDelayedInMs: next < 0 ? undefined : next };
-    }
     case 'limited':
       return { _tag: 'RateLimited', retryInMs: Number(rest[0]) };
-    default: {
+    case 'claimed': {
       const [first, ...others] = rest.filter((fields) => Array.isArray(fields)).map(parseJob);
       return first === undefined
         ? { _tag: 'Empty', nextDelayedInMs: undefined }
         : { _tag: 'Claimed', jobs: [first, ...others] };
+    }
+    default: {
+      const next = Number(rest[0] ?? -1);
+      return { _tag: 'Empty', nextDelayedInMs: next < 0 ? undefined : next };
     }
   }
 }
@@ -515,21 +625,32 @@ function toFieldMap(fields: ReadonlyArray<unknown>): Map<string, string> {
   return map;
 }
 
-function parseJob(fields: ReadonlyArray<string | number>): JobRecord {
+/** The options read last. Most jobs of a queue have the same ones. */
+let lastOptions: { readonly packed: string; readonly options: StoredJobOptions } | undefined;
+
+function parseOptions(packed: string): StoredJobOptions {
+  if (lastOptions?.packed !== packed) {
+    lastOptions = { packed, options: unpackJobOptions(packed) };
+  }
+  return lastOptions.options;
+}
+
+function parseJob(fields: ReadonlyArray<unknown>): JobRecord {
   const map = toFieldMap(fields);
   const text = (field: string) => map.get(field);
   const number = (field: string) => Number(map.get(field) ?? 0);
   const optionalNumber = (field: string) => (map.has(field) ? Number(map.get(field)) : undefined);
+  const [, priority, , createdAt, options = ''] = /^(\d+);(\d+);(\d+);(.*)$/.exec(text('meta') ?? '') ?? [];
   return {
     id: text('id') ?? '',
     data: text('data') ?? 'null',
     state: (text('state') ?? JobState.WAITING) as JobState,
-    priority: number('priority'),
-    options: JSON.parse(text('options') ?? '{}') as StoredJobOptions,
-    attemptsMade: number('attemptsMade'),
-    attemptsStarted: number('attemptsStarted'),
-    stalledCount: number('stalledCount'),
-    createdAt: number('createdAt'),
+    priority: Number(priority),
+    options: parseOptions(options),
+    attemptsMade: number('made'),
+    attemptsStarted: number('started'),
+    stalledCount: number('stalls'),
+    createdAt: Number(createdAt),
     processAt: optionalNumber('processAt'),
     processedAt: optionalNumber('processedAt'),
     finishedAt: optionalNumber('finishedAt'),
@@ -571,7 +692,8 @@ function parseStreamEntry(entry: unknown): ReadonlyArray<QueueEvent> {
       type: fields.get('type') as QueueEventType,
       jobId: fields.get('job'),
       detail: fields.get('detail'),
-      timestamp: Number(fields.get('at') ?? 0),
+      // The first part of an entry's id is the server's time.
+      timestamp: Number.parseInt(entry[0], 10),
     },
   ];
 }

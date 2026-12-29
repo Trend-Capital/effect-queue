@@ -1,0 +1,38 @@
+import { describe, expect, it } from '@effect/vitest';
+import { packJobOptions, unpackJobOptions } from './job-options-codec.util.ts';
+import { DEFAULT_JOB_OPTIONS } from './job.type.ts';
+import type { StoredJobOptions } from './job.type.ts';
+
+describe('packJobOptions', () => {
+  it('writes the defaults in 32 characters', () => {
+    expect(packJobOptions(DEFAULT_JOB_OPTIONS)).toBe('3;e1000;300000;0.25;1000/;5000/');
+  });
+
+  it.each<[string, StoredJobOptions]>([
+    ['the defaults', DEFAULT_JOB_OPTIONS],
+    [
+      'fractions, zeros and booleans',
+      {
+        attempts: 1,
+        backoff: { type: 'fixed', delay: 0.5, maxDelay: 0, jitter: 0 },
+        removeOnComplete: true,
+        removeOnFail: false,
+      },
+    ],
+    [
+      'the largest numbers',
+      {
+        attempts: Number.MAX_SAFE_INTEGER,
+        backoff: { type: 'exponential', delay: 1e300, maxDelay: 1e-7, jitter: 1 / 3 },
+        removeOnComplete: { count: 0, age: Number.MAX_SAFE_INTEGER },
+        removeOnFail: { age: 0 },
+      },
+    ],
+    [
+      'limits left out',
+      { attempts: 2, backoff: { type: 'fixed', delay: 10 }, removeOnComplete: {}, removeOnFail: { count: 1 } },
+    ],
+  ])('gives back %s', (_, options) => {
+    expect(unpackJobOptions(packJobOptions(options))).toEqual(options);
+  });
+});

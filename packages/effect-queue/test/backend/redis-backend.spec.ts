@@ -284,7 +284,8 @@ for (const [clientName, makeClient] of Object.entries(REDIS_CLIENTS)) {
           newJob('mm', { priority: top }),
           newJob('aa', { priority: top }),
         ]);
-        expect(yield* send('HGET', `${prefix}job:aa`, 'score')).toBe(String(Number.MAX_SAFE_INTEGER));
+        // Bun's client returns a number, node-redis a string.
+        expect(Number(yield* send('ZSCORE', `${prefix}ready`, 'aa'))).toBe(Number.MAX_SAFE_INTEGER);
         const waiting = yield* backend.getJobs(queue, JobState.WAITING, { offset: 0, limit: 10 });
         expect(waiting.map((job) => job.id)).toEqual(['zz', 'mm', 'aa']);
       }));

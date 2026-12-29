@@ -1251,8 +1251,16 @@ describe('durable sleeps on memory, watching what the engine writes', () => {
 });
 
 describe('durable sleeps on memory with TestClock', () => {
-  /** An idle worker that only wakes for a due timer, so days of test time cost a handful of steps. */
-  const IDLE = { worker: { blockTimeout: '1 hour', stalledInterval: '1 hour' } } as const;
+  /** An idle worker that only wakes for a due timer, and does its housekeeping seldom: so days of test time cost few steps. */
+  const IDLE = {
+    worker: {
+      blockTimeout: '1 hour',
+      stalledInterval: '1 hour',
+      heartbeatInterval: '1 hour',
+      lockDuration: '3 hours',
+      lockRenewInterval: '1 hour',
+    },
+  } as const;
   /** Lets what does not wait on the test clock (hashing an execution id uses real promises) come to rest. */
   const settle = TestClock.withLive(Effect.sleep('10 millis'));
 

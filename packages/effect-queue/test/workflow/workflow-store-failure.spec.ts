@@ -637,7 +637,8 @@ describe('QueueWorkflowEngine during a read outage', () => {
   describe('inside a run', () => {
     for (const [purpose, isRead] of [
       ['begins a run', (call: StateReadCall) => call.keys.join() === 'execution,payload'],
-      ['looks an activity up', (call: StateReadCall) => call.keys.includes('activity/reserve/1')],
+      // The one after the child: a first activity follows the write that began the run, and is not looked up.
+      ['looks an activity up', (call: StateReadCall) => call.keys.includes('activity/ship/1')],
       ['checks whether a timer fired', (call: StateReadCall) => call.keys.includes('deferred/DurableClock/cool off')],
       ['looks for a child it started', (call: StateReadCall) => call.keys.some((key) => key.startsWith('child/'))],
     ] as const) {

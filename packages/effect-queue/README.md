@@ -1256,7 +1256,8 @@ every execution it rejects.
 - **`interrupt` takes effect where the workflow would wait.** A run that is already past its last wait finishes with
   its result. A run in the middle of an activity lets it finish, then starts nothing new and completes as
   interrupted, running the compensations of the steps that finished. Children the workflow started are interrupted
-  with it, except detached ones, and except children started from inside an activity.
+  with it, except detached ones, and except children started from inside an activity. Children that still run when their
+  parent completes go on.
 - **What comes after the end is not seen.** If a compensation or finalizer waits, and a signal, timer or child result that the
   workflow had been waiting for arrives meanwhile, the workflow still ends as it had: interrupted, failed or with its result.
 - **Stop a workflow with `interrupt`, not through its jobs.** `getJobs`, `cancel`, `drain` and `remove` work on the

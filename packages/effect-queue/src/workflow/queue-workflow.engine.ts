@@ -60,6 +60,9 @@ const DEFAULT_CONCURRENCY = 100;
 const DEFAULT_DEFECT_ATTEMPTS = 3;
 const UNREGISTERED_DELAY = Duration.seconds(1);
 const EVENT_RETRY_DELAY = Duration.seconds(1);
+/** How old may be what a run knows of its execution's record for the next step to begin on it. */
+const SEEN_FOR_MS = 50;
+
 /** How often a busy run looks in the store for a deferred it waits on. */
 const PREEMPT_INTERVAL = Duration.millis(250);
 /**
@@ -213,11 +216,17 @@ type LocalRun = {
    * stored since, and is looked for in the store.
    */
   readonly history: ReadonlyMap<string, StateEntry>;
+  /** Keys of the results that the run has stored itself since. */
+  readonly stored: Set<string>;
+  /** The execution's record as the store had it a moment ago. See `takeSeen`. */
+  seen: SeenExecution | undefined;
   /** Keys of `history` with a result that the run has not come to yet. */
   readonly unread: Set<string>;
   /** An unsafe interrupt came once the body was over. The run finishes what it is doing, and ends as interrupted. */
   isStoppedLate: boolean;
 };
+
+type SeenExecution = { readonly value: string; readonly at: number };
 
 /** A job performing an execution's runs in this process. */
 type LocalJob = {
@@ -510,6 +519,22 @@ function make(
     }
 
     /**
+     * The execution's record, if the run has just seen it in the store: when it began, or because a write went through
+     * that checks the record. So a step can begin without asking the store first, which would only show what happened in
+     * the moment since. Each sight is good for one step.
+     *
+     * Undefined also for a step whose result this run has stored, which it has to read.
+     */
+    function takeSeen(run: LocalRun | undefined, key: string): string | undefined {
+      const seen = run?.seen;
+      if (run === undefined || seen === undefined || run.stored.has(key) || run.history.has(key)) {
+        return undefined;
+      }
+      run.seen = undefined;
+      return performance.now() - seen.at < SEEN_FOR_MS ? seen.value : undefined;
+    }
+
+    /**
      * Stores what a step of a run came to, unless the store has a result of it, and returns the one that counts. A run
      * that was taken over while it ran an activity may come second, or first; every replay must see one result.
      *
@@ -521,20 +546,26 @@ function make(
       run: LocalRun | undefined,
       group: string,
       step: StateWrite,
-      execution: StateEntry | undefined,
+      execution: Pick<StateEntry, 'value'> | undefined,
     ): Effect.Effect<string, QueueBackendError> {
       return Effect.gen(function* () {
         let current = execution;
         let { ifVersion } = step;
         for (;;) {
-          if (run === undefined || (current !== undefined && isOwnRecord(run, toExecution(current).record))) {
+          if (run === undefined || (current !== undefined && isOwnRecord(run, toRecord(current)))) {
             const checks = current === undefined ? [] : [{ key: EXECUTION_KEY, value: current.value }];
+            const at = performance.now();
             if (yield* backend.putState(queue.name, group, { writes: [{ ...step, ifVersion }], checks })) {
+              if (run !== undefined && current !== undefined) {
+                run.stored.add(step.key);
+                run.seen = { value: current.value, at };
+              }
               return step.value;
             }
           }
           const [stored, latest] = yield* backend.getState(queue.name, group, [step.key, EXECUTION_KEY]);
           if (stored !== undefined && stored.value !== CHILD_STARTED) {
+            run?.stored.add(step.key);
             return stored.value;
           }
           if (run !== undefined && (latest === undefined || !isOwnRecord(run, toExecution(latest).record))) {
@@ -562,9 +593,9 @@ function make(
     function isHeld(
       run: LocalRun | undefined,
       instance: WorkflowEngine.WorkflowInstance['Service'],
-      execution: StateEntry | undefined,
+      execution: Pick<StateEntry, 'value'> | undefined,
     ): boolean {
-      const record = execution === undefined ? undefined : toExecution(execution).record;
+      const record = execution === undefined ? undefined : toRecord(execution);
       if (run !== undefined && (record?.run !== run.token || !isOwnRecord(run, record))) {
         noteWait(run);
         return true;
@@ -884,6 +915,8 @@ function make(
           isClosing: false,
           isWaitingToClose: false,
           history,
+          stored: new Set(),
+          seen: isReplay ? undefined : { value: JSON.stringify(record), at: performance.now() },
           unread: resultKeysOf(history),
           isStoppedLate: false,
         };
@@ -1399,7 +1432,9 @@ function make(
           const group = yield* groupFor(instance.workflow._tag, instance.executionId);
           const key = yield* keyFor('activity', activity.name, (name) => activityKey(name, attempt));
           const run = runOfScope.get(instance.scope);
-          const [stored, execution] = yield* readStep(run, group, key, EXECUTION_KEY);
+          const seen = takeSeen(run, key);
+          const [stored, execution] =
+            seen === undefined ? yield* readStep(run, group, key, EXECUTION_KEY) : [undefined, { value: seen }];
           if (stored !== undefined) {
             return new Workflow.Complete({ exit: yield* decodeExit(ActivityExitJson, stored.value) });
           }
@@ -1583,8 +1618,12 @@ function make(
   });
 }
 
+function toRecord({ value }: Pick<StateEntry, 'value'>): ExecutionRecord {
+  return JSON.parse(value) as ExecutionRecord;
+}
+
 function toExecution(entry: StateEntry): StoredExecution {
-  return { record: JSON.parse(entry.value) as ExecutionRecord, version: entry.version };
+  return { record: toRecord(entry), version: entry.version };
 }
 
 /** The execution's state group, or a defect when its names cannot be stored. */

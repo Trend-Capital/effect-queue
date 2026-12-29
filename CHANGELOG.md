@@ -101,6 +101,7 @@ Nothing has been published yet. This lists what changed since commit `7e11945`, 
 - Importing `effect-queue` no longer loads Effect's HTTP modules: 47 modules fewer to load at every start.
 - An idle worker no longer asks the store once a second about jobs that it does not have.
 - A worker that stops for good, for example because its options are invalid, says so once in the log.
+- Workflow activities that follow each other take one round trip to the store each, not two.
 
 ### Fixed
 

@@ -1659,6 +1659,9 @@ describe('Workflow activities on memory, counting the reads of the store', () =>
             yield* awaitResult(app.run(Order.poll(executionId)), 'Suspended');
             // The first run has nothing to read back.
             expect(reads.groups).toBe(0);
+            // Nor does it look before each step, since storing the one before showed that nothing had changed. Only where
+            // this process was held up for a while in between.
+            expect(reads.steps.length).toBeLessThan(names.length / 2);
             reads.steps.length = 0;
 
             yield* app.run(approve(Order, executionId, 'grace'));

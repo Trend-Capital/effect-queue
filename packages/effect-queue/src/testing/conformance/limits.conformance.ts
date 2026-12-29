@@ -23,7 +23,7 @@ import { expect, uniqueQueueName } from './suite.util.ts';
 import type { Suite } from './suite.util.ts';
 
 /** Every way in which a claim ends. Each gives a job of the queue that is ACTIVE under the token `t`. */
-const ENDINGS: Record<
+export const ENDINGS: Record<
   string,
   (queue: string, id: string) => Effect.Effect<unknown, QueueBackendError | LockLostError, QueueBackend>
 > = {

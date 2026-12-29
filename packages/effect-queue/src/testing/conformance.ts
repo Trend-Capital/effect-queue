@@ -8,6 +8,7 @@ import { coreConformance } from './conformance/core.conformance.ts';
 import { countsConformance } from './conformance/counts.conformance.ts';
 import { flowConformance } from './conformance/flow.conformance.ts';
 import { historyConformance } from './conformance/history.conformance.ts';
+import { lanesConformance } from './conformance/lanes.conformance.ts';
 import { limitsConformance } from './conformance/limits.conformance.ts';
 import { linkConformance } from './conformance/link.conformance.ts';
 import { overviewConformance } from './conformance/overview.conformance.ts';
@@ -38,6 +39,7 @@ export type { TestRunner } from './conformance/suite.util.ts';
  * - `counts`: how many jobs ended, by the minute.
  * - `flow`: `JobFlow.dispatchMany`, children that a running job adds, and reading and detaching children.
  * - `history`: the attempts and the log of a job. A worker writes to the log for handlers that do.
+ * - `lanes`: serving the lanes of a queue in turn, and their limits. Without it, `add` has to refuse a job with a `lane`.
  * - `limits`: limits for a whole queue, and `RateLimitedError`.
  * - `link`: `StoreLink`, for flows whose jobs are in several stores.
  * - `overview`: the list of queues, their overviews, and events of the application's own.
@@ -55,6 +57,7 @@ export type ConformancePart =
   | 'counts'
   | 'flow'
   | 'history'
+  | 'lanes'
   | 'limits'
   | 'link'
   | 'overview'
@@ -72,6 +75,7 @@ const SUITES: Record<ConformancePart, (suite: Suite) => void> = {
   counts: countsConformance,
   flow: flowConformance,
   history: historyConformance,
+  lanes: lanesConformance,
   limits: limitsConformance,
   link: linkConformance,
   overview: overviewConformance,

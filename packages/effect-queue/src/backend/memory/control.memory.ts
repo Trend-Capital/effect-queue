@@ -31,6 +31,7 @@ import {
   wakeIfReady,
 } from './internal.memory.ts';
 import type { MemoryInternals, MemoryQueue, StoredJob } from './internal.memory.ts';
+import { changeInPlace } from './lane-ring.memory.ts';
 
 /** Jobs dealt with before other fibers get a turn. */
 const BATCH = 1_000;
@@ -80,7 +81,7 @@ export function controlOperations({ queueState, withQueue }: MemoryInternals): C
             .map(({ job }) => job)
             .slice(0, limit - done);
           at += BATCH;
-          detachAll(state, new Set(batch.map((job) => job.id)));
+          detachAll(state, new Set(batch.map((job) => job.id)), now);
           let count = 0;
           for (const job of batch) {
             // Dealing with the ones before it may have moved it on.
@@ -128,7 +129,7 @@ export function controlOperations({ queueState, withQueue }: MemoryInternals): C
         if (job.state !== JobState.DELAYED) {
           return 'not-delayed';
         }
-        detach(state, job);
+        detach(state, job, now);
         promote(state, job, now);
         return 'promoted';
       }),
@@ -143,8 +144,10 @@ export function controlOperations({ queueState, withQueue }: MemoryInternals): C
           return 'changed';
         }
         const isInLine = job.state === JobState.WAITING;
-        detach(state, job);
-        const delay = placeDue(state, job, delayMs, now);
+        const delay = changeInPlace(state.lanes, job, now, () => {
+          detach(state, job, now);
+          return placeDue(state, job, delayMs, now);
+        });
         if (delay > 0) {
           emit(state, QueueEventType.DELAYED, id, String(delay), now);
         } else if (!isInLine) {
@@ -154,15 +157,21 @@ export function controlOperations({ queueState, withQueue }: MemoryInternals): C
       }),
 
     changePriority: (name, id, priority) =>
-      edit(name, id, (state, job) => {
+      edit(name, id, (state, job, now) => {
         if (job.finishedAt !== undefined) {
           return 'finished';
         }
-        detach(state, job);
-        setPriority(job, priority);
         if (job.state === JobState.WAITING) {
-          insertReady(state, job);
-        } else if (job.state === JobState.DELAYED) {
+          changeInPlace(state.lanes, job, now, () => {
+            detach(state, job, now);
+            setPriority(job, priority);
+            insertReady(state, job, now);
+          });
+          return 'changed';
+        }
+        detach(state, job, now);
+        setPriority(job, priority);
+        if (job.state === JobState.DELAYED) {
           insertDelayed(state, job);
         } else {
           insertSorted(state.waitingChildren, job, (a, b) => a.score - b.score);
@@ -190,7 +199,7 @@ export function controlOperations({ queueState, withQueue }: MemoryInternals): C
         if (job.state === JobState.ACTIVE || (children && jobs.some((each) => isRunning(each.state, each.job)))) {
           return 'active';
         }
-        detachJobs(jobs);
+        detachJobs(jobs, now);
         // From the top, so that a parent is not failed by the children that are removed with it.
         for (const each of jobs) {
           remove(each.state, each.job, now);
@@ -210,7 +219,7 @@ export function controlOperations({ queueState, withQueue }: MemoryInternals): C
         if (job.childCounts.fatal > 0) {
           return 'failed-by-child';
         }
-        detach(state, job);
+        detach(state, job, now);
         retry(state, job, now);
         return 'retried';
       }),
@@ -244,7 +253,7 @@ export function controlOperations({ queueState, withQueue }: MemoryInternals): C
         const jobs = new Set(
           ids.flatMap((id) => state.jobs.get(id) ?? []).filter((job) => job.state !== JobState.ACTIVE),
         );
-        detachAll(state, new Set(Array.from(jobs, (job) => job.id)));
+        detachAll(state, new Set(Array.from(jobs, (job) => job.id)), now);
         return ids.map((id): RemoveResult => {
           const job = state.jobs.get(id);
           if (job === undefined) {
@@ -254,7 +263,7 @@ export function controlOperations({ queueState, withQueue }: MemoryInternals): C
             return 'active';
           }
           // Removing the ones before it may have put it in another list, or added a job with its id.
-          detach(state, job);
+          detach(state, job, now);
           remove(state, job, now);
           return 'removed';
         });
@@ -263,7 +272,7 @@ export function controlOperations({ queueState, withQueue }: MemoryInternals): C
     drain: (name, { delayed = false }) =>
       Effect.flatMap(withQueue(name, makeIsOld), (isOld) =>
         forEachJob(name, {
-          find: (state) => [...state.ready, ...(delayed ? state.delayed : [])].filter(isOld),
+          find: (state) => [...jobsIn(state, JobState.WAITING), ...(delayed ? state.delayed : [])].filter(isOld),
           matches: (_, job) => job.state === JobState.WAITING || (delayed && job.state === JobState.DELAYED),
           act: (state, job, now) => {
             const held = heldKey(state, job);
@@ -309,7 +318,7 @@ function jobsIn(
 ): ReadonlyArray<StoredJob> {
   switch (from) {
     case JobState.WAITING:
-      return state.ready.slice();
+      return [...state.ready, ...state.lanes.waiting];
     case JobState.DELAYED:
       return state.delayed.slice();
     case JobState.WAITING_CHILDREN:
@@ -340,7 +349,7 @@ function retry(state: MemoryQueue, job: StoredJob, now: number): void {
     waitForChildren(state, job, now);
   } else {
     job.state = JobState.WAITING;
-    insertReady(state, job);
+    insertReady(state, job, now);
     emit(state, QueueEventType.ADDED, job.id, undefined, now);
     wakeIfReady(state);
   }
@@ -384,8 +393,8 @@ function reopenParent(state: MemoryQueue, job: StoredJob, now: number): void {
     ? parent.state !== JobState.WAITING_CHILDREN
     : isCause && parent.state === JobState.FAILED && parent.childCounts.fatal === 0;
   if (isReopened) {
-    release(parentState, parent);
-    detach(parentState, parent);
+    release(parentState, parent, now);
+    detach(parentState, parent, now);
     reset(parent);
     waitForChildren(parentState, parent, now);
     reopenParent(parentState, parent, now);

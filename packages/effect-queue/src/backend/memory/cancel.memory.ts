@@ -23,7 +23,10 @@ export function cancelOperations({ withQueue }: MemoryInternals): CancelOperatio
         }
         // The jobs below it are found first: cancelling a job may delete it.
         const jobs = [{ state, job }, ...(children ? descendantsOf(state, job) : [])];
-        detachJobs(jobs.filter((each) => isIdle(each.job)));
+        detachJobs(
+          jobs.filter((each) => isIdle(each.job)),
+          now,
+        );
         // From the top, so that a parent is not failed by the children that are cancelled with it.
         const [result = 'not-found'] = jobs.map((each) => cancel(each.state, each.job, reason, now));
         return result;
@@ -37,7 +40,7 @@ export function cancelOperations({ withQueue }: MemoryInternals): CancelOperatio
           return 'not-found';
         }
         if (isIdle(job)) {
-          detach(state, job);
+          detach(state, job, now);
         }
         return cancel(state, job, reason, now);
       }),
@@ -58,8 +61,8 @@ function cancel(state: MemoryQueue, job: StoredJob, reason: string | undefined, 
     return 'finished';
   }
   if (isCarriedOver(state, job)) {
-    release(state, job);
-    detach(state, job);
+    release(state, job, now);
+    detach(state, job, now);
     job.progress = packCancel(reason ?? '');
     placeDue(state, job, 0, now);
     return 'requested';

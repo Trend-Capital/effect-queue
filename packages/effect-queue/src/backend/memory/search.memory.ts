@@ -41,10 +41,10 @@ export function searchOperations({ withQueue }: MemoryInternals): SearchOperatio
     getCountsByPriority: (name) =>
       withQueue(name, (state) => {
         const counts = new Map<number, number>();
-        for (const { priority } of state.ready) {
+        for (const { priority } of jobsIn(state, JobState.WAITING)) {
           counts.set(priority, (counts.get(priority) ?? 0) + 1);
         }
-        return Array.from(counts, ([priority, count]) => ({ priority, count }));
+        return Array.from(counts, ([priority, count]) => ({ priority, count })).sort((a, b) => a.priority - b.priority);
       }),
   };
 }

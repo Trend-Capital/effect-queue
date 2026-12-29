@@ -52,6 +52,8 @@ import type { CountMethods } from './counts.queue.ts';
 import { historyMethods } from './history.queue.ts';
 import type { HistoryMethods } from './history.queue.ts';
 import { InvalidJobOptionsError } from './invalid-job-options.error.ts';
+import { laneMethods } from './lanes.queue.ts';
+import type { LaneMethods } from './lanes.queue.ts';
 import { limitMethods } from './limits.queue.ts';
 import type { LimitMethods } from './limits.queue.ts';
 import { overviewMethods } from './overview.queue.ts';
@@ -93,6 +95,7 @@ type SharedMethods<Store> = CancelMethods<Store> &
   ControlMethods<Store> &
   CountMethods<Store> &
   HistoryMethods<Store> &
+  LaneMethods<Store> &
   LimitMethods<Store> &
   OverviewMethods<Store> &
   SearchMethods<Store>;
@@ -194,8 +197,6 @@ export type JobQueue<
   >;
 
   readonly getCounts: () => Effect.Effect<JobCounts, QueueBackendError, Store>;
-  readonly pause: () => Effect.Effect<void, QueueBackendError, Store>;
-  readonly resume: () => Effect.Effect<void, QueueBackendError, Store>;
   readonly isPaused: () => Effect.Effect<boolean, QueueBackendError, Store>;
   /**
    * Replaces the payload of a job that is not running. That of a finished job is replaced too, for `retryJob`. `'changed'`
@@ -252,7 +253,7 @@ export function define<
   const Field extends string = never,
   Store = QueueBackend,
 >(config: QueueConfig<P, R, E, Field, Store> & JobTraits<P, E>): JobQueue<P, R, E, Field, never, Store> {
-  const { idempotencyKey, maxPayloadBytes, metadata, retryable } = config;
+  const { idempotencyKey, lane, maxPayloadBytes, metadata, retryable } = config;
   const invalidTraits = invalidJobTraits(config);
   if (invalidTraits !== undefined) {
     throw new RangeError(`JobQueue.define(${config.name}): ${invalidTraits}`);
@@ -263,6 +264,7 @@ export function define<
     maxBytesOf: () => maxPayloadBytes ?? Infinity,
     retryable,
     metadataOf: metadata,
+    laneOf: lane,
     isNamed: false,
   }).queue;
 }
@@ -294,6 +296,7 @@ type PayloadTraits<P extends Schema.Constraint, E extends Schema.Constraint> = {
   readonly maxBytesOf: (payload: P['Type']) => number;
   readonly retryable: ((error: E['Type']) => boolean) | undefined;
   readonly metadataOf: MetadataOf<P['Type']> | undefined;
+  readonly laneOf: ((payload: P['Type']) => string | undefined) | undefined;
   /** Whether `search` can find a job by what `jobNameOf` says. */
   readonly isNamed: boolean;
 };
@@ -307,7 +310,7 @@ function make<
   Store,
 >(
   config: QueueConfig<P, R, E, Field, Store>,
-  { isNamed, jobNameOf, keyOf, maxBytesOf, metadataOf, retryable }: PayloadTraits<P, E>,
+  { isNamed, jobNameOf, keyOf, laneOf, maxBytesOf, metadataOf, retryable }: PayloadTraits<P, E>,
 ) {
   const name = config.name;
   const store = storeOf(config);
@@ -391,7 +394,7 @@ function make<
   const toNewJob = (item: DispatchItem<P['Type']>, now: number, traceContext: string | undefined) =>
     Effect.gen(function* () {
       const options = item.options ?? {};
-      const resolved = yield* resolveOptions(defaults, options);
+      const resolved = yield* resolveOptions(defaults, options, options.lane ?? laneOf?.(item.payload));
       const data = yield* toData(item.payload);
       const job = {
         ...resolved,
@@ -542,8 +545,6 @@ function make<
         ({ jobs, next }) => Effect.map(decodePage(jobs), (page) => ({ ...page, next })),
       ),
     getCounts: () => withBackend((backend) => backend.getCounts(name)),
-    pause: () => withBackend((backend) => backend.pause(name)),
-    resume: () => withBackend((backend) => backend.resume(name)),
     isPaused: () => withBackend((backend) => backend.isPaused(name)),
     updatePayload: (id, payload) =>
       Effect.gen(function* () {
@@ -569,6 +570,7 @@ function make<
     obliterate: () => withBackend((backend) => backend.obliterate(name)),
     ...cancelMethods({ name, store }),
     ...historyMethods({ name, store }),
+    ...laneMethods({ name, store }),
     ...limitMethods({ name, store }),
     ...countMethods({ name, store }),
     ...overviewMethods({ name, store }),
@@ -648,16 +650,7 @@ export type JobQueueGroup<
   Store = QueueBackend,
 > = Pick<
   GroupQueue<T, Field, Name, Store>,
-  | 'name'
-  | 'store'
-  | 'getCounts'
-  | 'pause'
-  | 'resume'
-  | 'isPaused'
-  | 'getDeduplicationJob'
-  | 'releaseDeduplication'
-  | 'events'
-  | 'obliterate'
+  'name' | 'store' | 'getCounts' | 'isPaused' | 'getDeduplicationJob' | 'releaseDeduplication' | 'events' | 'obliterate'
 > &
   SharedMethods<Store> & {
     readonly jobs: ReadonlyArray<T>;
@@ -835,6 +828,9 @@ export function group<
       metadataOf: config.jobs.some((type) => type.metadata !== undefined)
         ? (stored) => types.get(stored.name)?.metadata?.(stored.payload as never) ?? {}
         : undefined,
+      laneOf: config.jobs.some((type) => type.lane !== undefined)
+        ? (stored) => types.get(stored.name)?.lane?.(stored.payload as never)
+        : undefined,
       isNamed: config.indexName === true,
     },
   );
@@ -892,21 +888,20 @@ export function group<
     };
   };
 
-  const { name, store, getCounts, isPaused, pause, resume, events, obliterate } = queue;
+  const { name, store, getCounts, isPaused, events, obliterate } = queue;
   const { getDeduplicationJob, releaseDeduplication } = queue;
   return {
     name,
     store,
     getCounts,
     isPaused,
-    pause,
-    resume,
     getDeduplicationJob,
     releaseDeduplication,
     events,
     obliterate,
     ...cancelMethods({ name, store }),
     ...historyMethods({ name, store }),
+    ...laneMethods({ name, store }),
     ...limitMethods({ name, store }),
     ...countMethods({ name, store }),
     ...overviewMethods({ name, store }),
@@ -944,6 +939,7 @@ function decodeResultOf<U extends AnyJobType>(
 function resolveOptions(
   defaults: StoredJobOptions,
   options: DispatchOptions,
+  lane: string | undefined,
 ): Effect.Effect<Omit<NewJob, 'id' | 'data'>, InvalidJobOptionsError> {
   const invalid = (message: string) => Effect.fail(new InvalidJobOptionsError({ message }));
   const priority = options.priority ?? 0;
@@ -971,7 +967,8 @@ function resolveOptions(
   if (invalidId !== undefined) {
     return invalid(invalidId);
   }
-  const stored = toStoredOptions(defaults, options);
+  const common = toStoredOptions(defaults, options);
+  const stored = lane === undefined ? common : { ...common, lane };
   const reason = invalidJobOptions(stored);
   if (reason !== undefined) {
     return invalid(reason);

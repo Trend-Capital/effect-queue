@@ -6,6 +6,8 @@ export type StoredLimits = {
   /** The most jobs of the queue that are ACTIVE at once. */
   readonly concurrency?: number | undefined;
   readonly rate?: Limiter | undefined;
+  /** What holds for each lane that has no limits of its own. See `LaneOperations`. */
+  readonly perLane?: Omit<StoredLimits, 'perLane'> | undefined;
 };
 
 export type LimitOperations = {

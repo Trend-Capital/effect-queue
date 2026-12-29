@@ -21,9 +21,14 @@ export class RetryLaterError extends Data.TaggedError('RetryLaterError')<{
  * Fail a handler with this when the service it calls answers "too many requests, come back in `delay`". It puts the job
  * back without counting the attempt, and in the same step stops the whole queue for `delay`, on every worker: the other
  * jobs would get the same answer. `RetryLaterError` is for when only this job has to wait.
+ *
+ * With `scope: 'lane'` it stops only the lane of the job, for a service that counts by tenant. Without a lane, only the job
+ * itself has to wait then.
  */
 export class RateLimitedError extends Data.TaggedError('RateLimitedError')<{
   readonly delay: Duration.Input;
+  /** What stops: the `queue`, which is the default, or the `lane` of the job. */
+  readonly scope?: 'queue' | 'lane' | undefined;
   readonly reason?: string | undefined;
 }> {}
 

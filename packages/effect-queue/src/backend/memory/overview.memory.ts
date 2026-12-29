@@ -29,6 +29,7 @@ function isUsed(state: MemoryQueue): boolean {
     state.version !== undefined ||
     state.isPaused ||
     Object.keys(state.limits).length > 0 ||
+    state.lanes.byName.size > 0 ||
     state.counts !== undefined
   );
 }
@@ -36,7 +37,7 @@ function isUsed(state: MemoryQueue): boolean {
 function overviewOf(queue: string, state: MemoryQueue, now: number): StoredOverview {
   const { counts, isPaused, limits, version } = state;
   const due = state.delayed[0]?.processAt ?? now;
-  const oldest = state.ready.reduce(
+  const oldest = jobsIn(state, JobState.WAITING).reduce(
     (first, job) => Math.min(first, Math.max(job.createdAt, job.processAt ?? 0, job.processedAt ?? 0)),
     Math.min(now, due),
   );

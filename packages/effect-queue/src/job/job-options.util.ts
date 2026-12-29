@@ -43,7 +43,8 @@ export function invalidJobOptions(options: StoredJobOptions): string | undefined
     invalidRetention('removeOnComplete', options.removeOnComplete) ??
     invalidRetention('removeOnFail', options.removeOnFail) ??
     (options.removeOnCancel === undefined ? undefined : invalidRetention('removeOnCancel', options.removeOnCancel)) ??
-    invalidHistory(options)
+    invalidHistory(options) ??
+    (options.lane === undefined ? undefined : invalidLane(options.lane))
   );
 }
 
@@ -67,6 +68,11 @@ export function invalidDeduplication(deduplication: Deduplication): string | und
     return `deduplication.payload must be 'first' or 'last', got ${Formatter.format(deduplication.payload)}`;
   }
   return undefined;
+}
+
+/** Why `lane` cannot name a lane, or undefined when it can. */
+export function invalidLane(lane: string): string | undefined {
+  return invalidJobId(lane)?.replace('jobId', 'lane');
 }
 
 function invalidHistory({ keepLogs = 0, recordAttempts = 'failed' }: StoredJobOptions): string | undefined {

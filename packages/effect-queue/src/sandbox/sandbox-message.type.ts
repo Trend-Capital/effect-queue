@@ -1,5 +1,5 @@
 import type { JobError } from '../job/job-history.type.ts';
-import type { WaitForChildrenError } from '../job/job.error.ts';
+import type { RateLimitedError, WaitForChildrenError } from '../job/job.error.ts';
 import type { JobRecord } from '../job/job.type.ts';
 
 /** A job for a thread, with what an inline handler would find around it. */
@@ -26,6 +26,8 @@ export type SandboxFailure = {
   readonly delayMs?: number | undefined;
   /** The reason of a `RetryLaterError` or `RateLimitedError`, if it has one. */
   readonly reason?: string | undefined;
+  /** That of a `RateLimitedError`, if it has one. */
+  readonly scope?: RateLimitedError['scope'];
   /** The children of a `WaitForChildrenError`. */
   readonly wait?: Pick<WaitForChildrenError, 'key' | 'children'> | undefined;
   /** What the handler failed with, for `getAttempts`. */

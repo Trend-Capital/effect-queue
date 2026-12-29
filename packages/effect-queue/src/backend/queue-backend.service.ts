@@ -18,6 +18,7 @@ import type { CopyOperations } from './contract/copy.type.ts';
 import type { CountOperations } from './contract/counts.type.ts';
 import type { FlowOperations } from './contract/flow.type.ts';
 import type { AttemptNote, HistoryOperations } from './contract/history.type.ts';
+import type { LaneOperations } from './contract/lanes.type.ts';
 import type { LimitOperations } from './contract/limits.type.ts';
 import type { LinkOperations } from './contract/link.type.ts';
 import type { OverviewOperations } from './contract/overview.type.ts';
@@ -134,7 +135,10 @@ export type ClaimOutcome =
    * already counts this claim.
    */
   | { readonly _tag: 'Claimed'; readonly jobs: readonly [JobRecord, ...Array<JobRecord>] }
-  /** Nothing ready. `nextDelayedInMs` is when the earliest delayed job becomes due, if any. */
+  /**
+   * There is no job that may run: none waits, or only in lanes that are held back. `nextDelayedInMs` is when the earliest
+   * delayed job becomes due, or time lets the first of those lanes go on, if any.
+   */
   | { readonly _tag: 'Empty'; readonly nextDelayedInMs: number | undefined }
   /**
    * There are jobs, but a rate limit lets none be claimed for `retryInMs`. With `isQueueWide` it is one of the queue's own,
@@ -221,6 +225,7 @@ export type QueueBackendShape = CoreOperations &
   CountOperations &
   OverviewOperations &
   WorkerOperations &
+  LaneOperations &
   LimitOperations &
   LinkOperations &
   SearchOperations &
@@ -293,7 +298,8 @@ type CoreOperations = {
    * Puts an active job back: waiting when `delayMs` is 0, delayed otherwise. `isAttempt` false releases the job
    * without counting the attempt, for interrupted handlers and `RetryLaterError`. `rateLimitMs` also stops the queue's
    * claims for that long, as `rateLimit` does, in the same step: no claim that follows it gets a job, also not one that is
-   * sent together with it. That holds for a job that is to be cancelled too.
+   * sent together with it. That holds for a job that is to be cancelled too. `laneLimitMs` does that for the job's lane, as
+   * `rateLimitLane` does, and nothing for a job without one.
    */
   readonly retry: (
     queue: string,
@@ -302,6 +308,7 @@ type CoreOperations = {
       readonly reason: string | undefined;
       readonly isAttempt: boolean;
       readonly rateLimitMs?: number | undefined;
+      readonly laneLimitMs?: number | undefined;
       readonly note?: AttemptNote | undefined;
     },
   ) => Effect.Effect<JobState, QueueBackendError | LockLostError>;

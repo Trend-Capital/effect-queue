@@ -39,7 +39,7 @@ export function flowOperations({ queueState, queues, withLock, withQueue }: Memo
 
   /** Ends the claim of a job, whose children were added if there were any. */
   const suspend = (state: MemoryQueue, job: StoredJob, now: number, note: AttemptNote | undefined): JobState => {
-    release(state, job);
+    release(state, job, now);
     if (!cancelIfAsked(state, job, now, note)) {
       if (note !== undefined) {
         recordAttempt(job, AttemptOutcome.SUSPENDED, now, note);
@@ -140,7 +140,7 @@ export function flowOperations({ queueState, queues, withLock, withQueue }: Memo
         const trees = (parent === undefined ? [] : childrenOf(parentState, parent))
           .map((child) => [child, ...descendantsOf(child.state, child.job)])
           .filter((jobs) => !jobs.some(({ job, state }) => isRunning(state, job)));
-        detachJobs(trees.flat());
+        detachJobs(trees.flat(), now);
         for (const jobs of trees) {
           // From the top, so that nothing is settled for the jobs that go away with it.
           jobs.slice(0, 1).forEach(({ job, state }) => forgetChild(state, job, now));

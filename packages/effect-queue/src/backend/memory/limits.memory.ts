@@ -1,15 +1,20 @@
 import type { LimitOperations } from '../contract/limits.type.ts';
 import { rateLimitDelay } from '../limits.util.ts';
-import { NO_RATE_STATE, stopClaims, wake } from './internal.memory.ts';
+import { isReady, nextDueOf, NO_RATE_STATE, stopClaims, wake } from './internal.memory.ts';
 import type { MemoryInternals, MemoryQueue } from './internal.memory.ts';
+import { placeLane, waitingLanes } from './lane-ring.memory.ts';
 
 export function limitOperations({ withQueue }: MemoryInternals): LimitOperations {
   return {
     setLimits: (name, limits) =>
-      withQueue(name, (state) => {
+      withQueue(name, (state, now) => {
         state.limits = limits;
         if (limits.rate === undefined) {
           state.rate = { ...state.rate, startedAt: 0, count: 0 };
+        }
+        state.lanes.limits = limits.perLane ?? {};
+        for (const lane of waitingLanes(state.lanes)) {
+          placeLane(state.lanes, lane, now);
         }
         wakeIfAny(state);
       }),
@@ -25,7 +30,7 @@ export function limitOperations({ withQueue }: MemoryInternals): LimitOperations
 }
 
 function wakeIfAny(state: MemoryQueue): void {
-  if (state.ready.length > 0 || state.delayed.length > 0) {
+  if (isReady(state) || nextDueOf(state) !== undefined) {
     wake(state);
   }
 }

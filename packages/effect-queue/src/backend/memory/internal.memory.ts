@@ -26,6 +26,8 @@ import type {
 } from '../queue-backend.service.ts';
 import { countEnded } from './counts.memory.ts';
 import type { MemoryCounts } from './counts.memory.ts';
+import { changeInPlace, enterLane, leaveActive, leaveLanes, makeLanes, placeLane } from './lane-ring.memory.ts';
+import type { MemoryLanes } from './lane-ring.memory.ts';
 import type { StoredWorker } from './workers.memory.ts';
 
 const PRIORITY_SHIFT = 2 ** 32;
@@ -98,8 +100,10 @@ export type MemoryQueue = {
   /** Every queue of the backend, for the jobs whose parent or children are on another one. */
   readonly queues: ReadonlyMap<string, MemoryQueue>;
   readonly jobs: Map<string, StoredJob>;
-  /** Ready jobs, sorted by score. */
+  /** Ready jobs without a lane, sorted by score. */
   ready: Array<StoredJob>;
+  /** The other ready jobs. */
+  lanes: MemoryLanes;
   /** Delayed jobs, sorted by due time, then score. */
   delayed: Array<StoredJob>;
   /** Jobs that wait for their children, sorted by score. */
@@ -166,6 +170,7 @@ export function makeMemoryInternals(observe?: (queue: MemoryQueue) => void) {
         queues,
         jobs: new Map(),
         ready: [],
+        lanes: makeLanes(),
         delayed: [],
         waitingChildren: [],
         active: new Set(),
@@ -230,15 +235,25 @@ export function makeMemoryInternals(observe?: (queue: MemoryQueue) => void) {
 
   /**
    * Ends a job's claim: `f` moves the job on and returns the state it is in then, unless it is to be cancelled. The job
-   * is no longer active or locked when `f` runs. `rateLimitMs` stops the queue's claims, whatever becomes of the job.
+   * is no longer active or locked when `f` runs. `rateLimitMs` stops the queue's claims, and `laneLimitMs` those of the
+   * job's lane, whatever becomes of the job.
    */
   function settle(
     name: string,
-    lock: Lock & { readonly note?: AttemptNote | undefined; readonly rateLimitMs?: number | undefined },
+    lock: Lock & {
+      readonly note?: AttemptNote | undefined;
+      readonly rateLimitMs?: number | undefined;
+      readonly laneLimitMs?: number | undefined;
+    },
     f: (state: MemoryQueue, job: StoredJob, now: number) => JobState,
   ): Effect.Effect<JobState, LockLostError> {
     return withLock(name, lock, (state, job, now) => {
-      release(state, job);
+      const lane = job.options.lane === undefined ? undefined : state.lanes.byName.get(job.options.lane);
+      if (lane !== undefined) {
+        lane.rate = stoppedFor(lane.rate, lock.laneLimitMs ?? 0, now);
+        placeLane(state.lanes, lane, now);
+      }
+      release(state, job, now);
       stopClaims(state, lock.rateLimitMs ?? 0, now);
       const settled = cancelIfAsked(state, job, now, lock.note) ? JobState.CANCELLED : f(state, job, now);
       wakeFreed(state, now);
@@ -287,7 +302,7 @@ export function enqueue(state: MemoryQueue, job: StoredJob, due: number, now: nu
     wake(state);
   } else {
     job.state = JobState.WAITING;
-    insertReady(state, job);
+    insertReady(state, job, now);
     emit(state, QueueEventType.ADDED, job.id, undefined, now);
   }
 }
@@ -403,10 +418,10 @@ export function settleParent(state: MemoryQueue, job: StoredJob, outcome: ChildO
     return;
   }
   if (isFailure(child)) {
-    detach(parentState, parent);
+    detach(parentState, parent, now);
     failByChild(parentState, parent, child, now);
   } else if (parent.childCounts.pending === 0 || (child.state === 'failed' && child.onFailure === 'continue')) {
-    detach(parentState, parent);
+    detach(parentState, parent, now);
     stopWaiting(parentState, parent, now);
   }
 }
@@ -439,7 +454,7 @@ export function forgetChild(state: MemoryQueue, job: StoredJob, now: number): vo
   parent.childCounts.failed -= child.state === 'failed' ? 1 : 0;
   parent.childCounts.fatal -= isFailure(child) ? 1 : 0;
   if (parent.state === JobState.WAITING_CHILDREN && parent.childCounts.pending === 0) {
-    detach(parentState, parent);
+    detach(parentState, parent, now);
     stopWaiting(parentState, parent, now);
   }
 }
@@ -533,11 +548,13 @@ export function absorb(
   const named = state.jobs.get(key.jobId);
   const holder = named?.deduplicationId === id && named.finishedAt === undefined ? named : undefined;
   if (holder?.attemptsStarted === 0) {
-    if (isExtended !== true) {
-      replaceJob(holder, newJob);
-    }
-    detach(state, holder);
-    placeDue(state, holder, dueCode(newJob), now);
+    changeInPlace(state.lanes, holder, now, () => {
+      detach(state, holder, now);
+      if (isExtended !== true) {
+        replaceJob(holder, newJob);
+      }
+      placeDue(state, holder, dueCode(newJob), now);
+    });
     return duplicateOf(holder.id);
   }
   const kept = key.next;
@@ -581,7 +598,7 @@ export function placeDue(state: MemoryQueue, job: StoredJob, due: number, now: n
     // One that never had a delay is due since it was dispatched.
     job.processAt = job.processAt === undefined ? undefined : now;
     job.state = JobState.WAITING;
-    insertReady(state, job);
+    insertReady(state, job, now);
   }
   wake(state);
   return delayMs;
@@ -679,7 +696,7 @@ export function jobsIn(state: MemoryQueue, jobState: JobState): ReadonlyArray<St
     Array.from(ids, (id) => state.jobs.get(id)).filter((job) => job !== undefined);
   switch (jobState) {
     case JobState.WAITING:
-      return state.ready;
+      return state.lanes.waiting.length === 0 ? state.ready : [...state.ready, ...state.lanes.waiting];
     case JobState.DELAYED:
       return state.delayed;
     case JobState.WAITING_CHILDREN:
@@ -778,9 +795,12 @@ export function claimStored(
   emit(state, QueueEventType.ACTIVE, job.id, undefined, now);
 }
 
-/** Takes a job from whoever claimed it. It is in no list then. */
-export function release(state: MemoryQueue, job: StoredJob): void {
-  state.active.delete(job.id);
+/** Takes a job from whoever claimed it. It is in no list then. Wakes a worker if that lets another job of its lane run. */
+export function release(state: MemoryQueue, job: StoredJob, now: number): void {
+  const { lane } = job.options;
+  if (state.active.delete(job.id) && lane !== undefined && leaveActive(state.lanes, lane, now)) {
+    wake(state);
+  }
   job.lockToken = undefined;
   job.lockExpiresAt = 0;
 }
@@ -879,7 +899,12 @@ export function insertSorted(
   jobs.splice(low, 0, job);
 }
 
-export function insertReady(state: MemoryQueue, job: StoredJob): void {
+/** Puts a job behind the ready ones that do not sort after it, in its lane if it has one. */
+export function insertReady(state: MemoryQueue, job: StoredJob, now: number): void {
+  if (job.options.lane !== undefined) {
+    enterLane(state.lanes, job, job.options.lane, now);
+    return;
+  }
   insertSorted(state.ready, job, (a, b) => a.score - b.score);
 }
 
@@ -893,7 +918,7 @@ export function promoteDue(state: MemoryQueue, now: number): void {
     const job = state.delayed.shift();
     if (job !== undefined) {
       job.state = JobState.WAITING;
-      insertReady(state, job);
+      insertReady(state, job, now);
     }
   }
 }
@@ -909,9 +934,12 @@ export function limiterRoom(state: MemoryQueue, limiter: Limiter, now: number): 
 
 /** Stops all claims for a time, unless they are stopped for longer. */
 export function stopClaims(state: MemoryQueue, durationMs: number, now: number): void {
-  if (durationMs > 0) {
-    state.rate = { ...state.rate, stoppedUntil: Math.max(state.rate.stoppedUntil, now + durationMs) };
-  }
+  state.rate = stoppedFor(state.rate, durationMs, now);
+}
+
+/** A state that is stopped for a time from now, unless it is for longer. */
+export function stoppedFor(rate: RateState, durationMs: number, now: number): RateState {
+  return durationMs > 0 ? { ...rate, stoppedUntil: Math.max(rate.stoppedUntil, now + durationMs) } : rate;
 }
 
 /**
@@ -919,17 +947,28 @@ export function stopClaims(state: MemoryQueue, durationMs: number, now: number):
  * Whatever takes jobs out of `active` has to call this, because nothing else wakes a worker for them.
  */
 export function wakeFreed(state: MemoryQueue, now: number): void {
-  const nextDue = state.delayed[0]?.processAt;
-  const hasWork = state.ready.length > 0 || (nextDue !== undefined && (nextDue <= now || nextDue !== state.awaitedDue));
+  const nextDue = nextDueOf(state);
+  const hasWork = isReady(state) || (nextDue !== undefined && (nextDue <= now || nextDue !== state.awaitedDue));
   if (state.limits.concurrency !== undefined && hasWork) {
     wake(state);
   }
 }
 
 export function wakeIfReady(state: MemoryQueue): void {
-  if (state.ready.length > 0) {
+  if (isReady(state)) {
     wake(state);
   }
+}
+
+/** Whether there is a job that could be claimed, if the queue's limits allow it. */
+export function isReady({ lanes, ready }: MemoryQueue): boolean {
+  return ready.length > 0 || lanes.first !== undefined;
+}
+
+/** When the first delayed job is due, or time lets the first lane go on that it holds back. */
+export function nextDueOf({ delayed, lanes }: MemoryQueue): number | undefined {
+  const due = Math.min(delayed[0]?.processAt ?? Infinity, lanes.held[0]?.heldUntil ?? Infinity);
+  return due === Infinity ? undefined : due;
 }
 
 /** Wakes an idle worker, unless it could do nothing. When there is room again, `wakeFreed` wakes one. */
@@ -945,22 +984,32 @@ export function wakeForSchedule(state: MemoryQueue): void {
 }
 
 /** Removes a job from whichever collection holds it. */
-export function detach(state: MemoryQueue, job: StoredJob): void {
-  detachAll(state, new Set([job.id]));
+export function detach(state: MemoryQueue, job: StoredJob, now: number): void {
+  detachAll(state, new Set([job.id]), now);
 }
 
-/** Removes jobs from whichever collections hold them, for the price of one. */
 /** `detach` for the jobs of a flow, in one pass over each queue however many they are. */
-export function detachJobs(jobs: ReadonlyArray<{ readonly state: MemoryQueue; readonly job: StoredJob }>): void {
+export function detachJobs(
+  jobs: ReadonlyArray<{ readonly state: MemoryQueue; readonly job: StoredJob }>,
+  now: number,
+): void {
   const idsOf = new Map<MemoryQueue, Set<string>>();
   for (const { job, state } of jobs) {
     const ids = idsOf.get(state) ?? new Set();
     idsOf.set(state, ids.add(job.id));
   }
-  idsOf.forEach((ids, state) => detachAll(state, ids));
+  idsOf.forEach((ids, state) => detachAll(state, ids, now));
 }
 
-export function detachAll(state: MemoryQueue, ids: ReadonlySet<string>): void {
+/** Removes jobs from whichever collections hold them, for the price of one. */
+export function detachAll(state: MemoryQueue, ids: ReadonlySet<string>, now: number): void {
+  if (state.lanes.waiting.length > 0) {
+    const waiting = Array.from(ids).flatMap((id) => {
+      const job = state.jobs.get(id);
+      return job?.state === JobState.WAITING && job.options.lane !== undefined ? [job] : [];
+    });
+    leaveLanes(state.lanes, waiting, now);
+  }
   const isOtherJob = (stored: StoredJob) => !ids.has(stored.id);
   const isOther = (id: string) => !ids.has(id);
   state.ready = state.ready.filter(isOtherJob);

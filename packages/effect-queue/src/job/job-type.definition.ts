@@ -33,11 +33,12 @@ export type JobType<
 /** Any job type. Its functions take `never`, because which type it is decides what they can be called with. */
 export type Any = Omit<
   JobType<string, Schema.Constraint, Schema.Constraint, Schema.Constraint>,
-  'retryable' | 'idempotencyKey' | 'metadata'
+  'retryable' | 'idempotencyKey' | 'metadata' | 'lane'
 > & {
   readonly retryable?: ((error: never) => boolean) | undefined;
   readonly idempotencyKey?: ((payload: never) => string) | undefined;
   readonly metadata?: MetadataOf<never> | undefined;
+  readonly lane?: ((payload: never) => string | undefined) | undefined;
 };
 
 /**
@@ -71,7 +72,7 @@ export function define<
   if (invalid !== undefined) {
     throw new RangeError(`JobType.define(${config.name}): ${invalid}`);
   }
-  const { idempotencyKey, maxPayloadBytes, metadata, name, payload, retryable } = config;
+  const { idempotencyKey, lane, maxPayloadBytes, metadata, name, payload, retryable } = config;
   return {
     name,
     payload,
@@ -82,6 +83,7 @@ export function define<
     idempotencyKey,
     maxPayloadBytes,
     metadata,
+    lane,
   };
 }
 

@@ -59,14 +59,15 @@ export type Settlement<Payload, Services> = {
   /** Fails a job for good. */
   readonly fail: (job: InFlight, reason: string, cause: Cause.Cause<unknown>) => Settled;
   /**
-   * Puts a job back without counting the attempt, and stops the queue's claims for `rateLimitMs` (none by default).
+   * Puts a job back without counting the attempt, and stops the queue's claims for `rateLimitMs` (none by default), or
+   * those of the job's lane for `laneLimitMs`.
    * `tag` is that of the error that asks for it, if one does.
    */
   readonly release: (
     job: InFlight,
     delayMs: number,
     reason: string | undefined,
-    options?: { readonly tag?: string; readonly rateLimitMs?: number },
+    options?: { readonly tag?: string; readonly rateLimitMs?: number; readonly laneLimitMs?: number },
   ) => Settled;
   /** Puts back a job of a type that is not in the group, for a worker that has its handler. */
   readonly releaseUnknown: (job: InFlight, jobName: string) => Settled;
@@ -117,11 +118,13 @@ export function makeSettlement<
       return release(job, toMillis(error.delay) ?? 0, error.reason, { tag: error._tag });
     }
     if (error instanceof RateLimitedError) {
-      // The same: with an invalid delay the queue is not stopped.
-      return release(job, 0, error.reason, {
-        tag: error._tag,
-        rateLimitMs: Math.min(toMillis(error.delay) ?? 0, MAX_RATE_LIMIT_MS),
-      });
+      // The same: with an invalid delay nothing is stopped.
+      const stopMs = Math.min(toMillis(error.delay) ?? 0, MAX_RATE_LIMIT_MS);
+      if (error.scope !== 'lane') {
+        return release(job, 0, error.reason, { tag: error._tag, rateLimitMs: stopMs });
+      }
+      const hasLane = job.record.options.lane !== undefined;
+      return release(job, hasLane ? 0 : stopMs, error.reason, { tag: error._tag, laneLimitMs: hasLane ? stopMs : 0 });
     }
     return error instanceof WaitForChildrenError
       ? suspend(job, error, context)
@@ -202,7 +205,7 @@ export function makeSettlement<
     job,
     delayMs,
     reason,
-    { rateLimitMs, tag } = {},
+    { laneLimitMs, rateLimitMs, tag } = {},
   ) =>
     send(JobOutcome.RELEASED, job, () =>
       backend.retry(queue.name, {
@@ -212,6 +215,7 @@ export function makeSettlement<
         reason,
         isAttempt: false,
         rateLimitMs,
+        laneLimitMs,
         note: noteOf(job, () => ((reason ?? tag) === undefined ? undefined : errorOf(reason ?? '', tag))),
       }),
     );

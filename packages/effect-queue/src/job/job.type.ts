@@ -50,6 +50,8 @@ export type StoredJobOptions = {
   readonly keepLogs?: number | undefined;
   /** On the job of a stored schedule: which one, and when this run was due. Set by the store, not by a dispatch. */
   readonly schedule?: JobScheduleReference | undefined;
+  /** The lane that the job waits in. See `DispatchOptions.lane`. */
+  readonly lane?: string | undefined;
 };
 
 export type JobScheduleReference = {
@@ -69,7 +71,7 @@ export const DEFAULT_JOB_OPTIONS: StoredJobOptions = {
 export type JobMetadata = Readonly<Record<string, string>>;
 
 export type JobDefaults = {
-  readonly [K in Exclude<keyof StoredJobOptions, 'timeoutMs' | 'schedule'>]?: StoredJobOptions[K] | undefined;
+  readonly [K in Exclude<keyof StoredJobOptions, 'timeoutMs' | 'schedule' | 'lane'>]?: StoredJobOptions[K] | undefined;
 } & {
   /**
    * Longest a single attempt may run. One that overruns is interrupted and fails with `JobTimeoutError`, which is retried
@@ -123,6 +125,15 @@ export type DispatchOptions = JobDefaults & {
    */
   readonly order?: 'fifo' | 'lifo' | undefined;
   readonly deduplication?: Deduplication | undefined;
+  /**
+   * Puts the job in a lane, named after whatever the jobs of a queue should share its workers between: a tenant, an
+   * account, a host. The lanes are served in turn, so that a lane with 100,000 jobs does not hold up another with one, and
+   * each can have limits of its own (`setLimits`). `priority` and `order` place the job among those of its lane. The jobs
+   * without one take their turn together. Any name of 1 to 512 characters will do, and none has to be declared.
+   *
+   * It takes the place of what the definition's `lane` gives.
+   */
+  readonly lane?: string | undefined;
   /**
    * Adds to the metadata that the definition gives the job, or replaces fields of it. Up to 32 fields, named with letters,
    * digits, underscores, dots and dashes, with values of up to 512 characters. A field that is undefined is left out.

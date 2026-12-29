@@ -29,6 +29,7 @@ export function packFailure<R>(
       message: 'retry later',
       delayMs: toMillis(error.delay) ?? 0,
       reason: error.reason,
+      ...(error instanceof RateLimitedError && error.scope !== undefined ? { scope: error.scope } : {}),
     });
   }
   if (error instanceof WaitForChildrenError) {
@@ -57,7 +58,7 @@ export function packInvalid(what: 'payload' | 'result', cause: Cause.Cause<unkno
 /** Fails as the handler did in its thread, so that the worker settles the job like that of an inline handler. */
 export function unpackFailure<Err extends Schema.Constraint>(
   queue: ErrorReader<Err>,
-  { delayMs, description, error, kind, message, reason, wait }: SandboxFailure,
+  { delayMs, description, error, kind, message, reason, scope, wait }: SandboxFailure,
 ): Effect.Effect<
   never,
   Err['Type'] | SandboxError | UnrecoverableError | RetryLaterError | RateLimitedError | WaitForChildrenError,
@@ -69,7 +70,7 @@ export function unpackFailure<Err extends Schema.Constraint>(
     case 'retryLater':
       return Effect.fail(new RetryLaterError({ delay: Duration.millis(delayMs ?? 0), reason }));
     case 'rateLimited':
-      return Effect.fail(new RateLimitedError({ delay: Duration.millis(delayMs ?? 0), reason }));
+      return Effect.fail(new RateLimitedError({ delay: Duration.millis(delayMs ?? 0), scope, reason }));
     case 'waitForChildren':
       return Effect.fail(new WaitForChildrenError({ message, key: wait?.key ?? '', children: wait?.children ?? [] }));
     default:

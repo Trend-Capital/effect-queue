@@ -25,11 +25,13 @@ import {
   insertDelayed,
   insertReady,
   isLockHeld,
+  isReady,
   jobsIn,
   limiterRoom,
   liveKey,
   makeMemoryInternals,
   MemoryQueueObserver,
+  nextDueOf,
   promoteDue,
   recordAttempt,
   release,
@@ -41,6 +43,8 @@ import {
   wakeIfReady,
 } from './memory/internal.memory.ts';
 import type { EventListener, MemoryQueue } from './memory/internal.memory.ts';
+import { makeLanes, releaseHeld, takeInTurn } from './memory/lane-ring.memory.ts';
+import { laneOperations } from './memory/lanes.memory.ts';
 import { limitOperations } from './memory/limits.memory.ts';
 import { linkOperations } from './memory/link.memory.ts';
 import { overviewOperations } from './memory/overview.memory.ts';
@@ -91,8 +95,9 @@ function makeMemoryBackend(observe: ((queue: MemoryQueue) => void) | undefined):
           return { _tag: 'Paused', ...schedule };
         }
         promoteDue(state, now);
-        if (state.ready.length === 0) {
-          state.awaitedDue = state.delayed[0]?.processAt;
+        releaseHeld(state.lanes, now);
+        if (!isReady(state)) {
+          state.awaitedDue = nextDueOf(state);
           return {
             _tag: 'Empty',
             nextDelayedInMs: state.awaitedDue === undefined ? undefined : state.awaitedDue - now,
@@ -111,28 +116,33 @@ function makeMemoryBackend(observe: ((queue: MemoryQueue) => void) | undefined):
         }
         const room = roomFor(state.limits, state.rate, state.active.size, now);
         if (room <= 0) {
-          state.awaitedDue = state.delayed[0]?.processAt;
+          state.awaitedDue = nextDueOf(state);
           return {
             _tag: 'AtCapacity',
             nextDelayedInMs: state.awaitedDue === undefined ? undefined : state.awaitedDue - now,
             ...schedule,
           };
         }
-        const granted = Math.min(Math.max(1, Math.floor(count)), state.ready.length, ownRoom, room);
+        const taken = takeInTurn(
+          state.lanes,
+          state.ready,
+          Math.min(Math.max(1, Math.floor(count)), ownRoom, room),
+          now,
+        );
         if (limiter !== undefined) {
-          state.limiterCount += granted;
+          state.limiterCount += taken.length;
         }
         if (state.limits.rate !== undefined) {
           const window = windowAt(state.limits.rate, state.rate, now);
-          state.rate = { ...state.rate, startedAt: window.startedAt, count: window.count + granted };
+          state.rate = { ...state.rate, startedAt: window.startedAt, count: window.count + taken.length };
         }
-        const claimed = state.ready.splice(0, granted).map((job) => {
+        const claimed = taken.map((job) => {
           claimStored(state, job, { token, lockMs }, now);
           return toRecord(job);
         });
         // Work is left that no idle worker knows of: a ready job, or a delayed one that none was told to wait for.
-        const nextDue = state.delayed[0]?.processAt;
-        if (state.ready.length > 0 || (nextDue !== undefined && nextDue !== state.awaitedDue)) {
+        const nextDue = nextDueOf(state);
+        if (isReady(state) || (nextDue !== undefined && nextDue !== state.awaitedDue)) {
           wake(state);
         }
         const [first, ...rest] = claimed;
@@ -184,7 +194,7 @@ function makeMemoryBackend(observe: ((queue: MemoryQueue) => void) | undefined):
           insertDelayed(state, job);
         } else {
           job.state = JobState.WAITING;
-          insertReady(state, job);
+          insertReady(state, job, now);
         }
         wake(state);
         return job.state;
@@ -231,7 +241,7 @@ function makeMemoryBackend(observe: ((queue: MemoryQueue) => void) | undefined):
           if (job === undefined || job.lockExpiresAt > now) {
             continue;
           }
-          release(state, job);
+          release(state, job, now);
           job.stalledCount += 1;
           emit(state, QueueEventType.STALLED, id, undefined, now);
           if (cancelIfAsked(state, job, now)) {
@@ -244,7 +254,7 @@ function makeMemoryBackend(observe: ((queue: MemoryQueue) => void) | undefined):
             failed.push(id);
           } else {
             job.state = JobState.WAITING;
-            insertReady(state, job);
+            insertReady(state, job, now);
             requeued.push(id);
           }
         }
@@ -265,7 +275,7 @@ function makeMemoryBackend(observe: ((queue: MemoryQueue) => void) | undefined):
 
     getCounts: (name) =>
       withQueue(name, (state): JobCounts => ({
-        [JobState.WAITING]: state.ready.length,
+        [JobState.WAITING]: state.ready.length + state.lanes.waiting.length,
         [JobState.DELAYED]: state.delayed.length,
         [JobState.ACTIVE]: state.active.size,
         [JobState.COMPLETED]: state.completed.length,
@@ -379,6 +389,7 @@ function makeMemoryBackend(observe: ((queue: MemoryQueue) => void) | undefined):
 
     ...cancelOperations(internals),
     ...searchOperations(internals),
+    ...laneOperations(internals),
     ...limitOperations(internals),
     ...copyOperations(internals),
     ...linkOperations(internals),
@@ -407,6 +418,7 @@ function makeMemoryBackend(observe: ((queue: MemoryQueue) => void) | undefined):
         state.scheduleGroups.clear();
         state.scheduleDue = undefined;
         state.ready = [];
+        state.lanes = makeLanes();
         state.delayed = [];
         state.waitingChildren = [];
         state.active.clear();

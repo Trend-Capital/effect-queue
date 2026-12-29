@@ -14,7 +14,8 @@ export type {
 } from './queue/job-queue.definition.ts';
 export type { MinuteCount, MinuteCounts } from './queue/counts.queue.ts';
 export type { QueueOverview } from './queue/overview.queue.ts';
-export type { QueueLimits, StoredQueueLimits } from './queue/limits.queue.ts';
+export type { LaneLimits, LaneScope, QueueLimits, StoredLaneLimits, StoredQueueLimits } from './queue/limits.queue.ts';
+export type { LaneOverview, LanePage, LanePageOptions } from './queue/lanes.queue.ts';
 export type { JobSearch, JobSearchPage } from './queue/search.queue.ts';
 export type { AwaitResultError, AwaitResultOptions, ExecuteOptions } from './queue/results.queue.ts';
 export * as JobFlow from './flow/job-flow.definition.ts';
@@ -81,6 +82,7 @@ export type { AttemptNote, LogPageOptions } from './backend/contract/history.typ
 export type { EndedCounts, StoredCounts } from './backend/contract/counts.type.ts';
 export type { StoredOverview } from './backend/contract/overview.type.ts';
 export type { LiveWorker, WorkerReport } from './backend/contract/workers.type.ts';
+export type { StoredLane } from './backend/contract/lanes.type.ts';
 export type { StoredLimits } from './backend/contract/limits.type.ts';
 export type {
   CleanableState,

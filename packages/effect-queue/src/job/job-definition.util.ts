@@ -15,6 +15,11 @@ export type JobTraits<P extends Schema.Constraint, E extends Schema.Constraint> 
    * queue's or group's `index` says which fields `search` finds jobs by.
    */
   readonly metadata?: MetadataOf<P['Type']> | undefined;
+  /**
+   * Gives a job its lane from its payload, for a queue that serves tenants in turn: `(payload) => payload.tenantId`. Runs
+   * when the job is dispatched, and the job stays in that lane. Undefined is none. A dispatch's `lane` wins over it.
+   */
+  readonly lane?: ((payload: P['Type']) => string | undefined) | undefined;
 };
 
 export type MetadataOf<in Payload> = (payload: Payload) => Readonly<Record<string, string | undefined>>;

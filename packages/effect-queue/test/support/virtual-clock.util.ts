@@ -58,12 +58,14 @@ function withClock(backend: QueueBackendShape, clock: Clock.Clock): QueueBackend
 
 /**
  * What every script gets in front: a `redis.call` that answers `TIME` from a key, and keeps expiries in a sorted set by
- * that time. The scripts use no other command that depends on the time.
+ * that time. The scripts use no other command that depends on the time. The key is the last argument and not in the text:
+ * Redis keeps every script that it has seen, so a text for each store would fill its memory.
  */
-const luaClock = (clockKey: string) => `
+const LUA_CLOCK = `
 local realRedis = redis
-local virtualNow = tonumber(realRedis.call('GET', '${clockKey}'))
-local expiries = '${clockKey}:expiries'
+local clockKey = table.remove(ARGV)
+local virtualNow = tonumber(realRedis.call('GET', clockKey))
+local expiries = clockKey .. ':expiries'
 for _, expired in ipairs(realRedis.call('ZRANGEBYSCORE', expiries, '-inf', virtualNow)) do
   realRedis.call('DEL', expired)
   realRedis.call('ZREM', expiries, expired)
@@ -131,11 +133,14 @@ export const redisVirtualStore = Effect.gen(function* () {
   yield* Effect.addFinalizer(() => Effect.ignore(redis.send('DEL', clockKey, `${clockKey}:expiries`)));
   const setTime = (now: number) => Effect.asVoid(redis.send('SET', clockKey, String(now)));
   yield* setTime(VIRTUAL_START);
-  const prelude = luaClock(clockKey);
   const evaluate: typeof redis.eval = (script) =>
     redis.eval(
       Object.setPrototypeOf(
-        { ...script, lua: prelude + script.lua },
+        {
+          ...script,
+          lua: LUA_CLOCK + script.lua,
+          params: (...params: Parameters<typeof script.params>) => [...script.params(...params), clockKey],
+        },
         Object.getPrototypeOf(script) as object,
       ) as typeof script,
     );

@@ -294,10 +294,6 @@ for (const [parentKind, childKind] of PAIRS) {
                 }
               }
             }
-            require('node:fs').appendFileSync(
-              '/tmp/eqx/ms-hits.txt',
-              JSON.stringify([parentKind, childKind, title, hits]) + '\n',
-            );
             expect(failures).toEqual([]);
             for (const fault of FAULTS) {
               expect(hits[fault]).toBeGreaterThan(20);

@@ -2,14 +2,17 @@ import { describe, expect, it } from '@effect/vitest';
 import { Effect, Fiber, Layer, Option, Schedule, Schema, Stream } from 'effect';
 import type { Scope } from 'effect';
 import * as MemoryBackend from '../../src/backend/memory.backend.ts';
-import type { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import * as QueueStore from '../../src/backend/queue-store.definition.ts';
+import * as JobFlow from '../../src/flow/job-flow.definition.ts';
 import { AttemptOutcome } from '../../src/job/job-history.type.ts';
 import { JobState, QueueEventType } from '../../src/job/job.type.ts';
 import { fromTraceContext } from '../../src/job/trace-context.util.ts';
+import { StoreLink } from '../../src/link/store-link.service.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import * as Sandbox from '../../src/sandbox/job.sandbox.ts';
 import * as JobWorker from '../../src/worker/job.worker.ts';
-import { RejectedError, TaskResult } from '../fixture/sandbox.fixture.ts';
+import { FarStore, RejectedError, SANDBOX_QUEUE, TaskResult } from '../fixture/sandbox.fixture.ts';
 import { runTest, tracerLayer, uniqueQueueName } from '../support/effect-test.util.ts';
 import { awaitState, makeQueue, PLATFORMS, sandboxLayer } from './sandbox-platform.util.ts';
 import type { TaskQueue } from './sandbox-platform.util.ts';
@@ -113,6 +116,33 @@ for (const [platformName, platform] of Object.entries(PLATFORMS)) {
         expect(job).toMatchObject({ attemptsStarted: 2, result: { greeting: 'waited 1 time(s), attempt 1' } });
         expect((yield* awaitState(queue, `${id}-child`, JobState.COMPLETED)).parent).toEqual({ queue: queue.name, id });
       }));
+
+    it.live(
+      'lets a sandboxed handler add children in another store, which it does not reach itself',
+      () => {
+        const queue = makeQueue();
+        const there = JobQueue.define({
+          name: `${SANDBOX_QUEUE.name}-there`,
+          payload: Schema.Unknown,
+          result: Schema.Unknown,
+          store: FarStore,
+        });
+        const stores = StoreLink.layer([QueueBackend, FarStore]).pipe(
+          Layer.provideMerge(QueueStore.layer(FarStore, MemoryBackend.layer)),
+        );
+        return runTest(
+          Layer.provideMerge(stores, sandboxLayer(queue, platform)),
+          Effect.gen(function* () {
+            yield* Effect.forkScoped(JobWorker.run(there, () => Effect.succeed('done')));
+            const { id } = yield* queue.dispatch({ kind: 'remote-child' }, { attempts: 1 });
+            const job = yield* awaitState(queue, id, JobState.COMPLETED);
+            expect(job).toMatchObject({ attemptsStarted: 2, result: { greeting: 'waited 1 time(s)' } });
+            expect(yield* JobFlow.getChildren(queue, id, there)).toMatchObject([{ id: `${id}-child`, result: 'done' }]);
+          }),
+        );
+      },
+      20_000,
+    );
 
     test('carries RateLimitedError across the boundary, which stops the queue', (queue) =>
       Effect.gen(function* () {

@@ -28,7 +28,7 @@ export type StoreLinkShape = {
  */
 export class StoreLink extends Context.Service<StoreLink, StoreLinkShape>()('effect-queue/StoreLink') {
   /** Links the stores, each with each, for as long as the layer is there. It does not fail while one of them is down. */
-  static layer<const Stores extends ReadonlyArray<QueueStore<unknown>>>(
+  public static layer<const Stores extends ReadonlyArray<QueueStore<unknown>>>(
     stores: Stores,
   ): Layer.Layer<StoreLink, never, Stores[number]['Identifier']> {
     return Layer.effect(
@@ -48,7 +48,7 @@ export class StoreLink extends Context.Service<StoreLink, StoreLinkShape>()('eff
    * For a program that only adds such flows, and may not even reach the other stores. Another one has to run
    * `StoreLink.layer` for them.
    */
-  static layerDispatchOnly(stores: ReadonlyArray<QueueStore<unknown>>): Layer.Layer<StoreLink> {
+  public static layerDispatchOnly(stores: ReadonlyArray<QueueStore<unknown>>): Layer.Layer<StoreLink> {
     return Layer.succeed(StoreLink, { stores: new Set(stores.map(nameOf)), backends: new Map() });
   }
 }

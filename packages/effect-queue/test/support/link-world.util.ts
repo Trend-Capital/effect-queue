@@ -70,12 +70,8 @@ export function work({ orders, parts, runs }: World, fail: (id: string) => strin
 }
 
 /** Dispatches the order `o` with these children. */
-export const dispatchOrder = ({ orders }: World, children: ReadonlyArray<AnyJobFlow>) =>
-  JobFlow.dispatch(JobFlow.job(orders, 'order', { ...idOf('o'), children })) as Effect.Effect<
-    unknown,
-    unknown,
-    Services
-  >;
+export const dispatchOrder = ({ orders }: World, children: ReadonlyArray<AnyJobFlow<StoreLink>>) =>
+  JobFlow.dispatch(JobFlow.job(orders, 'order', { ...idOf('o'), children }));
 
 /** Gives `effect` what the application has: its stores, and what lets it dispatch over both. */
 export function inWorld<A, E>(
@@ -83,9 +79,9 @@ export function inWorld<A, E>(
   effect: Effect.Effect<A, E, Services>,
 ): Effect.Effect<A, E, Scope.Scope> {
   return effect.pipe(
-    Effect.provide(Layer.succeed(StoreLink, { stores: new Set(stores.keys()), backends: stores })),
-    Effect.provideContext(services as Context.Context<QueueBackend>),
-  ) as Effect.Effect<A, E, Scope.Scope>;
+    Effect.provideService(StoreLink, { stores: new Set(stores.keys()), backends: stores }),
+    Effect.provideContext(services),
+  );
 }
 
 /** The stores of a test, that of the parents first. */

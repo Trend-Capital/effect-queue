@@ -162,14 +162,13 @@ export function sendChildren(link: Link): Effect.Effect<void, never, Scope.Scope
 }
 
 /** Someone else has the stand-in by now, or it is no more. Then this is not for the caller to do. */
-function ignoreLostLock<A, E>(effect: Effect.Effect<A, E | LockLostError>): Effect.Effect<void, E> {
+function ignoreLostLock(
+  effect: Effect.Effect<unknown, QueueBackendError | LockLostError>,
+): Effect.Effect<void, QueueBackendError> {
   return effect.pipe(
     Effect.asVoid,
-    Effect.catchIf(
-      (error): error is E & LockLostError => (error as { readonly _tag?: unknown })._tag === 'LockLostError',
-      () => Effect.void,
-    ),
-  ) as Effect.Effect<void, E>;
+    Effect.catchTag('LockLostError', () => Effect.void),
+  );
 }
 
 /** Puts children in as few groups as it takes for no two jobs of a group to have the same id. */

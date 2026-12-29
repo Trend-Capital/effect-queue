@@ -1,7 +1,11 @@
 import { Effect, References, Schema } from 'effect';
 import ChildProcess from 'node:child_process';
+import { Effect, Schema } from 'effect';
+import { QueueBackend } from '../../src/backend/queue-backend.service.ts';
+import * as QueueStore from '../../src/backend/queue-store.definition.ts';
 import * as JobFlow from '../../src/flow/job-flow.definition.ts';
 import { RateLimitedError, RetryLaterError, UnrecoverableError } from '../../src/job/job.error.ts';
+import { StoreLink } from '../../src/link/store-link.service.ts';
 import * as JobQueue from '../../src/queue/job-queue.definition.ts';
 import type { JobContext } from '../../src/worker/job.worker.ts';
 
@@ -45,6 +49,9 @@ export const SANDBOX_QUEUE = JobQueue.define({
   result: TaskResult,
   error: RejectedError,
 });
+
+/** Where the `remote-child` task has its child, on the queue of this name with `-there` after it. */
+export const FarStore = QueueStore.named('far');
 
 let cleanups = 0;
 /** What `hoard` tasks never let go of. */
@@ -107,6 +114,15 @@ export function handleTask({ attempt, id, log, payload, queue, record, updatePro
         const child = JobFlow.job(own, { kind: 'ok' }, { options: { jobId: `${id}-child` } });
         yield* JobFlow.runChildren({ id, queue, record }, 'one', [child], { mode: 'discard' });
         return { ...result(), greeting: `waited ${record.waits?.length} time(s), attempt ${attempt}` };
+      }
+      case 'remote-child': {
+        const { name } = SANDBOX_QUEUE;
+        const there = JobQueue.define({ name: `${name}-there`, payload: Task, result: TaskResult, store: FarStore });
+        const child = JobFlow.job(there, { kind: 'ok' }, { options: { jobId: `${id}-child` } });
+        yield* JobFlow.runChildren({ id, queue, record }, 'one', [child], { mode: 'discard' }).pipe(
+          Effect.provide(StoreLink.layerDispatchOnly([QueueBackend, FarStore])),
+        );
+        return { ...result(), greeting: `waited ${record.waits?.length} time(s)` };
       }
       case 'interrupt':
         if (record.attemptsStarted === 1) {

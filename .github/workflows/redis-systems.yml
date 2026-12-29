@@ -1,0 +1,50 @@
+# The Redis specs on clusters, with failovers, and on other systems. They take long and depend on images that move, so they
+# run every week and by hand, and do not hold up a pull request.
+name: Redis systems
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BUN_VERSION: 1.5.0
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: ${{ matrix.system }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # Those in `scripts/redis-system.util.ts`.
+        system:
+          - redis-6.2
+          - redis-7.4
+          - redis-8
+          - redis-7-restricted
+          - redis-7-cluster
+          - redis-8-cluster
+          - redis-7-sentinel
+          - valkey-8
+          - valkey-9
+          - valkey-9-cluster
+          - valkey-9-sentinel
+          - dragonfly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - run: bun run test:redis-systems ${{ matrix.system }}

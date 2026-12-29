@@ -1,0 +1,53 @@
+# Publishes to npm when a tag for a version is pushed. See docs/release.md.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: Publish to npm
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      contents: read
+      # npm knows this workflow by it, so there is no token to keep.
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: bun install --frozen-lockfile
+      - run: bun run pack
+      # The library comes first, as the others need it. A run that was cut short can be started again.
+      - run: |
+          version=${GITHUB_REF_NAME#v}
+          for name in effect-queue effect-queue-dashboard effect-queue-nestjs; do
+            file=./out/trendcapital-$name-$version.tgz
+            test -f "$file"
+            if npm view "@trendcapital/$name@$version" version > /dev/null 2>&1; then
+              echo "@trendcapital/$name@$version is there already"
+            else
+              npm publish "$file"
+            fi
+          done
